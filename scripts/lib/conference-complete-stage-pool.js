@@ -151,7 +151,11 @@ function createStageSession(init) {
         || state.stateSha256 !== init.stateSha256) throw integrity('worker实际进程状态与停稳快照不一致');
     const context = api.loadAuthority(options, deps);
     if (api.stableHash(context.authority) !== init.authoritySha256) throw integrity('worker真实来源授权或实现已变化');
-    const replay = require('./conference-retained-source-replay').createRetainedSourceReplay(context, deps);
+    const replayApi = require('./conference-retained-source-replay');
+    const replay = replayApi.createRetainedSourceReplay(context, deps);
+    const nativePlanReceiptSha256 = state.sourceUpgradePromotion
+        ? replayApi.readCompletionPlanReceiptSha256(state, directory, deps)
+        : null;
     const projection = deps.postprocess.implementationFingerprint();
     if (projection.implementationSha256 !== init.projectionSha256) throw integrity('worker页面实现指纹不一致');
     const lockedOperation = init.operation === 'read-stage' || init.operation === 'maintenance-saved-stage';
@@ -178,7 +182,7 @@ function createStageSession(init) {
                 if (lockedOperation) assertOperationLock(directory, init.operationLock);
                 const before = canonicalPins(item);
                 let original;
-                try { original = replay.forItem(maintenance ? maintenance.parentItem(task) : item); }
+                try { original = replay.forItem(maintenance ? maintenance.parentItem(task) : item, { nativePlanReceiptSha256 }); }
                 catch (cause) { throw Object.assign(integrity(`worker原来源重放失败：${cause.message}`), { cause }); }
                 const request = { analysisRoot: deps.files.conferenceAnalysisDir,
                     executionId: item.analysisRunId, tagCatalogPath: deps.files.tagCatalogFile,

@@ -409,4 +409,8 @@ function replayCompletedPromotedShared({ context, state, directory }, deps) {
         sealed: Object.values(state.items).map(item => ({ paperId: item.paperId, proof: structuredClone(item.sourceProof) })) };
 }
 
-module.exports = { createRetainedSourceReplay, replayCompletedPromotedShared, verifyRetainedExtraction, withOriginalPlanFile };
+function readCompletionPlanReceiptSha256(state, directory, deps) {
+    return readCompletion(state, directory, deps).planReceiptSha256;
+}
+
+module.exports = { createRetainedSourceReplay, readCompletionPlanReceiptSha256, replayCompletedPromotedShared, verifyRetainedExtraction, withOriginalPlanFile };
