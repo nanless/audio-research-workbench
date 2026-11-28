@@ -379,3 +379,31 @@ test('completionItemProjections 沿合法 reviewReanalysisAdoption 回执投影�
  tampered.reviewReanalysisAdoption.receiptSha256 = '0'.repeat(64);
  assert.throws(() => sourceOnlyTestApi.completionItemProjections(tampered, { ledger }, new Set(), dir), /采纳回执与当前成员原凭证不一致/);
 });
+
+test('verifyRetainedExtraction 允许来源升级后绑定本进程提升计划的同字节审查重分析成员，但继续拒绝字节漂移或无采纳凭证成员', t => {
+ const f = mixedFixture(t);
+ const loader = replayApi.createRetainedSourceReplay(f.context, f.deps);
+ const plan0Sha = f.deps.plan.planHandleSnapshot(f.plans[0].handle).receipt.receiptSha256;
+ const promotedItem = structuredClone(f.items[0]);
+ promotedItem.sourceProof.requestSha256 = '1'.repeat(64);
+ promotedItem.sourceProof.receiptSha256 = '2'.repeat(64);
+ promotedItem.sourceProof.verificationSha256 = '3'.repeat(64);
+
+ // Without reviewReanalysisAdoption, differing extraction metadata must fail even with nativePlanReceiptSha256
+ assert.throws(() => loader.forItem(promotedItem, { nativePlanReceiptSha256: plan0Sha }), /逐项 SHA 不一致/);
+
+ // With reviewReanalysisAdoption but wrong nativePlanReceiptSha256, must still fail
+ promotedItem.reviewReanalysisAdoption = { receiptFile: 'r.json', receiptSha256: 'a'.repeat(64) };
+ assert.throws(() => loader.forItem(promotedItem, { nativePlanReceiptSha256: 'f'.repeat(64) }), /逐项 SHA 不一致/);
+
+ // With reviewReanalysisAdoption AND matching nativePlanReceiptSha256 AND identical pdf/text/artifacts bytes, succeeds
+ const resolved = loader.forItem(promotedItem, { nativePlanReceiptSha256: plan0Sha });
+ assert.equal(resolved.planReceiptSha256, plan0Sha);
+
+ // Negative: any byte drift in pdf/text/artifacts must STILL fail
+ for (const key of ['pdfSha256', 'textSha256', 'artifactsSha256']) {
+  const drifted = structuredClone(promotedItem);
+  drifted.sourceProof[key] = '9'.repeat(64);
+  assert.throws(() => loader.forItem(drifted, { nativePlanReceiptSha256: plan0Sha }), /逐项 SHA 不一致/);
+ }
+});

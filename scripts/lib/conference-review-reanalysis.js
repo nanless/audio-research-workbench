@@ -204,9 +204,13 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
                     attempts: 0,
                     retryReleases: []
                 };
+                const retainedOriginal = shared.retainedSources?.get(currentItem.analysisRunId);
+                const memberShared = retainedOriginal
+                    ? { ...shared, planHandle: retainedOriginal.planHandle, sourceCacheRoot: retainedOriginal.sourceRoot }
+                    : shared;
                 try {
                     const { withReviewReanalysisGuidance } = require('./conference-analysis-context.js');
-                    const runPaper = () => processOne(context, shared, syntheticItem, deps);
+                    const runPaper = () => processOne(context, memberShared, syntheticItem, deps);
                     const proof = await (member.verifiedReviewFailure
                         ? withReviewReanalysisGuidance(member.verifiedReviewFailure, runPaper)
                         : runPaper());

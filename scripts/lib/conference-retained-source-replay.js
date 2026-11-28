@@ -223,7 +223,7 @@ function createRetainedSourceReplay(context, deps) {
         plans.set(receiptSha256, shared);
         return shared;
     }
-    function forItem(item) {
+    function forItem(item, options = {}) {
         const loaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: files.conferenceAnalysisDir,
             executionId: item.analysisRunId });
         const proof = analysisProof(loaded);
@@ -251,7 +251,11 @@ function createRetainedSourceReplay(context, deps) {
             throw new Error('保留的会议分析未绑定原计划、导入或筛选凭证。');
         }
         deps.adapter.verifyPlanAuthority(loaded, shared.planHandle, shared.sourceRoot);
-        verifyRetainedExtraction(item, shared.sourceMembers.get(item.paperId), deps);
+        verifyRetainedExtraction(item, shared.sourceMembers.get(item.paperId), deps, {
+            allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption)
+                && typeof options.nativePlanReceiptSha256 === 'string'
+                && binding?.planReceiptSha256 === options.nativePlanReceiptSha256
+        });
         const source = loaded.source.sourceSnapshotBinding?.sourceBinding;
         if (!item.sourceProof || source?.pdfSha256 !== item.sourceProof.pdfSha256
             || source.textSha256 !== item.sourceProof.textSha256
@@ -331,7 +335,7 @@ function retainedEnhancedSnapshot(root, receiptName, receipt, item, deps, profil
         receipt: { receiptSha256: receipt.receiptSha256 }, verification };
 }
 
-function verifyRetainedExtraction(item, bound, deps) {
+function verifyRetainedExtraction(item, bound, deps, options = {}) {
     if (!bound || !/^[a-z0-9][a-z0-9._-]{0,159}\.json$/.test(bound.extractionReceiptName || '')) {
         throw new Error('原会议暂存清单缺少本篇抽取凭证。');
     }
@@ -364,7 +368,16 @@ function verifyRetainedExtraction(item, bound, deps) {
         verificationSha256: snapshot.verification.verificationSha256,
         textSha256: snapshot.text.sha256, artifactsSha256: snapshot.artifacts.sha256,
         pdfSha256: snapshot.pdf.sha256 };
-    if (api.stableHash(proof) !== api.stableHash(item.sourceProof)
+    const exactSourceProof = api.stableHash(proof) === api.stableHash(item.sourceProof);
+    // A review-reanalysis execution on a source-upgrade-promoted process may bind to the
+    // process's own promoted plan while keeping the exact same PDF, extracted text and artifacts.
+    const sameBytesPromotedReanalysis = options.allowReanalysisPromotedPlan === true
+        && Boolean(item.reviewReanalysisAdoption)
+        && Boolean(item.sourceProof)
+        && proof.pdfSha256 === item.sourceProof.pdfSha256
+        && proof.textSha256 === item.sourceProof.textSha256
+        && proof.artifactsSha256 === item.sourceProof.artifactsSha256;
+    if ((!exactSourceProof && !sameBytesPromotedReanalysis)
         || proof.verificationSha256 !== bound.extractionVerificationSha256
         || snapshot.metadata.sha256 !== bound.metadataSha256) {
         throw new Error('原会议抽取文件与原成员、暂存凭证的逐项 SHA 不一致。');
@@ -388,7 +401,7 @@ function replayCompletedPromotedShared({ context, state, directory }, deps) {
     };
     progress(0);
     for (const [index, item] of items.entries()) {
-        retainedSources.set(item.analysisRunId, replay.forItem(item));
+        retainedSources.set(item.analysisRunId, replay.forItem(item, { nativePlanReceiptSha256: receipt.planReceiptSha256 }));
         if ((index + 1) % 100 === 0 || index + 1 === total) progress(index + 1);
     }
     const native = replay.loadPlan(receipt.planReceiptSha256);

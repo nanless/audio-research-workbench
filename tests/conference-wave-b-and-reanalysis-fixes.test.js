@@ -881,6 +881,7 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
         const stateBox = { value: initialState };
         const newA1Sha = '9'.repeat(64);
         const calls = [];
+        const seenPlans = new Map();
         const deps = {
             files: { conferenceProcessDir: path.join(tmp, 'conference-processes'), conferenceAnalysisDir: analysisRoot },
             now: () => '2026-11-29T05:00:00.000Z',
@@ -892,8 +893,9 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
                     return updated;
                 }
             },
-            processPaper: async (_ctx, _shared, synthItem) => {
+            processPaper: async (_ctx, memberShared, synthItem) => {
                 calls.push(synthItem.paperId);
+                seenPlans.set(synthItem.paperId, { planHandle: memberShared.planHandle, sourceCacheRoot: memberShared.sourceCacheRoot });
                 if (synthItem.paperId === p2) {
                     const err = new Error('READER_REPAIR_ATTEMPTS_EXHAUSTED');
                     err.code = 'READER_REPAIR_ATTEMPTS_EXHAUSTED';
@@ -910,7 +912,14 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
         const origAssert = processApi.assertState;
         processApi.assertState = v => v;
         try {
-            const shared = { retainedSources: new Map([[oldExec1, { id: 1 }], [oldExec2, { id: 2 }]]) };
+            const shared = {
+                planHandle: 'promoted-plan',
+                sourceCacheRoot: '/promoted',
+                retainedSources: new Map([
+                    [oldExec1, { id: 1, planHandle: 'retained-plan-1', sourceRoot: '/retained-1' }],
+                    [oldExec2, { id: 2, planHandle: 'retained-plan-2', sourceRoot: '/retained-2' }]
+                ])
+            };
             const res = await reviewReanalysis.runReviewReanalysisBatch({
                 manifestPath, directory: procDir, state: stateBox.value, shared, context: {}, options: { concurrency: 2 }
             }, deps);
@@ -919,6 +928,9 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
             assert.equal(res.failed, 1);
             assert.equal(res.adopted.length, 1);
             assert.equal(res.adopted[0].paperId, p1);
+            // Each member ran against its own retained planHandle + sourceRoot instead of drifting to promoted-plan
+            assert.deepEqual(seenPlans.get(p1), { planHandle: 'retained-plan-1', sourceCacheRoot: '/retained-1' });
+            assert.deepEqual(seenPlans.get(p2), { planHandle: 'retained-plan-2', sourceCacheRoot: '/retained-2' });
             // p1 is atomically adopted in state.json while p2 remains untouched on oldExec2!
             assert.notEqual(stateBox.value.items[p1].analysisRunId, oldExec1);
             assert.equal(stateBox.value.items[p1].analysisProof.analysisSha256, newA1Sha);
