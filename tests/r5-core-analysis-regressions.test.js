@@ -235,10 +235,11 @@ test('Item 4: completeTable returns completeTableIndexes, preserves canonical DO
     );
     assert.equal(restored, parsed.article);
 
-    // 3b. projectReaderCellTexDisplay does not corrupt alphanumeric identifiers like video7979 while still folding standalone 3232
+    // 3b. projectReaderCellTexDisplay does not corrupt alphanumeric identifiers like video7979 or colon ratios like 396:3737:243:293 while still folding standalone 3232
     const sourceDisplay = require('../scripts/lib/reader-source-display.js');
     assert.equal(sourceDisplay.projectReaderCellTexDisplay('video7979 (Boxing)'), 'video7979 (Boxing)');
     assert.equal(sourceDisplay.projectReaderCellTexDisplay('model1212'), 'model1212');
+    assert.equal(sourceDisplay.projectReaderCellTexDisplay('396:3737:243:293'), '396:3737:243:293');
     assert.equal(sourceDisplay.projectReaderCellTexDisplay('3232'), '32');
     assert.equal(sourceDisplay.projectReaderCellTexDisplay('(112112 cells)'), '(112 cells)');
 

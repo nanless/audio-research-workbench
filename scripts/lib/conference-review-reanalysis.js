@@ -132,11 +132,22 @@ function loadAndValidateManifest({ manifestPath, state, runtimeRoot, analysisRoo
         const item = state.items?.[paperId];
         if (!item) fail(`论文不在当前进程中：${paperId}`);
         if (item.status !== 'complete') fail(`论文当前不是 complete 状态，不能进入审查重分析：${paperId}`);
-        if (item.analysisRunId !== previousExecutionId) {
-            fail(`论文当前 analysisRunId 与清单 previousExecutionId 不一致：${paperId}`);
-        }
-        if (item.analysisProof?.analysisSha256 !== previousAnalysisFileSha256) {
-            fail(`论文当前 analysisSha256 与清单 previousAnalysisFileSha256 不一致：${paperId}`);
+        const newExecutionId = reanalysisExecutionId(state.processId, paperId, loaded.sha256);
+        if (newExecutionId === previousExecutionId) fail(`新执行 ID 与旧执行 ID 冲突：${paperId}`);
+
+        const alreadyAdopted = item.analysisRunId === newExecutionId
+            && item.reviewReanalysisAdoption?.manifestSha256 === loaded.sha256
+            && item.reviewReanalysisAdoption?.previousExecutionId === previousExecutionId
+            && item.reviewReanalysisAdoption?.previousAnalysisFileSha256 === previousAnalysisFileSha256
+            && item.reviewReanalysisAdoption?.reviewFailureSha256 === reviewFailureSha256;
+
+        if (!alreadyAdopted) {
+            if (item.analysisRunId !== previousExecutionId) {
+                fail(`论文当前 analysisRunId 与清单 previousExecutionId 不一致：${paperId}`);
+            }
+            if (item.analysisProof?.analysisSha256 !== previousAnalysisFileSha256) {
+                fail(`论文当前 analysisSha256 与清单 previousAnalysisFileSha256 不一致：${paperId}`);
+            }
         }
 
         const prevAnalysisPath = path.join(analysisRoot, previousExecutionId, 'analysis.json');
@@ -149,12 +160,10 @@ function loadAndValidateManifest({ manifestPath, state, runtimeRoot, analysisRoo
         if (!pageRecord) fail(`原生成记录缺少论文页面：${paperId}`);
         const verifiedFailure = verifyReviewFailure(runtimeRoot, reviewFailureSha256, pageRecord, paperId, aggregateRecord);
 
-        const newExecutionId = reanalysisExecutionId(state.processId, paperId, loaded.sha256);
-        if (newExecutionId === previousExecutionId) fail(`新执行 ID 与旧执行 ID 冲突：${paperId}`);
-
         validatedMembers.push({
             ...member,
             newExecutionId,
+            alreadyAdopted,
             verifiedReviewFailure: {
                 paperId,
                 reviewFailureSha256,
@@ -176,161 +185,172 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
     const recovery = require('./conference-process-recovery.js');
     const roundApi = require('./analysis-failure-rounds.js');
 
+    const alreadyAdoptedMembers = plan.members.filter(member => member.alreadyAdopted);
+    const pendingMembers = plan.members.filter(member => !member.alreadyAdopted);
     const proofs = new Map();
     const failures = [];
     const maxRounds = Math.min(recovery.MAX_ATTEMPTS, deps.analysisConfig?.batchMaxRounds ?? 3);
 
-    await roundApi.runFailureRounds(plan.members, {
-        concurrency: Math.min(options.concurrency || 3, plan.members.length),
-        maxRounds,
-        getItemId: member => member.paperId,
-        runItem: async member => {
-            const currentItem = state.items[member.paperId];
-            const syntheticItem = {
-                ...currentItem,
-                analysisRunId: member.newExecutionId,
-                attempts: 0,
-                retryReleases: []
+    if (pendingMembers.length > 0) {
+        await roundApi.runFailureRounds(pendingMembers, {
+            concurrency: Math.min(options.concurrency || 3, pendingMembers.length),
+            maxRounds,
+            getItemId: member => member.paperId,
+            runItem: async member => {
+                const currentItem = state.items[member.paperId];
+                const syntheticItem = {
+                    ...currentItem,
+                    analysisRunId: member.newExecutionId,
+                    attempts: 0,
+                    retryReleases: []
+                };
+                try {
+                    const { withReviewReanalysisGuidance } = require('./conference-analysis-context.js');
+                    const runPaper = () => processOne(context, shared, syntheticItem, deps);
+                    const proof = await (member.verifiedReviewFailure
+                        ? withReviewReanalysisGuidance(member.verifiedReviewFailure, runPaper)
+                        : runPaper());
+                    proofs.set(member.paperId, { member, proof });
+                    return { success: true };
+                } catch (error) {
+                    const failure = recovery.classifyFailure(error, deps.now());
+                    if (failure.systemic) throw error;
+                    failures.push({ paperId: member.paperId, newExecutionId: member.newExecutionId, ...failure });
+                    return { success: false, error, retryable: failure.retryable, scope: 'paper' };
+                }
+            }
+        });
+    }
+
+    // Atomically adopt every member that succeeded through full analysis + qualification + staging,
+    // even when other members in the same batch failed, so paid completed work is never discarded.
+    let nextState = state;
+    const adoptions = [];
+    if (proofs.size > 0) {
+        const previousStateSha256 = state.stateSha256;
+        for (const member of pendingMembers) {
+            if (!proofs.has(member.paperId)) continue;
+            const { proof } = proofs.get(member.paperId);
+            const previousItem = structuredClone(state.items[member.paperId]);
+            const previousItemSha256 = processApi.stableHash(previousItem);
+            const receiptFile = `review-reanalysis-adoption-${member.newExecutionId}-${previousStateSha256.slice(0, 12)}.json`;
+            const receiptPath = path.join(directory, receiptFile);
+            const existingReceipt = fs.existsSync(receiptPath) ? readRegularJson(receiptPath, `已有采纳回执 ${receiptFile}`).value : null;
+            const receiptBody = {
+                contract: RECEIPT_CONTRACT,
+                processId: state.processId,
+                conferenceId: state.authority.conferenceId,
+                previousStateSha256,
+                manifestFile: plan.manifestPath,
+                manifestSha256: plan.manifestSha256,
+                paperId: member.paperId,
+                reviewFailureSha256: member.reviewFailureSha256,
+                reason: member.reason,
+                previousExecutionId: member.previousExecutionId,
+                previousAnalysisFileSha256: member.previousAnalysisFileSha256,
+                previousItemSha256,
+                previousItem,
+                newExecutionId: member.newExecutionId,
+                proof,
+                adoptedAt: typeof existingReceipt?.adoptedAt === 'string' ? existingReceipt.adoptedAt : deps.now()
             };
-            try {
-                const { withReviewReanalysisGuidance } = require('./conference-analysis-context.js');
-                const runPaper = () => processOne(context, shared, syntheticItem, deps);
-                const proof = await (member.verifiedReviewFailure
-                    ? withReviewReanalysisGuidance(member.verifiedReviewFailure, runPaper)
-                    : runPaper());
-                proofs.set(member.paperId, { member, proof });
-                return { success: true };
-            } catch (error) {
-                const failure = recovery.classifyFailure(error, deps.now());
-                if (failure.systemic) throw error;
-                failures.push({ paperId: member.paperId, newExecutionId: member.newExecutionId, ...failure });
-                return { success: false, error, retryable: failure.retryable, scope: 'paper' };
+            const receiptSha256 = processApi.stableHash(receiptBody);
+            const receipt = { ...receiptBody, receiptSha256 };
+            processApi.exactFile(receiptPath, processApi.canonicalBytes(receipt));
+            adoptions.push({
+                paperId: member.paperId,
+                newExecutionId: member.newExecutionId,
+                proof,
+                adoptionRecord: {
+                    manifestFile: plan.manifestPath,
+                    manifestSha256: plan.manifestSha256,
+                    reviewFailureSha256: member.reviewFailureSha256,
+                    previousExecutionId: member.previousExecutionId,
+                    previousAnalysisFileSha256: member.previousAnalysisFileSha256,
+                    previousStateSha256,
+                    previousItemSha256,
+                    newExecutionId: member.newExecutionId,
+                    receiptFile,
+                    receiptSha256
+                }
+            });
+        }
+
+        nextState = deps.engine.updateJsonFileLocked(stateFile, current => {
+            const checked = processApi.assertState(current);
+            if (checked.stateSha256 !== previousStateSha256) {
+                fail('审查重分析采纳前进程 CAS 发生变化');
+            }
+            const next = structuredClone(checked);
+            for (const entry of adoptions) {
+                const currentItem = next.items[entry.paperId];
+                if (!currentItem || currentItem.analysisRunId !== entry.adoptionRecord.previousExecutionId) {
+                    fail(`采纳前论文执行 ID 发生变化：${entry.paperId}`);
+                }
+                const updatedItem = {
+                    ...currentItem,
+                    analysisRunId: entry.newExecutionId,
+                    analysisProof: entry.proof.analysisProof,
+                    pageProof: entry.proof.pageProof,
+                    status: 'complete',
+                    readerRefreshRequired: false,
+                    lastError: null,
+                    lastFailure: null,
+                    reviewRequired: null,
+                    retryNotBefore: null,
+                    updatedAt: deps.now(),
+                    reviewReanalysisAdoption: entry.adoptionRecord
+                };
+                delete updatedItem.readerRevision;
+                delete updatedItem.textMaintenanceAdoption;
+                delete updatedItem.sourceResourceCorrectionAdoption;
+                next.items[entry.paperId] = updatedItem;
+            }
+            next.status = 'running';
+            next.aggregate = null;
+            next.completionReceiptSha256 = null;
+            next.generation = checked.generation + 1;
+            next.updatedAt = deps.now();
+            next.stateSha256 = processApi.stateDigest(next);
+            return processApi.assertState(next);
+        });
+
+        if (shared.retainedSources) {
+            for (const entry of adoptions) {
+                const original = shared.retainedSources.get(entry.adoptionRecord.previousExecutionId);
+                if (original) {
+                    shared.retainedSources.delete(entry.adoptionRecord.previousExecutionId);
+                    shared.retainedSources.set(entry.newExecutionId, original);
+                }
             }
         }
-    });
+    }
 
-    if (proofs.size !== plan.members.length) {
+    const adoptedSummary = adoptions.map(entry => ({
+        paperId: entry.paperId,
+        previousExecutionId: entry.adoptionRecord.previousExecutionId,
+        newExecutionId: entry.newExecutionId,
+        receiptFile: entry.adoptionRecord.receiptFile,
+        receiptSha256: entry.adoptionRecord.receiptSha256
+    }));
+    const totalCompleted = alreadyAdoptedMembers.length + proofs.size;
+    if (totalCompleted !== plan.members.length) {
         return {
             status: 'partial',
             processId: state.processId,
             conferenceId: state.authority.conferenceId,
             reviewReanalysis: true,
-            completed: proofs.size,
-            failed: plan.members.length - proofs.size,
+            completed: totalCompleted,
+            failed: plan.members.length - totalCompleted,
+            adopted: adoptedSummary,
             failures
         };
-    }
-
-    // All requested papers succeeded through full analysis + qualification + staging.
-    // Persist immutable adoption receipts before atomically updating state.json under CAS.
-    const previousStateSha256 = state.stateSha256;
-    const adoptions = [];
-    for (const member of plan.members) {
-        const { proof } = proofs.get(member.paperId);
-        const previousItem = structuredClone(state.items[member.paperId]);
-        const previousItemSha256 = processApi.stableHash(previousItem);
-        const receiptFile = `review-reanalysis-adoption-${member.newExecutionId}-${previousStateSha256.slice(0, 12)}.json`;
-        const receiptPath = path.join(directory, receiptFile);
-        const existingReceipt = fs.existsSync(receiptPath) ? readRegularJson(receiptPath, `已有采纳回执 ${receiptFile}`).value : null;
-        const receiptBody = {
-            contract: RECEIPT_CONTRACT,
-            processId: state.processId,
-            conferenceId: state.authority.conferenceId,
-            previousStateSha256,
-            manifestFile: plan.manifestPath,
-            manifestSha256: plan.manifestSha256,
-            paperId: member.paperId,
-            reviewFailureSha256: member.reviewFailureSha256,
-            reason: member.reason,
-            previousExecutionId: member.previousExecutionId,
-            previousAnalysisFileSha256: member.previousAnalysisFileSha256,
-            previousItemSha256,
-            previousItem,
-            newExecutionId: member.newExecutionId,
-            proof,
-            adoptedAt: typeof existingReceipt?.adoptedAt === 'string' ? existingReceipt.adoptedAt : deps.now()
-        };
-        const receiptSha256 = processApi.stableHash(receiptBody);
-        const receipt = { ...receiptBody, receiptSha256 };
-        processApi.exactFile(receiptPath, processApi.canonicalBytes(receipt));
-        adoptions.push({
-            paperId: member.paperId,
-            newExecutionId: member.newExecutionId,
-            proof,
-            adoptionRecord: {
-                manifestFile: plan.manifestPath,
-                manifestSha256: plan.manifestSha256,
-                reviewFailureSha256: member.reviewFailureSha256,
-                previousExecutionId: member.previousExecutionId,
-                previousAnalysisFileSha256: member.previousAnalysisFileSha256,
-                previousStateSha256,
-                previousItemSha256,
-                newExecutionId: member.newExecutionId,
-                receiptFile,
-                receiptSha256
-            }
-        });
-    }
-
-    const nextState = deps.engine.updateJsonFileLocked(stateFile, current => {
-        const checked = processApi.assertState(current);
-        if (checked.stateSha256 !== previousStateSha256) {
-            fail('审查重分析采纳前进程 CAS 发生变化');
-        }
-        const next = structuredClone(checked);
-        for (const entry of adoptions) {
-            const currentItem = next.items[entry.paperId];
-            if (!currentItem || currentItem.analysisRunId !== entry.adoptionRecord.previousExecutionId) {
-                fail(`采纳前论文执行 ID 发生变化：${entry.paperId}`);
-            }
-            const updatedItem = {
-                ...currentItem,
-                analysisRunId: entry.newExecutionId,
-                analysisProof: entry.proof.analysisProof,
-                pageProof: entry.proof.pageProof,
-                status: 'complete',
-                readerRefreshRequired: false,
-                lastError: null,
-                lastFailure: null,
-                reviewRequired: null,
-                retryNotBefore: null,
-                updatedAt: deps.now(),
-                reviewReanalysisAdoption: entry.adoptionRecord
-            };
-            delete updatedItem.readerRevision;
-            delete updatedItem.textMaintenanceAdoption;
-            delete updatedItem.sourceResourceCorrectionAdoption;
-            next.items[entry.paperId] = updatedItem;
-        }
-        next.status = 'running';
-        next.aggregate = null;
-        next.completionReceiptSha256 = null;
-        next.generation = checked.generation + 1;
-        next.updatedAt = deps.now();
-        next.stateSha256 = processApi.stateDigest(next);
-        return processApi.assertState(next);
-    });
-
-    if (shared.retainedSources) {
-        for (const entry of adoptions) {
-            const original = shared.retainedSources.get(entry.adoptionRecord.previousExecutionId);
-            if (original) {
-                shared.retainedSources.delete(entry.adoptionRecord.previousExecutionId);
-                shared.retainedSources.set(entry.newExecutionId, original);
-            }
-        }
     }
 
     return {
         status: 'adopted',
         state: nextState,
-        adopted: adoptions.map(entry => ({
-            paperId: entry.paperId,
-            previousExecutionId: entry.adoptionRecord.previousExecutionId,
-            newExecutionId: entry.newExecutionId,
-            receiptFile: entry.adoptionRecord.receiptFile,
-            receiptSha256: entry.adoptionRecord.receiptSha256
-        }))
+        adopted: adoptedSummary
     };
 }
 

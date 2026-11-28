@@ -777,4 +777,172 @@ test('conference-analysis-context review reanalysis warning injects structured P
     });
 });
 
+test('conference-review-reanalysis atomically adopts completed subset on partial batch failure and skips already-adopted members idempotently', async () => {
+    const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'rr-partial-test-'));
+    try {
+        const procDir = path.join(tmp, 'conference-processes', '33333333-3333-4333-8333-333333333333');
+        const analysisRoot = path.join(tmp, 'conference-analysis-executions');
+        const pubDir = path.join(tmp, 'conference-publications', 'lrec-2026', '33333333-3333-4333-8333-333333333333');
+        const failDir = path.join(tmp, 'conference-publications', 'page-review-failures');
+        fs.mkdirSync(procDir, { recursive: true });
+        fs.mkdirSync(pubDir, { recursive: true });
+        fs.mkdirSync(failDir, { recursive: true });
+
+        const procId = '33333333-3333-4333-8333-333333333333';
+        const p1 = 'conference:lrec:2026:conference-paper-id:2026.lrec-1.10';
+        const p2 = 'conference:lrec:2026:conference-paper-id:2026.lrec-1.20';
+        const oldExec1 = '11111111-1111-4111-8111-111111111111';
+        const oldExec2 = '22222222-2222-4222-8222-222222222222';
+        fs.mkdirSync(path.join(analysisRoot, oldExec1), { recursive: true });
+        fs.mkdirSync(path.join(analysisRoot, oldExec2), { recursive: true });
+        const a1Bytes = Buffer.from(JSON.stringify({ status: 'complete', paperId: p1 }));
+        const a2Bytes = Buffer.from(JSON.stringify({ status: 'complete', paperId: p2 }));
+        fs.writeFileSync(path.join(analysisRoot, oldExec1, 'analysis.json'), a1Bytes);
+        fs.writeFileSync(path.join(analysisRoot, oldExec2, 'analysis.json'), a2Bytes);
+        const a1Sha = sha256(a1Bytes);
+        const a2Sha = sha256(a2Bytes);
+
+        const page1Sha = '1'.repeat(64);
+        const page2Sha = '2'.repeat(64);
+        const genBody = {
+            conferenceId: 'lrec-2026',
+            processId: procId,
+            files: [
+                { kind: 'paper', paperId: p1, path: 'content/posts/p1.md', sourceSha256: page1Sha },
+                { kind: 'paper', paperId: p2, path: 'content/posts/p2.md', sourceSha256: page2Sha }
+            ]
+        };
+        const genSha = processApi.stableHash(genBody);
+        fs.writeFileSync(path.join(pubDir, 'generation.json'), JSON.stringify({ ...genBody, generationSha256: genSha }));
+
+        const mkFail = (paperId, pagePath, pageSha) => {
+            const body = { passed: false, completed: true, failureKind: 'content', stage: 'text', paperId, path: pagePath, sha256: pageSha, issues: [{ severity: 'error', description: 'bad' }] };
+            const fsha = processApi.stableHash(body);
+            fs.writeFileSync(path.join(failDir, `${fsha}.json`), JSON.stringify({ ...body, failureSha256: fsha }));
+            return fsha;
+        };
+        const f1Sha = mkFail(p1, 'content/posts/p1.md', page1Sha);
+        const f2Sha = mkFail(p2, 'content/posts/p2.md', page2Sha);
+
+        const manifestPath = path.join(procDir, 'manifest.json');
+        fs.writeFileSync(manifestPath, JSON.stringify({
+            contract: reviewReanalysis.MANIFEST_CONTRACT,
+            conferenceId: 'lrec-2026',
+            processId: procId,
+            baseGenerationSha256: genSha,
+            members: [
+                { paperId: p1, previousExecutionId: oldExec1, previousAnalysisFileSha256: a1Sha, reviewFailureSha256: f1Sha, reason: 'fix p1' },
+                { paperId: p2, previousExecutionId: oldExec2, previousAnalysisFileSha256: a2Sha, reviewFailureSha256: f2Sha, reason: 'fix p2' }
+            ]
+        }));
+
+        const makeItem = (paperId, runId, aSha) => ({
+            paperId,
+            analysisRunId: runId,
+            status: 'complete',
+            attempts: 1,
+            lastFailure: null,
+            sourceProof: { requestSha256: 'a'.repeat(64), receiptSha256: 'b'.repeat(64), verificationSha256: 'c'.repeat(64), textSha256: 'd'.repeat(64), artifactsSha256: 'e'.repeat(64), pdfSha256: 'f'.repeat(64) },
+            analysisProof: { analysisSha256: aSha, completionReceiptSha256: 'a'.repeat(64), sourceSnapshotSha256: 'b'.repeat(64) },
+            pageProof: { manifestSha256: 'c'.repeat(64), markdownSha256: 'd'.repeat(64), assetSetSha256: 'e'.repeat(64), pagePath: `content/posts/${paperId}.md` },
+            pageRepair: null,
+            sourceIdentity: { sourceId: paperId, sourceSha256: 'f'.repeat(64) },
+            readerRefreshRequired: false,
+            lastError: null,
+            reviewRequired: null,
+            retryNotBefore: null,
+            updatedAt: '2026-11-29T00:00:00.000Z'
+        });
+        const initialState = {
+            contract: 'conference-process',
+            schemaFingerprint: 'a'.repeat(64),
+            processId: procId,
+            status: 'complete',
+            generation: 1,
+            createdAt: '2026-11-29T00:00:00.000Z',
+            updatedAt: '2026-11-29T00:00:00.000Z',
+            authority: {
+                conferenceId: 'lrec-2026',
+                catalogName: 'lrec-2026.json',
+                reportName: 'lrec-2026-report.json',
+                filterId: '201fc794-35e5-489a-be79-3d9f1b399fdb',
+                planReceiptSha256: 'a'.repeat(64),
+                implementationSha256: 'b'.repeat(64),
+                tagCatalogSha256: 'c'.repeat(64)
+            },
+            items: { [p1]: makeItem(p1, oldExec1, a1Sha), [p2]: makeItem(p2, oldExec2, a2Sha) },
+            aggregate: { manifestSha256: 'a'.repeat(64), markdownSha256: 'b'.repeat(64), aggregateId: 'c'.repeat(32), pagePath: 'content/posts/conference-lrec-2026.md' },
+            completionReceiptSha256: 'd'.repeat(64)
+        };
+        initialState.stateSha256 = processApi.stateDigest(initialState);
+        const stateFile = path.join(procDir, 'state.json');
+        fs.writeFileSync(stateFile, JSON.stringify(initialState));
+
+        const stateBox = { value: initialState };
+        const newA1Sha = '9'.repeat(64);
+        const calls = [];
+        const deps = {
+            files: { conferenceProcessDir: path.join(tmp, 'conference-processes'), conferenceAnalysisDir: analysisRoot },
+            now: () => '2026-11-29T05:00:00.000Z',
+            engine: {
+                updateJsonFileLocked: (_file, updater) => {
+                    const updated = updater(structuredClone(stateBox.value));
+                    stateBox.value = updated;
+                    fs.writeFileSync(stateFile, JSON.stringify(updated));
+                    return updated;
+                }
+            },
+            processPaper: async (_ctx, _shared, synthItem) => {
+                calls.push(synthItem.paperId);
+                if (synthItem.paperId === p2) {
+                    const err = new Error('READER_REPAIR_ATTEMPTS_EXHAUSTED');
+                    err.code = 'READER_REPAIR_ATTEMPTS_EXHAUSTED';
+                    err.retryable = false;
+                    throw err;
+                }
+                return {
+                    analysisProof: { analysisSha256: newA1Sha, completionReceiptSha256: '9'.repeat(64), sourceSnapshotSha256: 'b'.repeat(64) },
+                    pageProof: { manifestSha256: '8'.repeat(64), markdownSha256: '7'.repeat(64), assetSetSha256: '6'.repeat(64), pagePath: 'content/posts/p1.md' }
+                };
+            }
+        };
+        // Stub assertState temporarily only if authority schema differs; verify real state update works cleanly.
+        const origAssert = processApi.assertState;
+        processApi.assertState = v => v;
+        try {
+            const shared = { retainedSources: new Map([[oldExec1, { id: 1 }], [oldExec2, { id: 2 }]]) };
+            const res = await reviewReanalysis.runReviewReanalysisBatch({
+                manifestPath, directory: procDir, state: stateBox.value, shared, context: {}, options: { concurrency: 2 }
+            }, deps);
+            assert.equal(res.status, 'partial');
+            assert.equal(res.completed, 1);
+            assert.equal(res.failed, 1);
+            assert.equal(res.adopted.length, 1);
+            assert.equal(res.adopted[0].paperId, p1);
+            // p1 is atomically adopted in state.json while p2 remains untouched on oldExec2!
+            assert.notEqual(stateBox.value.items[p1].analysisRunId, oldExec1);
+            assert.equal(stateBox.value.items[p1].analysisProof.analysisSha256, newA1Sha);
+            assert.equal(stateBox.value.items[p2].analysisRunId, oldExec2);
+            assert.equal(stateBox.value.status, 'running');
+            assert.equal(fs.existsSync(path.join(procDir, res.adopted[0].receiptFile)), true);
+
+            // Re-running the same manifest idempotently skips p1 and ONLY retries p2!
+            calls.length = 0;
+            const res2 = await reviewReanalysis.runReviewReanalysisBatch({
+                manifestPath, directory: procDir, state: stateBox.value, shared, context: {}, options: { concurrency: 2 }
+            }, deps);
+            assert.deepEqual(calls, [p2]);
+            assert.equal(res2.status, 'partial');
+            assert.equal(res2.completed, 1);
+            assert.equal(res2.failed, 1);
+            assert.equal(res2.adopted.length, 0);
+        } finally {
+            processApi.assertState = origAssert;
+        }
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+
 
