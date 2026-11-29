@@ -684,6 +684,7 @@ async function analyzeConference({ analysisRoot, executionId, concurrency = 1, p
     const { withLlmUsageContext } = require('./llm-usage.js');
     await withLlmUsageContext({ workflow: 'conference' }, () => analysisContext.withConferenceAnalysisSource({ executionId, executionDir: loaded.directory, paperId: loaded.run.paperId,
         readerPdfSourceHandle, sourceDetails: loaded.source.sourceDetails,
+        ...(overrides.readerRetryGuidance ? { readerRetryGuidance: overrides.readerRetryGuidance } : {}),
         ...(overrides.readerRetryEpoch !== undefined
             ? { readerRetryEpoch: overrides.readerRetryEpoch } : {}) }, () => engine.analyzeBatch([finalPaper], {
         concurrency, maxRetries: overrides.maxRetries ?? 2, checkpointFilePath: analysisFile, saveInterval: 0,

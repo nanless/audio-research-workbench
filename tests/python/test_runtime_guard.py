@@ -43,6 +43,20 @@ class ExternalRuntimeGuardTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, name)
             self.assertIn('必须在沙箱外运行', output, name)
 
+    def test_conference_pdf_header_helper_rejects_direct_execution_before_pymupdf_import(self):
+        script = SCRIPTS / 'conference_pdf_table_header_display.py'
+        env = {key: value for key, value in os.environ.items() if key != 'CODEX_SANDBOX'}
+        for run_env, message in (
+                ({**env, 'CODEX_SANDBOX': 'test-seatbelt'}, '必须在沙箱外运行'),
+                (env, '此模块只供会议页面渲染器导入')):
+            with self.subTest(message=message):
+                result = subprocess.run(
+                    [sys.executable, '-S', str(script)], cwd=ROOT, env=run_env,
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+
     def test_rejects_codex_sandbox(self):
         with mock.patch.dict(os.environ, {'CODEX_SANDBOX': 'seatbelt'}, clear=True):
             with self.assertRaisesRegex(ExternalRuntimeRequired, '必须在沙箱外运行'):

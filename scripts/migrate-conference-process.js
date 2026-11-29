@@ -12,7 +12,7 @@ const cli = require('./conference-process.js');
 const recovery = require('./lib/conference-process-recovery.js');
 const retainedSourceReplay = require('./lib/conference-retained-source-replay.js');
 
-const USAGE = '--apply --catalog NAME.json --report NAME.json --filter UUID --from PROCESS_UUID [--concurrency 1..60] [--postprocess-concurrency 1..5] [--reuse-complete-pages] [--retry-failed] [--postprocess-only [--preserve-failed-readers]] [--source-corrections ABSOLUTE_PATH] [--reader-review-feedback ABSOLUTE_PATH [--reader-review-window ABSOLUTE_PATH]] [--review-reanalysis-manifest ABSOLUTE_PATH] [--recovery-manifest ABSOLUTE_PATH] [--reader-corrections ABSOLUTE_PATH]';
+const USAGE = '--apply --catalog NAME.json --report NAME.json --filter UUID --from PROCESS_UUID [--concurrency 1..60] [--postprocess-concurrency 1..5] [--reuse-complete-pages] [--retry-failed] [--postprocess-only [--preserve-failed-readers]] [--source-corrections ABSOLUTE_PATH] [--reader-review-feedback ABSOLUTE_PATH [--reader-review-window ABSOLUTE_PATH]] [--review-reanalysis-manifest ABSOLUTE_PATH] [--recovery-manifest ABSOLUTE_PATH] [--reader-corrections ABSOLUTE_PATH] [--reader-retry-guidance ABSOLUTE_PATH]';
 const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 function parseArgs(argv) {
@@ -24,7 +24,7 @@ function parseArgs(argv) {
             if (Object.hasOwn(values, flag)) throw new Error(`命令写法不对，用法：${USAGE}`);
             values[flag] = true; index += 1; continue;
         }
-        if (!['--catalog', '--report', '--filter', '--from', '--concurrency', '--postprocess-concurrency', '--recovery-manifest', '--reader-corrections', '--source-corrections', '--reader-review-feedback', '--reader-review-window', '--review-reanalysis-manifest'].includes(flag)
+        if (!['--catalog', '--report', '--filter', '--from', '--concurrency', '--postprocess-concurrency', '--recovery-manifest', '--reader-corrections', '--source-corrections', '--reader-review-feedback', '--reader-review-window', '--review-reanalysis-manifest', '--reader-retry-guidance'].includes(flag)
             || !value || Object.hasOwn(values, flag)) throw new Error(`命令写法不对，用法：${USAGE}`);
         values[flag] = value; index += 2;
     }
@@ -46,6 +46,10 @@ function parseArgs(argv) {
             || values['--recovery-manifest'] || values['--reader-corrections'] || values['--source-corrections']
             || values['--postprocess-only'] || values['--preserve-failed-readers'] || values['--retry-failed']
             || values['--reader-review-feedback'] || values['--reader-review-window']))
+        || (values['--reader-retry-guidance'] && (!path.isAbsolute(values['--reader-retry-guidance'])
+            || !values['--retry-failed'] || values['--postprocess-only'] || values['--preserve-failed-readers']
+            || values['--recovery-manifest'] || values['--reader-corrections'] || values['--source-corrections']
+            || values['--reader-review-feedback'] || values['--reader-review-window'] || values['--review-reanalysis-manifest']))
         || (values['--source-corrections'] && (!path.isAbsolute(values['--source-corrections'])
             || !values['--postprocess-only'] || values['--reader-corrections']))) {
         throw new Error(`命令写法不对，用法：${USAGE}`);
@@ -60,6 +64,7 @@ function parseArgs(argv) {
         ...(values['--reader-review-window'] ? { readerReviewWindow: values['--reader-review-window'] } : {}),
         ...(values['--reader-review-feedback'] ? { readerReviewFeedback: values['--reader-review-feedback'] } : {}),
         ...(values['--review-reanalysis-manifest'] ? { reviewReanalysisManifest: values['--review-reanalysis-manifest'] } : {}),
+        ...(values['--reader-retry-guidance'] ? { readerRetryGuidance: values['--reader-retry-guidance'] } : {}),
         ...(values['--reader-corrections'] ? { readerCorrections: values['--reader-corrections'] } : {}),
         ...(values['--source-corrections'] ? { sourceCorrections: values['--source-corrections'] } : {}) };
 }
@@ -271,6 +276,12 @@ function migrateAndRun(options, runtime = {}) {
         || options.recoveryManifest || options.readerCorrections || options.sourceCorrections)) {
         throw new Error('--preserve-failed-readers 仅可单独搭配 --postprocess-only，不能混入恢复、重试或来源纠正');
     }
+    if (options.readerRetryGuidance && (!options.apply || !options.retryFailed || options.postprocessOnly
+        || options.preserveFailedReaders || options.recoveryManifest || options.readerCorrections
+        || options.sourceCorrections || options.readerReviewFeedback || options.readerReviewWindow
+        || options.reviewReanalysisManifest || !path.isAbsolute(options.readerRetryGuidance))) {
+        throw new Error('--reader-retry-guidance 只适用于普通 --apply --retry-failed，并须提供绝对路径');
+    }
     const deps = { ...processApi.defaultDependencies?.(), ...(runtime.dependencies || {}) };
     const context = (deps.loadAuthority || processApi.loadAuthority)(options, deps);
     const directory = processApi.safeProcessDirectory(deps.files.conferenceProcessDir,
@@ -282,6 +293,10 @@ function migrateAndRun(options, runtime = {}) {
     const migrationFile = path.join(directory, 'implementation-migration.json');
     const runLocked = async () => {
         let state = processApi.assertState(cli.readSafeJson(stateFile));
+        const guidance = require('./lib/conference-reader-retry-guidance');
+        if (guidance.activeReleaseSha(state) && !options.readerRetryGuidance) {
+            throw new Error('会议普通 Reader 重试尚在进行，须使用原 --reader-retry-guidance 清单继续');
+        }
         const hasMaintenanceObligation = (state.readerReviewMaintenanceObligations || []).length
             || fs.existsSync(path.join(directory, 'review-reader-maintenance'));
         let deferredMaintenanceCompleteCheck = false;
@@ -337,6 +352,9 @@ function migrateAndRun(options, runtime = {}) {
             completionReceiptCurrent = completion.authority?.implementationSha256 === currentImplementation;
         }
         const lifecycleNeedsRefresh = state.status === 'complete' && !completionReceiptCurrent;
+        if (options.readerRetryGuidance && (requiresMigration || lifecycleNeedsRefresh)) {
+            throw new Error('须先以 --postprocess-only 完成会议实现迁移，再绑定原失败保存点登记 Reader 重试提示');
+        }
         const sharedContext = oldImplementation === currentImplementation
             ? context
             : { ...context, authority: { ...context.authority, implementationSha256: oldImplementation } };
@@ -345,6 +363,12 @@ function migrateAndRun(options, runtime = {}) {
             ? retainedSourceReplay.replayCompletedPromotedShared({ context, state, directory }, deps)
             : await (deps.prepareShared || processApi.prepareShared)(sharedContext, deps, state.createdAt);
         processApi.assertSourceContinuity(state, shared);
+        if (options.readerRetryGuidance) {
+            const proof = guidance.prepareBatch({ manifestPath: options.readerRetryGuidance,
+                state, directory, shared, deps });
+            return processApi.runConferenceProcessLocked({ ...options, readerRetryGuidanceProof: proof },
+                { ...deps, prepareShared: async () => shared }, context, options.fromProcessId, directory);
+        }
         if (options.readerReviewFeedback) {
             // Preserve complete analysis history; dispatch real new children only.
             const maintenance = await require('./lib/conference-reader-review-maintenance')

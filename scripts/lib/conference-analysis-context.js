@@ -152,6 +152,7 @@ function withConferenceAnalysisSource(identity, callback) {
     if (Object.hasOwn(identity, 'readerPdfSourceHandle') && !identity.readerPdfSourceHandle) {
         throw new Error('Conference Reader PDF authority cannot be a boolean or empty descriptor');
     }
+    let readerRetryGuidance;
     if (readerPdfSourceHandle) {
         const provider = require('./conference-source-context').readerPdfSourceForContext(readerPdfSourceHandle);
         if (!provider || provider.paperId !== identity.paperId || provider.sourceText !== identity.sourceDetails.text
@@ -159,10 +160,18 @@ function withConferenceAnalysisSource(identity, callback) {
             || provider.sourceIdentity.executionId && provider.sourceIdentity.executionId !== identity.executionId) {
             throw new Error('Conference Reader PDF authority differs from the authenticated source');
         }
+        if (identity.readerRetryGuidance) {
+            readerRetryGuidance = require('./conference-reader-retry-guidance')
+                .promptForScope(identity.readerRetryGuidance, identity, provider);
+        }
+    }
+    if (identity.readerRetryGuidance && !readerRetryGuidance) {
+        throw new Error('Conference Reader retry guidance requires the authenticated conference PDF');
     }
     const tableEvidence = require('./reader-authenticated-pdf-table-evidence');
     return scope.run(Object.freeze({ executionId: identity.executionId, executionDir: path.resolve(identity.executionDir), paperId: identity.paperId,
         ...(readerPdfSourceHandle ? { readerPdfSourceHandle } : {}),
+        ...(readerRetryGuidance ? { readerRetryGuidance } : {}),
         sourceDetails: Object.freeze(clone(identity.sourceDetails)),
         // 传递原受控子运行绑定的 Reader 身份；恢复时须继续同一 epoch。
         // --retry-failed 本身不授予新次数，不能改 epoch 绕过耗尽的候选。

@@ -138,11 +138,18 @@ describe('PC-P1-6 + NEW-P1-5: scoring-audit-contract precision & guardrails', ()
         ).dimensions.impact.reason;
 
         assert.equal(parseImpact(actualReason), actualReason);
-        for (const comparison of ['验证仍落后闭源。', '整体47.1%落后闭源36.6%。', '验证落后闭源，仍有改进空间。']) {
+        for (const comparison of [
+            '验证仍落后闭源。',
+            '整体47.1%落后闭源36.6%。',
+            '验证落后闭源，仍有改进空间。',
+            '但整体仍落后闭源且三人重叠明显退化，外溢有限'
+        ]) {
             assert.equal(parseImpact(`[A_SUMMARY] ${comparison}`), `[A_SUMMARY] ${comparison}`);
         }
         for (const selfStatus of [
             `${actualReason}，本文仍闭源。`,
+            '[A_SUMMARY] 但整体仍落后闭源且本文自身尚未开源，影响其使用范围。',
+            '[A_SUMMARY] 但整体仍落后闭源且本文仍闭源，限制了影响范围。',
             '[A_SUMMARY] 验证结果仍落后，且本文仍闭源。',
             '[A_SUMMARY] 整体结果落后，闭源36.6%的数据限制论文的独立复现。'
         ]) {

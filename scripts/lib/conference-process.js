@@ -432,6 +432,13 @@ function assertState(value, expected = null) {
             throw new Error('会议进程记录的来源、筛选、配置或论文集合与当前输入不一致。');
         }
     }
+    if (value.activeReaderRetryGuidanceBatchSha256 !== undefined
+        && (!/^[a-f0-9]{64}$/u.test(value.activeReaderRetryGuidanceBatchSha256)
+            || value.status === 'complete'
+            || !Object.values(value.items).some(item => item.retryReleases?.at(-1)
+                ?.readerRetryGuidanceBatchSha256 === value.activeReaderRetryGuidanceBatchSha256))) {
+        throw new Error('Conference process Reader retry guidance is invalid');
+    }
     const preservedComplete = new Set([
         ...(value.sourceUpgradePromotion?.preservedOriginalCompletePaperIds || []),
         ...(value.sourceUpgradePromotion?.preservedPriorUpgradePaperIds || [])
@@ -932,7 +939,7 @@ function prepareShared(context, deps, createdAt) {
         planReceiptSha256: deps.plan.planHandleSnapshot(planHandle).receipt.receiptSha256 };
 }
 
-async function processOne(context, shared, item, deps) {
+async function processOne(context, shared, item, deps, readerRetryGuidance) {
     const files = context.files;
     const readerRetryRound = Array.isArray(item.retryReleases) && item.retryReleases.length > 0
         ? item.retryReleases.length : undefined;
@@ -950,7 +957,8 @@ async function processOne(context, shared, item, deps) {
     const analyzed = await deps.adapter.analyzeConference({ analysisRoot: files.conferenceAnalysisDir,
         executionId: item.analysisRunId, concurrency: 1, planHandle: shared.planHandle,
         sourceRoot: shared.sourceCacheRoot },
-    { maxRetries: 0, ...(readerRetryRound !== undefined ? { readerRetryEpoch: readerRetryRound } : {}) });
+    { maxRetries: 0, ...(readerRetryRound !== undefined ? { readerRetryEpoch: readerRetryRound } : {}),
+        ...(readerRetryGuidance ? { readerRetryGuidance } : {}) });
     if (analyzed.status !== 'complete') {
         const loaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: files.conferenceAnalysisDir,
             executionId: item.analysisRunId });
@@ -1029,6 +1037,14 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
     }, { allowMissing: true, ...(operationLockProof === PROCESS_OPERATION_LOCK_HELD
         ? { recoveryPolicy: deps.engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY } : {}) });
     state = assertState(state || JSON.parse(fs.readFileSync(stateFile)), expected);
+    const guidance = require('./conference-reader-retry-guidance');
+    const guidanceProof = options.readerRetryGuidanceProof;
+    const activeGuidance = guidance.activeReleaseSha(state);
+    if ((options.readerRetryGuidance || guidanceProof || activeGuidance) && (!options.retryFailed || !guidance.isPreparedBatch(guidanceProof)
+        || guidanceProof.originalStateSha256 !== state.stateSha256
+        || (activeGuidance && guidanceProof.batchSha256 !== activeGuidance))) {
+        throw new Error('会议普通 Reader 重试须使用原 --reader-retry-guidance 清单');
+    }
     const publishReviewQueue = current => {
         const queue = buildTagReviewQueue(current);
         writeTagReviewQueue(directory, queue);
@@ -1061,7 +1077,11 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
                 if (item.lastFailure.systemic) next.batchFailure = item.lastFailure;
                 changed = true;
             }
-            if (options.retryFailed && (item.lastFailure || item.status === 'analyzing')) {
+            // 沿同一票据恢复未跑完的普通轮次。纸级瞬态失败可以用原余额继续，
+            // 但仍受下文的 retryBudgetStart 和既有次数上限约束。
+            const continueGuidedAttempt = !guidanceProof?.retrying || item.status === 'analyzing'
+                || item.lastFailure?.systemic || item.lastFailure?.retryable === true;
+            if (options.retryFailed && continueGuidedAttempt && (item.lastFailure || item.status === 'analyzing')) {
                 let itemGrant = null;
                 if (!options.recoveryGrantId && typeof deps.resolveExistingRecoveryGrant === 'function') {
                     const handle = deps.resolveExistingRecoveryGrant(item);
@@ -1084,9 +1104,13 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
                 if (previousGrantRelease && previousGrantRelease.recoveryGrantSha256 !== grantSha256) {
                     throw new Error('同一追加许可的调度SHA改变');
                 }
-                if (!previousGrantRelease) {
+                if (!previousGrantRelease && !guidanceProof?.retrying) {
+                    const memberGuidance = guidanceProof?.forPaper(item.paperId);
                     item.retryReleases = [...(item.retryReleases || []), { at: deps.now(), attempts: item.attempts,
                         previousFailure: item.lastFailure || null,
+                        ...(guidanceProof ? { readerRetryGuidanceBatchSha256: guidanceProof.batchSha256,
+                            readerRetryGuidanceReceiptSha256: guidanceProof.receiptSha256 } : {}),
+                        ...(memberGuidance ? { readerRetryGuidanceSha256: memberGuidance.promptSha256 } : {}),
                         ...(options.recoveryGrantId ? { recoveryGrantId: options.recoveryGrantId,
                             recoveryGrantSha256: options.recoveryGrantSha256 } : {}) }];
                     item.retryBudgetStart = item.attempts;
@@ -1099,6 +1123,10 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
             }
         }
         if (options.retryFailed && next.batchFailure) { next.batchFailure = null; changed = true; }
+        if (guidanceProof && !guidanceProof.retrying) {
+            next.activeReaderRetryGuidanceBatchSha256 = guidanceProof.batchSha256;
+            next.status = 'running'; changed = true;
+        }
         if (!changed) return undefined;
         next.generation += 1; next.updatedAt = deps.now(); next.stateSha256 = stateDigest(next);
         return assertState(next, expected);
@@ -1214,7 +1242,8 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
                     updatedAt: deps.now() }));
                 if (claimed.items[item.paperId].status === 'complete') return { success: true, skipped: true };
                 try {
-                    const proof = await (deps.processPaper || processOne)(context, shared, item, deps);
+                    const proof = await (deps.processPaper || processOne)(context, shared, item, deps,
+                        guidanceProof?.forPaper(item.paperId));
                     updateItem(item.paperId, ['analyzing'], current => ({ ...current, ...proof,
                         status: 'complete', lastError: null, lastFailure: null, reviewRequired: null,
                         retryNotBefore: null, updatedAt: deps.now() }));
@@ -1272,6 +1301,7 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
             const checked = assertState(current, expected);
             if (Object.values(checked.items).every(item => item.status === 'complete')) return undefined;
             const next = clone(checked); next.status = 'partial'; next.aggregate = null;
+            if (!next.batchFailure) delete next.activeReaderRetryGuidanceBatchSha256;
             next.completionReceiptSha256 = null; next.updatedAt = deps.now();
             next.generation = checked.generation + 1; next.stateSha256 = stateDigest(next); return next;
         });
@@ -1319,6 +1349,7 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
         exactFile(path.join(directory, 'completion-receipt.json'), canonicalBytes(receipt));
         const next = clone(checked);
         next.status = 'complete'; next.aggregate = aggregateProof; next.completionReceiptSha256 = receipt.receiptSha256;
+        delete next.activeReaderRetryGuidanceBatchSha256;
         next.updatedAt = deps.now(); next.generation = current.generation + 1;
         next.stateSha256 = stateDigest(next); return assertState(next, expected); });
     validateCompletionReceipt(assertState(state, expected), receipt, shared.planReceiptSha256);

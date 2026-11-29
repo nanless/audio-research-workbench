@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**491** 个运行时文件（顶层 Node 93 · 顶层 Python 103 · `lib/` 内部库 295）。
+总计：**493** 个运行时文件（顶层 Node 93 · 顶层 Python 103 · `lib/` 内部库 297）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -211,7 +211,7 @@
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 
-## 内部支撑库（`scripts/lib/`）（295）
+## 内部支撑库（`scripts/lib/`）（297）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -264,6 +264,8 @@
 | `lib/conference-reader-publication-evidence.js` | 只为当前出版补充原 PDF 的逐字引文；不改旧 Reader、绑定、模型输入或来源身份。 |
 | `lib/conference-reader-recovery-window.js` | A registered, source-authenticated independent Reader window. Old candidates |
 | `lib/conference-reader-resolved-origin.js` | Node 内部共享支撑模块 |
+| `lib/conference-reader-retry-candidate.js` | 复核普通 Reader 原失败候选、末次响应及对应已记账请求。 |
+| `lib/conference-reader-retry-guidance.js` | 从封存原表取提示，绑定旧失败候选和普通重试票据。 |
 | `lib/conference-reader-review-maintenance-evidence.js` | Node 内部共享支撑模块 |
 | `lib/conference-reader-review-maintenance.js` | Node 内部共享支撑模块 |
 | `lib/conference-reader-signed-draft.js` | Read-only inspection of an actual sealed conference Reader. Representation |

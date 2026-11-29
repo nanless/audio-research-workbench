@@ -1,5 +1,10 @@
 """Rebuild a collapsed metric header for display from one sealed conference PDF."""
 
+if __name__ == '__main__':
+    from runtime_guard import require_external_runtime
+    require_external_runtime('conference_pdf_table_header_display.py')
+    raise SystemExit('此模块只供会议页面渲染器导入。')
+
 import hashlib
 import re
 

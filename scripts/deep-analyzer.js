@@ -3298,7 +3298,8 @@ const {
 
 function deferOrRetireReaderCandidate(result, repair, candidateDirectory, identity, payload = null) {
     const direct = require('./lib/direct-rewrite-analysis-context.js');
-    if (!direct.directReaderCandidateCommitDeferred()) {
+    const guidedConference = require('./lib/conference-analysis-context.js').getConferenceAnalysisContext()?.readerRetryGuidance;
+    if (!guidedConference && !direct.directReaderCandidateCommitDeferred()) {
         return repair.retireFailedCandidate(candidateDirectory, identity);
     }
     // 在调用方保存整个 Reader 阶段之前，就算草稿已被接受，它也只是恢复候选。让它留在
@@ -4253,6 +4254,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         ...supplementaryPreflight.rejected
     ];
     const conference = require('./lib/conference-analysis-context.js');
+    const retryGuidance = conference.getConferenceAnalysisContext()?.readerRetryGuidance;
+    if (retryGuidance && (contentMode !== 'source-only' || freshIdentity || directScope || options.reviewFeedback)) {
+        throw new Error('Conference Reader retry guidance requires an ordinary source-only Reader request');
+    }
     const readerCapabilityPolicy = validateReaderCapabilityPolicy(
         conference.conferenceWeakReaderCapabilityPolicy(paper, options.structuredArtifacts)
     );
@@ -4319,6 +4324,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         ...require('./lib/reader-resource-prose').fields(naturalResourceProse),
         ...start.signedRevisionDisplayFields,
         inputFingerprint: calculateInputFingerprint(),
+        ...(retryGuidance ? { conferenceReaderRetryGuidanceSha256: retryGuidance.promptSha256 } : {}),
         sourceSha256: repair.shaText(options.sourceText || ''),
         model: modelFingerprint(DEEP_CONFIG, start.temperature, API_READER_MAX_TOKENS),
         // 新请求使用当前模板；真实付费旧稿只在硬禁模型的私有重放范围内
@@ -5260,13 +5266,14 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     options.sourceText || '', require('./lib/daily-fact-review').current(getPaperArxivId(paper)).feedback.sourceQuotes) })
             : ordinalCapability ? ordinaryOrdinal.renderPrompt(ordinalCapability, {
                 feedback: [repairContext.targetGuidance, readerSourceQuotesBindingSkeletonFeedback(currentIssues),
-                    numericSpellingGuidance, repairReviewFeedbackPrefix,
+                    numericSpellingGuidance, repairReviewFeedbackPrefix, retryGuidance?.prompt,
                     savedInputContinuity?.validationFeedback, ordinalRejectionTail.trim(),
                     ...currentIssues.map(issueFeedback), indexExamples].filter(Boolean).join('\n'),
                 evidence: repairContext.evidence, mechanicalContract: repairMechanicalContract, naturalResourceProse })
             : repairContext ? loadPrompt(currentTextStagePromptPath('apiReaderRepair'), {
             title: paper.title || '', arxivId: getPaperArxivId(paper),
             validationFeedback: [repairContext.targetGuidance, numericSpellingGuidance, repairReviewFeedbackPrefix,
+                retryGuidance?.prompt,
                 savedInputContinuity?.validationFeedback,
                 ...currentIssues.map(issueFeedback), indexExamples].filter(Boolean).join('\n'),
             repairTargets: JSON.stringify({ draftSha256: repairContext.draftSha256,
@@ -5279,7 +5286,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             title: paper.title || '',
             arxivId: getPaperArxivId(paper),
             sourceEvidence: fullRegenerationEvidence,
-            validationFeedback: [validationFeedback, fullRegenerationTableFeedback,
+            validationFeedback: [validationFeedback, fullRegenerationTableFeedback, retryGuidance?.prompt,
                 savedInputContinuity?.validationFeedback,
                 require('./lib/conference-analysis-context.js').formatReviewReanalysisPromptWarning(paper),
                 ...(!candidate ? currentIssues.filter(issue => issue.diagnosticOnly === true).map(issueFeedback) : []),

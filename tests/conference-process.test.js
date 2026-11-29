@@ -3064,3 +3064,190 @@ test('assertState 接受源升级晋升中保留原完成项绑定的 reviewRean
     nonPreservedItem.sourceUpgradePromotion.upgradedPaperIds = [paperA, paperB];
     assert.throws(() => processApi.assertState(resign(nonPreservedItem)), /review reanalysis adoption integrity failed/);
 });
+
+test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票据继续', async t => {
+    const f = fixture(t, 2);
+    const migration = require('../scripts/migrate-conference-process.js');
+    const source = require('../scripts/lib/conference-source-context.js');
+    const candidate = require('../scripts/lib/conference-reader-retry-candidate.js');
+    const [paperId, plainId] = f.members.map(member => member.paperId);
+    const sourceText = '会议论文可靠纯文本证据。'.repeat(300) + '\nTable 5: Method comparison.\nBaseline 14.7\n';
+    const quote = Buffer.from(sourceText.slice(sourceText.indexOf('Table')));
+    const sourceHash = sha256(sourceText);
+    const prepareShared = async () => {
+        const shared = await f.deps.prepareShared();
+        shared.sealed[0].proof.textSha256 = sourceHash;
+        return shared;
+    };
+    const failReader = async () => { throw Object.assign(new Error('original failed Reader'),
+        { code: 'READER_REPAIR_ATTEMPTS_EXHAUSTED', scope: 'paper', retryable: false }); };
+    const before = await processApi.runConferenceProcess({ apply: true, concurrency: 1 },
+        { ...f.deps, prepareShared, processPaper: failReader });
+    const directory = path.join(f.files.conferenceProcessDir, before.processId);
+    const stateFile = path.join(directory, 'state.json');
+    const readState = () => processApi.assertState(JSON.parse(fs.readFileSync(stateFile)));
+    const firstState = readState();
+    const originalItem = firstState.items[paperId];
+    const options = { apply: true, concurrency: 1, fromProcessId: before.processId };
+    const deps = { ...f.deps, prepareShared };
+    f.runtimeAuthority.implementationSha256 = H('current guidance implementation');
+    f.authority.implementationSha256 = f.runtimeAuthority.implementationSha256;
+    const wholeRound = await migration.migrateAndRun({ ...options, postprocessOnly: true, preserveFailedReaders: true },
+        { dependencies: { ...deps, processPaper: () => assert.fail('migration dispatched') } });
+    assert.equal(wholeRound.status, 'postprocessed_only');
+    assert.equal(wholeRound.pending, 2);
+    assert.equal(wholeRound.newApiRequests, 0);
+    const migrated = readState();
+    assert.equal(migrated.status, 'partial');
+    assert.notEqual(migrated.stateSha256, firstState.stateSha256);
+    assert.equal(migrated.items[paperId].attempts, originalItem.attempts);
+
+    const row = { paperId, executionId: originalItem.analysisRunId, sourceSha256: sourceHash,
+        pdfSha256: originalItem.sourceProof.pdfSha256, sourceSnapshotSha256: H('pdf snapshot'),
+        analysisFileSha256: H('ordinary analysis'), runFileSha256: H('ordinary run'), sourceFileSha256: H('ordinary source'),
+        candidateSha256: H('failed candidate'), failedTableIndex: 1, replacementSourceTableOrdinal: 5,
+        quotes: [{ byteStart: Buffer.byteLength(sourceText) - quote.length, byteEnd: Buffer.byteLength(sourceText),
+            sha256: sha256(quote) }], usageRef: '2026-11-30/11111111-1111-4111-8111-111111111111.json',
+        usageSha256: H('usage') };
+    const manifestPath = path.join(f.root, 'guidance.json');
+    const writeManifest = (member = row, processStateSha256 = migrated.stateSha256) => fs.writeFileSync(manifestPath,
+        JSON.stringify({ contract: 'conference-reader-retry-guidance-v1', processId: before.processId,
+            processStateSha256, members: [member] }), { mode: 0o600 });
+    const draft = { sections: [{ body: '[[TABLE_1]]' }] };
+    t.mock.method(require('../scripts/lib/reader-repair'), 'parseRecoveryDraft', input => input);
+    t.mock.method(candidate, 'verifyFailedReader', input => {
+        assert.equal(input.epoch, 0);
+        assert.equal(input.expectedSha256, row.candidateSha256);
+        assert.equal(input.usageSha256, row.usageSha256);
+        return { candidate: { envelope: { payload: { draft,
+            issues: [{ path: '/tableBindings/0', message: 'table evidence' }] } } },
+        response: { requestSha256: H('request'), responseSha256: H('response') }, usage: { sha256: row.usageSha256 } };
+    });
+    const scope = require('../scripts/lib/conference-analysis-context');
+    const artifactBody = { version: 1, source: 'conference_pdf_weak_text', tables: [],
+        figures: [], formulas: [], flattenedTextSha256: sourceHash, capabilityProfile: 'weak-text-only-v1' };
+    const structuredArtifacts = { ...artifactBody, payloadSha256: sha256(JSON.stringify(artifactBody)) };
+    const sourceDetails = { text: sourceText, source: 'conference_pdf_text', sourceId: paperId, imageInfos: [],
+        structuredArtifacts, conferenceCapabilities: scope.WEAK_CONFERENCE_CAPABILITIES };
+    const provider = { paperId, sourceText, sourceIdentity: { executionId: row.executionId },
+        sourceSnapshotSha256: row.sourceSnapshotSha256, pdfSha256: row.pdfSha256, pdf: Buffer.from('%PDF-'),
+        structuredArtifactsSha256: structuredArtifacts.payloadSha256, assertUnchanged() {} };
+    t.mock.method(source, 'readerPdfSourceForContext', () => provider);
+    t.mock.method(require('../scripts/lib/reader-authenticated-pdf-table-evidence'), 'withVerifiedSource',
+        (_handle, callback) => callback());
+    Object.assign(deps, { adapter: { loadConferenceAnalysis: () => ({
+        directory, run: { paperId, status: 'partial', sourceSnapshotSha256: row.sourceSnapshotSha256 },
+        analysis: { status: 'partial', papers: [{ sourceSha256: sourceHash,
+            latestAnalysisAttemptErrorCode: 'READER_REPAIR_ATTEMPTS_EXHAUSTED', latestAnalysisAttemptRetryable: false,
+            latestAnalysisAttemptErrorScope: 'paper', analysisManifest: { stages: { apiReaderArticle: { status: 'invalid_output' } } } }] },
+        analysisFileSha256: row.analysisFileSha256, runFileSha256: row.runFileSha256, sourceFileSha256: row.sourceFileSha256
+    }), verifyPlanAuthority: () => ({}) } });
+    const guided = { ...options, concurrency: 2, retryFailed: true, readerRetryGuidance: manifestPath };
+    const run = overrides => migration.migrateAndRun(guided, { dependencies: { ...deps, ...overrides } });
+    const blockedDispatch = () => assert.fail('invalid guidance changed dispatch');
+    const variants = [
+        [row, H('stale state'), /最新原进程/],
+        [{ ...row, executionId: firstState.items[plainId].analysisRunId }, migrated.stateSha256, /成员、分析执行/],
+        [{ ...row, sourceSha256: H('wrong source') }, migrated.stateSha256, /封存 PDF/],
+        [{ ...row, failedTableIndex: 2 }, migrated.stateSha256, /原失败候选中的表格问题/],
+        [{ ...row, quotes: [{ ...row.quotes[0], byteStart: 1 }] }, migrated.stateSha256, /UTF-8 字节或 SHA/]
+    ];
+    for (const [member, stateSha, expectedError] of variants) {
+        writeManifest(member, stateSha);
+        await assert.rejects(run({ processPaper: blockedDispatch }), expectedError);
+        assert.equal(readState().stateSha256, migrated.stateSha256);
+    }
+    writeManifest();
+    const prompts = [];
+    const processPaper = async (_context, _shared, item, _deps, hint) => {
+        if (item.paperId === plainId) {
+            assert.equal(hint, undefined);
+            if (item.attempts === firstState.items[plainId].attempts) {
+                throw Object.assign(Error('paper transport stopped once'), { code: 'ETIMEDOUT', scope: 'paper', retryable: true });
+            }
+            return success(item);
+        }
+        assert.equal(hint.epoch, 1);
+        assert.ok(hint.prompt.includes(quote.toString('utf8')));
+        assert.equal(hint.promptSha256, sha256(hint.prompt));
+        if (item.attempts === originalItem.attempts) throw Object.assign(Error('provider stopped once'),
+            { code: 'MODEL_HTTP_TRANSIENT', scope: 'run', retryable: false });
+        const deep = require('../scripts/deep-analyzer.js');
+        const identity = { executionId: row.executionId, executionDir: f.root, paperId,
+            sourceDetails, readerPdfSourceHandle: {}, readerRetryEpoch: hint.epoch };
+        const paper = { id: paperId, title: '会议论文', authors: ['作者甲'] };
+        const resources = { contract: 'api-reader-resource-identity-v1', sourceTextSha256: sourceHash, resources: [] };
+        paper.apiReaderResources = { ...resources, identitySha256: deep.stableFingerprint(resources) };
+        const render = async withHint => scope.withConferenceAnalysisSource({
+            ...identity, ...(withHint ? { readerRetryGuidance: hint } : {})
+        }, async () => {
+            const opts = { sourceText, structuredArtifacts, readerMaxAttempts: 1, readerRecordDisposition: () => {},
+                readerCallModel: async messages => {
+                    prompts.push(messages[0].content[0].text);
+                    throw Object.assign(Error('test stops at rendered Reader request'), { code: 'TEST_PROMPT_CAPTURE' });
+                } };
+            const candidateIdentity = await deep.prepareApiReaderRetryIdentity(paper, 'test analysis', sourceText, opts);
+            assert.equal(candidateIdentity.identity.conferenceReaderRetryGuidanceSha256, withHint ? hint.promptSha256 : undefined);
+            await assert.rejects(deep.generateApiReaderArticleDetailed(paper, 'test analysis', sourceText, opts),
+                /test stops at rendered Reader request/);
+        });
+        await render(true);
+        await render(false);
+        assert.ok(prompts[0].includes(hint.prompt));
+        assert.ok(!prompts[1].includes(hint.prompt));
+        assert.throws(() => scope.withConferenceAnalysisSource({ ...identity, readerRetryEpoch: hint.epoch + 1,
+            readerRetryGuidance: hint }, () => assert.fail('cross-epoch prompt')), /同一普通重试轮次/);
+        await scope.withConferenceAnalysisSource({ ...identity, readerRetryGuidance: hint }, async () => {
+            const repair = require('../scripts/lib/reader-repair');
+            const { successfulReaderDraft } = require('./helpers/conference-reader-draft-fixture.js');
+            const readerOptions = { sourceText, structuredArtifacts, readerMaxAttempts: 2, readerRecordDisposition: () => {} };
+            const { identity: acceptedIdentity } = await deep.prepareApiReaderRetryIdentity(paper, 'test analysis', sourceText, readerOptions);
+            const accepted = await deep.generateApiReaderArticleDetailed(paper, 'test analysis', sourceText, {
+                ...readerOptions, readerCallModel: async () => JSON.stringify(successfulReaderDraft())
+            });
+            assert.equal(deep.hasDeferredReaderCandidate(accepted), true);
+            const attemptsDir = scope.conferenceReaderAttemptsDirectory();
+            assert.equal(repair.loadFailedCandidate(attemptsDir, acceptedIdentity).attempts, 1);
+            const resumed = await deep.generateApiReaderArticleDetailed(paper, 'test analysis', sourceText, {
+                ...readerOptions, readerCallModel: () => assert.fail('accepted Reader should recover without another request')
+            });
+            assert.equal(resumed.resumedCandidate, true);
+            const saved = { id: paperId, apiReaderArticle: resumed.article, apiReaderPlan: resumed.plan };
+            deep.transferDeferredReaderCandidate(resumed, saved);
+            assert.equal(deep.commitDeferredReaderCandidateIfSaved(saved, { ...saved, apiReaderArticle: 'changed' }), null);
+            assert.ok(repair.loadFailedCandidate(attemptsDir, acceptedIdentity));
+            assert.ok(deep.commitDeferredReaderCandidateIfSaved(saved, structuredClone(saved)));
+            assert.equal(repair.loadFailedCandidate(attemptsDir, acceptedIdentity), null);
+        });
+        return success(item);
+    };
+    const stopped = await run({ processPaper });
+    assert.equal(stopped.stopped, true);
+    const stalled = readState();
+    const release = stalled.items[paperId].retryReleases.at(-1);
+    assert.equal(stalled.activeReaderRetryGuidanceBatchSha256, release.readerRetryGuidanceBatchSha256);
+    assert.equal(stalled.items[plainId].retryReleases.at(-1).readerRetryGuidanceSha256, undefined);
+    assert.equal(stalled.items[plainId].lastFailure.retryable, true);
+    assert.ok(stalled.items[plainId].retryNotBefore, 'paper retry retained its prior cooldown');
+    await assert.rejects(migration.migrateAndRun({ ...options, retryFailed: true },
+        { dependencies: { ...deps, processPaper: blockedDispatch } }), /原 --reader-retry-guidance 清单/);
+    writeManifest({ ...row, quotes: [{ ...row.quotes[0], byteEnd: row.quotes[0].byteEnd - 1 }] });
+    await assert.rejects(run({ processPaper: blockedDispatch }), /使用原清单/);
+    writeManifest();
+    const result = await run({ processPaper });
+    assert.equal(result.status, 'complete',
+        JSON.stringify(Object.values(readState().items).map(item => item.lastFailure).filter(Boolean)));
+    const complete = readState();
+    assert.equal(complete.activeReaderRetryGuidanceBatchSha256, undefined);
+    assert.equal(complete.items[paperId].analysisRunId, originalItem.analysisRunId);
+    assert.equal(complete.items[paperId].attempts, originalItem.attempts + 2);
+    assert.equal(complete.items[plainId].attempts, firstState.items[plainId].attempts + 2);
+    for (const item of Object.values(complete.items)) {
+        assert.equal(item.retryReleases.length, 1);
+        assert.equal(item.retryBudgetStart, firstState.items[item.paperId].attempts);
+    }
+    const archived = fs.readFileSync(path.join(directory, `reader-retry-guidance-${release.readerRetryGuidanceBatchSha256}.json`));
+    assert.equal(sha256(archived), release.readerRetryGuidanceReceiptSha256);
+    assert.equal(JSON.parse(archived).members[0].usage.sha256, row.usageSha256);
+    await assert.rejects(run({ processPaper: blockedDispatch }), /最新原进程/);
+});
