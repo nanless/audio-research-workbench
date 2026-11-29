@@ -3,14 +3,15 @@
 // authenticated PDF capability, scientific completion or publication eligibility.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), crypto = require('node:crypto');
-const { createRequire } = require('node:module');
+const { createRequire, wrap } = require('node:module');
 const filename = path.resolve(__dirname, '../scripts/lib/conference-publication-figure-crop.js');
-const sandbox = { require: createRequire(filename), __filename: filename, __dirname: path.dirname(filename), Buffer,
-    module: { exports: {} }, console, structuredClone, JSON };
 // Expose only private file guards in this VM test instance, never the real API.
-vm.runInNewContext(fs.readFileSync(filename, 'utf8')
-    + '\nmodule.exports.testOnly={regular,findBaseGeneration,selfHash,imagePath,writeImmutable,retainNonblockingObservation,validatePublicationViewRoute,operation,maintenancePublicationHistory,freezeData,viewOwnerCompletion,inheritanceDecision,cumulativeReviewBatch,compatibleReplayImplementation,reviewContainsImage,verifyReviewReanalysisRoute};', sandbox, { filename });
-const api = sandbox.module.exports.testOnly;
+// A separate JS realm would change deep equality of genuine parsed JSON and constructed proof objects.
+const testModule = { exports: {} };
+const initialize = vm.runInThisContext(wrap(fs.readFileSync(filename, 'utf8')
+    + '\nmodule.exports.testOnly={regular,findBaseGeneration,selfHash,imagePath,writeImmutable,retainNonblockingObservation,validatePublicationViewRoute,operation,maintenancePublicationHistory,freezeData,viewOwnerCompletion,inheritanceDecision,cumulativeReviewBatch,compatibleReplayImplementation,reviewContainsImage,verifyReviewReanalysisRoute,actualState,assertCompletionOwnerUnchanged};'), { filename });
+initialize(testModule.exports, createRequire(filename), testModule, filename, path.dirname(filename));
+const api = testModule.exports.testOnly;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -126,7 +127,10 @@ test('archived completion keeps the original figure owner when current completio
     fs.mkdirSync(directory, { recursive: true });
     const make = paperId => {
         const body = { ...codec.recordHeader('conference-process-completion-receipt', 'conference-process-completion-receipt'),
-            processId, authority: { conferenceId }, items: [{ paperId }] };
+            processId, authority: { conferenceId }, items: [{
+                paperId, analysisRunId: '11111111-1111-4111-8111-111111111111',
+                sourceProof: {}, analysisProof: {}, pageProof: {}
+            }] };
         return { ...body, receiptSha256: hash(JSON.stringify(canonical(body))) };
     };
     const original = make('older'), current = make('newer');
@@ -134,7 +138,21 @@ test('archived completion keeps the original figure owner when current completio
     fs.writeFileSync(path.join(directory, archive), JSON.stringify(original));
     fs.writeFileSync(path.join(directory, 'completion-receipt.json'), JSON.stringify(current));
     const lookup = { processId, conferenceId, completionReceiptSha256: original.receiptSha256 };
-    assert.equal(api.viewOwnerCompletion(f.directory, lookup).state.value.items.older.status, 'complete');
+    const historical = api.viewOwnerCompletion(f.directory, lookup);
+    assert.equal(historical.state.value.items.older.status, 'complete');
+    assert.equal(historical.state.sha256, undefined);
+    const activeFile = path.join(directory, 'state.json');
+    const activeState = { processId, status: 'complete', authority: { conferenceId }, completionReceiptSha256: current.receiptSha256,
+        items: { newer: { ...current.items[0], status: 'complete' } } };
+    fs.writeFileSync(activeFile, JSON.stringify(activeState));
+    const live = api.actualState(f.directory, processId, conferenceId);
+    assert.notEqual(live.completion.sha256, historical.completion.sha256);
+    assert.doesNotThrow(() => api.assertCompletionOwnerUnchanged(f.directory, processId, conferenceId, historical, { value: lookup }));
+    fs.appendFileSync(activeFile, '\n');
+    assert.doesNotThrow(() => api.assertCompletionOwnerUnchanged(f.directory, processId, conferenceId, historical, { value: lookup }));
+    assert.throws(() => api.assertCompletionOwnerUnchanged(f.directory, processId, conferenceId, live, null), /当前完整state/);
+    fs.appendFileSync(path.join(directory, archive), '\n');
+    assert.throws(() => api.assertCompletionOwnerUnchanged(f.directory, processId, conferenceId, historical, { value: lookup }), /累计重放期间改变/);
     assert.throws(() => api.viewOwnerCompletion(f.directory, { ...lookup, completionReceiptSha256: 'a'.repeat(64) }), /缺少/);
 });
 test('prior display uses unchanged signed source pixels, retires omitted ordinals and refuses changed figures', () => {
@@ -204,7 +222,7 @@ test('normal public input cannot inject historical baseline or maintenance autho
     }
 });
 test('history replay bridge is synchronous and confined to expected existing derivation', () => {
-    const exported = sandbox.module.exports;
+    const exported = testModule.exports;
     assert.throws(()=>exported.replayPublicationFigureCropsForMaintenance({}, {}), /私有能力/);
     assert.throws(()=>exported.replayPublicationFigureCropsForMaintenance({expectedDerivation:{}}, null), /私有能力/);
     assert.equal(exported.replayPublicationFigureCropsForMaintenance.constructor.name, 'Function');

@@ -171,6 +171,17 @@ function viewOwnerCompletion(runtimeRoot, generation) {
     return { state: { value: { items: Object.fromEntries(items) } }, completion, items };
 }
 
+function assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner) {
+    if (historicalOwner) {
+        need(viewOwnerCompletion(runtimeRoot, historicalOwner.value).completion.sha256 === current.completion.sha256,
+            '原完整出版状态在累计重放期间改变');
+        return;
+    }
+    const after = actualState(runtimeRoot, processId, conferenceId);
+    need(after.state.sha256 === current.state.sha256 && after.completion.sha256 === current.completion.sha256,
+        '当前完整state在操作中改变');
+}
+
 function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
     const pages = new Map(generation.files.filter(row => ['paper', 'aggregate'].includes(row.kind))
         .map(row => [row.path, row]));
@@ -808,9 +819,6 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             source = pdfApi.readVerifiedPublicationReaderPdfSource(handle);
             need(source && source.paperId === member.paperId && equal(source.sourceIdentity, sourceIdentity), '缺少真实PDF来源能力');
             sourceCache.set(sourceKey, source); sourceHandles.set(sourceKey, handle);
-        } else if (historicalOwner) {
-            need(viewOwnerCompletion(runtimeRoot, historicalOwner.value).completion.sha256 === current.completion.sha256,
-                '原完整出版状态在累计重放期间改变');
         } else {
             need(equal(source.sourceIdentity, sourceIdentity), '同操作PDF来源能力身份改变');
             source.assertUnchanged();
@@ -913,8 +921,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             const checked = maintenancePublicationHistory(input, maintenanceHandle);
             need(checked.state.sha256 === current.state.sha256, '历史维护基线在操作中改变');
         } else {
-            const after = actualState(runtimeRoot, processId, conferenceId);
-            need(after.state.sha256 === current.state.sha256 && after.completion.sha256 === current.completion.sha256, '当前完整state在操作中改变');
+            assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner);
         }
     };
     assertUnchanged();
