@@ -6,10 +6,10 @@ const fs = require('node:fs'), path = require('node:path'), vm = require('node:v
 const { createRequire } = require('node:module');
 const filename = path.resolve(__dirname, '../scripts/lib/conference-publication-figure-crop.js');
 const sandbox = { require: createRequire(filename), __filename: filename, __dirname: path.dirname(filename), Buffer,
-    module: { exports: {} }, console, structuredClone };
+    module: { exports: {} }, console, structuredClone, JSON };
 // Expose only private file guards in this VM test instance, never the real API.
 vm.runInNewContext(fs.readFileSync(filename, 'utf8')
-    + '\nmodule.exports.testOnly={regular,findBaseGeneration,selfHash,imagePath,writeImmutable,retainNonblockingObservation,validatePublicationViewRoute,operation,maintenancePublicationHistory,freezeData};', sandbox, { filename });
+    + '\nmodule.exports.testOnly={regular,findBaseGeneration,selfHash,imagePath,writeImmutable,retainNonblockingObservation,validatePublicationViewRoute,operation,maintenancePublicationHistory,freezeData,viewOwnerCompletion,inheritanceDecision,cumulativeReviewBatch,compatibleReplayImplementation,reviewContainsImage,verifyReviewReanalysisRoute};', sandbox, { filename });
 const api = sandbox.module.exports.testOnly;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
@@ -92,6 +92,110 @@ test('source-page-view still requires unique positive actual ordinal identities'
     for (const ordinals of [[],[1,1],[0],['1'],[-1],[1.5]]) {
         assert.throws(()=>api.validatePublicationViewRoute({issueIndex:0,kind:'source-page-view',figureOrdinals:ordinals}), /序号/);
     }
+});
+test('cumulative input requires a complete real review surface with no omitted pages', t => {
+    const f = fixture(t), codec = require('../scripts/lib/protocol-codec');
+    const location = path.join(f.directory, 'conference-publications', 'page-review-batch-failures');
+    fs.mkdirSync(location, { recursive: true });
+    const files = [
+        { path: 'content/paper.md', kind: 'paper', sourceSha256: 'a'.repeat(64) },
+        { path: 'content/summary.md', kind: 'aggregate', sourceSha256: 'b'.repeat(64) }
+    ];
+    const body = { ...codec.recordHeader('conference-page-content-review-batch-failure', 'conference-page-content-review-batch-failure'),
+        protocol: 'd'.repeat(64), status: 'blocked',
+        pages: [{ path: files[0].path, sha256: files[0].sourceSha256, passed: false,
+            stage: 'image', failureKind: 'content', protocol: 'd'.repeat(64), completed: true, failureSha256: 'f'.repeat(64) },
+        { path: files[1].path, sha256: files[1].sourceSha256, passed: true }] };
+    const save = value => {
+        const batchSha256 = hash(JSON.stringify(canonical(value)));
+        fs.writeFileSync(path.join(location, batchSha256 + '.json'), JSON.stringify({ ...value, batchSha256 }));
+        return batchSha256;
+    };
+    const incomplete = save({ ...body, pages: [body.pages[0]] });
+    assert.throws(() => api.cumulativeReviewBatch(f.directory, { files }, body.protocol, incomplete), /完整/);
+    const batchSha = save(body);
+    save({ ...body, pages: [{ ...body.pages[0], failureSha256: '2'.repeat(64) }, body.pages[1]] });
+    assert.equal(api.cumulativeReviewBatch(f.directory, { files }, body.protocol, batchSha).value.batchSha256, batchSha);
+    assert.throws(() => api.cumulativeReviewBatch(f.directory,
+        { files: [{ ...files[0], sourceSha256: '0'.repeat(64) }, files[1]] }, body.protocol, batchSha), /完整/);
+});
+test('archived completion keeps the original figure owner when current completion is different', t => {
+    const f = fixture(t), codec = require('../scripts/lib/protocol-codec');
+    const { processId, conferenceId } = f.value;
+    const directory = path.join(f.directory, 'conference-processes', processId);
+    fs.mkdirSync(directory, { recursive: true });
+    const make = paperId => {
+        const body = { ...codec.recordHeader('conference-process-completion-receipt', 'conference-process-completion-receipt'),
+            processId, authority: { conferenceId }, items: [{ paperId }] };
+        return { ...body, receiptSha256: hash(JSON.stringify(canonical(body))) };
+    };
+    const original = make('older'), current = make('newer');
+    const archive = 'completion-receipt-' + hash(JSON.stringify(canonical(original))).slice(0, 16) + '.json';
+    fs.writeFileSync(path.join(directory, archive), JSON.stringify(original));
+    fs.writeFileSync(path.join(directory, 'completion-receipt.json'), JSON.stringify(current));
+    const lookup = { processId, conferenceId, completionReceiptSha256: original.receiptSha256 };
+    assert.equal(api.viewOwnerCompletion(f.directory, lookup).state.value.items.older.status, 'complete');
+    assert.throws(() => api.viewOwnerCompletion(f.directory, { ...lookup, completionReceiptSha256: 'a'.repeat(64) }), /缺少/);
+});
+test('prior display uses unchanged signed source pixels, retires omitted ordinals and refuses changed figures', () => {
+    const figure = { ordinal: 4, url: 'authenticated:4', sourceDomSha256: 'a'.repeat(64),
+        assetSha256: 'b'.repeat(64), assetBytes: 2048, label: 'Figure 5', caption: 'Figure 5. Yes.' };
+    const pdf = 'c'.repeat(64);
+    const proof = { figureUrl: figure.url, sourceDomSha256: figure.sourceDomSha256, originalReaderPixelSha256: figure.assetSha256,
+        imageSize: figure.assetBytes, originalPdfSha256: pdf,
+        geometryProof: { figureNumber: 5, originalReaderCaptionSha256: hash(figure.caption) } };
+    assert.equal(api.inheritanceDecision(proof, figure, pdf), 'retain');
+    assert.equal(api.inheritanceDecision(proof, undefined, pdf), 'retired');
+    assert.equal(api.inheritanceDecision(proof, { ...figure, caption: 'changed' }, pdf), 'needs-current-review');
+    assert.equal(api.inheritanceDecision(proof, { ...figure, assetSha256: 'd'.repeat(64) }, pdf), 'needs-current-review');
+    assert.equal(api.inheritanceDecision(proof, figure, 'd'.repeat(64)), 'needs-current-review');
+});
+test('second-pass member actually appears as a standalone reviewed image reference', () => {
+    const asset = { path: 'test-2026/0123456789ab/figure-2.png' };
+    const url = 'https://example.test/' + asset.path;
+    assert.equal(api.reviewContainsImage(Buffer.from('[![caption](' + url + ')](' + url + ')'), asset), true);
+    assert.equal(api.reviewContainsImage(Buffer.from('[ordinary link](' + url + ')'), asset), false);
+    assert.equal(api.reviewContainsImage(Buffer.from('![a](' + url + ')\n![b](' + url + ')'), asset), false);
+});
+test('upstream image reanalysis disposition requires real old and new CAS, native adoption and original manifest', t => {
+    const f = fixture(t), reanalysis = require('../scripts/lib/conference-review-reanalysis');
+    const { processId, conferenceId, generationSha256 } = f.value;
+    const paperId = 'conference:test:2026:conference-paper-id:one';
+    const failure = { paperId, failureSha256: 'f'.repeat(64) };
+    const before = { paperId, analysisRunId: '11111111-1111-4111-8111-111111111111',
+        analysisProof: { analysisSha256: 'a'.repeat(64) }, pageProof: { contentSha256: 'b'.repeat(64) },
+        sourceProof: { pdfSha256: 'c'.repeat(64) } };
+    const oldMember = { paperId, previousExecutionId: before.analysisRunId,
+        previousAnalysisFileSha256: before.analysisProof.analysisSha256, reviewFailureSha256: failure.failureSha256,
+        reason: 'Verify the sealed figure' };
+    const manifestFile = path.join(f.directory, 'reanalyze.json');
+    const manifestBytes = JSON.stringify({ contract: reanalysis.MANIFEST_CONTRACT, conferenceId, processId,
+        baseGenerationSha256: generationSha256, members: [oldMember] });
+    fs.writeFileSync(manifestFile, manifestBytes);
+    const manifestSha256 = hash(manifestBytes);
+    const after = { paperId, analysisRunId: reanalysis.reanalysisExecutionId(processId, paperId, manifestSha256),
+        sourceProof: before.sourceProof, analysisProof: { analysisSha256: 'd'.repeat(64) },
+        pageProof: { contentSha256: 'e'.repeat(64) } };
+    const receiptBody = { contract: reanalysis.RECEIPT_CONTRACT, processId, conferenceId, paperId, manifestFile, manifestSha256,
+        reviewFailureSha256: failure.failureSha256, previousExecutionId: before.analysisRunId,
+        previousAnalysisFileSha256: before.analysisProof.analysisSha256, newExecutionId: after.analysisRunId,
+        previousItem: before, previousItemSha256: hash(JSON.stringify(canonical(before))),
+        proof: { analysisProof: after.analysisProof, pageProof: after.pageProof } };
+    const receiptSha256 = hash(JSON.stringify(canonical(receiptBody)));
+    const directory = path.join(f.directory, 'conference-processes', processId);
+    fs.mkdirSync(directory, { recursive: true });
+    const receiptFile = 'review-reanalysis-adoption-' + after.analysisRunId + '-111111111111.json';
+    fs.writeFileSync(path.join(directory, receiptFile), JSON.stringify({ ...receiptBody, receiptSha256 }));
+    after.reviewReanalysisAdoption = { receiptFile, receiptSha256 };
+    const input = { route: { adoptionReceiptFile: receiptFile, adoptionReceiptSha256: receiptSha256 },
+        failure, base: f, before, after, runtimeRoot: f.directory, historical: false };
+    assert.equal(api.verifyReviewReanalysisRoute(input).length, 2);
+    assert.throws(() => api.verifyReviewReanalysisRoute({ ...input,
+        failure: { ...failure, failureSha256: '1'.repeat(64) } }), /原拒稿/);
+    assert.throws(() => api.verifyReviewReanalysisRoute({ ...input,
+        after: { ...after, reviewReanalysisAdoption: null } }), /未采纳/);
+    fs.writeFileSync(manifestFile, manifestBytes + '\n');
+    assert.throws(() => api.verifyReviewReanalysisRoute(input), /真失败/);
 });
 
 test('normal public input cannot inject historical baseline or maintenance authority as JSON', () => {

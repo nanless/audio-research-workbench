@@ -144,6 +144,51 @@ function actualState(runtimeRoot, processId, conferenceId) {
     need(equal([...completion.value.items].sort((a, b) => a.paperId.localeCompare(b.paperId)), expected), '当前完整成员与完成凭证不一致');
     return { state, completion, items };
 }
+
+// An archived publication view is replayed under its actual saved completion,
+// never under today's analysis records. The child still validates its live state.
+function viewOwnerCompletion(runtimeRoot, generation) {
+    const { processId, conferenceId, completionReceiptSha256 } = generation;
+    const directory = path.join(runtimeRoot, 'conference-processes', processId);
+    const candidates = fs.readdirSync(directory).filter(name => /^completion-receipt(?:-[a-f0-9]{16}(?:-\d+)?)?\.json$/.test(name));
+    const receipts = candidates.map(name => {
+        const filename = path.join(directory, name);
+        const record = readJson(filename);
+        need(name === 'completion-receipt.json'
+            || name.startsWith('completion-receipt-' + stable(record.value).slice(0, 16)),
+            '归档完成凭证文件名与原内容不闭合');
+        return { ...record, filename };
+    }).filter(record => record.value.receiptSha256 === completionReceiptSha256);
+    need(receipts.length > 0 && receipts.every(record => record.sha256 === receipts[0].sha256), '原出版视图缺少一致的完成凭证');
+    const completion = receipts[0], value = completion.value;
+    selfHash(value, 'receiptSha256');
+    need(codec.hasValidHeader(value, 'conference-process-completion-receipt')
+        && value.processId === processId && value.authority?.conferenceId === conferenceId
+        && Array.isArray(value.items) && value.items.length > 0, '原出版视图完成凭证身份不闭合');
+    const items = value.items.map(item => [item.paperId, { ...item, status: 'complete' }])
+        .sort(([a], [b]) => a.localeCompare(b));
+    need(new Set(items.map(([id]) => id)).size === items.length, '旧完成凭证成员重复');
+    return { state: { value: { items: Object.fromEntries(items) } }, completion, items };
+}
+
+function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
+    const pages = new Map(generation.files.filter(row => ['paper', 'aggregate'].includes(row.kind))
+        .map(row => [row.path, row]));
+    need(SHA.test(batchSha256 || ''), '累计出版视图须显式绑定已结算完整的真实父审查 SHA');
+    const filename = path.join(runtimeRoot, 'conference-publications', 'page-review-batch-failures', batchSha256 + '.json');
+    const record = readJson(filename), batch = record.value;
+    need(codec.hasValidHeader(batch, 'conference-page-content-review-batch-failure')
+        && batchSha256 === selfHash(batch, 'batchSha256') && batch.protocol === protocol && batch.status === 'blocked'
+        && Array.isArray(batch.pages) && batch.pages.length === pages.size
+        && new Set(batch.pages.map(row => row.path)).size === pages.size
+        && batch.pages.every(row => pages.get(row.path)?.sourceSha256 === row.sha256
+            && typeof row.passed === 'boolean' && (row.passed
+                || (row.completed === true && row.protocol === protocol && SHA.test(row.failureSha256 || ''))))
+        && batch.pages.some(row => row.stage === 'image' && row.failureKind === 'content' && row.passed === false),
+        '累计出版视图须绑定已结算完整的真实父审查');
+    return { ...record, filename };
+}
+
 function validateFailure(runtimeRoot, member) {
     need(SHA.test(member.reviewFailureSha256 || ''), '缺少真实审查失败SHA');
     const result = readJson(path.join(runtimeRoot, 'conference-publications', 'page-review-failures', member.reviewFailureSha256 + '.json'));
@@ -254,6 +299,8 @@ function maintenancePublicationHistory(input, handle) {
 
 const SOURCE_REVALIDATION = codec.contract('conference-publication-current-source-revalidation');
 const LEGACY_SOURCE_COMMIT = 'd1a9e292d5b91b83dfc3f3ac036027a9a82fa397';
+const BEFORE_CUMULATIVE_VIEW_COMMIT = 'fba3c35eeb035f0631fc015daea84e17d1edb948';
+const BEFORE_CUMULATIVE_VIEW_MODULE_SHA = 'aaf36de8aa7c0d0768549d5f6a84ba3ec9f6c943ae4b9574746d3dea96a3e239';
 const LEGACY_SOURCE_IMPLEMENTATION = Object.freeze({
     moduleSha256: '561b6f6539ca3c5e0b56098cfb90439e88c0174f176caf6888aa1250e4a88673',
     cliSha256: 'e4842546e5b4778e627f3e1aea0270e67548be36b00a7ac12c8e5ae2eb46c7f9',
@@ -274,6 +321,136 @@ function verifyLegacySourceImplementation(original, implementationFiles) {
             { cwd: root, maxBuffer: 2 * 1024 * 1024, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
         need(hash(bytes) === original.implementation[key], '原六实现真实Git blob与原声明不同');
     }
+}
+
+function compatibleReplayImplementation(saved, live) {
+    if (saved?.moduleSha256 !== BEFORE_CUMULATIVE_VIEW_MODULE_SHA
+        || !equal(saved, { ...live, moduleSha256: BEFORE_CUMULATIVE_VIEW_MODULE_SHA })) return live;
+    const bytes = require('node:child_process').execFileSync('git', ['show',
+        BEFORE_CUMULATIVE_VIEW_COMMIT + ':scripts/lib/conference-publication-figure-crop.js'],
+    { cwd: root, maxBuffer: 2 * 1024 * 1024, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+    need(hash(bytes) === BEFORE_CUMULATIVE_VIEW_MODULE_SHA, '原非累计派生实现的Git证据不闭合');
+    return saved;
+}
+
+function reviewContainsImage(page, image) {
+    const url = '/' + image.path;
+    return [...page.toString('utf8').matchAll(/!\[[^\r\n]*?\]\((https:\/\/[^\s<>\)\]]+)\)/gu)]
+        .filter(match => match[1].endsWith(url)).length === 1;
+}
+
+function inheritanceDecision(proof, figure, pdfSha256) {
+    if (!figure) return 'retired';
+    return figure.url === proof.figureUrl && figure.sourceDomSha256 === proof.sourceDomSha256
+        && figure.assetSha256 === proof.originalReaderPixelSha256 && figure.assetBytes === proof.imageSize
+        && figure.label === `Figure ${proof.geometryProof.figureNumber}`
+        && hash(figure.caption) === proof.geometryProof.originalReaderCaptionSha256
+        && pdfSha256 === proof.originalPdfSha256 ? 'retain' : 'needs-current-review';
+}
+
+function inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins) {
+    const results = [], unsettled = [], retired = [];
+    const staging = path.join(runtimeRoot, 'conference-page-staging');
+    const adapter = require('./conference-analysis-adapter');
+    const analysisRoot = path.join(runtimeRoot, 'conference-analysis-executions');
+    const oldItems = parent.owner.state.value.items;
+    for (const item of parent.outcome.derivations) {
+        const before = oldItems[item.paperId], after = current.state.value.items[item.paperId];
+        need(before && after, '累计视图纸面论文集合不一致');
+        if (equal(before.analysisProof, after.analysisProof) && equal(before.pageProof, after.pageProof)) {
+            results.push(item);
+            continue;
+        }
+        const proofPath = relocatePathWithinRoot(item.proofPath, path.join(publication, 'figure-crop-derivations'));
+        need(proofPath, '旧视图凭证不在规范派生目录');
+        const proof = readJson(proofPath);
+        need(selfHash(proof.value, 'proofSha256') === item.proofSha256
+            && proof.value.paperId === item.paperId && proof.value.figureOrdinal === item.figureOrdinal,
+            '旧视图凭证与已重放图像不一致');
+        pins.push({ filename: proofPath, sha256: proof.sha256 });
+        const loaded = adapter.loadConferenceAnalysis({ analysisRoot, executionId: after.analysisRunId });
+        need(loaded.run.status === 'complete' && loaded.analysis.status === 'complete'
+            && loaded.run.paperId === item.paperId
+            && loaded.analysisFileSha256 === after.analysisProof.analysisSha256
+            && loaded.run.sourceSnapshotSha256 === after.analysisProof.sourceSnapshotSha256,
+            '新上游已签 Reader 与当前完成证据不一致');
+        const ranked = loaded.analysis.papers[0].apiReaderFigures.filter(figure => figure.ordinal === item.figureOrdinal);
+        need(ranked.length <= 1, '新上游同时存在多个同图号资产');
+        const stage = findStageBySha(staging, after.pageProof.manifestSha256, stageIndexes,
+            { executionId: after.analysisRunId, paperId: item.paperId, pageProof: after.pageProof });
+        pins.push({ filename: stage.filename, sha256: stage.sha256 });
+        const action = inheritanceDecision(proof.value, ranked[0], after.sourceProof.pdfSha256);
+        if (action === 'retired') {
+            need(!stage.value.assets.some(asset => asset.path.endsWith('/figure-' + item.figureOrdinal + '.png')),
+                '新 Reader 声称不再选择该图，但当前暂存仍显示同号资产');
+            need(after.pageProof.contentSha256 !== before.pageProof.contentSha256, '原图移除必须形成新的正式页面字节');
+            retired.push({ item, proof: proof.value, after });
+            continue;
+        }
+        if (action === 'needs-current-review') {
+            need(after.pageProof.contentSha256 !== before.pageProof.contentSha256,
+                '旧图身份改变但原页面字节没有产生新的正常审查目标');
+            unsettled.push({ item, proof: proof.value, after });
+            continue;
+        }
+        const original = stage.value.assets.filter(asset => asset.path === 'static/images/conference/' + item.originalImagePath);
+        if (original.length !== 1 || original[0].sha256 !== proof.value.originalReaderPixelSha256
+            || original[0].size !== proof.value.imageSize) {
+            need(after.pageProof.contentSha256 !== before.pageProof.contentSha256,
+                '旧图的暂存定位改变但原页面字节没有产生新的正常审查目标');
+            unsettled.push({ item, proof: proof.value, after });
+            continue;
+        }
+        const filename = path.join(path.dirname(stage.filename), 'assets', original[0].path);
+        const saved = regular(filename);
+        need(saved.sha256 === original[0].sha256 && saved.bytes.length === original[0].size, '新上游签发图片字节漂移');
+        pins.push({ filename, sha256: saved.sha256 });
+        results.push(item);
+    }
+    return { results, unsettled, retired };
+}
+
+function verifyReviewReanalysisRoute({ route, failure, base, before, after, runtimeRoot, historical }) {
+    const processId = base.value.processId;
+    need(before && after && SHA.test(route.adoptionReceiptSha256 || '')
+        && /^review-reanalysis-adoption-[a-f0-9-]{36}-[a-f0-9]{12}\.json$/.test(route.adoptionReceiptFile || ''),
+        '上游重分析必须绑定正式采纳回执');
+    if (!historical) {
+        const pointer = after.reviewReanalysisAdoption;
+        need(pointer?.receiptFile === route.adoptionReceiptFile && pointer.receiptSha256 === route.adoptionReceiptSha256,
+            '当前流程未采纳该拒稿的上游重分析');
+    }
+    const filename = path.join(runtimeRoot, 'conference-processes', processId, route.adoptionReceiptFile);
+    const receipt = readJson(filename), body = receipt.value;
+    need(selfHash(body, 'receiptSha256') === route.adoptionReceiptSha256
+        && body.contract === 'conference-review-reanalysis-adoption-v1'
+        && body.processId === processId && body.conferenceId === base.value.conferenceId && body.paperId === failure.paperId
+        && body.reviewFailureSha256 === failure.failureSha256
+        && body.previousExecutionId === before.analysisRunId
+        && body.previousAnalysisFileSha256 === before.analysisProof.analysisSha256
+        && body.newExecutionId === after.analysisRunId
+        && equal(body.proof?.analysisProof, after.analysisProof)
+        && (equal(body.proof?.pageProof, after.pageProof)
+            || (body.proof?.pageProof?.contentSha256 === after.pageProof.contentSha256
+                && body.proof?.pageProof?.pagePath === after.pageProof.pagePath))
+        && after.pageProof.contentSha256 !== before.pageProof.contentSha256
+        && before.sourceProof.pdfSha256 === after.sourceProof.pdfSha256
+        && stable(body.previousItem) === body.previousItemSha256
+        && equal(body.previousItem?.analysisProof, before.analysisProof)
+        && equal(body.previousItem?.pageProof, before.pageProof), '上游重分析未绑定真实原拒稿及新的完成输出');
+    const manifestPath = relocatePathWithinRoot(body.manifestFile, runtimeRoot);
+    need(manifestPath, '上游重分析真实清单不在规范运行根');
+    const manifest = readJson(manifestPath);
+    const reanalysis = require('./conference-review-reanalysis');
+    need(manifest.sha256 === body.manifestSha256 && manifest.value.contract === reanalysis.MANIFEST_CONTRACT
+        && manifest.value.conferenceId === base.value.conferenceId && manifest.value.processId === processId
+        && manifest.value.baseGenerationSha256 === base.value.generationSha256
+        && manifest.value.members.filter(member => member.paperId === failure.paperId
+            && member.reviewFailureSha256 === failure.failureSha256 && member.previousExecutionId === before.analysisRunId
+            && member.previousAnalysisFileSha256 === before.analysisProof.analysisSha256).length === 1
+        && reanalysis.reanalysisExecutionId(processId, failure.paperId, manifest.sha256) === after.analysisRunId,
+        '上游重分析须由当前所选真失败、新执行及原清单导出');
+    return [{ filename, sha256: receipt.sha256 }, { filename: manifestPath, sha256: manifest.sha256 }];
 }
 function projectHistoricalOutcome(current, original) {
     const old = new Map(original.derivations.map(item => [item.paperId + ':' + item.figureOrdinal, item]));
@@ -311,7 +488,7 @@ function currentSourceReceipt({ original, current, issuanceStateFileSha256, base
         currentOutcome: current };
     return { ...body, receiptSha256: stable(body) };
 }
-function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false) {
+function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false, historicalOwner = null) {
     input = structuredClone(input); // Cache closures never depend on caller mutations.
     const expectedInput = ['runtimeRoot', 'conferenceId', 'processId', 'manifestPath', 'expectedGenerationSha256',
         ...(replay ? ['expectedDerivation'] : [])];
@@ -325,7 +502,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     need(codec.hasValidHeader(selection, MANIFEST), '出版派生清单格式不合法');
     const selectionHeader = codec.recordHeader(selection.contract, MANIFEST, selection.schemaFingerprint);
     need(equal(Object.keys(selection).sort(), [...Object.keys(selectionHeader), 'conferenceId', 'processId',
-        'baseGenerationSha256', 'baseGenerationFileSha256', 'reviewProtocolSha256', 'imageFailureUniverse', 'members'].sort()),
+        'baseGenerationSha256', 'baseGenerationFileSha256', 'reviewProtocolSha256', 'imageFailureUniverse', 'members',
+        ...(Object.hasOwn(selection, 'reviewBatchSha256') ? ['reviewBatchSha256'] : [])].sort()),
         'manifest含未知字段或自由几何参数');
     need(selection.conferenceId === conferenceId
         && selection.processId === processId && selection.baseGenerationSha256 === expectedGenerationSha256
@@ -341,12 +519,34 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         && base.value.conferenceId === conferenceId && base.value.processId === processId, '旧生成不属于本会议流程');
     need(maintenanceHandle === undefined || replay === true, '历史来源能力只能只读重放');
     const history = maintenanceHandle === undefined ? null : maintenancePublicationHistory(input, maintenanceHandle);
-    const current = history || actualState(runtimeRoot, processId, conferenceId);
+    need(historicalOwner === null || (replay && !history), '只有累计祖先的真实凭证可以替代当前状态用于只读回放');
+    const current = history || (historicalOwner ? viewOwnerCompletion(runtimeRoot, historicalOwner.value)
+        : actualState(runtimeRoot, processId, conferenceId));
     need(SHA.test(selection.reviewProtocolSha256 || ''), '缺少原完整审查协议');
+    const previousView = base.value.figurePublicationView;
+    let parent = null, parentBatch = null;
+    if (previousView) {
+        if (!historicalOwner && !history) require('./conference-process').assertState(current.state.value);
+        need(codec.hasValidHeader(previousView, 'conference-publication-figure-view')
+            && previousView.conferenceId === conferenceId && previousView.processId === processId
+            && Array.isArray(previousView.rawFiles) && Array.isArray(previousView.rawImageFiles),
+        '累计出版视图缺少真实原生 raw 或固定范围');
+        selfHash(previousView, 'viewSha256');
+        parentBatch = cumulativeReviewBatch(runtimeRoot, base.value, selection.reviewProtocolSha256, selection.reviewBatchSha256);
+        const owner = viewOwnerCompletion(runtimeRoot, base.value);
+        const replayed = operation({ runtimeRoot, conferenceId, processId,
+            manifestPath: previousView.manifestPath, expectedGenerationSha256: previousView.baseGenerationSha256,
+            expectedDerivation: previousView.nodeDerivation }, true, undefined, false, base);
+        parent = { owner, ...replayed };
+    } else need(!Object.hasOwn(selection, 'reviewBatchSha256'), '批次 SHA 仅用于累计父视图');
     const basePageRecords = new Map(base.value.files.filter(record => record.kind === 'paper')
         .map(record => [record.path, record]));
     const failureDirectory = path.join(runtimeRoot, 'conference-publications', 'page-review-failures');
     const failureSet = () => {
+        if (parentBatch) return parentBatch.value.pages
+            .filter(row => basePageRecords.has(row.path) && row.passed === false && row.stage === 'image'
+                && row.failureKind === 'content' && row.completed === true && row.protocol === selection.reviewProtocolSha256)
+            .map(row => row.failureSha256).sort();
         const result = [];
         for (const name of fs.readdirSync(failureDirectory)) {
             if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
@@ -364,6 +564,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     };
     const originalFailureSet = failureSet();
     need(Array.isArray(selection.imageFailureUniverse) && originalFailureSet.length >= 1
+        && new Set(originalFailureSet).size === originalFailureSet.length
         && equal(selection.imageFailureUniverse.map(record => record.failureSha256).sort(), originalFailureSet),
         '清单没有逐项记录原同协议完整图片拒稿universe');
     const cropRoutes = new Set(), deferredRoutes = [], unresolvedRoutes = [], nonblockingObservations = [], routeEvidencePins = [];
@@ -373,12 +574,17 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         const failureRecord = readJson(failureFile), failure = failureRecord.value;
         selfHash(failure, 'failureSha256');
         need(failure.failureSha256 === entry.failureSha256, '原拒稿内容地址不闭合');
+        if (parentBatch) {
+            const row = parentBatch.value.pages.find(page => page.failureSha256 === entry.failureSha256);
+            const { message, ...savedFailure } = row;
+            need(equal(savedFailure, failure), '累计父审查的图片拒稿未绑定正式拒稿的实物字节');
+        }
         routeEvidencePins.push({ filename: failureFile, sha256: failureRecord.sha256 });
         need(Array.isArray(entry.routes) && entry.routes.length >= 1 && Array.isArray(failure.issues), '拒稿没有明确issue路由');
         const covered = new Set();
         for (const route of entry.routes) {
             need(Number.isInteger(route.issueIndex) && route.issueIndex >= 0 && route.issueIndex < failure.issues.length
-                && ['crop', 'source-page-view', 'reader-maintenance', 'protocol-replay', 'unresolved', 'nonblocking-observation'].includes(route.kind), 'issue路由索引或类型不合法');
+                && ['crop', 'source-page-view', 'reader-maintenance', 'review-reanalysis', 'protocol-replay', 'unresolved', 'nonblocking-observation'].includes(route.kind), 'issue路由索引或类型不合法');
             covered.add(route.issueIndex);
             const originalIssue = failure.issues[route.issueIndex];
             if (route.kind === 'nonblocking-observation') {
@@ -402,9 +608,16 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
                 // scientifically fixed or authorizing a changed review protocol.
                 const required = route.kind === 'unresolved' ? ['issueIndex', 'kind', 'reason']
                     : route.kind === 'reader-maintenance' ? ['evidencePath', 'evidenceSha256', 'issueIndex', 'kind', 'maintenanceManifestPath', 'maintenanceManifestSha256']
+                    : route.kind === 'review-reanalysis' ? ['adoptionReceiptFile', 'adoptionReceiptSha256', 'issueIndex', 'kind']
                     : ['evidencePath', 'evidenceSha256', 'issueIndex', 'kind'];
                 need(equal(Object.keys(route).sort(), required), '非crop路由字段不完整');
-                if (route.kind !== 'unresolved') {
+                if (route.kind === 'review-reanalysis') {
+                    need(parent, '上游重分析路由只能用于最新累计已审视图');
+                    const before = parent.owner.state.value.items[failure.paperId];
+                    const after = current.state.value.items[failure.paperId];
+                    routeEvidencePins.push(...verifyReviewReanalysisRoute({ route, failure, base, before, after, runtimeRoot,
+                        historical: Boolean(historicalOwner) }));
+                } else if (route.kind !== 'unresolved') {
                     const resolvedEvidence = relocatePathWithinRoot(route.evidencePath, runtimeRoot) || path.resolve(route.evidencePath);
                     need(SHA.test(route.evidenceSha256 || '') && regular(resolvedEvidence).sha256 === route.evidenceSha256,
                         '路由来源分类实证SHA不闭合');
@@ -436,7 +649,9 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         ['canonicalPdfReplaySha256', path.join(__dirname, 'conference-reader-publication-evidence.js')],
         ['retainedSourceReplaySha256', path.join(__dirname, 'conference-retained-source-replay.js')],
     ];
-    const implementation = Object.fromEntries(implementationFiles.map(([key, filename]) => [key, regular(filename).sha256]));
+    const liveImplementation = Object.fromEntries(implementationFiles.map(([key, filename]) => [key, regular(filename).sha256]));
+    const implementation = replay && !previousView
+        ? compatibleReplayImplementation(input.expectedDerivation.implementation, liveImplementation) : liveImplementation;
     const revalidation = history && !equal(implementation, input.expectedDerivation.implementation);
     const originalOutcomeHeader = replay ? cropHeader(input.expectedDerivation) : null;
     if (replay) selfHash(input.expectedDerivation, 'derivationSha256');
@@ -490,21 +705,43 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     const outRoot = path.join(publication, 'figure-crop-derivations', manifest.sha256);
     const results = [], blocked = [], seen = new Set(), destinations = new Map(), stageIndexes = new Map(), sourceCache = new Map(), sourceHandles = new Map();
     const pins = [{ filename: resolvedManifestPath, sha256: manifest.sha256 }, { filename: base.filename, sha256: base.sha256 }, ...routeEvidencePins,
-        ...implementationFiles.map(([key, filename]) => ({ filename, sha256: implementation[key] }))];
+        ...implementationFiles.map(([key, filename]) => ({ filename, sha256: liveImplementation[key] }))];
+    if (historicalOwner) pins.push({ filename: historicalOwner.filename, sha256: historicalOwner.sha256 },
+        { filename: current.completion.filename, sha256: current.completion.sha256 });
+    if (parent) pins.push({ filename: parent.owner.completion.filename, sha256: parent.owner.completion.sha256 },
+        { filename: parentBatch.filename, sha256: parentBatch.sha256 });
     if (revalidation) pins.push(currentStatePin, { filename: issuanceStateSnapshotPath, sha256: receiptState.sha256 });
+    const inherited = parent ? inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins)
+        : { results: [], unsettled: [], retired: [] };
+    const inheritedKeys = new Set(inherited.results.map(item => item.paperId + ':' + item.figureOrdinal));
     for (const member of selection.members) {
         need(equal(Object.keys(member).sort(), allowedMemberFields.slice().sort()), '清单含未知字段或自由几何参数');
         need(Number.isInteger(member.figureOrdinal) && member.figureOrdinal > 0, '原figureOrdinal不合法');
-        const key = member.paperId + ':' + member.figureOrdinal; need(!seen.has(key), '派生成员重复'); seen.add(key);
+        const key = member.paperId + ':' + member.figureOrdinal;
+        need(!seen.has(key) && !inheritedKeys.has(key), '派生成员重复或试图替换已绑定的旧视图'); seen.add(key);
         imagePath(member.imagePath, conferenceId);
         const item = current.state.value.items[member.paperId]; need(item, '论文不在当前规范成员中');
         const failure = validateFailure(runtimeRoot, member);
-        const oldPage = base.value.files.filter(record => record.kind === 'paper' && record.paperId === member.paperId);
-        const oldImage = base.value.imageFiles.filter(record => record.kind === 'asset' && record.paperId === member.paperId
+        const reviewed = base.value.files.find(record => record.kind === 'paper' && record.paperId === member.paperId);
+        const oldPage = (previousView?.rawFiles ?? base.value.files).filter(record => record.kind === 'paper' && record.paperId === member.paperId);
+        const oldImage = (previousView?.rawImageFiles ?? base.value.imageFiles).filter(record => record.kind === 'asset' && record.paperId === member.paperId
             && record.path === member.imagePath);
         need(oldPage.length === 1 && oldImage.length === 1 && oldPage[0].path === member.pagePath
-            && oldPage[0].sourceSha256 === member.pageSha256 && oldImage[0].sourceSha256 === member.imageSha256
+            && reviewed?.path === member.pagePath && reviewed.sourceSha256 === member.pageSha256
+            && oldImage[0].sourceSha256 === member.imageSha256
             && oldImage[0].size === member.imageSize, '原生成图片及页面身份不闭合');
+        if (previousView) {
+            const reviewedImage = base.value.imageFiles.find(image => image.path === member.imagePath);
+            need(equal(reviewedImage, oldImage[0]), '第二轮拒稿图片必须确为父视图中原 Reader 图片');
+            const reviewedPath = [path.join(publication, 'figure-publication-views'), path.join(runtimeRoot, 'conference-page-staging')]
+                .map(directory => relocatePathWithinRoot(reviewed.sourcePath, directory)).find(Boolean);
+            need(reviewedPath, '第二轮被拒页面不在父视图或原暂存根');
+            const saved = regular(reviewedPath);
+            need(saved.sha256 === member.pageSha256 && saved.bytes.length === reviewed.size
+                && reviewContainsImage(saved.bytes, oldImage[0]), '第二轮被拒页面没有实际送审的目标图片节点');
+            pins.push({ filename: reviewedPath, sha256: saved.sha256 });
+        }
+        const rawPageSha = oldPage[0].sourceSha256;
         const stagingRoot = path.join(runtimeRoot, 'conference-page-staging');
         let oldPageSourcePath;
         for (const record of [oldPage[0], oldImage[0]]) {
@@ -522,18 +759,18 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             && originalStage.value.paperId === member.paperId && originalStage.value.analysisExecutionId === item.analysisRunId
             && originalStage.value.analysisSha256 === member.analysisSha256
             && originalStage.value.sourceSnapshotSha256 === member.sourceSnapshotSha256
-            && originalStage.value.contentSha256 === member.pageSha256, '原完整暂存与当前执行/来源不同');
+            && originalStage.value.contentSha256 === rawPageSha, '原完整暂存与当前执行/来源不同');
         pins.push({ filename: path.join(path.dirname(oldPageSourcePath), 'manifest.json'), sha256: originalStage.sha256 });
         // Current stage may have different implementation metadata, but its
         // actual page/asset bytes and this member's analysis must be identical.
-        need(item.pageProof.contentSha256 === member.pageSha256 && item.analysisProof.analysisSha256 === member.analysisSha256
+        need(item.pageProof.contentSha256 === rawPageSha && item.analysisProof.analysisSha256 === member.analysisSha256
             && item.analysisProof.sourceSnapshotSha256 === member.sourceSnapshotSha256, '成员已改变，须新真实图片审查');
         const stage = findStageBySha(path.join(runtimeRoot, 'conference-page-staging'), item.pageProof.manifestSha256, stageIndexes,
             { executionId: item.analysisRunId, paperId: member.paperId, pageProof: item.pageProof });
         const stagePage = regular(path.join(path.dirname(stage.filename), 'page.md'));
         need(stage.value.paperId === member.paperId && stage.value.analysisExecutionId === item.analysisRunId
             && stage.value.analysisSha256 === member.analysisSha256 && stage.value.contentSha256 === stagePage.sha256
-            && stagePage.sha256 === member.pageSha256, '当前暂存来源不同');
+            && stagePage.sha256 === rawPageSha, '当前暂存来源不同');
         const sourceAsset = 'static/images/conference/' + member.imagePath;
         const currentAsset = stage.value.assets.filter(record => record.path === sourceAsset);
         need(currentAsset.length === 1 && currentAsset[0].sha256 === member.imageSha256
@@ -571,6 +808,9 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             source = pdfApi.readVerifiedPublicationReaderPdfSource(handle);
             need(source && source.paperId === member.paperId && equal(source.sourceIdentity, sourceIdentity), '缺少真实PDF来源能力');
             sourceCache.set(sourceKey, source); sourceHandles.set(sourceKey, handle);
+        } else if (historicalOwner) {
+            need(viewOwnerCompletion(runtimeRoot, historicalOwner.value).completion.sha256 === current.completion.sha256,
+                '原完整出版状态在累计重放期间改变');
         } else {
             need(equal(source.sourceIdentity, sourceIdentity), '同操作PDF来源能力身份改变');
             source.assertUnchanged();
@@ -664,6 +904,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             proofPath, proofSha256: proof.proofSha256 });
     }
     const assertUnchanged = () => {
+        if (parent) parent.assertUnchanged();
         pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged([...sourceHandles.values()]);
         need(equal(failureSet(), originalFailureSet), '图片拒稿集合在操作中改变');
         for (const pin of pins) need(regular(pin.filename).sha256 === pin.sha256, '派生过程中原字节漂移');
@@ -677,10 +918,39 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         }
     };
     assertUnchanged();
+    for (const { item, proof, after } of inherited.unsettled) {
+        if (results.some(result => result.paperId === item.paperId && result.figureOrdinal === item.figureOrdinal)) continue;
+        deferredRoutes.push({ failureSha256: proof.reviewFailureSha256, paperId: item.paperId, originalPagePath: proof.pagePath,
+            originalPageSha256: proof.pageSha256, figureOrdinal: item.figureOrdinal, kind: 'fresh-page-review',
+            currentRawPageSha256: after.pageProof.contentSha256, currentExecutionId: after.analysisRunId });
+    }
+    for (const { item, proof, after } of inherited.retired) {
+        deferredRoutes.push({ failureSha256: proof.reviewFailureSha256, paperId: item.paperId, originalPagePath: proof.pagePath,
+            originalPageSha256: proof.pageSha256, figureOrdinal: item.figureOrdinal, kind: 'historical-figure-no-longer-selected',
+            currentRawPageSha256: after.pageProof.contentSha256, currentExecutionId: after.analysisRunId });
+    }
+    if (parent) {
+        const latestPages = new Map(parentBatch.value.pages.map(row => [row.path, row]));
+        const hasNewReviewTarget = (paperId, pagePath) => {
+            const prior = parent.owner.state.value.items[paperId];
+            const active = current.state.value.items[paperId];
+            return latestPages.get(pagePath)?.passed === true
+                || (prior && active && prior.pageProof.contentSha256 !== active.pageProof.contentSha256);
+        };
+        for (const route of parent.outcome.unresolvedRoutes) {
+            if (!hasNewReviewTarget(route.paperId, route.originalPagePath)) unresolvedRoutes.push(route);
+        }
+        for (const blockedItem of parent.outcome.blocked) {
+            const previousPage = base.value.files.find(row => row.paperId === blockedItem.paperId && row.kind === 'paper');
+            const replaced = results.some(item => item.paperId === blockedItem.paperId && item.figureOrdinal === blockedItem.figureOrdinal);
+            if (!replaced && !hasNewReviewTarget(blockedItem.paperId, previousPage?.path)) blocked.push(blockedItem);
+        }
+    }
     const body = { ...outcomeHeader, purpose: 'publication-display-only', conferenceId, processId,
         baseGenerationSha256: selection.baseGenerationSha256, baseGenerationFileSha256: selection.baseGenerationFileSha256,
         manifestFileSha256: manifest.sha256, implementation, status: blocked.length || unresolvedRoutes.length ? 'partial' : 'complete',
-        publicationPassed: false, derivations: results, blocked, deferredRoutes, unresolvedRoutes, nonblockingObservations };
+        ...(parent ? { parentGenerationViewSha256: previousView.viewSha256 } : {}),
+        publicationPassed: false, derivations: [...inherited.results, ...results], blocked, deferredRoutes, unresolvedRoutes, nonblockingObservations };
     const outcome = { ...body, derivationSha256: stable(body) };
     if (revalidation) {
         const receipt = currentSourceReceipt({ original: input.expectedDerivation, current: outcome,
@@ -728,7 +998,9 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         need(projected && equal(projected, expected), '完整派生清单或来源发生漂移');
         finalOutcome = expected;
     }
-    return history ? Object.freeze({ outcome: freezeData(structuredClone(finalOutcome)), assertUnchanged }) : finalOutcome;
+    return history || historicalOwner
+        ? Object.freeze({ outcome: freezeData(structuredClone(finalOutcome)), assertUnchanged })
+        : finalOutcome;
 }
 async function derivePublicationFigureCrops(input) {
     return require('./analysis-stop-control').withModelRequestsForbidden(() => operation(input, false));

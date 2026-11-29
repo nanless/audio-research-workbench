@@ -316,6 +316,55 @@ def project_page_bytes(raw, raw_page_sha, actions, derivation_sha, parse_images,
     return page_metadata(projected, raw_page_sha, derivation_sha, view_header).encode('utf-8')
 
 
+def verify_parent_projection(outcome, *, root, conference_id, process_id,
+                             parse_images, read_bytes, write_exact):
+    parent_view_sha = outcome.get('parentGenerationViewSha256')
+    if parent_view_sha is None:
+        return
+    physical, semantic = outcome.get('baseGenerationFileSha256'), outcome.get('baseGenerationSha256')
+    require(all(SHA.fullmatch(str(value)) for value in (parent_view_sha, physical, semantic)),
+            'cumulative view does not bind both parent generation identities')
+    runtime = root / 'data/runtime'
+    directory = runtime / 'conference-publications' / conference_id / process_id
+    require(directory.resolve(strict=True) == directory, 'parent generation directory escapes the canonical publication root')
+    matches = []
+    for filename in (directory / 'generation.json', directory / ('generation.superseded-' + physical[:12] + '.json')):
+        if filename.exists():
+            raw = read_bytes(filename)
+            if sha(raw) == physical:
+                matches.append(json.loads(raw))
+    require(len(matches) == 1, 'actual cumulative parent generation is missing or duplicated')
+    parent = matches[0]
+    require(parent.get('conferenceId') == conference_id and parent.get('processId') == process_id
+            and parent.get('generationSha256') == semantic
+            and stable({k: v for k, v in parent.items() if k != 'generationSha256'}) == semantic,
+            'parent generation binds different bytes or conference identity')
+    view = parent.get('figurePublicationView')
+    require(protocols.has_valid_header(view, CONTRACT) and view.get('viewSha256') == parent_view_sha
+            and stable({k: v for k, v in view.items() if k != 'viewSha256'}) == parent_view_sha,
+            'cumulative view must replay the exact parent view')
+    original_files, original_images = records(view['rawFiles']), records(view['rawImageFiles'])
+    for row in original_files + original_images:
+        require(row['kind'] in {'paper', 'aggregate', 'sidecar', 'asset'}, 'unexpected parent raw record kind')
+        source_root = runtime / ('conference-aggregates' if row['kind'] == 'aggregate' else 'conference-page-staging')
+        locator = relocate_path_within_root(row['sourcePath'], source_root)
+        require(locator is not None and locator != source_root and locator.resolve(strict=True) == locator,
+                'parent raw record escapes the canonical staging root')
+        data = read_bytes(locator)
+        require(len(data) == row['size'] and sha(data) == row['sourceSha256'], 'parent raw staging bytes differ')
+    # Node has independently cold-replayed the historical source and image proofs.
+    # Recompute the actual Markdown review surface as well, including old notes.
+    original_bundle = {'completion': {'receiptSha256': parent['completionReceiptSha256']},
+                       'files': original_files, 'imageFiles': original_images}
+    projected = materialize_view(original_bundle, view['nodeDerivation'], root=root,
+        conference_id=conference_id, process_id=process_id, manifest_path=view['manifestPath'],
+        parse_images=parse_images, read_bytes=read_bytes, write_exact=write_exact,
+        expected_declaration=view, replay=True)
+    require(_records_match_relocated(records(parent['files']), projected['files'])
+            and _records_match_relocated(records(parent['imageFiles']), projected['imageFiles']),
+            'saved parent review surface is not the exact raw-to-view projection')
+
+
 def materialize_view(bundle, node_result, *, root, conference_id, process_id,
                      manifest_path, parse_images, read_bytes, write_exact,
                      expected_declaration=None, replay=False, require_ready=False):
@@ -344,6 +393,8 @@ def materialize_view(bundle, node_result, *, root, conference_id, process_id,
     else:
         view_header = protocols.record_header(CONTRACT, CONTRACT)
     root = Path(root)
+    verify_parent_projection(node_result, root=root, conference_id=conference_id, process_id=process_id,
+                             parse_images=parse_images, read_bytes=read_bytes, write_exact=write_exact)
     view_root = root / 'data/runtime/conference-publications' / conference_id / process_id / 'figure-publication-views' / node_result['derivationSha256']
     cursor = view_root
     while cursor != root:

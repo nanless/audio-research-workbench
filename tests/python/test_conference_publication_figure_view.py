@@ -50,7 +50,7 @@ class PublicationFigureViewTests(unittest.TestCase):
     def setUp(self):
         # For the uninstalled proposal all writes stay inside the owned O dir.
         self.temp = tempfile.TemporaryDirectory(dir=str(PROPOSAL) if PROPOSAL else None)
-        self.root = Path(self.temp.name); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve(); self.addCleanup(self.temp.cleanup)
         self.oldurl = 'https://raw.githubusercontent.com/nanless/audio-paper-digest-images/main/interspeech-2026/111111111111/figure-1.png'
         self.newurl = self.oldurl.replace('111111111111', '222222222222')
         self.paperid = 'conference:interspeech:2026:conference-paper-id:fixture'
@@ -98,6 +98,53 @@ class PublicationFigureViewTests(unittest.TestCase):
         self.assertIn(self.aggregate,result['files']); self.assertEqual(self.bundle,oldfiles)
         replay=self.project(expected_declaration=declaration,replay=True,require_ready=True)
         self.assertEqual(replay,result)
+    def test_cumulative_projection_keeps_old_assets_and_authenticates_reviewed_parent(self):
+        runtime = self.root / 'data/runtime'
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        self.raw += '\n[![second](' + old2 + ')](' + old2 + ')\n'
+        self.page = self.record('paper', self.paperid, 'content/posts/paper.md', self.raw.encode())
+        image2 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-2.png', b'other original')
+        self.bundle['files'] = [self.page, self.aggregate]
+        self.bundle['imageFiles'] = [self.image, image2]
+        for row in self.bundle['files'] + self.bundle['imageFiles']:
+            scope = runtime / ('conference-aggregates' if row['kind'] == 'aggregate' else 'conference-page-staging')
+            scope.mkdir(parents=True, exist_ok=True)
+            source = Path(row['sourcePath'])
+            destination = scope / source.name
+            source.rename(destination)
+            row['sourcePath'] = str(destination)
+        first = self.project()
+        first_view = first['figurePublicationView']
+        generation_path = runtime / 'conference-publications' / CONFERENCE / PROCESS / 'generation.json'
+        body = {'conferenceId': CONFERENCE, 'processId': PROCESS, 'files': first['files'],
+                'imageFiles': first['imageFiles'], 'figurePublicationView': first_view,
+                'completionReceiptSha256': self.bundle['completion']['receiptSha256']}
+        body['generationSha256'] = view.stable(body)
+        generation_path.write_text(json.dumps(body))
+        base_physical = view.sha(generation_path.read_bytes())
+        self.pixels.with_name('derived2.png').write_bytes(b'second official pixels')
+        second_pixels = self.pixels.with_name('derived2.png')
+        second = {**self.item, 'figureOrdinal': 2, 'originalImagePath': image2['path'],
+                  'originalUrl': old2, 'newImagePath': 'interspeech-2026/333333333333/figure-2.png',
+                  'newUrl': new2, 'derivedSourcePath': str(second_pixels),
+                  'sha256': view.sha(second_pixels.read_bytes()), 'size': second_pixels.stat().st_size}
+        outcome = self.outcome_for([self.item, second], baseGenerationSha256=body['generationSha256'],
+            baseGenerationFileSha256=base_physical, parentGenerationViewSha256=first_view['viewSha256'])
+        combined = self.project(outcome=outcome)
+        combined_page = next(r for r in combined['files'] if r['kind'] == 'paper')
+        text = Path(combined_page['sourcePath']).read_text()
+        self.assertEqual([r['url'] for r in parse(text)], [self.newurl, new2])
+        self.assertEqual(text.count('> **图片来源：**'), 2)
+        self.assertEqual(len(combined['imageFiles']), 4)
+        archive = generation_path.with_name('generation.superseded-' + base_physical[:12] + '.json')
+        generation_path.rename(archive)
+        live = self.project(outcome=outcome, expected_declaration=combined['figurePublicationView'], replay=True)
+        self.assertEqual(live, combined)
+        first_page = next(r for r in first['files'] if r['kind'] == 'paper')
+        Path(first_page['sourcePath']).write_text('different actual reviewed bytes')
+        with self.assertRaisesRegex(view.FigureViewRejected, 'recomputation'):
+            self.project(outcome=outcome)
     def test_full_page_source_note_grammar_and_native_five_part_context(self):
         old=self.oldurl
         native='导读说明。\n\n> **看图路径：** 逐项观察。\n\n[![原论文 Figure 3：Example.]('+old+')]('+old+')\n\n*论文图 1。原论文 Figure 3：“Example.”。*\n\n完整解释段落，必须进入审查上下文。\n'

@@ -561,6 +561,8 @@ npm run conference:publish:review -- --conference-id CONFERENCE_ID --process-id 
 
 真实新页须正常多模态审查，换展示不消除原语义错误。完整页复审后仍有真实图文语义拒稿时，再以实际新失败和当前父稿正常 Reader 维护；同一坏 source crop 不应盲目多轮重付。
 
+完整复审还发现有旧图未恢复时，下一份清单可用已经审查的出版视图作基线，并用 `reviewBatchSha256` 指向这轮完整拒稿记录。程序重放原视图及其封存 PDF 派生，并将新替换绑定到实际送审页面和原暂存图片。当前 Reader 如果仍选用相同的图、图注和来源字节，可以沿用旧派生。当前 Reader 改换或取消该图时，旧证据留在历史记录，新页面重新接受正常审查。原图义错误若已走完整重分析，`review-reanalysis` 路由还须绑定正式采纳回执及新页面，继续等待实际复审。
+
 反馈中的历史新视图先核真实 canonical 原批、原父/source 和当前真实后继，再由私有历史能力从同一 PDF 冷重放派生，并用原生纯变换逐字重算 raw→view；这只认证意见看过的历史材料，不授当前 publisher、新 Reader 或审查通过。新 Reader 若依赖原 crop 缺失的信息，须另核必要的真实来源输入，不能声称模型看过未送入的完整页。
 
 Reader 更新后，旧派生父 CAS 不会自动获得 current 出版权限；最终展示继续按新实际父稿重新派生与正常审查。旧日更 SVG 的恢复输出字节及 `reader-sealed-pdf-page-asset-v1` proof 合同保持，会议出版证明不冒用日更身份。
