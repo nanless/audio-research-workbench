@@ -353,6 +353,41 @@ test('绑定来源的重复房间尺寸区间不会被误当成粘贴文本', ()
     ), false);
 });
 
+test('原表逐格绑定的三轴分辨率保留两个相同的空间轴', () => {
+    const cell = 'OmniTokenizer [51] 17 × 128 × 128';
+    const context = { verifiedSourceCell: true, header: ['Type', 'Configuration Method Resolution'],
+        columnIndex: 1, sourceTexts: [cell] };
+    assert.equal(findReaderTablePasteDuplication(cell, context), null);
+    for (const [value, changedContext] of [
+        [cell, { ...context, verifiedSourceCell: false }],
+        [cell, { ...context, sourceTexts: [`preceding prose ${cell}`] }],
+        [cell, { ...context, header: ['Type', 'Score'] }],
+        ['FakeTokenizer [51] 17 × 128 × 128', context],
+        [`${cell} × 128`, { ...context, sourceTexts: [`${cell} × 128`] }],
+        [`${cell} ${cell}`, context]
+    ]) assert.match(findReaderTablePasteDuplication(value, changedContext), /粘连复写/, value);
+});
+
+test('原表逐格绑定的三个布尔标志保留字面分隔符', () => {
+    const cell = 'No \\| Yes \\| Yes';
+    const context = { verifiedSourceCell: true, sourceTexts: ['No | Yes | Yes'],
+        columnIndex: 1, header: ['Method', 'Feature-type visual base \\| visual delta \\| audio Loc.'] };
+    assert.equal(findReaderTablePasteDuplication(cell, context), null);
+    assert.equal(findReaderTablePasteDuplication('Yes \\| Yes \\| Yes', {
+        ...context, sourceTexts: ['Yes | Yes | Yes']
+    }), null);
+    for (const [value, changedContext] of [
+        [cell, { ...context, verifiedSourceCell: false }],
+        [cell, { ...context, sourceTexts: ['Yes | No | Yes'] }],
+        [cell, { ...context, header: ['Method', 'Feature-type'] }],
+        [cell, { ...context, header: ['Method', 'Audio | Audio | Audio'] }],
+        [cell, { ...context, sourceTexts: ['Feature: No | Yes | Yes'] }],
+        [`${cell} \\| Yes`, { ...context, sourceTexts: ['No | Yes | Yes | Yes'] }],
+        [`${cell} ${cell}`, context],
+        ['6.7 \\| 6.7 \\| 6.7', { ...context, sourceTexts: ['6.7 | 6.7 | 6.7'] }]
+    ]) assert.match(findReaderTablePasteDuplication(value, changedContext), /粘连复写/, value);
+});
+
 test('2604.15804 绑定来源的重复冒号比值不会被误当成粘贴文本', () => {
     const ratio = '3.5 : 3.5 : 3';
     const context = {

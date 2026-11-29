@@ -312,6 +312,26 @@ function hasSourceBoundNumericScalar(cell, context = {}, duplicate = null) {
         && sourceNumbers.has(match[0].replace(/,/g, '').replace(/−/g, '-').toLowerCase()));
 }
 
+function isVerifiedRepeatedResolutionAxis(text, compact, context, duplicate) {
+    if (!context.verifiedSourceCell || !Array.isArray(context.sourceTexts) || !context.sourceTexts.includes(text)
+        || !/\bresolution\b/i.test(context.header?.[context.columnIndex] || '')) return false;
+    const dimension = /^\p{L}[\p{L}\p{N}._+/-]*(?:\s+\[\d+(?:,\s*\d+)*\])?\s+([1-9]\d{0,5}(?:\s*×\s*[1-9]\d{0,5}){2})$/u.exec(text);
+    if (!dimension) return false;
+    const [, height, width] = dimension[1].replace(/\s+/g, '').split('×');
+    return height === width && duplicate[0] === `×${height}×${width}`
+        && duplicate.index === compact.length - duplicate[0].length;
+}
+
+function isVerifiedBooleanTuple(text, context) {
+    if (!context.verifiedSourceCell || !/^(?:Yes|No)(?:\s*\\\|\s*(?:Yes|No)){2}$/.test(text)
+        || !Array.isArray(context.sourceTexts)
+        || !context.sourceTexts.includes(unescapeMarkdownTableCell(text))) return false;
+    const labels = unescapeMarkdownTableCell(String(context.header?.[context.columnIndex] || ''))
+        .toLowerCase().split('|').map(label => label.trim());
+    return labels.length === 3 && labels.every(label => /\p{L}/u.test(label))
+        && new Set(labels).size === 3;
+}
+
 function findReaderTablePasteDuplication(cell, context = {}) {
     const text = String(cell || '');
     const compact = text.replace(/\s+/g, '');
@@ -325,6 +345,9 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         return '单元格残留 LaTeX 命令（\\bf/\\text/\\mathrm 等），应改写成纯文本';
     }
     if (text.includes('{=}')) return '单元格残留 TeX 关系符写法 {=}，应改写成 =';
+    // Exact original-cell bindings retain the three dimensions and packed feature flags.
+    // The Markdown escapes for literal separators are added only for display.
+    if (isVerifiedBooleanTuple(text, context)) return null;
     const doubledSpans = [...compact.matchAll(/(.{3,}?)\1/g)];
     for (const doubled of doubledSpans) {
         if (!/[\d\\=]/.test(doubled[1])) continue;
@@ -334,6 +357,7 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         // 第二份仍在一个更长的小数 token 里时，不要当作重复放过。
         const secondCopyEnd = doubled.index + doubled[1].length * 2;
         if (/\d$/.test(doubled[1]) && /[\d.]/.test(compact[secondCopyEnd] || '')) continue;
+        if (isVerifiedRepeatedResolutionAxis(text, compact, context, doubled)) continue;
         // 原文分别报告速度，以及体裁和真人吉他音色共享的跳过率。
         // 三个值在表格中按操作顺序各显示一次，不是粘贴重复。
         const rowText = (context.row || []).map(String).join(' ');
