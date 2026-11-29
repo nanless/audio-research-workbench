@@ -2037,7 +2037,9 @@ function responseBodyFromReceipt(receipt) {
     return checked.response ? strictTransportBody(Buffer.from(checked.response.data, 'base64').toString('utf8')) : null;
 }
 
-function decisionFromTransport({ state, intent, receipt, discoveryHandle, evidenceHandle,
+// The production runners hold the operation lock. They fully reopen the
+// saved state once, then use only that state or a state advanced by their CAS.
+function decisionFromTransportForCheckedState({ state, intent, receipt, discoveryHandle, evidenceHandle,
     expectedEnvelope = null, now }) {
     const checkedIntent = normalizeLlmIntent(intent); const checkedReceipt = normalizeTransportReceipt(receipt);
     if (checkedReceipt.filterId !== checkedIntent.filterId || checkedReceipt.operationId !== checkedIntent.operationId
@@ -2070,7 +2072,7 @@ function decisionFromTransport({ state, intent, receipt, discoveryHandle, eviden
         }
     }
     const usage = cumulativeUsage(state.decisions[checkedIntent.paperId].usage, checkedReceipt.usage);
-    return buildDecisionArtifact({ state, paperId: checkedIntent.paperId, operationId: checkedIntent.operationId,
+    return buildDecisionArtifactFromCheckedState({ state, paperId: checkedIntent.paperId, operationId: checkedIntent.operationId,
         actor: { type: 'llm', id: checkedIntent.actorId }, model: state.input.model,
         endpointProtocol: state.input.endpointProtocol, endpointIdentitySha256: checkedIntent.endpointIdentitySha256,
         requestEnvelopeSha256: checkedIntent.requestEnvelopeSha256,
@@ -2276,6 +2278,7 @@ function applyProductionDecisionToCheckedState({ directory, state, digestChain, 
     if (FINAL_STATUSES.has(previous.status)) fail('a final decision cannot be changed');
     if (!usageAtLeast(previous.usage, patch.result.usage)) fail('usage 不能倒退');
     const recordedAt = nowIso(now);
+    if (recordedAt < (state.attempts.at(-1)?.recordedAt || state.createdAt)) fail('attempt 的 recordedAt 倒退');
     if (artifact.createdAt > recordedAt) fail('decision artifact 的创建时间晚于应用时间');
     state.decisions[patch.paperId] = { sourceSha256: previous.sourceSha256, ...patch.result };
     const attempt = { operationId: patch.operationId, paperId: patch.paperId,
@@ -2339,7 +2342,7 @@ async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHa
                     'LLM transport receipt', normalizeTransportReceipt);
                 if (!existingReceipt) fail('保留的 LLM decision 缺少其 transport receipt');
                 runFailure = transportRunFailure(existingReceipt);
-                const expectedDecision = decisionFromTransport({ state, intent, receipt: existingReceipt,
+                const expectedDecision = decisionFromTransportForCheckedState({ state, intent, receipt: existingReceipt,
                     discoveryHandle, evidenceHandle, expectedEnvelope, now: artifact.createdAt });
                 if (stableHash(expectedDecision) !== stableHash(artifact)) {
                     fail('保留的 LLM decision 无法由其 intent 和 transport receipt 重放');
@@ -2373,7 +2376,7 @@ async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHa
                     writeExclusive(responseFilename(directory, intent.operationId), `${JSON.stringify(receipt, null, 2)}\n`);
                 }
                 runFailure = transportRunFailure(receipt, runFailure);
-                artifact = decisionFromTransport({ state, intent, receipt, discoveryHandle, evidenceHandle,
+                artifact = decisionFromTransportForCheckedState({ state, intent, receipt, discoveryHandle, evidenceHandle,
                     expectedEnvelope });
                 writeDecisionArtifact({ filterRoot, filterId,
                     decisionName: `llm-${intent.operationId}.json`, artifact });
@@ -2424,7 +2427,7 @@ async function advanceProductionLlmDecision({ filterRoot, filterId, discoveryHan
             const existingReceipt = readOptional(responseFilename(directory, intent.operationId),
                 'LLM transport receipt', normalizeTransportReceipt);
             if (!existingReceipt) fail('保留的 LLM decision 缺少其 transport receipt');
-            const expectedDecision = decisionFromTransport({ state, intent, receipt: existingReceipt,
+            const expectedDecision = decisionFromTransportForCheckedState({ state, intent, receipt: existingReceipt,
                 discoveryHandle, evidenceHandle, now: existingDecision.createdAt });
             if (stableHash(expectedDecision) !== stableHash(existingDecision)) {
                 fail('保留的 LLM decision 无法由其 intent 和 transport receipt 重放');
@@ -2460,7 +2463,7 @@ async function advanceProductionLlmDecision({ filterRoot, filterId, discoveryHan
             writeExclusive(responseFilename(directory, intent.operationId), `${JSON.stringify(receipt, null, 2)}\n`);
         }
         runFailure = transportRunFailure(receipt, runFailure);
-        const artifact = decisionFromTransport({ state, intent, receipt, discoveryHandle, evidenceHandle });
+        const artifact = decisionFromTransportForCheckedState({ state, intent, receipt, discoveryHandle, evidenceHandle });
         const filename = writeDecisionArtifact({ filterRoot, filterId, decisionName: `llm-${intent.operationId}.json`, artifact });
         state = applyDecisionLocked({ filterRoot, filterId,
             decisionHandle: loadDecisionHandleInternal(filename, { allowLlm: true }), lockHandle: lock });

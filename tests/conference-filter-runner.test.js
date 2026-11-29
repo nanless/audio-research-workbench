@@ -686,6 +686,35 @@ test('单篇输出格式失败不阻止后续候选', async t => {
     assert.equal(state.decisions[pid('200')].status, 'included');
 });
 
+test('批量应用拒绝倒退的尝试时间，恢复继续使用已保存响应', async t => {
+    const service = await serverFixture(t); const f = fixture(t, service.endpoint);
+    const initialTime = Date.now();
+    t.mock.timers.enable({ apis: ['Date'], now: initialTime });
+    const stateFile = path.join(f.dirs.filters, filterId, 'state.json');
+    const rename = fs.renameSync;
+    let stateCommits = 0;
+    fs.renameSync = function (source, target) {
+        const result = rename.call(this, source, target);
+        if (target === stateFile && ++stateCommits === 1) t.mock.timers.setTime(initialTime - 30000);
+        return result;
+    };
+    try {
+        await assert.rejects(() => runner.main(args(), { files: f.files, env: f.env }), /recordedAt 倒退/);
+    } finally { fs.renameSync = rename; }
+
+    assert.equal(service.calls.length, 2);
+    const stopped = filter.readFilter({ filterRoot: f.dirs.filters, filterId });
+    assert.equal(stopped.attempts.length, 1);
+    assert.equal(stopped.decisions[pid('200')].status, 'pending');
+    t.mock.timers.setTime(initialTime + 30000);
+    const resumed = await runner.main(args(), { files: f.files, env: f.env });
+    assert.deepEqual(resumed.processed, [{ paperId: pid('200'), status: 'included', recovered: true }]);
+    assert.equal(service.calls.length, 2);
+    const complete = filter.readFilter({ filterRoot: f.dirs.filters, filterId });
+    assert.equal(complete.attempts.length, 2);
+    assert.equal(complete.attempts[1].priorStateSha256, stopped.stateSha256);
+});
+
 for (const interruptedStage of ['receipt', 'decision']) {
     for (const entry of ['batch', 'single']) {
         test(`运行级故障在 ${interruptedStage} 后中断，${entry} 恢复保存失败并停止`, async t => {
