@@ -67,3 +67,52 @@ class SharedLeadReviewInputTest(unittest.TestCase):
         self.assertTrue(all(set(r)=={'start','end','readerFigureCluster'} for r in regions))
         for i,r in enumerate(regions):
             self.assertEqual(content[r['start']:r['end']],'\n\n'.join(blocks[i*5:(i+1)*5]))
+
+
+class AdjacentArticleTableReviewInputTest(unittest.TestCase):
+    table = '| 项目 | 规格 |\n| --- | --- |\n| 硬件 | 8 GPUs |'
+    figure = ('先读总体框架。\n\n![框架](https://example.com/figure.png)\n\n'
+              '*论文图 3：总体框架。*\n\n')
+
+    def test_passes_the_referenced_markdown_table_separately_and_still_checks_pixel_claims(self):
+        explanation = '图中的蓝箭头连接编码器。图内表格标出 12 GPUs。下表概括硬件配置。'
+        content = self.figure + explanation + '\n\n' + self.table + '\n\n下一段不属于图审。'
+        region, = pub._review_image_context_regions(content, pub.parse_markdown_images(content))
+        self.assertEqual(content[region['start']:region['end']], self.figure + explanation)
+        table = region['adjacentArticleTable']
+        self.assertEqual(content[table['start']:table['end']], self.table)
+        image = {'media_type': 'image/png', 'data': base64.b64encode(b'fixture pixels').decode()}
+        issue = {'severity': 'error', 'description': '实际像素没有正文声称的 12 GPUs。'}
+
+        def api(prompt, **kw):
+            self.assertIn(explanation, prompt)
+            self.assertIn('【正文解释紧接的独立 Markdown 表格】', prompt)
+            self.assertIn(f'```markdown\n{self.table}\n```', prompt)
+            self.assertIn('若正文明确声称表格、特定数字或其他特征出现在本图内，仍须核对', prompt)
+            self.assertNotIn('下一段不属于图审', prompt)
+            self.assertEqual(kw['images'], [image])
+            return json.dumps({'passed': False, 'issues': [issue]}, ensure_ascii=False)
+
+        with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'fixture-model'}), \
+                mock.patch.object(pub, '_load_review_image', return_value=image), \
+                mock.patch.object(pub, 'call_llm_api', side_effect=api) as call:
+            self.assertEqual(pub.multimodal_review_images(content, '真实图内断言仍核查', required=True),
+                             (False, [{**issue, 'type': 'model_content'}]))
+        call.assert_called_once()
+
+    def test_does_not_attach_unreferenced_hidden_malformed_large_or_other_figure_context(self):
+        adjacent = self.figure + '图中有蓝箭头。下表概括硬件配置。\n\n'
+        for content in (
+            self.figure + '图中有蓝箭头。' + '\n\n' + self.table,
+            adjacent + '### 下一节\n\n' + self.table,
+            adjacent + '\n'.join('> ' + line for line in self.table.splitlines()),
+            '```markdown\n' + adjacent + self.table + '\n\n```',
+            adjacent + self.table.replace('| 8 GPUs |', '| 8 GPUs | 同列数不符 |'),
+            adjacent + self.table.replace('8 GPUs', '很' * 1800),
+            adjacent + self.table + '\n' + '\n'.join(['| 规格 | 8 GPUs |'] * 12),
+            adjacent + self.table + '\n\n![下图](https://example.com/next.png)\n\n'
+                                     '*论文图 4：下图。*\n\n下图的完整解释。',
+        ):
+            with self.subTest(prefix=content[:20], length=len(content)):
+                regions = pub._review_image_context_regions(content, pub.parse_markdown_images(content))
+                self.assertTrue(all('adjacentArticleTable' not in region for region in regions))

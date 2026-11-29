@@ -37,6 +37,8 @@ npm run workspace:role -- status
 
 会议汇总只读取已通过来源、解读和分类检查的单篇结果，不再让模型总结整批，因此不会为了汇总重复生成每篇深度解读。队列入口只协调已筛选会议的处理和发布，不负责获取或筛选。
 
+若多个官方会议记录绑定的封存 PDF 字节完全相同，汇总分别显示论文数、会议记录数和单篇链接数。论文列表按原排名选出一个会议记录展开解读，其他记录的单篇、官方记录和 PDF 链接放在同一节。成员清单及评分、方向、标签、资源统计继续覆盖全部原会议记录。
+
 会议单篇与日更共用作者、资源、评分说明及研究工作区的展示和导出实现。引用 JSON、BibTeX、RIS 与研究上下文四份文件进入博客仓库，实际论文图仍进入图片仓库。
 
 会议导出只写真实会议身份和原全文 SHA；缺少独立摘要或公开来源地址时明确记录不可得，不填造 arXiv ID、摘要、链接或作者。生成、审查与发布会从已核验分析重建并逐字比较四文件，上线核验还要求四个正式地址的实际字节与已审 SHA 一致。
@@ -560,6 +562,8 @@ npm run conference:publish:review -- --conference-id CONFERENCE_ID --process-id 
 两个派生参数只属于 generate。它仍先完整核原生 process bundle，再经固定 Node 禁网来源重放派生，原 raw stage/Reader/原模型像素和旧证明不变；新 PNG 与 raw→view 页面按内容地址另存。review/push 从 generation 的 `figurePublicationView` 重新核原 PDF、完整派生证明及实际页面/图片字节，不接受自行构造的 view JSON。这份清单没有生成器：可用 `node scripts/export-review-failure-manifest.js --kind conference-figure-crop --process PROCESS_UUID --out /absolute/skeleton.json` 只读导出骨架，同协议、同页 SHA 的失败全集会逐项填好；图号、分析/Reader 字段、路由与 `baseGeneration` 选择仍须人工核对，骨架不是通过凭证，也不能代替签名。
 
 真实新页须正常多模态审查，换展示不消除原语义错误。完整页复审后仍有真实图文语义拒稿时，再以实际新失败和当前父稿正常 Reader 维护；同一坏 source crop 不应盲目多轮重付。
+
+图解的末句明确指向下方独立正文表格，且下一段是完整合法的短 Markdown 表时，图审会在独立区块附上表格原文。图解与图像仍按原范围送审，所有声称出现在图内的内容仍以实际像素核对。
 
 完整复审还发现有旧图未恢复时，下一份清单可用已经审查的出版视图作基线，并用 `reviewBatchSha256` 指向这轮完整拒稿记录。程序重放原视图及其封存 PDF 派生，并将新替换绑定到实际送审页面和原暂存图片。当前 Reader 如果仍选用相同的图、图注和来源字节，可以沿用旧派生。当前 Reader 改换或取消该图时，旧证据留在历史记录，新页面重新接受正常审查。原图义错误若已走完整重分析，`review-reanalysis` 路由还须绑定正式采纳回执及新页面，继续等待实际复审。
 

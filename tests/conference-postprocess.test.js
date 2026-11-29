@@ -462,6 +462,80 @@ test('生产 Node 阶段调用通用 Python 渲染器，不带 arXiv 身份', t 
     assert.equal(fs.existsSync(stagingRoot), false);
 });
 
+test('会议汇总只按已签官方 PDF 字节区分论文与节目条目，保留全部链接', async t => {
+    const samePdf = Buffer.from('official PDF fixture A');
+    const otherPdf = Buffer.from('official PDF fixture B');
+    for (const [label, secondPdf, bindSecond, repeats, incomplete] of [
+        ['同一 PDF 的两个正式记录', samePdf, true, true, false],
+        ['同标题同抽取正文但 PDF 不同', otherPdf, true, false, false],
+        ['声明的 PDF 字节相同但来源未绑定', samePdf, false, false, false],
+        ['部分来源缺失时，只合并已有独立证明的一对', samePdf, true, true, true],
+    ]) {
+        await t.test(label, t => {
+            const f = fixture(t, incomplete ? [{ executionId: '33333333-3333-4333-8333-333333333333', index: 3 }] : []);
+            const executionIds = [f.one, f.two, ...f.extra];
+            const stagingRoot = path.join(f.root, 'staging');
+            const options = { analysisRoot: f.root, tagCatalogPath: TAG_CATALOG_PATH,
+                stagingRoot, planHandle: f.planHandle, sourceRoot: f.sourceRoot };
+            for (const [index, executionId] of executionIds.entries()) {
+                const loaded = f.runs.get(executionId);
+                const { run } = loaded;
+                loaded.analysis.papers[0].title = '相同的论文标题';
+                loaded.analysisFileSha256 = sha256(JSON.stringify(loaded.analysis));
+                run.analysisSha256 = loaded.analysisFileSha256;
+                const snapshot = { ...codec.recordHeader(codec.contract('conference-source-snapshot-binding'),
+                    'conference-source-snapshot-binding'), paperId: run.paperId,
+                    sourceBinding: { pdfSha256: sha256(index === 0 ? samePdf : secondPdf) } };
+                loaded.source.sourceSnapshotBinding = snapshot;
+                if (index === 0 || (index === 1 && bindSecond)) run.sourceSnapshotSha256 = api.stableHash(snapshot);
+                const { receiptSha256, ...receipt } = run.completionReceipt;
+                receipt.analysisSha256 = run.analysisSha256;
+                receipt.sourceSnapshotSha256 = run.sourceSnapshotSha256;
+                run.completionReceipt = { ...receipt, receiptSha256: api.stableHash(receipt) };
+                api.stagePaper({ ...options, executionId, apply: true }, f.dependencies);
+            }
+            const { manifest } = api.aggregateConference({ ...options, executionIds }, f.dependencies);
+            assert.deepEqual(manifest.members.map(member => member.paperId).sort(),
+                executionIds.map(id => f.runs.get(id).run.paperId).sort());
+            assert.equal(new Set(manifest.members.map(member => member.url)).size, executionIds.length);
+            for (const member of manifest.members) assert.ok(manifest.markdown.includes(`](${member.url})`));
+            assert.deepEqual(manifest.primaryTaskCounts, [{ label: '语音识别', count: executionIds.length }]);
+            const details = manifest.markdown.split('## 📋 论文列表')[1];
+            const sections = details.split(/(?=^### [1-9]\d*\. )/m).slice(1);
+            assert.equal(sections.length, executionIds.length - Number(repeats));
+            assert.equal((details.match(/^📌 \*\*核心摘要\*\*$/gm) || []).length, sections.length);
+            if (repeats) {
+                const [first, second] = manifest.members;
+                assert.ok(sections[0].startsWith(`### ${first.rank}. [`));
+                assert.ok(sections[0].split('\n')[0].endsWith(`](${first.url})`));
+                assert.ok(sections[0].includes('同一论文的其他会议记录'));
+                const related = sections[0].split('\n').find(line => line.includes(`[单篇解读](${second.url})`));
+                assert.ok(related.includes(`[官方记录](${second.officialRecordUrl})`));
+                assert.ok(related.includes(`[官方 PDF](${second.officialPdfUrl})`));
+                assert.ok(related.includes(`（排行榜第 ${second.rank} 名）`));
+                assert.match(manifest.markdown, /论文评分排行榜（按会议记录）/);
+                if (incomplete) {
+                    assert.match(manifest.markdown, /已完成 3 条官方会议记录的分析与单篇解读。本页提供 3 个单篇解读链接。/);
+                    assert.doesNotMatch(manifest.markdown, /篇独立论文/);
+                    assert.ok(sections[1].split('\n')[0].endsWith(`](${manifest.members[2].url})`));
+                } else {
+                    assert.match(manifest.markdown, /description: "收录 1 篇 icassp-2026 论文，覆盖 2 条会议记录，提供 2 个解读链接"/);
+                    assert.match(manifest.markdown, /已完成 2 条官方会议记录的分析与单篇解读，涉及 1 篇独立论文。本页提供 2 个单篇解读链接。/);
+                    assert.match(manifest.markdown, /独立论文数按封存的官方 PDF 去重/);
+                    assert.match(manifest.markdown, /共 2 条完成评分/);
+                    assert.match(manifest.markdown, /直接 2 条 · 含子树 2 条/);
+                }
+                assert.doesNotMatch(manifest.markdown, /计划入选的 2 篇论文/);
+            } else {
+                assert.match(manifest.markdown, /计划入选的 2 篇论文/);
+                assert.match(manifest.markdown, /直接 2 篇 · 含子树 2 篇/);
+                assert.doesNotMatch(manifest.markdown, /独立论文数按封存的官方 PDF 去重/);
+                assert.doesNotMatch(details, /同一论文的其他会议记录/);
+            }
+        });
+    }
+});
+
 test('汇总会复核每个选中的阶段，只有显式选择全部完成时才输出', t => {
     const f = fixture(t); const stagingRoot = path.join(f.root, 'staging'); const aggregateRoot = path.join(f.root, 'aggregate');
     f.runs.get(f.one).analysis.papers[0].title = 'Bad [link](https://evil.invalid) # heading';

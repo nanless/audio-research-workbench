@@ -2156,6 +2156,7 @@ def _review_image_context_regions(content, image_matches):
             and not re.search(r'(?m)^\s*(?:#{1,6}[ \t]|>\s*\*\*(?:看图路径|图片来源)[：:]\*\*|[ *_]*论文图\s*\d+[。：:])', text(index))
 
     clusters = {}
+    explanations = {}
     for index, image in enumerate(image_matches):
         member = memberships[index]
         if member is None or member < 1 or len(paragraph_images[member]) != 1:
@@ -2184,6 +2185,7 @@ def _review_image_context_regions(content, image_matches):
                 or not prose(caption + 1):
             continue
         clusters[index] = (paragraphs[lead_index][0], paragraphs[caption + 1][1])
+        explanations[index] = caption + 1
     # A preceding explanation may also be the next figure's complete lead.
     # Only that single shared prose paragraph may overlap; structural nodes may not.
     ambiguous = set()
@@ -2220,6 +2222,35 @@ def _review_image_context_regions(content, image_matches):
         if index in clusters and shared and shared['previousImageIndex'] in clusters:
             region['sharedPreviousExplanationLead'] = shared
         regions.append(region)
+
+    # A figure explanation may end by pointing to a separate table in the article.
+    # Attach only the directly referenced table, keeping the figure span unchanged.
+    visible_content = None
+    for index in clusters:
+        explanation = explanations[index]
+        following = explanation + 1
+        if following >= len(paragraphs) or following in paragraph_images:
+            continue
+        if not re.search(r'(?:^|[。！？][ \t]*)(?:下表|以下表格)[^。！？\r\n]{0,160}[。！？]?$', text(explanation)):
+            continue
+        table_start, table_end = paragraphs[following]
+        next_start = clusters.get(index + 1, (len(content), 0))[0]
+        if table_end > next_start or table_end - table_start > 1800:
+            continue
+        table = content[table_start:table_end]
+        lines = table.splitlines()
+        if not (3 <= len(lines) <= 14 and all(re.fullmatch(r' {0,3}\|.*\|[ \t]*', line) for line in lines)):
+            continue
+        if visible_content is None:
+            visible_content = mask_protected_markdown_table_regions(content)
+        explanation_start = paragraphs[explanation][0]
+        if content[explanation_start:table_end] != visible_content[explanation_start:table_end]:
+            continue
+        tables = extract_markdown_tables(table)
+        if (len(tables) == 1 and tables[0]['start_line'] == 0 and tables[0]['end_line'] == len(lines) - 1
+                and tables[0]['separator_columns'] == len(tables[0]['header'])
+                and not tables[0]['invalid_column_counts']):
+            regions[index]['adjacentArticleTable'] = {'start': table_start, 'end': table_end}
     return regions
 
 
@@ -2353,6 +2384,16 @@ def multimodal_review_images(
                     f'{own_header}\n'
                     f'{own_context}'
                 )
+            adjacent_table = region.get('adjacentArticleTable')
+            table_note = ''
+            if adjacent_table:
+                table = content[adjacent_table['start']:adjacent_table['end']]
+                table_note = (
+                    '\n【正文解释紧接的独立 Markdown 表格】\n'
+                    '解释中的“下表”指向下面这张正文表格。按正文表格理解其内容，并继续用实际像素核查归属于本图的断言。'
+                    '若正文明确声称表格、特定数字或其他特征出现在本图内，仍须核对并报告与像素的实际冲突。\n'
+                    f'```markdown\n{table}\n```'
+                )
             try:
                 image_payload = (_load_review_image(url, expected_source_sha256=expected_pixel_sha)
                                  if expected_pixel_sha else _load_review_image(url))
@@ -2452,7 +2493,7 @@ def multimodal_review_images(
             image_meta.append((url, payload_sha, bool(cover_expectation)))
             img_summary.append(
                 f"- 图片 {len(img_summary) + 1} | alt: `{alt}` | 来源: {url[:500]}\n"
-                f"{publication_note}  正文附近上下文：\n```markdown\n{nearby}\n```{cover_expectation}"
+                f"{publication_note}  正文附近上下文：\n```markdown\n{nearby}\n```{table_note}{cover_expectation}"
             )
 
     if load_issues and required:

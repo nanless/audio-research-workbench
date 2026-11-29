@@ -1245,19 +1245,21 @@ function conceptHref(id) {
     return `${base}/papers/?concept=${encodeURIComponent(id)}`;
 }
 
-function hierarchyLines(hierarchy, facetDisplayLabels) {
+function hierarchyLines(hierarchy, facetDisplayLabels, countUnit = '篇') {
     if (!facetDisplayLabels || typeof facetDisplayLabels !== 'object' || Array.isArray(facetDisplayLabels)
         || hierarchy.facets.some(facet => typeof facetDisplayLabels[facet.id] !== 'string'
             || !facetDisplayLabels[facet.id].trim())) {
         fail('多级统计缺少共享展示模块的分类维度名称。');
     }
-    const lines = ['### 🏷️ 多级标签统计', '',
-        `每个层级都统计本期论文数：\`直接\` 是成员页面直接标记该标签的篇数，\`含子树\` 是该标签及其全部下级标签的去重论文数（registry 共 ${hierarchy.facets.length} 个分面，本期只列出有论文的分面）。各级链接进入论文库，按该概念及其下级筛选全站论文；这里的计数仅统计本期。`, ''];
+    const explanation = countUnit === '条'
+        ? '`直接` 统计标有该标签的会议记录，`含子树` 还纳入标有下级标签的记录。每条记录在同一项统计内只计一次。各级链接可在论文库中查看对应主题。'
+        : `每个层级都统计本期论文数：\`直接\` 是成员页面直接标记该标签的篇数，\`含子树\` 是该标签及其全部下级标签的去重论文数（registry 共 ${hierarchy.facets.length} 个分面，本期只列出有论文的分面）。各级链接进入论文库，按该概念及其下级筛选全站论文；这里的计数仅统计本期。`;
+    const lines = ['### 🏷️ 多级标签统计', '', explanation, ''];
     const used = hierarchy.facets.filter(facet => facet.nodes.length);
     const walk = nodes => {
         for (const node of nodes) {
             lines.push(`${'  '.repeat(node.level)}- [#${md(node.label)}](${conceptHref(node.id)})`
-                + ` — 直接 ${node.directCount} 篇 · 含子树 ${node.subtreeCount} 篇`);
+                + ` — 直接 ${node.directCount} ${countUnit} · 含子树 ${node.subtreeCount} ${countUnit}`);
             walk(node.children);
         }
     };
@@ -1396,6 +1398,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const tagPresentationByPaperId = new Map(members.map((item, index) =>
         [item.paperId, presentations.tagPresentations[index]]));
     const stageByPaperId = new Map(stages.map(item => [item.manifest.paperId, item]));
+    const pdfByPaperId = new Map();
     const readerRecords = members.map(member => {
         const stage = stageByPaperId.get(member.paperId);
         const executionId = stage.manifest.analysisExecutionId;
@@ -1417,6 +1420,15 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             || loaded.run?.sourceSnapshotSha256 !== stage.manifest.sourceSnapshotSha256
             || receipt?.sourceSnapshotSha256 !== stage.manifest.sourceSnapshotSha256) {
             fail('汇总展示的原分析、来源快照或完成凭证与单篇页面不一致。');
+        }
+        // The exact source snapshot is bound to this member's signed completion and page.
+        // Equal titles, URLs and extracted text cannot identify equal PDF bytes.
+        const snapshot = loaded.source?.sourceSnapshotBinding;
+        const pdfSha256 = snapshot?.sourceBinding?.pdfSha256;
+        if (/^[a-f0-9]{64}$/.test(pdfSha256 || '') && snapshot.paperId === member.paperId
+            && codec.hasValidHeader(snapshot, 'conference-source-snapshot-binding')
+            && stableHash(snapshot) === stage.manifest.sourceSnapshotSha256) {
+            pdfByPaperId.set(member.paperId, pdfSha256);
         }
         const fields = getConsistentPublicationFields(paper, readOriginalTagProof(paper).rules);
         if (fields.summary !== member.summary || Number(fields.score) !== member.score
@@ -1440,6 +1452,18 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             }
         }) };
     });
+    // Preserve score order and use the first record as the display representative.
+    // A record with no authenticated PDF hash always keeps its own detail section.
+    const paperGroups = new Map();
+    for (const member of members) {
+        const key = pdfByPaperId.get(member.paperId) ?? member.paperId;
+        if (!paperGroups.has(key)) paperGroups.set(key, []);
+        paperGroups.get(key).push(member);
+    }
+    const hasRepeatedPdf = paperGroups.size < members.length;
+    const independentPaperCount = pdfByPaperId.size === members.length ? paperGroups.size : null;
+    const countUnit = hasRepeatedPdf ? '条' : '篇';
+    const linkCount = new Set(members.map(member => member.url)).size;
     const readerDisplays = require('./reader-aggregate-presentation.js')
         .renderReaderAggregatePresentations(readerRecords);
     const readerDisplayByPaperId = new Map(readerDisplays.map(item => [item.paperKey, item]));
@@ -1507,13 +1531,13 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const focusBits = directions.slice(0, 4).map(([label, count]) => {
         const concept = taskConceptByLabel.get(label);
         const topScore = Math.max(...members.filter(item => item.primaryTask === label).map(item => item.score));
-        return `[#${md(label)}](${conceptHref(concept.id)})（${count} 篇，最高 ${topScore} 分）`;
+        return `[#${md(label)}](${conceptHref(concept.id)})（${count} ${countUnit}，最高 ${topScore} 分）`;
     });
     const thematicBriefLines = [
         '### 🧭 会议研究脉络',
         '',
         ...(focusBits.length ? [`- **焦点方向**：${focusBits.join('、')}。`] : []),
-        `- **阅读与开源快照**：共 ${members.length} 篇完成评分（精读必看 ${tierMust.length} 篇 · 重点关注 ${tierFocus.length} 篇 · 速览参考 ${tierSkim.length} 篇）；资源覆盖 💻 代码 ${codeCnt} 篇、🤗 模型或数据 ${modelCnt} 篇、🔊 试听演示 ${demoCnt} 篇。`,
+        `- **阅读与开源快照**：共 ${members.length} ${countUnit}完成评分（精读必看 ${tierMust.length} ${countUnit} · 重点关注 ${tierFocus.length} ${countUnit} · 速览参考 ${tierSkim.length} ${countUnit}）；资源覆盖 💻 代码 ${codeCnt} ${countUnit}、🤗 模型或数据 ${modelCnt} ${countUnit}、🔊 试听演示 ${demoCnt} ${countUnit}。`,
         ''
     ];
     const readingTierLines = ['### 🎯 三档阅读分级', ''];
@@ -1529,7 +1553,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             return `[${compactLabel(item.readerTitle, 36)}](${item.url})（${item.score} 分${badgeTail}）`;
         });
         for (let idx = 0; idx < entries.length; idx += 3) {
-            const prefix = idx === 0 ? `**${tierLabel}**（共 ${tierItems.length} 篇）：` : `**${tierLabel}**（续）：`;
+            const prefix = idx === 0 ? `**${tierLabel}**（共 ${tierItems.length} ${countUnit}）：` : `**${tierLabel}**（续）：`;
             readingTierLines.push(`- ${prefix}${entries.slice(idx, idx + 3).join('、')}`);
         }
     }
@@ -1571,7 +1595,9 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const lines = ['---', `title: "${conferenceId} 论文深度解读"`, `date: ${aggregateDate}`, 'draft: false',
         'layout: "posts"', 'paper_digest_pipeline_owned: true',
         `tags: ${JSON.stringify(aggregateTags)}`, `categories: ${JSON.stringify([`${conferenceId} 论文`])}`,
-        `description: "共收录 ${members.length} 篇 ${conferenceId} 会议论文深度解读"`,
+        hasRepeatedPdf
+            ? `description: "${independentPaperCount === null ? '' : `收录 ${independentPaperCount} 篇 ${conferenceId} 论文，`}覆盖 ${members.length} 条会议记录，提供 ${linkCount} 个解读链接"`
+            : `description: "共收录 ${members.length} 篇 ${conferenceId} 会议论文深度解读"`,
         'paper_digest_page_type: index', `paper_digest_reader_quality: "${READER_FACING_CONTRACT}"`,
         `paper_digest_reader_quality_schema_fingerprint: "${codec.schemaFingerprint('reader-facing-page')}"`,
         `paper_digest_tags_contract: "${tagRulesApi.TAG_FLAT_COMPAT_CONTRACT}"`,
@@ -1581,21 +1607,25 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         `paper_digest_tags_registry_sha256: "${tagCatalog.registrySha256}"`,
         `paper_digest_tags_concepts: ${JSON.stringify(directionConcepts)}`,
         'paper_digest_tags_scope: "aggregate-primary-task-counts"', '---', '', `# ${conferenceId} 论文深度解读`, '',
-        `本汇总收录已核验计划中全部 ${members.length} 篇已完成分析、标签分配和单篇页面生成的论文。`, '',
+        hasRepeatedPdf
+            ? `已完成 ${members.length} 条官方会议记录的分析与单篇解读${independentPaperCount === null ? '' : `，涉及 ${independentPaperCount} 篇独立论文`}。本页提供 ${linkCount} 个单篇解读链接。`
+            : `本汇总收录已核验计划中全部 ${members.length} 篇已完成分析、标签分配和单篇页面生成的论文。`, '',
         '🏷️ 标签说明：本期标签来自新版词表；热门方向只统计主任务。', '',
-        '## ⚡ 会议概览', '', `计划入选的 ${members.length} 篇论文已完成深度分析、读者文章和单篇页面生成。`, '',
+        '## ⚡ 会议概览', '', hasRepeatedPdf
+            ? `${independentPaperCount === null ? '' : '独立论文数按封存的官方 PDF 去重。'}同一篇论文可以对应多条会议记录。以下评分、方向、标签和资源统计以会议记录为单位。`
+            : `计划入选的 ${members.length} 篇论文已完成深度分析、读者文章和单篇页面生成。`, '',
         ...thematicBriefLines,
         ...readingTierLines,
         ...spotlightLines,
         '### 🏷️ 热门方向', '', '| 方向（仅主任务） | 数量 | 分布 |', '|---|---:|---|'];
     for (const [label, count] of directions) {
         const concept = taskConceptByLabel.get(label);
-        lines.push(`| [#${md(label)}](${conceptHref(concept.id)}) | ${count} 篇 | ${'█'.repeat(Math.min(count, 15))} |`);
+        lines.push(`| [#${md(label)}](${conceptHref(concept.id)}) | ${count} ${countUnit} | ${'█'.repeat(Math.min(count, 15))} |`);
     }
     // 热门方向表之后给出同一 registry 的多级下钻统计；排版保持与现有表格
     // 一致的中文克制风格（分面小节 + 缩进层级列表 + 概念子树筛选链接）。
-    lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels));
-    lines.push('', '## 📊 论文评分排行榜', '',
+    lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels, countUnit));
+    lines.push('', hasRepeatedPdf ? '## 📊 论文评分排行榜（按会议记录）' : '## 📊 论文评分排行榜', '',
         '| 排名 | 论文 | 中文导览 | 总分 | 分档 | 文档类型 | 主任务 | 资源 |',
         '|---|---|---|---:|---|---|---|---|');
     for (const item of members) {
@@ -1605,18 +1635,29 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         lines.push(`| ${formatMedal(item.rank)} | [${md(item.title)}](${item.url}) | [${md(item.readerTitle)}](${item.url}) | ${item.score} | ${md(item.rankBucket)} | ${md(item.documentType)} | ${taskLink} | ${badges} |`);
     }
     lines.push('', '---', '', '## 📋 论文列表', '');
-    for (const item of members) lines.push(`### ${item.rank}. [${md(item.readerTitle)}](${item.url})`, '',
-        `> 英文题目：*[${md(item.title)}](${item.url})*`, '',
-        tagPresentationByPaperId.get(item.paperId).trimEnd(), '', `评分：${readerDisplayByPaperId.get(item.paperId).scoreLine}`, '',
-        `排名：${md(item.rankBucket)} | 文档类型：${md(item.documentType)}`, '',
-        `会议来源：[官方记录](${item.officialRecordUrl}) · [官方 PDF](${item.officialPdfUrl})`, '',
-        '👥 **作者与机构**', '',
-        ...item.authors.map(author => `- ${md(author.name)}：${author.affiliations.map(md).join('；')}`), '',
-        '📌 **核心摘要**', '', readerDisplayByPaperId.get(item.paperId).summary, '',
-        '⚖️ **评分说明**', '', readerDisplayByPaperId.get(item.paperId).scoringBlock, '',
-        '🔗 **开源资源**', '', readerDisplayByPaperId.get(item.paperId).resourceBlock, '',
-        ...item.resources.filter(resource => !readerRecordByPaperId.get(item.paperId)
-            .resources.includes(resource)).map(resource => resourceLine(resource, item.paperId)), '', '---', '');
+    if (hasRepeatedPdf) {
+        lines.push('封存的官方 PDF 相同时，论文详情只展开一次。标题编号对应代表记录在排行榜中的名次，其他会议记录的链接列在同一条目下。', '');
+    }
+    const recordId = item => md(item.paperId.split(':').at(-1));
+    for (const [item, ...otherRecords] of paperGroups.values()) {
+        const sourceLabel = otherRecords.length ? `会议来源（${recordId(item)}）` : '会议来源';
+        lines.push(`### ${item.rank}. [${md(item.readerTitle)}](${item.url})`, '',
+            `> 英文题目：*[${md(item.title)}](${item.url})*`, '',
+            tagPresentationByPaperId.get(item.paperId).trimEnd(), '', `评分：${readerDisplayByPaperId.get(item.paperId).scoreLine}`, '',
+            `排名：${md(item.rankBucket)} | 文档类型：${md(item.documentType)}`, '',
+            `${sourceLabel}：[官方记录](${item.officialRecordUrl}) · [官方 PDF](${item.officialPdfUrl})`, '');
+        if (otherRecords.length) {
+            lines.push('同一论文的其他会议记录', '', ...otherRecords.map(record =>
+                `- ${recordId(record)}（排行榜第 ${record.rank} 名） · [单篇解读](${record.url}) · [官方记录](${record.officialRecordUrl}) · [官方 PDF](${record.officialPdfUrl})`), '');
+        }
+        lines.push('👥 **作者与机构**', '',
+            ...item.authors.map(author => `- ${md(author.name)}：${author.affiliations.map(md).join('；')}`), '',
+            '📌 **核心摘要**', '', readerDisplayByPaperId.get(item.paperId).summary, '',
+            '⚖️ **评分说明**', '', readerDisplayByPaperId.get(item.paperId).scoringBlock, '',
+            '🔗 **开源资源**', '', readerDisplayByPaperId.get(item.paperId).resourceBlock, '',
+            ...item.resources.filter(resource => !readerRecordByPaperId.get(item.paperId)
+                .resources.includes(resource)).map(resource => resourceLine(resource, item.paperId)), '', '---', '');
+    }
     const rawAggregate = lines.join('\n');
     const fmEnd = rawAggregate.indexOf('\n---\n');
     const markdown = fmEnd !== -1
