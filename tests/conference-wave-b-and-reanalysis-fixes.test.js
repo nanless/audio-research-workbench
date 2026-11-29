@@ -505,12 +505,21 @@ test('conference-analysis-context scopes verified review reanalysis guidance str
         const warning = ctx.formatReviewReanalysisPromptWarning({ id: pid });
         assert.match(warning, /Table 4 延迟 0\.45s 与 0\.53s 对调/);
         assert.match(warning, /按原表顺序核正/);
+        assert.doesNotMatch(warning, /执行者补充说明/);
         assert.doesNotMatch(warning, /non-blocking note/);
         // Negative: different paperId must receive empty string
         assert.equal(ctx.formatReviewReanalysisPromptWarning({ id: otherPid }), '');
     });
     // Outside scope must return empty string again
     assert.equal(ctx.formatReviewReanalysisPromptWarning({ id: pid }), '');
+    ctx.withReviewReanalysisGuidance({
+        paperId: pid,
+        reviewFailureSha256: sha,
+        operatorReason: '另核 Table 4 的单位',
+        issues: [{ severity: 'info', description: 'non-blocking note' }]
+    }, () => {
+        assert.equal(ctx.formatReviewReanalysisPromptWarning({ id: pid }), '');
+    });
 });
 
 test('conference-review-reanalysis accepts SHA-verified aggregate review failures and rejects mismatched SHAs', () => {
@@ -866,6 +875,8 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
         };
         const f1Sha = mkFail(p1, 'content/posts/p1.md', page1Sha);
         const f2Sha = mkFail(p2, 'content/posts/p2.md', page2Sha);
+        const p1Reason = '核对 Table 1 的基线行。\n请查原表列头。';
+        const p2Reason = '核对 Figure 3 的坐标单位。';
 
         const manifestPath = path.join(procDir, 'manifest.json');
         fs.writeFileSync(manifestPath, JSON.stringify({
@@ -874,8 +885,8 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
             processId: procId,
             baseGenerationSha256: genSha,
             members: [
-                { paperId: p1, previousExecutionId: oldExec1, previousAnalysisFileSha256: a1Sha, reviewFailureSha256: f1Sha, reason: 'fix p1' },
-                { paperId: p2, previousExecutionId: oldExec2, previousAnalysisFileSha256: a2Sha, reviewFailureSha256: f2Sha, reason: 'fix p2' }
+                { paperId: p1, previousExecutionId: oldExec1, previousAnalysisFileSha256: a1Sha, reviewFailureSha256: f1Sha, reason: p1Reason },
+                { paperId: p2, previousExecutionId: oldExec2, previousAnalysisFileSha256: a2Sha, reviewFailureSha256: f2Sha, reason: p2Reason }
             ]
         }));
 
@@ -925,6 +936,8 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
         const newA1Sha = '9'.repeat(64);
         const calls = [];
         const seenPlans = new Map();
+        const warnings = new Map();
+        const { formatReviewReanalysisPromptWarning } = require('../scripts/lib/conference-analysis-context.js');
         const deps = {
             files: { conferenceProcessDir: path.join(tmp, 'conference-processes'), conferenceAnalysisDir: analysisRoot },
             now: () => '2026-11-29T05:00:00.000Z',
@@ -939,6 +952,8 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
             processPaper: async (_ctx, memberShared, synthItem) => {
                 calls.push(synthItem.paperId);
                 seenPlans.set(synthItem.paperId, { planHandle: memberShared.planHandle, sourceCacheRoot: memberShared.sourceCacheRoot });
+                await Promise.resolve();
+                warnings.set(synthItem.paperId, formatReviewReanalysisPromptWarning({ id: synthItem.paperId }));
                 if (synthItem.paperId === p2) {
                     const err = new Error('READER_REPAIR_ATTEMPTS_EXHAUSTED');
                     err.code = 'READER_REPAIR_ATTEMPTS_EXHAUSTED';
@@ -963,14 +978,26 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
                     [oldExec2, { id: 2, planHandle: 'retained-plan-2', sourceRoot: '/retained-2' }]
                 ])
             };
-            const res = await reviewReanalysis.runReviewReanalysisBatch({
+            const batch = {
                 manifestPath, directory: procDir, state: stateBox.value, shared, context: {}, options: { concurrency: 2 }
-            }, deps);
+            };
+            const staleState = structuredClone(initialState);
+            staleState.items[p1].analysisProof.analysisSha256 = '0'.repeat(64);
+            await assert.rejects(reviewReanalysis.runReviewReanalysisBatch({ ...batch, state: staleState }, deps),
+                /论文当前 analysisSha256 与清单 previousAnalysisFileSha256 不一致/);
+            assert.deepEqual(calls, []);
+            const res = await reviewReanalysis.runReviewReanalysisBatch(batch, deps);
             assert.equal(res.status, 'partial');
             assert.equal(res.completed, 1);
             assert.equal(res.failed, 1);
             assert.equal(res.adopted.length, 1);
             assert.equal(res.adopted[0].paperId, p1);
+            assert.match(warnings.get(p1), /执行者补充说明.*待核验/);
+            assert.match(warnings.get(p1), /逐项对照封存原论文正文、原表或原图/);
+            assert.ok(warnings.get(p1).includes(JSON.stringify(p1Reason)));
+            assert.ok(!warnings.get(p1).includes(p2Reason));
+            assert.ok(warnings.get(p2).includes(JSON.stringify(p2Reason)));
+            assert.ok(!warnings.get(p2).includes('核对 Table 1 的基线行'));
             // Each member ran against its own retained planHandle + sourceRoot instead of drifting to promoted-plan
             assert.deepEqual(seenPlans.get(p1), { planHandle: 'retained-plan-1', sourceCacheRoot: '/retained-1' });
             assert.deepEqual(seenPlans.get(p2), { planHandle: 'retained-plan-2', sourceCacheRoot: '/retained-2' });

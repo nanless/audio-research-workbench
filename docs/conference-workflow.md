@@ -361,6 +361,8 @@ ECCV 2026 条目 `eccv2026-4648` 有一项经封存 PDF 原页确认的事实复
 
 不能只扫描在途失败目录挑一部分，也不能把原 process 或论文改成 partial 来套旧恢复许可。
 
+需要修正主分析、核心摘要或评分时，使用 `conference:migrate-process --apply` 的 `--review-reanalysis-manifest` 入口。清单为每篇绑定已生成页面、真实内容拒稿、当前分析执行及原分析 SHA。成员的 `reason` 随已验证的拒稿意见提供给该篇分析，作为定位原论文正文、表格或图片的线索。模型仍须用封存原论文核实后再修正。生成新稿后重新暂存并走正常博客审查。
+
 原审查记录中的 `text/content` 全部进入正常维护。`markdown/content` 也不能遗漏，分类只接受两种值：
 
 1. 通过共享 `sanitize` 生成检查用视图后，仍不能通过正常 Markdown 检查：送入 `normal-reader`。

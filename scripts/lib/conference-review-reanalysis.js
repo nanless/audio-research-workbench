@@ -212,7 +212,10 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
                     const { withReviewReanalysisGuidance } = require('./conference-analysis-context.js');
                     const runPaper = () => processOne(context, memberShared, syntheticItem, deps);
                     const proof = await (member.verifiedReviewFailure
-                        ? withReviewReanalysisGuidance(member.verifiedReviewFailure, runPaper)
+                        ? withReviewReanalysisGuidance({
+                            ...member.verifiedReviewFailure,
+                            operatorReason: member.reason
+                        }, runPaper)
                         : runPaper());
                     proofs.set(member.paperId, { member, proof });
                     return { success: true };
