@@ -103,6 +103,9 @@ test('PDF ToUnicode mojibake cells (CohenŠs, 1Ű2) fail table eligibility while
     ]);
     assert.equal(readerTables.assessReaderTableSelectionEligibility(clean).eligible, true);
     assert.equal(readerTables.assessReaderCompleteTableEligibility(clean).eligible, true);
+    assert.deepEqual(readerTables.findPdfToUnicodeMojibakeCell(garbledHeader.matrix), { row: 0, column: 2 });
+    assert.deepEqual(readerTables.findPdfToUnicodeMojibakeCell(garbledRange.matrix), { row: 1, column: 0 });
+    assert.equal(readerTables.findPdfToUnicodeMojibakeCell(clean.matrix), null);
 });
 
 test('conference-postprocess repairDollarMath converts inline $$...$$ before $...$ without leaving stray $', () => {

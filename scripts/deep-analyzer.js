@@ -2712,7 +2712,8 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
                 sourceTable.matrix,
                 Array.isArray(sourceTable.headerRows) && sourceTable.headerRows.length ? sourceTable.headerRows : [0]
             ));
-            if (hasShiftedRow && !completeEligibility.eligible) {
+            const hasMojibakeCell = Boolean(readerTables.findPdfToUnicodeMojibakeCell(sourceTable.matrix));
+            if ((hasShiftedRow || hasMojibakeCell) && !completeEligibility.eligible) {
                 throw new Error(readerTables.readerSourceTableError(binding.tableIndex, sourceTable, completeEligibility));
             }
         }
