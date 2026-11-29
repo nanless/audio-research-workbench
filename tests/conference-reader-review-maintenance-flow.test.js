@@ -487,6 +487,7 @@ function migrationAdmissionHarness(h) {
         if(id==='./lib/conference-process-recovery.js'||id==='./lib/conference-retained-source-replay.js')return {};
         if(id==='./lib/analysis-stop-control')return {withAnalysisStopControl:fn=>fn()};
         if(id==='./lib/conference-reader-review-maintenance')return h.module;
+        if(id==='./lib/conference-reader-retry-guidance')return require('../scripts/lib/conference-reader-retry-guidance');
         if(id==='./lib/conference-recovery-grant')return {openRecoveryGrant:()=>{events.push('grant-install');throw Error('unexpected grant install');}};
         throw Error('unexpected migration dependency '+id);
     };
