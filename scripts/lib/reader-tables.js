@@ -631,6 +631,22 @@ function findShiftedPdfTableRow(matrix, headerRows) {
     return null;
 }
 
+// PDF 字体 ToUnicode 映射缺损时，常把英文撇号或连接符错误解码为大写拉丁变音符
+// 嵌入 ASCII 词或数字中间（例如 `CohenŠs`、`Disengaged (1Ű2)`、`Engaged (4Ű5)`）。
+// 此类单元格无法安全按原 DOM 展示，必须禁止 selection / completeTable 原样复制，
+// 引导改选干净原表或改为 source_quotes。
+function findPdfToUnicodeMojibakeCell(matrix) {
+    if (!Array.isArray(matrix)) return null;
+    const mojibakeRe = /([a-z][\u0160\u0170][a-z]|\d\u0170\d)/u;
+    for (const [row, cells] of matrix.entries()) {
+        if (!Array.isArray(cells)) continue;
+        for (const [column, text] of cells.entries()) {
+            if (mojibakeRe.test(String(text || ''))) return { row, column };
+        }
+    }
+    return null;
+}
+
 function assessReaderTableSelectionEligibility(table) {
     const reasons = [];
     const add = (code, detail = {}) => reasons.push({ code, ...detail });
@@ -683,6 +699,8 @@ function assessReaderTableSelectionEligibility(table) {
         }
         const shiftedSelectionRow = findShiftedPdfTableRow(matrix, effectiveReaderTableRows(table).headerRows);
         if (shiftedSelectionRow) add('source_display_cleanup_required', shiftedSelectionRow);
+        const mojibakeSelectionCell = findPdfToUnicodeMojibakeCell(matrix);
+        if (mojibakeSelectionCell) add('source_display_cleanup_required', mojibakeSelectionCell);
     }
     const complete = reasons.length ? assessReaderCompleteTableEligibility(table) : null;
     return { contract: READER_TABLE_ELIGIBILITY_CONTRACT, eligible: reasons.length === 0,
@@ -753,6 +771,8 @@ function assessReaderCompleteTableEligibility(table) {
             }
             const shiftedCompleteRow = findShiftedPdfTableRow(surfaces, effectiveReaderTableRows(table).headerRows);
             if (shiftedCompleteRow) add('source_display_cleanup_required', shiftedCompleteRow);
+            const mojibakeCompleteCell = findPdfToUnicodeMojibakeCell(surfaces);
+            if (mojibakeCompleteCell) add('source_display_cleanup_required', mojibakeCompleteCell);
         }
     }
     return { contract: READER_COMPLETE_TABLE_ELIGIBILITY_CONTRACT, eligible: reasons.length === 0,

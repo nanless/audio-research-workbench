@@ -65,6 +65,46 @@ test('shifted PDF table row with trailing decimal merged into col 0 and empty la
     assert.equal(readerTables.assessReaderCompleteTableEligibility(sparse).eligible, true);
 });
 
+test('PDF ToUnicode mojibake cells (CohenŠs, 1Ű2) fail table eligibility while normal diacritics pass', () => {
+    const sha = 'b'.repeat(64);
+    const makeTable = matrix => ({
+        ordinal: 1,
+        recoveryStatus: 'complete',
+        sourceDomSha256: sha,
+        headerRows: [0],
+        bodyRows: matrix.slice(1).map((_r, i) => i + 1),
+        matrix,
+        cells: matrix.flatMap((row, r) => row.map((text, c) => ({
+            row: r, column: c, header: r === 0, rowspan: 1, colspan: 1, text, sourceDomSha256: sha
+        })))
+    });
+
+    const garbledHeader = makeTable([
+        ['Annotation Class', '% Agreement', 'CohenŠs'],
+        ['Overall', '65.19', '0.441']
+    ]);
+    assert.equal(readerTables.assessReaderTableSelectionEligibility(garbledHeader).eligible, false);
+    assert.ok(readerTables.assessReaderTableSelectionEligibility(garbledHeader).reasonCodes.includes('source_display_cleanup_required'));
+    assert.equal(readerTables.assessReaderCompleteTableEligibility(garbledHeader).eligible, false);
+
+    const garbledRange = makeTable([
+        ['Annotation Class', '% Agreement'],
+        ['Disengaged (1Ű2)', '51.43'],
+        ['Engaged (4Ű5)', '73.44']
+    ]);
+    assert.equal(readerTables.assessReaderTableSelectionEligibility(garbledRange).eligible, false);
+    assert.equal(readerTables.assessReaderCompleteTableEligibility(garbledRange).eligible, false);
+
+    // Negative control: genuine initial-capital diacritics (Škoda, Űr) and clean en-dash/apostrophe must stay eligible.
+    const clean = makeTable([
+        ['Annotation Class', '% Agreement', "Cohen's kappa"],
+        ['Disengaged (1–2)', '51.43', ''],
+        ['Škoda / Űr', '73.44', '0.441']
+    ]);
+    assert.equal(readerTables.assessReaderTableSelectionEligibility(clean).eligible, true);
+    assert.equal(readerTables.assessReaderCompleteTableEligibility(clean).eligible, true);
+});
+
 test('conference-postprocess repairDollarMath converts inline $$...$$ before $...$ without leaving stray $', () => {
     const input = '向量 $x$ 与 $c$ 经 FiLM 层按 $$FiLM(x, c) = \\gamma(c) \\odot x + \\beta(c)$$ 调制。';
     const out = postprocess.repairAggregateMathForTest
