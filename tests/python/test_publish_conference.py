@@ -393,6 +393,75 @@ class ConferencePublishTests(unittest.TestCase):
             M.review_pages(self.repo, [r])
             self.assertEqual(reviewer.calls, 2)
 
+    def test_source_audit_blocks_cached_page_and_preserves_full_review(self):
+        claim = M._AUDIT_SENTENCE
+        context = claim + M._AUDIT_TABLE
+        audited = self.record('content/posts/audited.md', f'---\ntitle: audited\n---\n{context}\n'.encode())
+        audited['paperId'] = M._AUDIT_PAPER
+        sibling = self.record('content/posts/independent-sibling.md')
+        proof = {'rule': M._AUDIT_RULE, 'paperId': audited['paperId'], 'pagePath': audited['path'],
+                 'pageSha256': audited['sourceSha256'], 'claimText': claim, 'claimTableContextSha256': M.sha_bytes(context.encode()),
+                 'reviewerKind': 'independent-pdf-source-audit'}
+        proof['auditSha256'] = M.stable(proof)
+        auditor = M._VerifiedSourceAudit(proof, M._SOURCE_AUDIT_AUTHORITY)
+        reviewer = FakeReviewer()
+        with mock.patch.object(M, 'load_publish_to_blog', return_value=reviewer), \
+                mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'offline-mock'}):
+            passed = M.review_pages(self.repo, [audited])
+            common = {'files': [audited], 'imageFiles': [], 'conferenceId': 'eccv-2026',
+                      'processId': '11111111-1111-4111-8111-111111111111', 'baseHead': 'a' * 40,
+                      'generationSha256': 'b' * 64}
+            generation = {**M.current_header('conference-blog-generation'), **common}
+            gate = {**M.mechanical_gate_header(), 'status': 'passed', 'implementationSha256': M.gate_fingerprint(),
+                    'pages': [{'path': audited['path'], 'sourceSha256': audited['sourceSha256']}]}
+            receipt = {**M.current_header('conference-blog-review'), **common, 'contentReview': passed, 'hugo': gate}
+            receipt['reviewSha256'] = M.stable(receipt)
+            M.validate_review(generation, receipt)
+            cache, = (M.PUBLICATION_ROOT / 'page-review-passes').glob('*.json')
+            before = cache.read_bytes()
+            with self.assertRaisesRegex(M.ConferencePublicationError, '必须经过真实封存来源核验'):
+                M.review_pages(self.repo, [audited, sibling], source_audit=proof)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '整批正常审查已结束.*1 页拒稿'):
+                M.review_pages(self.repo, [audited, sibling], workers=1, source_audit=auditor)
+            self.assertEqual(reviewer.calls, 2)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '整批正常审查已结束.*1 页拒稿'):
+                M.review_pages(self.repo, [audited, sibling], workers=1)
+            self.assertEqual(reviewer.calls, 2)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '当前页面仍有独立 PDF 来源拒稿'):
+                M.validate_review(generation, receipt)
+        self.assertEqual(cache.read_bytes(), before)
+        failure, = (M.PUBLICATION_ROOT / 'page-review-failures').glob('*.json')
+        saved = M.read_json(failure)
+        self.assertEqual(saved['sourceAudit'], proof)
+        self.assertEqual(saved['stage'], 'text')
+        self.assertNotIn('model', saved)
+        self.assertEqual(M.saved_source_audit_failure(M._content_review_failure_index(), audited), saved)
+        for batch in (M.PUBLICATION_ROOT / 'page-review-batch-failures').glob('*.json'):
+            self.assertEqual([row['passed'] for row in M.read_json(batch)['pages']], [False, True])
+
+    def test_source_audit_rejects_nonprivate_or_stale_manifest(self):
+        process_id = '11111111-1111-4111-8111-111111111111'
+        conference_id = 'eccv-2026'
+        generation = {'conferenceId': conference_id, 'processId': process_id, 'generationSha256': 'a' * 64}
+        directory = M.publication_dir(conference_id, process_id)
+        directory.mkdir(parents=True)
+        current = directory / f"source-audit-{generation['generationSha256']}.json"
+        unrelated = self.root / 'unrelated.json'
+        unrelated.write_text('{}')
+        with self.assertRaisesRegex(M.ConferencePublicationError, '当前会议发布目录'):
+            M.load_source_audit(unrelated, generation)
+        current.symlink_to(unrelated)
+        with self.assertRaisesRegex(M.ConferencePublicationError, '私有的固定路径'):
+            M.load_source_audit(current, generation)
+        current.unlink()
+        current.write_text('{}')
+        current.chmod(0o644)
+        with self.assertRaisesRegex(M.ConferencePublicationError, '0600'):
+            M.load_source_audit(current, generation)
+        current.chmod(0o600)
+        with self.assertRaisesRegex(M.ConferencePublicationError, 'generation 身份不一致'):
+            M.load_source_audit(current, generation)
+
     def test_native_image_review_without_view_context_does_not_enter_derived_target_adapter(self):
         record = self.record(data=b'---\ntitle: native\n---\n![image](https://example.invalid/native.png)\n')
         reviewer = FakeReviewer()
