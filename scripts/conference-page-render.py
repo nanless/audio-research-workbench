@@ -262,6 +262,41 @@ def validate_reader_source_records(paper, manifest, stage, capabilities):
     return plan, article, authors['authors'], resources['resources']
 
 
+def authenticated_table_pdf(evidence, paper, assignment, stage, source_text):
+    """Bind a display replay to the original source plan and the completed Reader."""
+    if not isinstance(evidence, dict) \
+            or set(evidence) != {'pdfBase64', 'pdfSha256', 'sourceSnapshotBinding', 'tables'} \
+            or not isinstance(evidence.get('pdfBase64'), str) \
+            or not isinstance(evidence.get('tables'), list) or not evidence['tables']:
+        raise ValueError('缺少原 PDF 表头核验资料')
+    snapshot = evidence['sourceSnapshotBinding']
+    if not protocols.has_valid_header(snapshot, 'conference-source-snapshot-binding') \
+            or snapshot.get('paperId') != paper['paper_id'] \
+            or reader_record_sha(snapshot, '会议来源快照') != assignment.get('sourceSnapshotSha256'):
+        raise ValueError('PDF 表头核验资料与原会议来源快照不一致')
+    source_binding = snapshot.get('sourceBinding')
+    descriptor = snapshot.get('pdfDescriptor')
+    if not isinstance(source_binding, dict) \
+            or not protocols.has_valid_header(descriptor, 'conference-pdf-source') \
+            or descriptor.get('kind') != 'local_pdf':
+        raise ValueError('PDF 表头核验资料缺少原会议 PDF 描述')
+    pdf_sha = descriptor.get('pdfSha256')
+    pdf_bytes = descriptor.get('pdfBytes')
+    if not re.fullmatch(r'[a-f0-9]{64}', str(pdf_sha)) \
+            or pdf_sha != source_binding.get('pdfSha256') or pdf_sha != evidence['pdfSha256'] \
+            or descriptor.get('descriptorSha256') != source_binding.get('pdfDescriptorSha256') \
+            or type(pdf_bytes) is not int or len(evidence['pdfBase64']) != 4 * ((pdf_bytes + 2) // 3):
+        raise ValueError('PDF 表头核验资料与原 PDF 内容指纹不一致')
+    source_sha = source_binding.get('textSha256')
+    if not isinstance(source_text, str) or hashlib.sha256(source_text.encode()).hexdigest() != source_sha \
+            or paper.get('sourceSha256') != source_sha or stage.get('sourceBindingsSourceTextSha256') != source_sha:
+        raise ValueError('PDF 表头核验资料与已完成 Reader 的来源文本不一致')
+    raw = base64.b64decode(evidence['pdfBase64'], validate=True)
+    if len(raw) != pdf_bytes or hashlib.sha256(raw).hexdigest() != pdf_sha:
+        raise ValueError('原 PDF 内容指纹变化')
+    return raw
+
+
 def score_line(parsed):
     return reader_score_line(parsed)
 
@@ -4402,6 +4437,13 @@ def render_packet(packet):
     stage = ((manifest or {}).get('stages') or {}).get('apiReaderArticle') or {}
     plan, article, authors, resources = validate_reader_source_records(paper, manifest, stage, capabilities)
     publisher = load_publish_to_blog()
+    if 'pdfTableHeaderInput' in packet:
+        from conference_pdf_table_header_display import project_article_headers
+        if capabilities != PDF_VISUAL_TABLES:
+            raise ValueError('合并的 PDF 表头仅可按真实 PDF 表格来源重建。')
+        evidence = packet['pdfTableHeaderInput']
+        raw = authenticated_table_pdf(evidence, paper, assignment, stage, packet.get('sourceText'))
+        article = project_article_headers(article, plan, raw, evidence['tables'], publisher.extract_markdown_tables)
     article = publisher._apply_reader_display_fixes(
         publisher._add_reader_term_heading_spaces(article, plan)
     )

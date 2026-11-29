@@ -7,8 +7,9 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const analysisEngine = require('../analysis-engine.js');
-const { spawnSync } = require('node:child_process');
+const { LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY, inspectFileLockState,
+    withFileLockSync, withFileLock } = require('./file-lock.js');
+const { fork, spawnSync } = require('node:child_process');
 const discoveryApi = require('./conference-discovery.js');
 const ledgerApi = require('./conference-source-ledger.js');
 const paperIdentity = require('./paper-identity.js');
@@ -30,6 +31,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const EVIDENCE_STATUSES = new Set(['ready', 'missing', 'ambiguous', 'too-short', 'extraction-blocked']);
 const ABSTRACT_MIN_CHARS = 80;
 const ABSTRACT_MAX_CHARS = 12000;
+const MAX_CONCURRENCY = 6;
+const LOCK_OPTIONS = { recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY };
 const DEFAULT_LOCATOR_PROFILE = codec.contract('conference-abstract-default-profile');
 const AAAI_LOCATOR_PROFILE = codec.contract('conference-abstract-bare-introduction-profile');
 const LOCATOR_RULES = Object.freeze({
@@ -388,13 +391,15 @@ const EXTRACTOR_ALLOWED_ENV_KEYS = Object.freeze([
     'AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE',
     'PD_WORKSPACE_ALLOW_CROSS_ROLE'
 ]);
+function extractorEnvironment() {
+    return require('../env-loader.js').buildChildProcessEnv({}, EXTRACTOR_ALLOWED_ENV_KEYS);
+}
 function runExtractorHelper(itemRoot, mode) {
-    const { buildChildProcessEnv } = require('../env-loader.js');
     const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
     const script = path.resolve(__dirname, '..', 'conference-filter-evidence-extract.py');
     const child = spawnSync('bash', [runtime, script, `--${mode}`, '--manifest', 'request.json', '--source-root', itemRoot], {
         cwd: path.resolve(__dirname, '..', '..'), encoding: 'utf8', timeout: 45 * 60 * 1000,
-        maxBuffer: 8 * 1024 * 1024, env: buildChildProcessEnv({}, EXTRACTOR_ALLOWED_ENV_KEYS), stdio: ['ignore', 'pipe', 'pipe']
+        maxBuffer: 8 * 1024 * 1024, env: extractorEnvironment(), stdio: ['ignore', 'pipe', 'pipe']
     });
     if (child.status !== 0) fail(`pinned extractor failed: ${String(child.stderr || child.error?.message || '').trim().split(/\r?\n/).at(-1)}`);
     try { return JSON.parse(String(child.stdout).trim()); }
@@ -421,6 +426,73 @@ function loadExistingExtraction(itemRoot) {
     } catch (readyError) {
         try { return blockedSnapshot(itemRoot, runExtractorHelper(itemRoot, 'verify')); }
         catch (blockedError) { fail(`existing extraction bundle is neither authenticated ready nor blocked: ${blockedError.message}`); }
+    }
+}
+function runExtractionWorker(itemRoot, mode) {
+    return new Promise((resolve, reject) => {
+        // A terminal SIGINT reaches the coordinator. The isolated subprocess can
+        // finish the current extraction and its pinned replay before it exits.
+        const child = fork(__filename, [mode, itemRoot, String(process.pid)], {
+            detached: true, execArgv: [], env: extractorEnvironment(),
+            stdio: ['ignore', 'ignore', 'inherit', 'ipc']
+        });
+        let response;
+        let startError;
+        child.once('message', value => { response = value; });
+        child.once('error', error => { startError = error; });
+        child.once('close', (code, signal) => {
+            if (startError) return reject(startError);
+            if (code !== 0 || !response) {
+                return reject(new Error(`会议摘要提取子进程异常退出（${signal || code}）`));
+            }
+            if (response.error) {
+                const error = new Error(response.error.message);
+                if (response.error.code) error.code = response.error.code;
+                return reject(error);
+            }
+            return resolve(response.extraction);
+        });
+    });
+}
+function extractionWorkerMain() {
+    const [mode, root, ownerPid] = process.argv.slice(2);
+    if (!process.send || !['apply', 'verify'].includes(mode) || !path.isAbsolute(root)
+        || path.basename(path.dirname(root)) !== 'items' || !SHA_RE.test(path.basename(root))) {
+        throw new Error('会议摘要提取子进程只能由取证入口启动。');
+    }
+    require('../env-loader.js').requireExternalRuntime('conference-filter-evidence.js', { enforceWorkspaceRole: true });
+    const runRoot = path.dirname(path.dirname(safeDirectory(root)));
+    let result;
+    try {
+        const workerLock = path.join(runRoot, `.extractor-${path.basename(root)}`);
+        const extraction = withFileLockSync(workerLock, () => {
+            // If the coordinator died before this worker acquired its own lock,
+            // a successor may already have acquired the run. Leave its files alone.
+            const operation = inspectFileLockState(path.join(runRoot, '.operation'));
+            if (operation.reason !== 'live_local_owner' || operation.owner?.pid !== Number(ownerPid)) {
+                fail('the extraction worker has no active evidence run owner');
+            }
+            return mode === 'apply' ? defaultExtract(root) : loadExistingExtraction(root);
+        }, LOCK_OPTIONS);
+        result = { extraction };
+    } catch (error) {
+        result = { error: { message: error.message, code: error.code } };
+    }
+    process.send(result, () => process.disconnect());
+}
+function assertNoUnfinishedExtractionWorkers(runRoot) {
+    for (const name of fs.readdirSync(runRoot).filter(name => /^\.extractor-[a-f0-9]{64}\.lock$/.test(name))) {
+        const lock = inspectFileLockState(path.join(runRoot, name.slice(0, -5)), LOCK_OPTIONS);
+        if (!lock.exists) continue;
+        if (!lock.reclaimable || !lock.owner) fail('previous extraction worker has not safely stopped');
+        // A killed worker can leave a Python descendant in its detached group.
+        // Preserve the per-item directory until that group can no longer write.
+        try { process.kill(-lock.owner.pid, 0); }
+        catch (error) {
+            if (error.code === 'ESRCH') continue;
+            if (error.code !== 'EPERM') throw error;
+        }
+        fail('previous extraction worker still has a live process group');
     }
 }
 function evidenceReceipt({ state, replay, snapshot, extraction, evidence }) {
@@ -516,10 +588,14 @@ function validateStagedInputs({ itemRoot, state, member, snapshot, replay }) {
     }
     return { requestLoaded, projectionLoaded, pdfLoaded };
 }
-function processMember({ runRoot, state, member, snapshot, discoveryHandle, extract = defaultExtract, now }) {
+function processMember({ runRoot, state, member, snapshot, discoveryHandle, extract = defaultExtract,
+    loadExtraction = loadExistingExtraction, now }) {
     const replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
     if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) fail(`member PDF is not one exact discovery match: ${member.paperId}`);
     const itemRoot = itemRootFor(runRoot, member.itemName, true);
+    const finish = extraction => finishMember({ itemRoot, state, member, snapshot, replay, extraction });
+    const finishExtraction = extraction => typeof extraction?.then === 'function'
+        ? extraction.then(finish) : finish(extraction);
     if (fs.readdirSync(itemRoot).length) {
         const receiptFile = direct(itemRoot, 'evidence-receipt.json');
         if (fs.existsSync(receiptFile)) {
@@ -538,14 +614,12 @@ function processMember({ runRoot, state, member, snapshot, discoveryHandle, extr
         const ready = ['artifacts.json', 'extraction-receipt.json', ...prefix, 'text.txt'].sort();
         if (stableHash(names) === stableHash(prefix)) {
             const staged = validateStagedInputs({ itemRoot, state, member, snapshot, replay });
-            const extraction = extract(itemRoot, { request: staged.requestLoaded.value, replay, snapshot });
-            return finishMember({ itemRoot, state, member, snapshot, replay, extraction });
+            return finishExtraction(extract(itemRoot, { request: staged.requestLoaded.value, replay, snapshot }));
         }
         if (stableHash(names) !== stableHash(blocked) && stableHash(names) !== stableHash(ready)) {
             fail(`partial item requires operator review: ${member.paperId}`);
         }
-        const extraction = loadExistingExtraction(itemRoot);
-        return finishMember({ itemRoot, state, member, snapshot, replay, extraction });
+        return finishExtraction(loadExtraction(itemRoot));
     }
     const projection = buildSourceMetadataRecord(replay, snapshot, state); const projectionBytes = jsonBytes(projection);
     writeExclusive(direct(itemRoot, 'metadata.json'), projectionBytes);
@@ -558,8 +632,7 @@ function processMember({ runRoot, state, member, snapshot, discoveryHandle, extr
     const request = extractionRequestFor({ paperId: member.paperId, replay, snapshot,
         projectionSha256: sha256(projectionBytes), pdfSha256: copied.sha256, copiedAt, state });
     writeExclusive(direct(itemRoot, 'request.json'), jsonBytes(request));
-    const extraction = extract(itemRoot, { request, replay, snapshot });
-    return finishMember({ itemRoot, state, member, snapshot, replay, extraction });
+    return finishExtraction(extract(itemRoot, { request, replay, snapshot }));
 }
 function finishMember({ itemRoot, state, member, snapshot, replay, extraction }) {
     const candidate = replay.match.candidates[0];
@@ -680,8 +753,9 @@ function finalize(runRoot, state, { write = true } = {}) {
     }
     return { catalog, report };
 }
-function prepareEvidenceLocked({ evidenceRunsRoot, runId, discoveryHandle, apply = false, limit = 1,
-    all = false, expectedTotal = null, now, extract } = {}) {
+function evidenceRunPlan({ runId, discoveryHandle, apply = false, limit = 1,
+    all = false, expectedTotal = null, now } = {}) {
+    assertRunId(runId);
     if (all) {
         if (!apply) fail('all mode requires apply');
         if (!Number.isSafeInteger(expectedTotal) || expectedTotal < 1) fail('all mode requires a positive expectedTotal');
@@ -689,51 +763,111 @@ function prepareEvidenceLocked({ evidenceRunsRoot, runId, discoveryHandle, apply
         if (expectedTotal !== null) fail('expectedTotal is only valid in all mode');
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) fail('limit must be an integer from 1 to 500');
     }
-    const snapshot = discoverySnapshot(discoveryHandle); let state;
+    const snapshot = discoverySnapshot(discoveryHandle);
     if (all && expectedTotal !== snapshot.candidateManifest.members.length) {
         fail(`expectedTotal ${expectedTotal} does not equal authenticated discovery total ${snapshot.candidateManifest.members.length}`);
     }
-    if (!apply) {
-        state = initialState(snapshot, runId, now); return { status: 'dry-run', ...summary(state), processed: 0 };
-    }
+    return { snapshot, processLimit: all ? expectedTotal : limit, now };
+}
+function evidenceRunRoot(evidenceRunsRoot, runId) {
     const root = safeDirectory(evidenceRunsRoot, { create: true });
     const runRoot = path.join(root, runId);
-    if (!fs.existsSync(runRoot)) fs.mkdirSync(runRoot, { mode: 0o700 });
-    safeDirectory(runRoot); const stateFile = direct(runRoot, 'state.json');
-    if (fs.existsSync(stateFile)) state = normalizeState(readJson(stateFile, 'run state').value, snapshot, runId);
-    else { state = initialState(snapshot, runId, now); writeExclusive(stateFile, jsonBytes(state)); }
-    for (const member of state.members.filter(item => item.status !== 'pending')) {
-        verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle });
+    if (!fs.existsSync(runRoot)) {
+        try { fs.mkdirSync(runRoot, { mode: 0o700 }); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
     }
-    let processed = 0;
-    const processLimit = all ? expectedTotal : limit;
-    while (processed < processLimit) {
-        const member = state.members.find(item => item.status === 'pending');
-        if (!member) break;
-        const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, extract, now });
-        Object.assign(member, result); state = updateState(state, now); atomicState(stateFile, state); processed += 1;
-    }
+    return safeDirectory(runRoot);
+}
+function openEvidenceRun(runRoot, { snapshot, now }, runId) {
+    assertNoUnfinishedExtractionWorkers(runRoot);
+    const stateFile = direct(runRoot, 'state.json');
+    const state = fs.existsSync(stateFile)
+        ? normalizeState(readJson(stateFile, 'run state').value, snapshot, runId)
+        : initialState(snapshot, runId, now);
+    if (!fs.existsSync(stateFile)) writeExclusive(stateFile, jsonBytes(state));
+    return { state, stateFile };
+}
+function saveProcessedMember(state, member, result, stateFile, now) {
+    Object.assign(member, result);
+    const updated = updateState(state, now);
+    atomicState(stateFile, updated);
+    return updated;
+}
+function evidenceRunResult(runRoot, state, processed) {
     const completed = finalize(runRoot, state);
     return { status: completed ? 'complete' : 'pending', ...summary(state), processed };
 }
-
 function prepareEvidence(options = {}) {
-    assertRunId(options.runId);
-    if (options.apply !== true) return prepareEvidenceLocked(options);
-    if (options.all === true && options.expectedTotal !== undefined) {
-        const expected = discoverySnapshot(options.discoveryHandle).candidateManifest.members.length;
-        if (options.expectedTotal !== expected) {
-            throw new Error(`Conference filter evidence rejected: expectedTotal ${options.expectedTotal} does not equal authenticated discovery total ${expected}`);
-        }
+    const { apply, evidenceRunsRoot, runId, discoveryHandle, extract } = options;
+    const plan = evidenceRunPlan(options);
+    const { snapshot, processLimit, now } = plan;
+    if (!apply) {
+        const state = initialState(snapshot, runId, now);
+        return { status: 'dry-run', ...summary(state), processed: 0 };
     }
-    const root = safeDirectory(options.evidenceRunsRoot, { create: true });
-    const runRoot = path.join(root, options.runId);
-    if (!fs.existsSync(runRoot)) fs.mkdirSync(runRoot, { mode: 0o700 });
-    safeDirectory(runRoot);
-    return analysisEngine.withFileLockSync(path.join(runRoot, '.operation'),
-        () => prepareEvidenceLocked(options), {
-            recoveryPolicy: analysisEngine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY
-        });
+    const runRoot = evidenceRunRoot(evidenceRunsRoot, runId);
+    return withFileLockSync(path.join(runRoot, '.operation'), () => {
+        let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
+        for (const member of state.members.filter(item => item.status !== 'pending')) {
+            verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle });
+        }
+        let processed = 0;
+        while (processed < processLimit) {
+            const member = state.members.find(item => item.status === 'pending');
+            if (!member) break;
+            const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, extract, now });
+            state = saveProcessedMember(state, member, result, stateFile, now);
+            processed += 1;
+        }
+        return evidenceRunResult(runRoot, state, processed);
+    }, LOCK_OPTIONS);
+}
+async function prepareEvidenceConcurrent(options = {}) {
+    const { apply, evidenceRunsRoot, runId, discoveryHandle, concurrency, signal,
+        extract = itemRoot => runExtractionWorker(itemRoot, 'apply'),
+        loadExtraction = itemRoot => runExtractionWorker(itemRoot, 'verify') } = options;
+    if (!apply || !Number.isSafeInteger(concurrency) || concurrency < 2 || concurrency > MAX_CONCURRENCY) {
+        fail(`concurrent evidence requires apply with concurrency 2..${MAX_CONCURRENCY}`);
+    }
+    signal?.throwIfAborted();
+    const plan = evidenceRunPlan(options);
+    const { snapshot, processLimit, now } = plan;
+    const runRoot = evidenceRunRoot(evidenceRunsRoot, runId);
+    return withFileLock(path.join(runRoot, '.operation'), async () => {
+        let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
+        const replays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
+            .map(replay => [replay.sourceIdentity, replay]));
+        const completed = state.members.filter(member => member.status !== 'pending');
+        for (const [index, member] of completed.entries()) {
+            if (index % 32 === 0) {
+                await new Promise(resolve => setImmediate(resolve));
+                signal?.throwIfAborted();
+            }
+            const replay = replays.get(member.sourceIdentity);
+            if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
+            verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay });
+        }
+        const pending = state.members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
+            .slice(0, processLimit);
+        let processed = 0;
+        for (let start = 0; start < pending.length; start += concurrency) {
+            signal?.throwIfAborted();
+            const group = pending.slice(start, start + concurrency);
+            const results = await Promise.allSettled(group.map(async index =>
+                processMember({ runRoot, state, member: state.members[index], snapshot, discoveryHandle, extract, loadExtraction, now })));
+            for (const [index, result] of results.entries()) {
+                if (result.status === 'fulfilled') {
+                    state = saveProcessedMember(state, state.members[group[index]], result.value, stateFile, now);
+                    processed += 1;
+                }
+            }
+            const failed = results.find(result => result.status === 'rejected');
+            if (failed) throw failed.reason;
+        }
+        const result = evidenceRunResult(runRoot, state, processed);
+        signal?.throwIfAborted();
+        return result;
+    }, LOCK_OPTIONS);
 }
 function inspectEvidence({ evidenceRunsRoot, runId, discoveryHandle, deep = false, limit = null, extractLoader } = {}) {
     assertRunId(runId);
@@ -813,11 +947,13 @@ function evidenceHandleMemberSnapshots(handle) {
     });
 }
 
+if (require.main === module) extractionWorkerMain();
+
 module.exports = { RUN_CONTRACT, PROJECTION_CONTRACT, RECEIPT_CONTRACT, CATALOG_CONTRACT,
     REPORT_CONTRACT, LOCATOR_CONTRACT, DEFAULT_LOCATOR_PROFILE, AAAI_LOCATOR_PROFILE, LOCATOR_RULES,
     AAAI_LOCATOR_RULES, LOCATOR_PROFILES, LOCATOR_IMPLEMENTATION_SHA256, ABSTRACT_MIN_CHARS,
-    ABSTRACT_MAX_CHARS, UUID_RE, stableHash, locateAbstract, initialState, normalizeState, buildSourceMetadataRecord,
+    ABSTRACT_MAX_CHARS, MAX_CONCURRENCY, UUID_RE, stableHash, locateAbstract, initialState, normalizeState, buildSourceMetadataRecord,
     locatorProfileForConference, locatorBindingForConference,
-    extractionRequestFor, prepareEvidence, inspectEvidence, loadEvidenceHandle, evidenceHandleSnapshot,
+    extractionRequestFor, prepareEvidence, prepareEvidenceConcurrent, inspectEvidence, loadEvidenceHandle, evidenceHandleSnapshot,
     evidenceHandleMemberSnapshots,
     summary, validateEvidenceReceipt };

@@ -199,6 +199,11 @@ test('计划不写文件，命令行有边界，日更角色映射是显式的',
         '--expected-total', '1']), /requires --all/);
     assert.equal(cli.parseArgs(['apply', '--catalog', 'a.json', '--report', 'b.json', '--run', runId,
         '--all', '--expected-total', '1']).expectedTotal, 1);
+    const base = ['--catalog', 'a.json', '--report', 'b.json', '--run', runId];
+    assert.equal(cli.parseArgs(['apply', ...base]).concurrency, 1);
+    assert.equal(cli.parseArgs(['apply', ...base, '--concurrency', '6']).concurrency, 6);
+    assert.throws(() => cli.parseArgs(['apply', ...base, '--concurrency', '7']), /1\.\.6/);
+    assert.throws(() => cli.parseArgs(['verify', ...base, '--concurrency', '2']), /只有 apply/);
     const oldMode = process.env.AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE;
     const oldRole = process.env.AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE;
     try {
@@ -229,6 +234,81 @@ test('显式的全量模式要求已核验的总数，并在一次调用里跑�
     assert.equal(result.counts.pending, 0);
 });
 
+
+test('并行提取遵守上限并从同一运行按候选顺序保存和复核', async t => {
+    const site = workspace(Array.from({ length: 5 }, (_, i) => ({
+        id: `paper-${i + 1}`, title: `Paper ${i + 1}`
+    })));
+    t.after(() => fs.rmSync(site.root, { recursive: true, force: true }));
+    const runId = 'acacacac-acac-4cac-8cac-acacacacacac';
+    const saved = extractorWith(fixture('acl.txt'));
+    const options = { evidenceRunsRoot: site.runs, runId, discoveryHandle: site.handle, apply: true,
+        all: true, expectedTotal: 5, concurrency: 2 };
+    let active = 0;
+    let peak = 0;
+    const launched = [];
+    await assert.rejects(api.prepareEvidenceConcurrent({ ...options, extract: async (itemRoot, context) => {
+        launched.push(context.request.sourceIdentity);
+        peak = Math.max(peak, ++active);
+        await new Promise(resolve => setImmediate(resolve));
+        active -= 1;
+        if (context.request.sourceIdentity === 'conference-paper-id:paper-1') throw new Error('worker exited');
+        return saved(itemRoot, context);
+    } }), /worker exited/);
+    const first = api.inspectEvidence(options);
+    assert.equal(peak, 2);
+    assert.deepEqual(launched, ['conference-paper-id:paper-1', 'conference-paper-id:paper-2']);
+    assert.equal(first.counts.ready, 1);
+    assert.equal(first.counts.pending, 4);
+
+    const resumed = await api.prepareEvidenceConcurrent({ ...options, extract: saved });
+    assert.equal(resumed.status, 'complete');
+    assert.equal(resumed.processed, 4);
+    assert.equal(resumed.counts.ready, 5);
+    assert.equal(api.inspectEvidence(options).verified, 5);
+});
+
+test('并行取证收到停止信号后保存已派发的完整证据，允许原同步入口继续', async t => {
+    const site = workspace(Array.from({ length: 3 }, (_, i) => ({
+        id: `paper-${i + 1}`, title: `Paper ${i + 1}`
+    })));
+    t.after(() => fs.rmSync(site.root, { recursive: true, force: true }));
+    const runId = 'adadadad-adad-4dad-8dad-adadadadadad';
+    const options = { evidenceRunsRoot: site.runs, runId, discoveryHandle: site.handle, apply: true,
+        all: true, expectedTotal: 3, concurrency: 2 };
+    const saved = extractorWith(fixture('acl.txt'));
+    const controller = new AbortController();
+    let runs = 0;
+    await assert.rejects(api.prepareEvidenceConcurrent({ ...options, signal: controller.signal,
+        extract: async (...args) => {
+            runs += 1;
+            await new Promise(resolve => setImmediate(resolve));
+            controller.abort(new Error('operator stopped'));
+            return saved(...args);
+        } }), /operator stopped/);
+    assert.equal(runs, 2);
+    assert.equal(api.inspectEvidence(options).counts.pending, 1);
+    assert.equal(fs.existsSync(path.join(site.runs, runId, '.operation.lock')), false);
+    assert.equal(api.prepareEvidence({ ...options, extract: saved }).status, 'complete');
+});
+
+test('仍可写入原运行的提取进程阻止同步和并发接管', async t => {
+    const site = workspace();
+    t.after(() => fs.rmSync(site.root, { recursive: true, force: true }));
+    const runId = 'aeaeaeae-aeae-4eae-8eae-aeaeaeaeaeae';
+    const options = { evidenceRunsRoot: site.runs, runId, discoveryHandle: site.handle,
+        apply: true, concurrency: 2, extract: extractorWith(fixture('acl.txt')) };
+    const directory = path.join(site.runs, runId);
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const workerLock = path.join(directory, `.extractor-${'a'.repeat(64)}`);
+    const { withFileLock } = require('../scripts/lib/file-lock.js');
+    await withFileLock(workerLock, async () => {
+        assert.throws(() => api.prepareEvidence(options), /previous extraction worker/);
+        await assert.rejects(api.prepareEvidenceConcurrent(options), /previous extraction worker/);
+        assert.equal(fs.existsSync(path.join(directory, 'state.json')), false);
+    });
+    assert.equal((await api.prepareEvidenceConcurrent(options)).status, 'complete');
+});
 
 test('证据运行公开入口在建目录、加锁或读取路径前拒绝非法运行 ID', t => {
     const site = workspace();

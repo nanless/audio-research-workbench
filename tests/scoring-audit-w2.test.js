@@ -116,6 +116,52 @@ describe('PC-P1-6 + NEW-P1-5: scoring-audit-contract precision & guardrails', ()
         }
     });
 
+    it('accepts the strongest closed comparator in an impact reason while rejecting the paper’s own closed status', () => {
+        const evidenceIds = new Set([...ALLOWED, 'A_LIMITS']);
+        const actualReason = '[A_SUMMARY] 在说话人定位漏检率与Hard识别及LRS3音视频识别上显著优于同尺度开源基线并在When指标超越闭源最强，[A_LIMITS] 残余47.1%中身份误归约25%且人数增至3时退化表明仍是细分赛道扎实推进，属音视频说话人核心贡献';
+        const parseImpact = impactReason => scoring.parseScoringAuditResult(
+            JSON.stringify(makePayload({ impactReason })), evidenceIds
+        ).dimensions.impact.reason;
+
+        assert.equal(parseImpact(actualReason), actualReason);
+        const explicitModel = '[A_SUMMARY] 在When指标上超越闭源最强模型，推进了音视频说话人识别。';
+        assert.equal(parseImpact(explicitModel), explicitModel);
+        assert.throws(() => parseImpact(`${actualReason}，但本文闭源且未提供代码。`), /其他维度的扣分事实/);
+        assert.throws(() => parseImpact('[A_SUMMARY] 本文闭源最强模型尚未开放，影响其使用范围。'), /其他维度的扣分事实/);
+    });
+
+    it('accepts exact numeric and terminal closed comparators in a saved impact reason', () => {
+        const evidenceIds = new Set([...ALLOWED, 'SCORING_SOURCE_14/25']);
+        const actualReason = '[SCORING_SOURCE_14/25] 在定位0.8%大幅低于Qwen3-Omni-flash的2.8%与Gemini3-Pro的12.8%及难集识别21.1%低于对照33.2%上刷新开源表现并在LRS3上逼近专用Auto-AVSR，[A_SUMMARY] 但整体VR-SDR的47.1%仍落后闭源36.6%且验证落后闭源，属细分赛道扎实推进而非跨任务范式外溢';
+        const parseImpact = impactReason => scoring.parseScoringAuditResult(
+            JSON.stringify(makePayload({ impactReason })), evidenceIds
+        ).dimensions.impact.reason;
+
+        assert.equal(parseImpact(actualReason), actualReason);
+        for (const comparison of ['验证仍落后闭源。', '整体47.1%落后闭源36.6%。', '验证落后闭源，仍有改进空间。']) {
+            assert.equal(parseImpact(`[A_SUMMARY] ${comparison}`), `[A_SUMMARY] ${comparison}`);
+        }
+        for (const selfStatus of [
+            `${actualReason}，本文仍闭源。`,
+            '[A_SUMMARY] 验证结果仍落后，且本文仍闭源。',
+            '[A_SUMMARY] 整体结果落后，闭源36.6%的数据限制论文的独立复现。'
+        ]) {
+            assert.throws(() => parseImpact(selfStatus), /其他维度的扣分事实/);
+        }
+    });
+
+    it('accepts a named closed comparator in an explicitly identified baseline list', () => {
+        const baselineList = '[A_RESULTS] 主基准纳入Gemini3-Pro闭源最强与OLA/VITA/Qwen系列及同尺度SFT基线，[SCORING_SOURCE_18/25] 表5给出仅基础、仅增量、双流与管线的直接受控对照，[A_RESULTS] 覆盖VoxMM Hard集与LRS2/LRS3及LibriSpeech多集';
+        const evidenceIds = new Set([...ALLOWED, 'SCORING_SOURCE_18/25']);
+        const parseExperiments = expReason => scoring.parseScoringAuditResult(
+            JSON.stringify(makePayload({ expReason })), evidenceIds
+        ).dimensions.experimentalSufficiency.reason;
+
+        assert.equal(parseExperiments(baselineList), baselineList);
+        assert.throws(() => parseExperiments(`${baselineList}，但本文数据集未公开。`), /其他维度的扣分事实/);
+        assert.throws(() => parseExperiments('[A_RESULTS] 本文纳入Gemini3-Pro闭源最强系统生成预测，代码未提供。'), /其他维度的扣分事实/);
+    });
+
     it('preserves truthful partial-release openSource reason while still overwriting false denial of verified available resources or below-partial score', () => {
         const srcText = 'Code is publicly available at https://github.com/AudioLab/OpenCode.';
         const idBody = {

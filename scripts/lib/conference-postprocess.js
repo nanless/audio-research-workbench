@@ -605,13 +605,42 @@ function buildFormulaEvidenceRecord(source) {
     return { ...body, evidenceSha256: stableHash(body) };
 }
 
+function collapsedPdfHeaderInput(loaded) {
+    if (!loaded.readerPdfSourceHandle || stableHash(loaded.run.capabilities) !== stableHash(PDF_VISUAL_TABLES)) return null;
+    const paper = loaded.analysis.papers[0];
+    const artifacts = loaded.source.sourceDetails.structuredArtifacts;
+    const hasCollapsedTeX = text => typeof text === 'string'
+        && (text.match(/\\text\s*\{/gu) || []).length >= 2 && (text.match(/[↑↓]/gu) || []).length >= 2;
+    const tables = (paper.apiReaderPlan?.tableBindings || []).flatMap(binding => {
+        if (binding?.sourceType !== 'artifact_table' || !binding.cellBindings?.some(cell =>
+            cell.renderedRow === 0 && hasCollapsedTeX(cell.renderedText))) return [];
+        const source = artifacts.tables.find(table => table.ordinal === binding.sourceTableOrdinal
+            && table.sourceDomSha256 === binding.sourceTableDomSha256);
+        const header = source?.matrix?.[0];
+        if (!Array.isArray(header) || !header.slice(1).includes('') || !header.some(hasCollapsedTeX)) return [];
+        return [{ tableIndex: binding.tableIndex, sourceTableOrdinal: source.ordinal,
+            sourceTableDomSha256: source.sourceDomSha256, caption: source.caption }];
+    });
+    if (!tables.length) return null;
+    const source = require('./conference-source-context').readerPdfSourceForContext(loaded.readerPdfSourceHandle);
+    const snapshot = loaded.source.sourceSnapshotBinding;
+    const pdfSha256 = snapshot.sourceBinding.pdfSha256;
+    if (source.paperId !== loaded.run.paperId || source.sourceSnapshotSha256 !== loaded.run.sourceSnapshotSha256
+        || stableHash(snapshot) !== source.sourceSnapshotSha256 || source.pdfSha256 !== pdfSha256
+        || sha256(source.pdf) !== pdfSha256) fail('回放表头的原会议 PDF 来源不一致。');
+    source.assertUnchanged();
+    return { pdfSha256, pdfBase64: source.pdf.toString('base64'), sourceSnapshotBinding: snapshot, tables };
+}
+
 function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementation) {
     const assignment = buildAssignment(loaded, tagCatalog); if (assignment.status !== 'assigned') return { assignment };
     const stem = safeStem(loaded), conferenceId = loaded.run.conference.id;
     const date = loaded.run.completionReceipt.completedAt.slice(0, 10);
+    const pdfTableHeaderInput = collapsedPdfHeaderInput(loaded);
     const packet = { paper: { ...structuredClone(loaded.analysis.papers[0]), paper_id: loaded.run.paperId }, tagMetadata: assignment,
         tagCatalog,
         sourceText: loaded.source.sourceDetails.text,
+        ...(pdfTableHeaderInput ? { pdfTableHeaderInput } : {}),
         ...(loaded.publicationEvidence ? { publicationEvidence: require('./conference-reader-publication-evidence')
             .exportPublicationEvidence(loaded.publicationEvidence).descriptor } : {}),
         paper_id: loaded.run.paperId, conference: loaded.run.conference, capabilities: loaded.run.capabilities,

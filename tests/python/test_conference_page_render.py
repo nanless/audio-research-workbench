@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -31,6 +32,57 @@ def stable_sha(value):
 
 
 class ConferencePageRenderTest(unittest.TestCase):
+    def test_collapsed_metric_spans_follow_pdf_glyph_boundaries(self):
+        from conference_pdf_table_header_display import _metric_segments
+
+        glyphs = [{'c': label} for label in ('FD', r'_{\text{PANNs}}', '↓', 'IS', '↑')]
+        segments = _metric_segments(glyphs)
+        self.assertEqual([match.groups() for match, _ in segments],
+                         [('FD', 'PANNs', '↓'), ('IS', None, '↑')])
+        self.assertEqual([part for _, part in segments], [glyphs[:3], glyphs[3:]])
+        with self.assertRaisesRegex(ValueError, '字形跨越多个指标'):
+            _metric_segments([*glyphs[:2], {'c': '↓IS'}, glyphs[-1]])
+
+    def test_table_display_pdf_must_match_original_source_snapshot_and_reader(self):
+        raw = b'%PDF-1.7 authenticated payload'
+        source_text = 'original PDF text'
+        pdf_sha = hashlib.sha256(raw).hexdigest()
+        source_sha = hashlib.sha256(source_text.encode()).hexdigest()
+        paper = {'paper_id': 'conference:eccv:2026:conference-paper-id:test', 'sourceSha256': source_sha}
+        stage = {'sourceBindingsSourceTextSha256': source_sha}
+        descriptor = MODULE.protocols.record('conference-pdf-source', {
+            'kind': 'local_pdf', 'pdfSha256': pdf_sha, 'pdfBytes': len(raw),
+        })
+        descriptor['descriptorSha256'] = stable_sha(descriptor)
+        snapshot = MODULE.protocols.record('conference-source-snapshot-binding', {
+            'paperId': paper['paper_id'], 'pdfDescriptor': descriptor,
+            'sourceBinding': {'textSha256': source_sha, 'pdfSha256': pdf_sha,
+                              'pdfDescriptorSha256': descriptor['descriptorSha256']},
+        })
+        assignment = {'sourceSnapshotSha256': stable_sha(snapshot)}
+        evidence = {'pdfBase64': base64.b64encode(raw).decode(), 'pdfSha256': pdf_sha,
+                    'sourceSnapshotBinding': snapshot, 'tables': [{}]}
+
+        def verify(candidate=evidence, current_stage=stage):
+            return MODULE.authenticated_table_pdf(candidate, paper, assignment, current_stage, source_text)
+
+        self.assertEqual(verify(), raw)
+        altered = raw.replace(b'payload', b'content')
+        altered_sha = hashlib.sha256(altered).hexdigest()
+        forged = {**evidence, 'pdfBase64': base64.b64encode(altered).decode()}
+        with self.assertRaisesRegex(ValueError, '原 PDF 内容指纹变化'):
+            verify(forged)
+        forged['pdfSha256'] = altered_sha
+        with self.assertRaisesRegex(ValueError, '与原 PDF 内容指纹不一致'):
+            verify(forged)
+        forged_snapshot = copy.deepcopy(snapshot)
+        forged_snapshot['pdfDescriptor']['pdfSha256'] = altered_sha
+        forged_snapshot['sourceBinding']['pdfSha256'] = altered_sha
+        with self.assertRaisesRegex(ValueError, '与原会议来源快照不一致'):
+            verify({**forged, 'sourceSnapshotBinding': forged_snapshot})
+        with self.assertRaisesRegex(ValueError, '已完成 Reader 的来源文本不一致'):
+            verify(current_stage={'sourceBindingsSourceTextSha256': '0' * 64})
+
     def test_current_source_resource_view_preserves_old_identity_and_rejects_release_claims(self):
         packet = self.packet()
         paper = packet['paper']

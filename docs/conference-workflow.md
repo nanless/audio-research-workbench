@@ -135,10 +135,12 @@ npm run conference:evidence -- verify \
 npm run conference:evidence -- apply \
   --catalog iwslt-2026.json --report iwslt-2026-report.json \
   --run 00000000-0000-4000-8000-000000000001 \
-  --all --expected-total 39
+  --all --expected-total 39 --concurrency 3
 ```
 
-这样既避免误启动数万篇任务，也减少小批次恢复时反复扫描已有回执的本地开销。状态保存在 `data/runtime/conference-filter-evidence-runs/<runId>/`。恢复先重验已完成成员的回执、摘要定位结果、文本及解析证据 SHA；半成品、提取器错误或字节变化都会停止，不能改成排除决定。
+这样既避免误启动数万篇任务，也减少小批次恢复时反复扫描已有回执的本地开销。状态保存在 `data/runtime/conference-filter-evidence-runs/<runId>/`。恢复先重验已完成成员的回执、摘要定位结果、文本及解析证据 SHA。半成品、提取器错误或字节变化都会停止，不能改成排除决定。
+
+`apply` 的 `--concurrency` 范围是 1–6，默认逐篇处理。大批次可用 `--concurrency 3` 同时提取最多三篇，每篇仍从同一份官方 PDF 独立核验，主进程统一写入检查点。并发运行收到 `SIGINT` 或 `SIGTERM` 后停止派发，等这一组在途论文结束，保存核验通过的结果再退出。组内有提取失败时同样保留其他已核验结果，随后报告失败。恢复时沿用原运行编号，并确认前次运行及其提取子进程已经退出。
 
 非 AAAI 会议继续使用不带 `profile` 的默认定位实现。只有 `aaai-2026` 使用 `conference-abstract-bare-introduction-profile`（带结构指纹），允许前两页唯一独占行 `Introduction` 作为摘要终点。实现 SHA 必须来自代码登记表，CLI 不接受任意 profile/hash；更换 profile 必须建立新运行，不能改写旧回执。
 
