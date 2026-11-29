@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**489** 个运行时文件（顶层 Node 93 · 顶层 Python 102 · `lib/` 内部库 294）。
+总计：**491** 个运行时文件（顶层 Node 93 · 顶层 Python 103 · `lib/` 内部库 295）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -103,7 +103,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（102）
+## 顶层 Python 入口与共享模块（103）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -123,6 +123,7 @@
 | `build-tag-preview.py` | 根据历史博客元数据生成私有标签预览，不改写论文页面。 |
 | `conference_extractor.py` | 对暂存的会议 PDF 做本地确定性抽取。 |
 | `conference_layout_extractor.py` | 会议 PDF 增强型确定性本地布局抽取器。 |
+| `conference_pdf_table_header_display.py` | Rebuild a collapsed metric header for display from one sealed conference PDF. |
 | `conference_publication_figure_crop.py` | Deterministic publication pixels; never Reader/model-input authority. |
 | `conference_publication_figure_view_replay.py` | Pure read-only view transform; output is NEVER source/review/publication authority. |
 | `conference_publication_figure_view.py` | Immutable publication-only figure views. |
@@ -210,7 +211,7 @@
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 
-## 内部支撑库（`scripts/lib/`）（294）
+## 内部支撑库（`scripts/lib/`）（295）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -268,6 +269,7 @@
 | `lib/conference-reader-signed-draft.js` | Read-only inspection of an actual sealed conference Reader. Representation |
 | `lib/conference-recovery-grant.js` | Explicit, immutable additional budgets. A caller's JSON is never the runtime |
 | `lib/conference-retained-source-replay.js` | 已完成来源升级进程可能同时保留原抽取与升级抽取。按原分析实际绑定的 |
+| `lib/conference-review-reanalysis.js` | Explicit blog-review-failure-bound full paper re-analysis for conference processes. |
 | `lib/conference-run.js` | 保存会议论文的成员、处理分组与状态变化，并通过哈希核验记录。 |
 | `lib/conference-source-context.js` | 从当前进程核验过的会议计划及来源清单指定的本地文件，构建只包含来源资料的分析上下文。 |
 | `lib/conference-source-correction-format.js` | Node 内部共享支撑模块 |
