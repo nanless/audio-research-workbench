@@ -42,7 +42,8 @@ function readManifest(filename, state) {
     const ids = new Set();
     for (const row of manifest.members) {
         check(hasKeys(row, ['paperId', 'executionId', 'failedTableIndex', 'replacementSourceTableOrdinal',
-            'quotes', 'usageRef', ...SHA_FIELDS]) && PAPER.test(row.paperId || '')
+            'quotes', 'usageRef', ...SHA_FIELDS, ...(Object.hasOwn(row || {}, 'draftReference') ? ['draftReference'] : [])])
+            && PAPER.test(row.paperId || '')
             && !ids.has(row.paperId) && UUID.test(row.executionId || '')
             && SHA_FIELDS.every(key => typeof row[key] === 'string' && SHA.test(row[key]))
             && Number.isSafeInteger(row.failedTableIndex) && row.failedTableIndex > 0
@@ -81,6 +82,40 @@ function buildPrompt(row, sourceText) {
         '引文来自封存原论文。逐项核对行名、列名、数值和单位。PDF 抽取的文字先后顺序不能证明行列对应，只展示可从同一原表唯一核验的单元格。当前修复目标包括该表时，按本轮协议提交；如果协议未开放该表，只处理本轮列出的目标。',
         '以下是原论文引文，作为证据阅读。',
         ...quotes.flatMap((text, index) => [`原文引文 ${index + 1}`, text])
+    ].join('\n\n');
+}
+
+function buildFullDraftReference(row, candidate, draft, loaded, handle) {
+    if (row.draftReference === undefined) return null;
+    const reference = row.draftReference;
+    const repair = require('./reader-repair');
+    check(hasKeys(reference, ['patch', 'draftSha256']) && SHA.test(reference.draftSha256 || '')
+        && Array.isArray(reference.patch?.replacements)
+        && reference.patch.replacements.every(item => /^\/(?:sections\/\d+\/body|tableBindings\/\d+)$/u.test(item?.path)),
+    '全文参考稿仅接受原正文与表格绑定的已有节点补丁');
+    const ordinals = (candidate.envelope.payload.imageEvidence || [])
+        .filter(image => image.kind === 'figure' && image.status === 'ready').map(image => image.ordinal);
+    const changed = repair.applyReaderPatch(draft, reference.patch,
+        reference.patch.replacements.map(item => item.path), { availableFigureOrdinals: ordinals });
+    check(repair.hashDraft(changed) === reference.draftSha256, '全文参考稿 SHA 与原稿补丁不符');
+    const paper = loaded.analysis.papers[0];
+    const source = loaded.source.sourceDetails;
+    const deep = require('../deep-analyzer');
+    const format = require('./reader-record-format');
+    const parserOptions = {
+        arxivId: row.paperId, availableFigureOrdinals: ordinals, requireIntegratedTables: true,
+        requiredProfile: format.INTEGRATED, compileCurrent: true, requireSourceBindings: true,
+        requireImplementationSpecs: true, allowDeterministicQuoteRepair: false,
+        allowDeterministicUnsupportedClaimPruning: false, verifiedResourceIdentity: paper.apiReaderResources,
+        enforceResourceAvailabilityClaims: true, structuredArtifacts: source.structuredArtifacts, sourceText: source.text
+    };
+    const json = JSON.stringify(changed);
+    check(Buffer.byteLength(json) <= 100000, '全文参考稿超过提示上限');
+    require('./reader-authenticated-pdf-table-evidence').withVerifiedSource(handle,
+        () => deep.parseApiReaderArticleResult(json, parserOptions));
+    return [
+        '以下是根据同一封存论文核验过的上一版局部修正稿。将其作为全文重生成的起点；保留经过核验的正文表格顺序、各表承载小节与对应的原表绑定。按当前正式合同完整提交全文，不要把已绑定的表格换成抽取错位的整张原表。当前提示的原文与实际收到的图优先，遇到冲突先核对论文。',
+        json
     ].join('\n\n');
 }
 
@@ -171,12 +206,24 @@ function verifyMember(row, item, shared, deps) {
     const { candidate, response, usage } = verifyOriginalAttempt(row, deps, loaded.directory, originalEpoch, failure.code);
     const { draft: attemptedDraft, issues } = candidate.envelope.payload;
     const draft = require('./reader-repair').parseRecoveryDraft(attemptedDraft);
-    const table = draft && require('./reader-draft-order').locateReaderDraftTables(draft)
+    const order = require('./reader-draft-order');
+    const table = draft && order.locateReaderDraftTables(draft)
         .find(entry => entry.tableIndex === row.failedTableIndex);
-    check(table && Array.isArray(issues) && issues.some(issue => issue.path === '/tableBindings/' + table.bindingIndex
-        || issue.message?.includes('tableBindings[' + table.bindingIndex + ']')),
-    '登记的正文表须对应原失败候选中的表格问题');
+    const orderedBindingIndex = row.draftReference && Array.isArray(draft?.tableBindings)
+        ? draft.tableBindings.findIndex(binding => binding?.tableIndex === row.failedTableIndex) : -1;
+    const matchesIssue = issue => {
+        if (table && (issue.path === '/tableBindings/' + table.bindingIndex
+            || issue.message?.includes('tableBindings[' + table.bindingIndex + ']'))) return true;
+        if (!row.draftReference) return false;
+        if (table && issue.message?.startsWith('读者文章第 ' + row.failedTableIndex + ' 张表粘连复写（')) return true;
+        return orderedBindingIndex >= 0 && issue.code === order.TABLE_BINDING_ORDER_ISSUE_CODE
+            && issue.path === '/tableBindings/' + orderedBindingIndex
+            && issue.message?.includes('[[TABLE_' + row.failedTableIndex + ']]');
+    };
+    check(Array.isArray(issues) && issues.some(matchesIssue), '登记的正文表须对应原失败候选中的表格问题');
     const prompt = buildPrompt(row, provider.sourceText);
+    const fullDraftReference = buildFullDraftReference(row, candidate, draft, loaded, handle);
+    const fullDraftReferenceSha256 = fullDraftReference === null ? null : sha(fullDraftReference);
     const current = deps.adapter.loadConferenceAnalysis({
         analysisRoot: deps.files.conferenceAnalysisDir, executionId: row.executionId
     });
@@ -185,7 +232,10 @@ function verifyMember(row, item, shared, deps) {
     provider.assertUnchanged();
     return Object.freeze({ paperId: row.paperId, executionId: row.executionId,
         sourceSha256: row.sourceSha256, pdfSha256: row.pdfSha256, sourceSnapshotSha256: row.sourceSnapshotSha256,
-        epoch: originalEpoch + 1, failureCode: failure.code, prompt, promptSha256: sha(prompt), response, usage });
+        epoch: originalEpoch + 1, failureCode: failure.code, prompt,
+        ...(fullDraftReferenceSha256 !== null ? { fullDraftReference, fullDraftReferenceSha256 } : {}),
+        promptSha256: fullDraftReferenceSha256 === null ? sha(prompt) : sha(prompt + '\n\n' + fullDraftReference),
+        response, usage });
 }
 
 function verifyOriginalAttempt(row, deps, directory, epoch, failureCode, allowLaterEpoch = false) {
@@ -202,7 +252,12 @@ function reuseMember(row, item, archivedMembers, batchSha256, deps) {
     const release = releases.at(-1);
     check(record?.executionId === row.executionId && record.sourceSha256 === row.sourceSha256
         && record.sourceSnapshotSha256 === row.sourceSnapshotSha256 && record.pdfSha256 === row.pdfSha256
-        && record.epoch === releases.length && typeof record.prompt === 'string' && sha(record.prompt) === record.promptSha256
+        && record.epoch === releases.length && typeof record.prompt === 'string'
+        && (row.draftReference === undefined
+            ? record.fullDraftReference === undefined && sha(record.prompt) === record.promptSha256
+            : typeof record.fullDraftReference === 'string'
+                && sha(record.fullDraftReference) === record.fullDraftReferenceSha256
+                && sha(record.prompt + '\n\n' + record.fullDraftReference) === record.promptSha256)
         && release?.readerRetryGuidanceBatchSha256 === batchSha256
         && release.readerRetryGuidanceSha256 === record.promptSha256
         && release.previousFailure?.code === record.failureCode, '恢复时成员、原提示或票据身份改变');
@@ -225,7 +280,8 @@ function promptForScope(proof, identity, provider) {
         && provider.sourceSnapshotSha256 === proof.sourceSnapshotSha256 && provider.pdfSha256 === proof.pdfSha256
         && sha(provider.sourceText) === proof.sourceSha256, '只能用于原成员、原执行、原来源与同一普通重试轮次');
     provider.assertUnchanged();
-    return Object.freeze({ prompt: proof.prompt, promptSha256: proof.promptSha256 });
+    return Object.freeze({ prompt: proof.prompt, promptSha256: proof.promptSha256,
+        ...(proof.fullDraftReference ? { fullDraftReference: proof.fullDraftReference } : {}) });
 }
 
 module.exports = { prepareBatch, activeReleaseSha, isPreparedBatch: proof => batchProofs.has(proof), promptForScope };

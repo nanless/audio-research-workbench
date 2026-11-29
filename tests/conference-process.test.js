@@ -3114,6 +3114,19 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
         JSON.stringify({ contract: 'conference-reader-retry-guidance-v1', processId: before.processId,
             processStateSha256, members: [member] }), { mode: 0o600 });
     const draft = { sections: [{ body: '[[TABLE_1]]' }] };
+    const repair = require('../scripts/lib/reader-repair');
+    const codec = require('../scripts/lib/protocol-codec');
+    const deep = require('../scripts/deep-analyzer');
+    const revisedDraft = { sections: [{ body: '参考稿保留原表顺序。\n\n[[TABLE_1]]' }] };
+    const draftReference = { patch: { ...codec.recordHeader(1, 'reader-node-patch'),
+        draftSha256: repair.hashDraft(draft),
+        replacements: [{ path: '/sections/0/body', oldSha256: repair.hashDraft(draft.sections[0].body),
+            value: revisedDraft.sections[0].body }] }, draftSha256: repair.hashDraft(revisedDraft) };
+    t.mock.method(deep, 'parseApiReaderArticleResult', (raw, parserOptions) => {
+        assert.deepEqual(JSON.parse(raw), revisedDraft);
+        assert.equal(parserOptions.requireSourceBindings, true);
+        assert.equal(parserOptions.sourceText, sourceText);
+    });
     t.mock.method(require('../scripts/lib/reader-repair'), 'parseRecoveryDraft', input => input);
     t.mock.method(candidate, 'verifyFailedReader', input => {
         assert.equal(input.epoch, 0);
@@ -3136,7 +3149,7 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
     t.mock.method(require('../scripts/lib/reader-authenticated-pdf-table-evidence'), 'withVerifiedSource',
         (_handle, callback) => callback());
     Object.assign(deps, { adapter: { loadConferenceAnalysis: () => ({
-        directory, run: { paperId, status: 'partial', sourceSnapshotSha256: row.sourceSnapshotSha256 },
+        directory, source: { sourceDetails }, run: { paperId, status: 'partial', sourceSnapshotSha256: row.sourceSnapshotSha256 },
         analysis: { status: 'partial', papers: [{ sourceSha256: sourceHash,
             latestAnalysisAttemptErrorCode: 'READER_REPAIR_ATTEMPTS_EXHAUSTED', latestAnalysisAttemptRetryable: false,
             latestAnalysisAttemptErrorScope: 'paper', analysisManifest: { stages: { apiReaderArticle: { status: 'invalid_output' } } } }] },
@@ -3150,14 +3163,20 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
         [{ ...row, executionId: firstState.items[plainId].analysisRunId }, migrated.stateSha256, /成员、分析执行/],
         [{ ...row, sourceSha256: H('wrong source') }, migrated.stateSha256, /封存 PDF/],
         [{ ...row, failedTableIndex: 2 }, migrated.stateSha256, /原失败候选中的表格问题/],
-        [{ ...row, quotes: [{ ...row.quotes[0], byteStart: 1 }] }, migrated.stateSha256, /UTF-8 字节或 SHA/]
+        [{ ...row, quotes: [{ ...row.quotes[0], byteStart: 1 }] }, migrated.stateSha256, /UTF-8 字节或 SHA/],
+        [{ ...row, draftReference: { ...draftReference, draftSha256: H('different draft') } },
+            migrated.stateSha256, /参考稿 SHA/],
+        [{ ...row, draftReference: { ...draftReference, patch: { ...draftReference.patch,
+            replacements: [{ path: '/figurePlacements/0', oldSha256: H('figure'), value: {} }] } } },
+            migrated.stateSha256, /已有节点补丁/]
     ];
     for (const [member, stateSha, expectedError] of variants) {
         writeManifest(member, stateSha);
         await assert.rejects(run({ processPaper: blockedDispatch }), expectedError);
         assert.equal(readState().stateSha256, migrated.stateSha256);
     }
-    writeManifest();
+    const referencedRow = { ...row, draftReference };
+    writeManifest(referencedRow);
     const prompts = [];
     const processPaper = async (_context, _shared, item, _deps, hint) => {
         if (item.paperId === plainId) {
@@ -3169,7 +3188,8 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
         }
         assert.equal(hint.epoch, 1);
         assert.ok(hint.prompt.includes(quote.toString('utf8')));
-        assert.equal(hint.promptSha256, sha256(hint.prompt));
+        assert.ok(hint.fullDraftReference.includes(JSON.stringify(revisedDraft)));
+        assert.equal(hint.promptSha256, sha256(hint.prompt + '\n\n' + hint.fullDraftReference));
         if (item.attempts === originalItem.attempts) throw Object.assign(Error('provider stopped once'),
             { code: 'MODEL_HTTP_TRANSIENT', scope: 'run', retryable: false });
         const deep = require('../scripts/deep-analyzer.js');
@@ -3194,7 +3214,9 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
         await render(true);
         await render(false);
         assert.ok(prompts[0].includes(hint.prompt));
+        assert.ok(prompts[0].includes(hint.fullDraftReference));
         assert.ok(!prompts[1].includes(hint.prompt));
+        assert.ok(!prompts[1].includes(hint.fullDraftReference));
         assert.throws(() => scope.withConferenceAnalysisSource({ ...identity, readerRetryEpoch: hint.epoch + 1,
             readerRetryGuidance: hint }, () => assert.fail('cross-epoch prompt')), /同一普通重试轮次/);
         await scope.withConferenceAnalysisSource({ ...identity, readerRetryGuidance: hint }, async () => {
@@ -3231,9 +3253,9 @@ test('原批普通 Reader 提示经后处理迁移登记，系统中断后同票
     assert.ok(stalled.items[plainId].retryNotBefore, 'paper retry retained its prior cooldown');
     await assert.rejects(migration.migrateAndRun({ ...options, retryFailed: true },
         { dependencies: { ...deps, processPaper: blockedDispatch } }), /原 --reader-retry-guidance 清单/);
-    writeManifest({ ...row, quotes: [{ ...row.quotes[0], byteEnd: row.quotes[0].byteEnd - 1 }] });
+    writeManifest({ ...referencedRow, quotes: [{ ...row.quotes[0], byteEnd: row.quotes[0].byteEnd - 1 }] });
     await assert.rejects(run({ processPaper: blockedDispatch }), /使用原清单/);
-    writeManifest();
+    writeManifest(referencedRow);
     const result = await run({ processPaper });
     assert.equal(result.status, 'complete',
         JSON.stringify(Object.values(readState().items).map(item => item.lastFailure).filter(Boolean)));

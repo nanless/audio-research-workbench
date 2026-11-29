@@ -5287,6 +5287,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             arxivId: getPaperArxivId(paper),
             sourceEvidence: fullRegenerationEvidence,
             validationFeedback: [validationFeedback, fullRegenerationTableFeedback, retryGuidance?.prompt,
+                !candidate ? retryGuidance?.fullDraftReference : null,
                 savedInputContinuity?.validationFeedback,
                 require('./lib/conference-analysis-context.js').formatReviewReanalysisPromptWarning(paper),
                 ...(!candidate ? currentIssues.filter(issue => issue.diagnosticOnly === true).map(issueFeedback) : []),
