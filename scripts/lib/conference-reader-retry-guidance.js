@@ -111,7 +111,7 @@ function prepareBatch({ manifestPath, state, directory, shared, deps }) {
             && archive.value.members.length === manifest.value.members.length, '已有提示凭证与原清单不一致');
     } else {
         check(oldReleases.length === 0 && state.stateSha256 === manifest.value.processStateSha256
-            && ['partial', 'running'].includes(state.status) && !state.batchFailure,
+            && state.status === 'partial' && !state.batchFailure,
         '须以已停稳的最新原进程登记一次新清单');
         const incomplete = Object.values(state.items).filter(item => item.status !== 'complete');
         check(incomplete.length > 0 && incomplete.every(item => item.status === 'analysis_partial' && item.lastFailure
