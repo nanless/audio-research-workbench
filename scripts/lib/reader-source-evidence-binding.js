@@ -1173,6 +1173,7 @@ function assessReaderFormulaEligibility(formula) {
 }
 
 function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFormulaBindings, options = {}) {
+    const authenticatedPdfTable = require('./reader-authenticated-pdf-table-evidence');
     let structuredArtifacts = options.structuredArtifacts;
     const sourceText = String(options.sourceText || '');
     const pdfQuoteEvidenceCache = new Map();
@@ -1320,6 +1321,15 @@ function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFor
     // 绝不要用读者能看到的诊断文字替代无支撑的表格单元。下面那些精确的单元/引文闸门会
     // 抛错，交给现有的 Reader 修复循环。
     let renderedTables = extractMarkdownTables(boundArticle);
+    // 同名阈值列的单位和裸值均需锁定原 PDF 几何，不能靠自动裁掉坏列通过。
+    for (const [index, table] of renderedTables.entries()) {
+        if (!authenticatedPdfTable.requiresVggsoundAblationProof(table)) continue;
+        const binding = declaredTableBindings[index];
+        if (binding?.sourceType !== 'source_quotes' || !authenticatedPdfTable.derive(table, binding.sourceQuotes)) {
+            throw new Error(`tableBindings[${index}] VGGSound-Duet Table 5 列头单位或数值与 PDF 几何分组不符；`
+                + '逐值核对 BBox 的 CIoU@0.3(%) 和 Mask 的 CIoU@0.3，并保留完整原行引文。');
+        }
+    }
     const renderedFormulaBlocks = require('../analysis-engine.js').extractVisibleDisplayFormulaBlocks(boundArticle);
     if (renderedFormulaBlocks.length !== formulaBindings.length
         || formulaBindings.some(binding => (
@@ -1333,6 +1343,7 @@ function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFor
     const tablePruningDiagnostics = [];
     if (options.allowDeterministicUnsupportedClaimPruning === true) {
         for (let index = 0; index < renderedTables.length; index += 1) {
+            if (authenticatedPdfTable.requiresVggsoundAblationProof(renderedTables[index])) continue;
             const declared = declaredTableBindings[index];
             const binding = declared || (options.allowDeterministicQuoteRepair === true ? {
                 sourceType: 'source_quotes',
@@ -1602,10 +1613,14 @@ function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFor
             };
         });
         const allQuotes = [...sourceQuotes, ...sealedPdfQuoteEvidence];
-        const authenticatedPdfTable = require('./reader-authenticated-pdf-table-evidence');
+        const requiresGeometry = authenticatedPdfTable.requiresVggsoundAblationProof(rendered);
         const authenticatedPdfTableEvidence = binding.authenticatedPdfTableEvidence !== undefined
+            || requiresGeometry
             || readerTableHeaderUnitEvidenceFailures(rendered, allQuotes, { authenticatedPdf: false }).length
             ? authenticatedPdfTable.derive(rendered, sourceQuotes) : null;
+        if (requiresGeometry && !authenticatedPdfTableEvidence) {
+            throw new Error(`tableBindings[${index}] VGGSound-Duet Table 5 未保留原分组的 PDF 几何凭证。`);
+        }
         if (binding.authenticatedPdfTableEvidence !== undefined) {
             authenticatedPdfTable.assertEvidence(rendered, sourceQuotes, binding.authenticatedPdfTableEvidence);
         }

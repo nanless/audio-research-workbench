@@ -9,17 +9,17 @@ import subprocess
 LIMIT = 8 * 1024 * 1024
 
 
-def read_regular_bytes(filename):
+def read_regular_bytes(filename, *, limit=LIMIT):
     filename = Path(filename)
     if filename.resolve(strict=True) != filename:
         raise ValueError('Evidence forbids symlink paths')
     descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > LIMIT:
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
             raise ValueError('Evidence requires a bounded single-link regular file')
         with os.fdopen(os.dup(descriptor), 'rb') as handle:
-            data = handle.read(LIMIT + 1)
+            data = handle.read(limit + 1)
         after = os.fstat(descriptor)
         named = filename.lstat()
         keys = ('st_dev', 'st_ino', 'st_size', 'st_nlink', 'st_mtime_ns', 'st_ctime_ns')

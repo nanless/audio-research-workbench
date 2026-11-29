@@ -21,6 +21,8 @@ COMPLETE_NUMBER = re.compile(r'[∼~]?[+−-]?\d+(?:\.\d+)?\Z')
 TABLE_NUMBER = r'(?:\d+|(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))'
 TABLE_CAPTION = re.compile(r'^\s*Table\s+' + TABLE_NUMBER + r'\s*[:.]', re.I)
 NEXT_CAPTION = re.compile(r'^\s*(?:Table|Figure|Fig\.)\s*' + TABLE_NUMBER + r'\s*[:.]', re.I)
+VGGSOUND_ABLATION_PDF_SHA256 = 'd6c108f047309ea6cf65fb52f7101d5da77e898ec758a0b6a4fdb3899401ea41'
+VGGSOUND_ABLATION_CAPTION = 'Table 5: Ablation study on VGGSound-Duet.'
 
 
 def surface(value):
@@ -522,6 +524,63 @@ def map_view(grid, table, quotes, document):
     return columns, mapped
 
 
+def vggsound_ablation_view(doc, table, quotes, document):
+    """Verify the two identically named leaves by their actual groups and units."""
+    metric = 'CIoU@0.3'
+    need([compact(value) for value in table['header']] == ['Setting#', metric + '(%)', metric],
+         'vggsound_ablation_requires_original_mixed_unit_columns')
+    captions = [(p.number, box) for p in doc for box in p.search_for(VGGSOUND_ABLATION_CAPTION)]
+    need(len(captions) == 1 and captions[0][0] == 14, 'vggsound_ablation_caption_not_unique')
+    _, caption = captions[0]
+    words = [list(word[:5]) for word in doc[14].get_text('words')
+             if caption.y1 < word[1] < caption.y1 + 70]
+
+    def only(candidates):
+        need(len(candidates) == 1, 'vggsound_ablation_word_not_unique')
+        return candidates[0]
+
+    box_name = only([w for w in words if w[4] == 'VGGSound-Duet'])
+    box_kind = only([w for w in words if w[4] == '(BBox-based)'])
+    mask_name = only([w for w in words if w[4] == 'VGGSound-DuetMask'])
+    leaves = [only([w for w in words if w[4] == name]) for name in (metric + '(%)', metric)]
+    need(box_name[0] < box_kind[0] < mask_name[0] and abs(box_name[1] - box_kind[1]) < 1
+         and box_name[0] < cx(leaves[0]) < box_kind[2] < mask_name[0] < cx(leaves[1]) < mask_name[2]
+         and all(max(box_kind[3], mask_name[3]) < leaf[1] < box_kind[3] + 8 for leaf in leaves)
+         and abs(leaves[0][1] - leaves[1][1]) < 1, 'vggsound_ablation_leaf_group_changed')
+    normalized = [normalize_quote(quote) for quote in quotes]
+    need(any(VGGSOUND_ABLATION_CAPTION in q and 'VGGSound-Duet (BBox-based)' in q
+             and 'VGGSound-DuetMask' in q for q in normalized), 'vggsound_ablation_group_quote_missing')
+    need(any(metric + '(%) AUC (%) CAP CIoU@0.1 ' + metric + ' AUC' in q for q in normalized),
+         'vggsound_ablation_leaf_quote_missing')
+
+    observed = []
+    for i, label in enumerate(('(a)', '(b)', '(c)', '(d)', 'Ours'), 1):
+        owner = only([w for w in words if w[4] == label and w[2] < box_name[0] and w[1] > leaves[0][3]])
+        cells = sorted([w for w in words if abs(w[1] - owner[1]) < 1
+                        and w[0] > 275 and NUMBER.fullmatch(w[4])], key=cx)
+        need(len(cells) == 8, 'vggsound_ablation_full_row_changed')
+        chosen = [only([cell for cell in cells if leaf[0] <= cx(cell) <= leaf[2]]) for leaf in leaves]
+        need(chosen == [cells[2], cells[6]], 'vggsound_ablation_cell_order_changed')
+        observed.append({'sourceRow': i, 'label': owner, 'cells': cells, 'selected': chosen})
+
+    mapped = []
+    for rendered_row, row in enumerate(table['rows'], 1):
+        source = only([r for r in observed if r['label'][4] == surface(row[0])])
+        complete_quote = literal([source['label'], *source['cells']])
+        need(any(complete_quote in q for q in normalized), 'vggsound_ablation_complete_row_quote_missing')
+        need([surface(value) for value in row[1:]] == [cell[4] for cell in source['selected']],
+             'vggsound_ablation_rendered_cell_changed')
+        mapped.append({'row': rendered_row, 'sourceRow': source['sourceRow'], 'rowLabel': source['label'][4],
+                       'values': [{'column': 1, 'sourceColumn': 3, 'value': row[1],
+                                   'sourceValue': source['selected'][0][4], 'unit': '%'}]})
+    order = [row['sourceRow'] for row in mapped]
+    need(order == sorted(set(order)), 'vggsound_ablation_duplicate_or_reordered_rows')
+    return {'grid': {'profile': 'vggsound-duet-ablation-mixed-unit-threshold-v1', 'page': 15,
+                     'captionEvidence': quote_evidence(document, VGGSOUND_ABLATION_CAPTION),
+                     'groups': [[box_name, box_kind], [mask_name]], 'leafWords': leaves, 'sourceRows': observed},
+            'columns': [{'column': 1, 'sourceColumn': 2, 'metric': metric, 'unit': '%'}], 'rows': mapped}
+
+
 def prove_pdf_bytes(raw, table, quotes):
     need(isinstance(table, dict) and set(table) == {'markdown', 'header', 'rows'} and isinstance(table['markdown'], str), 'rendered_table_invalid')
     need(isinstance(table['header'], list) and 2 <= len(table['header']) <= 16 and all(isinstance(v, str) for v in table['header']), 'rendered_headers_invalid')
@@ -531,6 +590,7 @@ def prove_pdf_bytes(raw, table, quotes):
     document = extract_pdf_quote_document(raw)
     need(document.get('available'), 'pdf_unavailable')
     candidates = []
+    pdf_sha = sha(raw)
     with fitz.open(stream=raw, filetype='pdf') as doc:
         need(len(doc) <= 256, 'pdf_page_limit')
         for page in doc:
@@ -558,8 +618,10 @@ def prove_pdf_bytes(raw, table, quotes):
                                 candidates.append({'grid': grid, 'columns': columns, 'rows': rows})
                             except ValueError:
                                 continue
+        if not candidates and pdf_sha == VGGSOUND_ABLATION_PDF_SHA256:
+            candidates.append(vggsound_ablation_view(doc, table, quotes, document))
     need(len(candidates) == 1, 'complete_hierarchical_table_not_unique:' + str(len(candidates)))
-    body = {'contract': CONTRACT, 'pdfSha256': sha(raw), 'rawFullTextSha256': document['rawFullTextSha256'],
+    body = {'contract': CONTRACT, 'pdfSha256': pdf_sha, 'rawFullTextSha256': document['rawFullTextSha256'],
             'renderedTableSha256': sha(table['markdown'].encode()), 'extraction': document['extraction'], **candidates[0]}
     return {**body, 'evidenceSha256': stable(body)}
 

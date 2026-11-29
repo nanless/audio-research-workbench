@@ -462,6 +462,65 @@ class ConferencePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(M.ConferencePublicationError, 'generation 身份不一致'):
             M.load_source_audit(current, generation)
 
+    def test_two_source_audits_block_original_cached_pages_and_allow_repaired_bytes(self):
+        generation_sha = 'b' * 64
+        records = []
+        permits = []
+        for rule, anchors in M._AUDIT_MARKDOWN_ANCHORS.items():
+            body = '\n\n'.join(anchors)
+            record = self.record(f'content/posts/{rule}.md', f'---\ntitle: audit\n---\n{body}\n'.encode())
+            record['paperId'] = M._AUDIT_PAPERS_BY_RULE[rule]
+            records.append(record)
+            proof = {'contract': M._AUDIT_BATCH_CONTRACT, 'rule': rule, 'paperId': record['paperId'],
+                     'generationSha256': generation_sha, 'pagePath': record['path'],
+                     'pageSha256': record['sourceSha256'], 'claimTexts': list(anchors),
+                     'reviewerKind': 'independent-pdf-source-audit'}
+            proof['auditSha256'] = M.stable(proof)
+            permits.append(M._VerifiedSourceAudit(proof, M._SOURCE_AUDIT_AUTHORITY))
+        unaffected = self.record('content/posts/ordinary-audit-sibling.md')
+        reviewer = FakeReviewer()
+        with mock.patch.object(M, 'load_publish_to_blog', return_value=reviewer), \
+                mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'offline-mock'}):
+            cached = M.review_pages(self.repo, records, workers=1, generation_sha256=generation_sha)
+            common = {'files': records, 'imageFiles': [], 'conferenceId': 'eccv-2026',
+                      'processId': '11111111-1111-4111-8111-111111111111', 'baseHead': 'a' * 40,
+                      'generationSha256': generation_sha}
+            generation = {**M.current_header('conference-blog-generation'), **common}
+            gate = {**M.mechanical_gate_header(), 'status': 'passed', 'implementationSha256': M.gate_fingerprint(),
+                    'pages': [{k: record[k] for k in ('path', 'sourceSha256')} for record in records]}
+            receipt = {**M.current_header('conference-blog-review'), **common, 'contentReview': cached, 'hugo': gate}
+            receipt['reviewSha256'] = M.stable(receipt)
+            M.validate_review(generation, receipt)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '未命中整批唯一目标'):
+                M.review_pages(self.repo, records, source_audit=(permits[0], permits[0]), generation_sha256=generation_sha)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '未命中整批唯一目标'):
+                M.review_pages(self.repo, records, source_audit=tuple(permits), generation_sha256='c' * 64)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '整批正常审查已结束.*2 页拒稿'):
+                M.review_pages(self.repo, [*records, unaffected], workers=1, source_audit=tuple(permits),
+                               generation_sha256=generation_sha)
+            self.assertEqual(reviewer.calls, 3)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '整批正常审查已结束.*2 页拒稿'):
+                M.review_pages(self.repo, [*records, unaffected], workers=1, generation_sha256=generation_sha)
+            self.assertEqual(reviewer.calls, 3)
+            with self.assertRaisesRegex(M.ConferencePublicationError, '当前页面仍有独立 PDF 来源拒稿'):
+                M.validate_review(generation, receipt)
+            repaired = self.record(records[0]['path'], b'---\ntitle: fixed\n---\nCorrected bytes.\n')
+            repaired['paperId'] = records[0]['paperId']
+            self.assertEqual(M.review_pages(self.repo, [repaired])['status'], 'passed')
+        index = M._content_review_failure_index()
+        failures = [M.saved_source_audit_failure(index, record) for record in records]
+        self.assertEqual([len(failure['issues']) for failure in failures], [1, 2])
+        self.assertTrue(all(failure['stage'] == 'text' and 'model' not in failure for failure in failures))
+        self.assertIsNone(M.saved_source_audit_failure(index, repaired))
+
+    def test_table_audit_needs_one_visible_complete_markdown_anchor(self):
+        anchor, = M._AUDIT_MARKDOWN_ANCHORS[M._AUDIT_RULE_4833]
+        self.assertTrue(M._audit_visible_table_anchors(f'正文。\n\n{anchor}\n', (anchor,)))
+        for body in (f'```markdown\n{anchor}\n```', f'<!--\n{anchor}\n-->', f'{anchor}\n\n{anchor}',
+                     f'行内内容 {anchor}\n', anchor.replace('67.1', '67.2')):
+            with self.subTest(body=body[:40]):
+                self.assertFalse(M._audit_visible_table_anchors(body, (anchor,)))
+
     def test_native_image_review_without_view_context_does_not_enter_derived_target_adapter(self):
         record = self.record(data=b'---\ntitle: native\n---\n![image](https://example.invalid/native.png)\n')
         reviewer = FakeReviewer()

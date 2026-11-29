@@ -6,6 +6,8 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const scope = new AsyncLocalStorage();
 const CONTRACT = 'reader-authenticated-pdf-table-evidence-v1';
+const VGGSOUND_ABLATION_PDF_SHA256 = 'd6c108f047309ea6cf65fb52f7101d5da77e898ec758a0b6a4fdb3899401ea41';
+const VGGSOUND_ABLATION_PROFILE = 'vggsound-duet-ablation-mixed-unit-threshold-v1';
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 const stable = value => require('./reader-repair').hashDraft(value);
 const text = value => String(value ?? '').normalize('NFKC').replace(/[*`↑↓]/gu, '').replace(/\s+/gu, ' ').trim();
@@ -41,7 +43,7 @@ const _ZH_SI_UNIT_MAP = Object.freeze({
 });
 function declaration(value) {
     const surface = text(value);
-    const match = /^([A-Za-z][A-Za-z0-9 ._-]{0,63}?)\s*(?:\(\s*(%|dB|ms|s|h|Hz|kHz|MHz|GB|MB|KB|pp)\s*\)|\[\s*(%|dB|ms|s|h|Hz|kHz|MHz|GB|MB|KB|pp)\s*\]|\s+(%))$/iu.exec(surface);
+    const match = /^([A-Za-z][A-Za-z0-9 ._-]{0,63}?(?:@\d+(?:\.\d+)?)?)\s*(?:\(\s*(%|dB|ms|s|h|Hz|kHz|MHz|GB|MB|KB|pp)\s*\)|\[\s*(%|dB|ms|s|h|Hz|kHz|MHz|GB|MB|KB|pp)\s*\]|\s+(%))$/iu.exec(surface);
     if (match) return { metric: compact(match[1]), unit: (match[2] || match[3] || match[4]).toLowerCase() };
     const zhMatch = /^([A-Za-z][A-Za-z0-9 ._-]{0,63}?)\s*(?:\(\s*(毫秒|秒|小时|赫兹|千赫兹|兆赫兹|分贝|百分比)\s*\)|\[\s*(毫秒|秒|小时|赫兹|千赫兹|兆赫兹|分贝|百分比)\s*\])$/u.exec(surface);
     if (zhMatch) return { metric: compact(zhMatch[1]), unit: _ZH_SI_UNIT_MAP[zhMatch[2] || zhMatch[3]] };
@@ -303,6 +305,12 @@ function withVerifiedSource(handle, callback) {
 function withoutVerifiedSource(callback) {
     return scope.run(null, () => require('./reader-authenticated-pdf-footnote-evidence').withoutVerifiedSource(callback));
 }
+function requiresVggsoundAblationProof(table) {
+    const header = table?.header;
+    return scope.getStore()?.source.pdfSha256 === VGGSOUND_ABLATION_PDF_SHA256
+        && header?.length === 3 && compact(header[0]) === 'Setting#'
+        && header.slice(1).every(value => /^CIoU@0\.3(?:\(%\)|\[%\]|%)?$/u.test(compact(value)));
+}
 function derive(table, quotes) {
     const active = scope.getStore(); if (!active) return null;
     if (!table?.header?.some((value, column) => column > 0 && declaration(value))) return null;
@@ -320,11 +328,16 @@ function derive(table, quotes) {
     const reasons = [];
     // Keep the original successful path and its proof bytes unchanged. A failed
     // flat match may only gain units through a complete real-PDF hierarchy.
-    const match = matchLiteralTable(table, quotes, active.document, active.source.sourceText, reasons)
+    const requiresGeometry = requiresVggsoundAblationProof(table);
+    const match = (!requiresGeometry
+        && matchLiteralTable(table, quotes, active.document, active.source.sourceText, reasons))
         || sourceBoundary(() => hierarchicalTable(active.source, table, quotes, active.document));
     if (match?.hierarchicalPdfTableEvidence) reasons.length = 0;
     active.reasons ||= new Map(); active.reasons.set(key, [...new Set(reasons)].slice(0,3));
-    if (!match) { active.cache.set(key, null); return null; }
+    if (!match || (requiresGeometry && match.hierarchicalPdfTableEvidence?.grid?.profile !== VGGSOUND_ABLATION_PROFILE)) {
+        active.cache.set(key, null);
+        return null;
+    }
     const response = sourceBoundary(() => pdfQuotes(active.source, [match.quote]));
     if (!isDeepStrictEqual(response.document, active.document)) sourceBoundary(() => { throw new Error('Authenticated PDF quotation changed'); });
     const quote = response.results?.[0];
@@ -366,11 +379,13 @@ function assertEvidence(table, quotes, proof) {
 }
 function withSavedPaper(paper, callback) {
     const marked = (paper?.apiReaderPlan?.tableBindings || []).filter(binding => binding.authenticatedPdfTableEvidence !== undefined);
-    if (!marked.length) return callback();
     const active = scope.getStore();
+    if (!marked.length && active?.source.pdfSha256 !== VGGSOUND_ABLATION_PDF_SHA256) return callback();
     if (!active || paper.sourceSha256 !== active.sourceTextSha256
         || (paper.directPaperId || paper.id || `arxiv:${paper.arxivId}`) !== active.source.paperId) throw new Error('Saved PDF table paper/source identity differs');
     const tables = require('../analysis-contract').extractMarkdownTables(paper.apiReaderArticle);
+    if (tables.some((table, index) => requiresVggsoundAblationProof(table)
+        && !marked.some(binding => binding.tableIndex === index + 1))) throw new Error('Saved VGGSound-Duet Table 5 lacks geometric column evidence');
     for (const binding of marked) {
         if (binding.sourceType !== 'source_quotes' || !tables[binding.tableIndex - 1]) throw new Error('PDF table proof requires its exact source_quotes table');
         assertEvidence(tables[binding.tableIndex - 1], binding.sourceQuotes, binding.authenticatedPdfTableEvidence);
@@ -378,4 +393,4 @@ function withSavedPaper(paper, callback) {
     return callback();
 }
 module.exports = { CONTRACT, withVerifiedSource, withoutVerifiedSource, derive, coverage, diagnostics, isSourceFailure,
-    assertEvidence, withSavedPaper, matchLiteralTable };
+    assertEvidence, withSavedPaper, matchLiteralTable, requiresVggsoundAblationProof };

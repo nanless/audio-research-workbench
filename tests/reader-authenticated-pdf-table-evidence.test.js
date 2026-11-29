@@ -35,6 +35,23 @@ test('literal PDF表头与行逐项绑定，不借另一表、错列、同数值
         ['Alpha\n0.10\n3.2', 'Beta\n0.20\n4.3'], doc(combined), combined), null);
 });
 
+test('原表可用数字阈值指标头，缺少真实分组的同名列仍拒绝', () => {
+    const source = lines.join('\n').replace('EDT (s)', 'CIoU@0.3(%)');
+    const rendered = markdown.replace('EDT (s)', 'CIoU@0.3(%)');
+    const match = api.matchLiteralTable(table(rendered), [source], doc(source), source);
+    assert.deepEqual(match.columns.map(column => [column.metric, column.unit, column.sourceColumn]),
+        [['CIoU@0.3', '%', 0], ['C50', 'db', 1]]);
+    for (const header of ['CIoU@0.3(%)', 'CIoU@0.3']) {
+        const duplicate = source.replace('C50 (dB)', header);
+        assert.equal(api.matchLiteralTable(table(rendered.replace('C50 (dB)', header)),
+            [duplicate], doc(duplicate), duplicate), null);
+    }
+    const nonnumeric = source.replace('CIoU@0.3(%)', 'CIoU@all(%)');
+    const independent = api.matchLiteralTable(table(rendered.replace('CIoU@0.3(%)', 'CIoU@all(%)')),
+        [nonnumeric], doc(nonnumeric), nonnumeric);
+    assert.deepEqual(independent.columns.map(column => column.metric), ['C50']);
+});
+
 test('caption百分比仅赋予该原表精确英文指标，中文猜译和跨表比例不获能力', () => {
     const raw = ['Table 3: Results [%] of evaluated detectors.', 'Detector', 'Acc.', 'F1',
         'Alpha', '71.7', '40.7', 'Beta', '84.5', '41.6'].join('\n');
@@ -258,6 +275,23 @@ test('已认证scope中无单位表格不提取PDF，不受新能力影响', t =
         assert.equal(api.derive(plain, f.quotes), null);
         assert.deepEqual(api.coverage(plain, f.quotes), []);
     });
+});
+
+test('要求 PDF 几何的表格必须在自动裁列前核对原裸值', t => {
+    const f = fixture(t);
+    const original = require('../scripts/lib/conference-analysis-adapter').sourceDetails(f.handle);
+    const candidate = '| Setting # | CIoU@0.3(%) | CIoU@0.3 |\n|---|---|---|\n|(c)|41.84|25.62|\n|Ours|53.27|33.58|';
+    t.mock.method(api, 'requiresVggsoundAblationProof', table => table.header[0] === 'Setting #');
+    t.mock.method(api, 'derive', (rendered, quotes) => {
+        assert.deepEqual(rendered.rows.at(-1), ['Ours', '53.27', '33.58']);
+        assert.equal(quotes, f.quotes);
+        return null;
+    });
+    assert.throws(() => deep.bindApiReaderSourceEvidence(candidate,
+        [{ tableIndex: 1, sourceType: 'source_quotes', sourceTableOrdinal: null, cellBindings: [], sourceQuotes: f.quotes }], [],
+        { sourceText: original.text, structuredArtifacts: original.structuredArtifacts,
+            allowDeterministicQuoteRepair: true, allowDeterministicUnsupportedClaimPruning: true }),
+    /数值与 PDF 几何分组不符/u);
 });
 
 test('正常Reader已收到付费响应后来源漂移保存原返回稿与次数，原样停止且不补发', async t => {

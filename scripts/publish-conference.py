@@ -2030,6 +2030,78 @@ _AUDIT_SENTENCE = '论文在掩膜评测下用同一指标比较两者，原文�
 _AUDIT_TABLE = '\n\n| Setting # | CIoU@0.3 |\n| --- | --- |\n| (c) | 41.84% |\n| Ours | 53.27% |'
 _AUDIT_CAPTION = 'Table 5: Ablation study on VGGSound-Duet.'
 _SOURCE_AUDIT_AUTHORITY = object()
+_AUDIT_PDF_MAX_BYTES = 64 * 1024 * 1024
+_AUDIT_BATCH_CONTRACT = 'conference-source-audit-batch-v1'
+_AUDIT_RULE_4833 = 'eccv2026-4833-table2-split-model-row'
+_AUDIT_RULE_4882 = 'eccv2026-4882-tables4-and6-merged-cells'
+_AUDIT_PAPERS_BY_RULE = {
+    _AUDIT_RULE: _AUDIT_PAPER,
+    _AUDIT_RULE_4833: 'conference:eccv:2026:conference-paper-id:eccv2026-4833',
+    _AUDIT_RULE_4882: 'conference:eccv:2026:conference-paper-id:eccv2026-4882',
+}
+_AUDIT_MARKDOWN_ANCHORS = {
+    _AUDIT_RULE_4833: (
+        '|  | 67.1 | 72.9 | 80.2 | 66.8 65.0 70.4 |\n| Omni-RRM-7B (sft+rl) |  |  |  |  |',
+    ),
+    _AUDIT_RULE_4882: (
+        '| mapping contextual Score-Representation NDCG | Kendall | Pair-ACC | Top-1 ACC |\n'
+        '| --- | --- | --- | --- |\n'
+        '| Scalar Regression 0.8843 judgments into rigid | 0.1628 | 58.84 | 19.41 |\n'
+        '| Score as Text-CE 0.8817 bounds or discrete tokens | 0.1141 | 56.19 | 27.03 |\n'
+        '| Score as Text-KL 0.8787 induces severe drop. | 0.1324 | 56.94 | 22.44 |\n'
+        '| Scalar Ranking 0.9353 | 0.4515 | 71.07 | 55.80 |',
+        '| Reward NDCG | MRR | Kendall | Pair ACC (%) |\n'
+        '| --- | --- | --- | --- |\n'
+        '| PFT-baseline 0.9353 | 0.7316 | 0.4515 | 71.16 |\n'
+        '| Pair Reward 0.9396 (+0.5%) | 0.7584 (+3.7%) | 0.4700 (+4.1%) | 71.70 (+0.8%) |\n'
+        '| List Reward 0.9339 (-0.2%) | 0.7371 (+0.8%) | 0.4267 (-5.5%) | 70.34 (-1.2%) |\n'
+        '| Dual Rewards 0.9435 (+0.9%) 0.7674 (+4.9%) 0.4899 (+8.5%) 72.38 (+1.7%) |  |  |  |',
+    ),
+}
+_AUDIT_FINDINGS = {
+    _AUDIT_RULE: ('独立封存 PDF 来源审查：Table 5 中设置 (c) 与 Ours 的 41.84% 和 53.27% '
+                  '属于 VGGSound-Duet 边界框组的 CIoU@0.3。掩膜组对应 25.62 和 33.59，原正文混用了评测分组。',),
+    _AUDIT_RULE_4833: (
+        '独立封存 PDF 来源审查：PDF 第 10 页 Table 2 中，Omni-RRM-7B (sft+rl) 同一行的 '
+        'VL-Reward、MM-RewardBench、ShareGPT-Video、Audio-HH、TA2T、Overall 依次是 '
+        '67.1%、72.9%、80.2%、66.8%、65.0%、70.4%。解读表把模型名与数值拆成两行，'
+        '并把最后三列合进同一单元格。须按原列恢复模型与六项数值的对应。',),
+    _AUDIT_RULE_4882: (
+        '独立封存 PDF 来源审查：PDF 第 13 页 Table 4 的列为 Score-Representation、NDCG、'
+        'Kendall、Pair-ACC 和 Top-1 ACC。解读表把方法与 NDCG 值并入首格，还误收了邻近正文。'
+        '原表的 Scalar Regression、Score as Text-CE、Score as Text-KL、Scalar Ranking 的 NDCG '
+        '依次为 0.8843、0.8817、0.8787、0.9353，须恢复各行列归属。',
+        '独立封存 PDF 来源审查：PDF 第 13 页 Table 6 的 Dual Rewards 在 NDCG、MRR、Kendall、'
+        'Pair ACC (%) 四列依次为 0.9435 (+0.9%)、0.7674 (+4.9%)、0.4899 (+8.5%)、72.38 (+1.7%)。'
+        '解读表把方法和这四项放入首格，须按原表逐列恢复。',
+    ),
+}
+
+# Each rule names the physical page, printed caption, and the source regions
+# containing the header and relevant rows. A row can span two print baselines.
+_AUDIT_PDF_TABLES = {
+    _AUDIT_RULE_4833: (
+        (10, 2, 'Table 2: Main results on multi-modal preference benchmarks.',
+         (130, 226, 264, 327, 379, 415, 447, 484),
+         ((205, 220, ('Model', 'VL- Reward', 'MM- RewardBench', 'ShareGPT- Video', 'Audio- HH', 'TA2T', 'Overall')),
+          (506, 514, ('Omni-RRM-7B (sft+rl)', '67.1', '72.9', '80.2', '66.8', '65.0', '70.4'))),
+         ('Omni-RRM-7B (sft+rl)', '67.1', '72.9', '80.2', '66.8', '65.0', '70.4')),
+    ),
+    _AUDIT_RULE_4882: (
+        (13, 4, 'Table 4: Ablation on score representation strategies.',
+         (257, 342, 369, 398, 436, 478),
+         ((261, 264, ('Score-Representation', 'NDCG', 'Kendall', 'Pair-ACC', 'Top-1 ACC')),
+          (273, 275, ('Scalar Regression', '0.8843', '0.1628', '58.84', '19.41')),
+          (283, 286, ('Score as Text-CE', '0.8817', '0.1141', '56.19', '27.03')),
+          (294, 296, ('Score as Text-KL', '0.8787', '0.1324', '56.94', '22.44')),
+          (304, 307, ('Scalar Ranking', '0.9353', '0.4515', '71.07', '55.80'))), ()),
+        (13, 6, 'Table 6: Ablation study of different reward functions',
+         (257, 302, 345, 388, 431, 479),
+         ((511, 514, ('Reward', 'NDCG', 'MRR', 'Kendall', 'Pair ACC (%)')),
+          (555, 560, ('Dual Rewards', '0.9435 (+0.9%)', '0.7674 (+4.9%)', '0.4899 (+8.5%)', '72.38 (+1.7%)'))),
+         ('Dual Rewards', '0.9435', '(+0.9%)', '0.7674', '(+4.9%)', '0.4899', '(+8.5%)', '72.38', '(+1.7%)')),
+    ),
+}
 
 
 class _VerifiedSourceAudit:
@@ -2042,7 +2114,8 @@ class _VerifiedSourceAudit:
     def assert_unchanged(self):
         from git_file_bytes import read_regular_bytes
         try:
-            if any(sha_bytes(read_regular_bytes(filename)) != pinned for filename, pinned in self.pins):
+            if any(sha_bytes(read_regular_bytes(filename, **limits)) != pinned
+                   for filename, pinned, limits in self.pins):
                 raise ValueError('已核验字节改变')
         except (ValueError, OSError) as error:
             raise ConferencePublicationError('独立来源审查原证据在落盘前发生变化') from error
@@ -2097,8 +2170,49 @@ def _audit_pdf_table5(pdf):
         return {'pdfPage': index + 1, 'table': 5, 'metric': 'CIoU@0.3', 'rows': rows}
 
 
+def _audit_pdf_tables(pdf, rule, excerpts):
+    import fitz
+    proofs = []
+    tables = _AUDIT_PDF_TABLES[rule]
+    if len(excerpts) != len(tables):
+        raise ConferencePublicationError('来源审查须绑定每张原表的独立逐字引文')
+    with fitz.open(stream=pdf, filetype='pdf') as document:
+        for (number, table, caption, bounds, expected_rows, tokens), excerpt in zip(tables, excerpts):
+            label = f'PDF 第 {number} 页 Table {table}'
+            if not excerpt.startswith(caption) or not all(token in excerpt for token in tokens):
+                raise ConferencePublicationError(f'{label} 封存逐字引文缺少原表标题或数据')
+            if not tokens and any(' '.join(cells) not in ' '.join(excerpt.split()) for _, _, cells in expected_rows):
+                raise ConferencePublicationError(f'{label} 封存逐字引文缺少完整原表行')
+            captions = [(page.number, rect) for page in document for rect in page.search_for(caption)]
+            if len(captions) != 1 or captions[0][0] != number - 1 or captions[0][1].y1 >= expected_rows[0][0]:
+                raise ConferencePublicationError(f'{label} 的印刷表标题未能唯一定位')
+            words = document[number - 1].get_text('words')
+            rows = []
+            for top, bottom, expectations in expected_rows:
+                row = []
+                for left, right, expected in zip(bounds, bounds[1:], expectations):
+                    matched = [word for word in words if left <= word[0] < right and top <= word[1] <= bottom]
+                    matched.sort(key=lambda word: word[0] if table == 6 else (round(word[1]), word[0]))
+                    seen = ' '.join(word[4] for word in matched)
+                    if seen != expected:
+                        raise ConferencePublicationError(f'{label} 的行列坐标或原值未通过核对：{expected}')
+                    row.append({'text': seen, 'wordBboxes': [[round(coord, 3) for coord in word[:4]] for word in matched]})
+                rows.append(row)
+            proofs.append({'pdfPage': number, 'table': table, 'caption': caption,
+                           'captionBbox': [round(coord, 3) for coord in captions[0][1]], 'rows': rows})
+    return proofs
+
+
+def _audit_visible_table_anchors(content, anchors):
+    from publish_common import mask_protected_markdown_table_regions
+
+    visible = mask_protected_markdown_table_regions(content)
+    return all(content.count(anchor) == 1 and re.search(r'^' + re.escape(anchor) + r'$', visible, re.M)
+               for anchor in anchors)
+
+
 def load_source_audit(filename, generation):
-    """Read one approved assertion after the normal process bundle is verified."""
+    """Read approved assertions after the normal process bundle is verified."""
     from git_file_bytes import read_regular_bytes
 
     conference_id, process_id = generation['conferenceId'], generation['processId']
@@ -2111,23 +2225,41 @@ def load_source_audit(filename, generation):
         if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 65536:
             raise ValueError('需要有大小上限的 0600 清单')
         raw = read_regular_bytes(file)
-        audit = parse_json_bytes(raw, file)
+        manifest = parse_json_bytes(raw, file)
         now = file.lstat()
         if stat.S_IMODE(now.st_mode) != 0o600 or (now.st_dev, now.st_ino, now.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_ctime_ns):
             raise ValueError('来源审查清单在读取期间改变')
     except (OSError, ValueError) as error:
         raise ConferencePublicationError('来源审查清单必须是真实、私有的固定路径：' + str(error)) from error
-    fields = {'contract', 'rule', 'conferenceId', 'processId', 'generationSha256', 'paperId', 'pagePath',
-              'pageSha256', 'analysisExecutionId', 'analysisSha256', 'readerArticleSha256', 'sourceSnapshotSha256',
-              'sourceTextSha256', 'pdfSha256', 'claim', 'excerpt'}
-    if not isinstance(audit, dict) or set(audit) != fields or audit.get('contract') != 'conference-source-audit-v1' \
-            or any(not isinstance(audit[key], str) for key in fields - {'claim', 'excerpt'}) \
-            or audit.get('rule') != _AUDIT_RULE or audit.get('paperId') != _AUDIT_PAPER or conference_id != 'eccv-2026' \
-            or any(audit.get(key) != generation[key] for key in ('conferenceId', 'processId', 'generationSha256')):
+    identity = {key: generation[key] for key in ('conferenceId', 'processId', 'generationSha256')}
+    if not isinstance(manifest, dict) or conference_id != 'eccv-2026' \
+            or any(manifest.get(key) != value for key, value in identity.items()):
         raise ConferencePublicationError('来源审查清单格式、规则或 generation 身份不一致')
-    pages = [row for row in generation['files'] if row.get('kind') == 'paper' and row.get('paperId') == _AUDIT_PAPER]
-    if len(pages) != 1 or pages[0]['path'] != audit['pagePath'] or pages[0]['sourceSha256'] != audit['pageSha256']:
-        raise ConferencePublicationError('来源审查没有绑定唯一真实页面')
+    batch = manifest.get('contract') == _AUDIT_BATCH_CONTRACT
+    if batch:
+        entries = manifest.get('assertions')
+        if set(manifest) != {*identity, 'contract', 'assertions'} or not isinstance(entries, list) \
+                or not 1 <= len(entries) <= len(_AUDIT_MARKDOWN_ANCHORS) \
+                or any(not isinstance(entry, dict) for entry in entries):
+            raise ConferencePublicationError('来源审查批清单格式不一致')
+    else:
+        if manifest.get('contract') != 'conference-source-audit-v1':
+            raise ConferencePublicationError('来源审查清单格式、规则或 generation 身份不一致')
+        entries = [{key: value for key, value in manifest.items() if key not in {*identity, 'contract'}}]
+    string_fields = {'rule', 'paperId', 'pagePath', 'pageSha256', 'analysisExecutionId', 'analysisSha256',
+                     'readerArticleSha256', 'sourceSnapshotSha256', 'sourceTextSha256', 'pdfSha256'}
+    span_fields = {'claims', 'excerpts'} if batch else {'claim', 'excerpt'}
+    rules = _AUDIT_MARKDOWN_ANCHORS if batch else {_AUDIT_RULE: None}
+    for entry in entries:
+        if set(entry) != string_fields | span_fields or any(not isinstance(entry[key], str) for key in string_fields) \
+                or entry['rule'] not in rules or entry['paperId'] != _AUDIT_PAPERS_BY_RULE[entry['rule']]:
+            raise ConferencePublicationError('来源审查清单格式、规则或 generation 身份不一致')
+        if batch:
+            count = len(_AUDIT_MARKDOWN_ANCHORS[entry['rule']])
+            if any(not isinstance(entry[key], list) or len(entry[key]) != count for key in span_fields):
+                raise ConferencePublicationError('来源审查每条规则的正文与原表引文必须完整')
+    if len({entry['paperId'] for entry in entries}) != len(entries):
+        raise ConferencePublicationError('来源审查批清单不能重复绑定单篇')
     generation_file = expected.parent / 'generation.json'
     generation_bytes = read_regular_bytes(generation_file)
     if parse_json_bytes(generation_bytes, generation_file) != generation:
@@ -2136,7 +2268,20 @@ def load_source_audit(filename, generation):
     state_bytes = read_regular_bytes(state_file)
     state = parse_json_bytes(state_bytes, state_file)
     check_self_hash(state, 'stateSha256')
-    item = state.get('items', {}).get(_AUDIT_PAPER, {})
+    shared = [(file, raw), (generation_file, generation_bytes), (state_file, state_bytes)]
+    verified = tuple(_load_source_audit_entry({**identity, 'contract': manifest['contract'], **entry},
+                                             generation, state, shared) for entry in entries)
+    return verified if batch else verified[0]
+
+
+def _load_source_audit_entry(audit, generation, state, shared):
+    from git_file_bytes import read_regular_bytes
+
+    paper_id, rule = audit['paperId'], audit['rule']
+    pages = [row for row in generation['files'] if row.get('kind') == 'paper' and row.get('paperId') == paper_id]
+    if len(pages) != 1 or pages[0]['path'] != audit['pagePath'] or pages[0]['sourceSha256'] != audit['pageSha256']:
+        raise ConferencePublicationError('来源审查没有绑定唯一真实页面')
+    item = state.get('items', {}).get(paper_id, {})
     execution_id = safe_uuid(audit['analysisExecutionId'], '来源审查执行 ID')
     analysis_proof, source_proof = item.get('analysisProof', {}), item.get('sourceProof', {})
     if state.get('status') != 'complete' or state.get('completionReceiptSha256') != generation['completionReceiptSha256'] \
@@ -2157,37 +2302,54 @@ def load_source_audit(filename, generation):
     binding = source['sourceSnapshotBinding']['sourceBinding']
     if sha_bytes(analysis_bytes) != audit['analysisSha256'] or sha_bytes(source_bytes) != run.get('sourceFileSha256') \
             or run.get('completionReceipt', {}).get('receiptSha256') != analysis_proof.get('completionReceiptSha256') \
-            or canonical.get('paperId') != _AUDIT_PAPER or canonical.get('status') != 'complete' \
+            or canonical.get('paperId') != paper_id or canonical.get('status') != 'complete' \
             or source.get('sourceSnapshotSha256') != audit['sourceSnapshotSha256'] \
             or stable(source['sourceSnapshotBinding']) != audit['sourceSnapshotSha256'] \
             or audit['readerArticleSha256'] != sha_bytes(reader) or audit['readerArticleSha256'] != paper.get('apiReaderArticleSha256') \
             or audit['sourceTextSha256'] != sha_bytes(text) or binding.get('textSha256') != audit['sourceTextSha256'] \
             or binding.get('pdfSha256') != audit['pdfSha256']:
         raise ConferencePublicationError('来源审查的原分析、原全文或封存 PDF 字节有变化')
-    claim = _audit_excerpt(reader, audit['claim'], '待核原句')
-    excerpt = _audit_excerpt(text, audit['excerpt'], '封存证据')
-    table_context = (claim + _AUDIT_TABLE).encode()
-    if claim != _AUDIT_SENTENCE or reader.count(claim.encode()) != 1 or reader.count(table_context) != 1 \
-            or not excerpt.startswith(_AUDIT_CAPTION) \
-            or not all(token in excerpt for token in ('(BBox-based)', 'VGGSound-DuetMask', '41.84', '53.27', '25.62', '33.59')):
-        raise ConferencePublicationError('来源审查并非已登记的原句及完整 Table 5 引文')
-    pdf_file = under(RUNTIME, 'official-conference-acquisitions/eccv-2026/pdfs/eccv2026-4648.pdf', '来源审查官方 PDF')
-    pdf = read_regular_bytes(pdf_file)
+    filename = paper_id.rsplit(':', 1)[-1] + '.pdf'
+    pdf_file = under(RUNTIME, f'official-conference-acquisitions/eccv-2026/pdfs/{filename}', '来源审查官方 PDF')
+    pdf_limits = {'limit': _AUDIT_PDF_MAX_BYTES} if rule != _AUDIT_RULE else {}
+    pdf = read_regular_bytes(pdf_file, **pdf_limits)
     if sha_bytes(pdf) != audit['pdfSha256']:
         raise ConferencePublicationError('来源审查的官方 PDF 与认证封存哈希不同')
-    proof = {**audit, 'manifestFileSha256': sha_bytes(raw), 'generationFileSha256': sha_bytes(generation_bytes),
+    proof = {**audit, 'manifestFileSha256': sha_bytes(shared[0][1]), 'generationFileSha256': sha_bytes(shared[1][1]),
              'stateSha256': state['stateSha256'], 'sourceFileSha256': sha_bytes(source_bytes),
-             'reviewerKind': 'independent-pdf-source-audit',
-             'claimText': claim, 'claimTableContextSha256': sha_bytes(table_context), 'tableEvidence': _audit_pdf_table5(pdf)}
-    inputs = [(file, raw), (generation_file, generation_bytes), (state_file, state_bytes), (pdf_file, pdf),
+             'reviewerKind': 'independent-pdf-source-audit'}
+    inputs = [*shared, (pdf_file, pdf),
               (execution_root / 'analysis.json', analysis_bytes), (execution_root / 'run.json', run_bytes),
               (execution_root / 'source.json', source_bytes)]
+    if rule == _AUDIT_RULE:
+        claim = _audit_excerpt(reader, audit['claim'], '待核原句')
+        excerpt = _audit_excerpt(text, audit['excerpt'], '封存证据')
+        table_context = (claim + _AUDIT_TABLE).encode()
+        if claim != _AUDIT_SENTENCE or reader.count(claim.encode()) != 1 or reader.count(table_context) != 1 \
+                or not excerpt.startswith(_AUDIT_CAPTION) \
+                or not all(token in excerpt for token in ('(BBox-based)', 'VGGSound-DuetMask', '41.84', '53.27', '25.62', '33.59')):
+            raise ConferencePublicationError('来源审查并非已登记的原句及完整 Table 5 引文')
+        proof.update(claimText=claim, claimTableContextSha256=sha_bytes(table_context), tableEvidence=_audit_pdf_table5(pdf))
+    else:
+        claims = tuple(_audit_excerpt(reader, span, '待核正文表格') for span in audit['claims'])
+        excerpts = [_audit_excerpt(text, span, '原表封存证据') for span in audit['excerpts']]
+        anchors = _AUDIT_MARKDOWN_ANCHORS[rule]
+        if claims != anchors or not _audit_visible_table_anchors(reader.decode(), anchors):
+            raise ConferencePublicationError('来源审查与正式 Reader 的原表错误字节不一致')
+        page_file = resolve_runtime_source_path(pages[0]['sourcePath'])
+        page_bytes = read_regular_bytes(page_file)
+        if sha_bytes(page_bytes) != audit['pageSha256'] or not _audit_visible_table_anchors(page_bytes.decode(), anchors):
+            raise ConferencePublicationError('来源审查未命中当批发布页的原表错误字节')
+        inputs.append((page_file, page_bytes))
+        proof.update(claimTexts=list(claims), tableEvidence=_audit_pdf_tables(pdf, rule, excerpts))
     return _VerifiedSourceAudit({**proof, 'auditSha256': stable(proof)}, _SOURCE_AUDIT_AUTHORITY,
-                                [(filename, sha_bytes(raw)) for filename, raw in inputs])
+                                [(filename, sha_bytes(raw), pdf_limits if filename == pdf_file else {})
+                                 for filename, raw in inputs])
 
 
 def saved_source_audit_failure(index, record, *, generation_sha256=None, protocol=None):
-    if record.get('paperId') != _AUDIT_PAPER:
+    paper_id = record.get('paperId')
+    if paper_id not in _AUDIT_PAPERS_BY_RULE.values():
         return None
     previous = None
     for failure, _ in index.get((record['path'], record['sourceSha256']), []):
@@ -2195,10 +2357,13 @@ def saved_source_audit_failure(index, record, *, generation_sha256=None, protoco
         if audit is None:
             continue
         body = {key: value for key, value in audit.items() if key != 'auditSha256'} if isinstance(audit, dict) else {}
-        if not body or stable(body) != audit.get('auditSha256') or audit.get('rule') != _AUDIT_RULE \
-                or audit.get('paperId') != _AUDIT_PAPER or failure.get('paperId') != _AUDIT_PAPER \
+        if not body or stable(body) != audit.get('auditSha256') or not isinstance(audit.get('rule'), str) \
+                or _AUDIT_PAPERS_BY_RULE.get(audit['rule']) != paper_id \
+                or audit.get('paperId') != paper_id or failure.get('paperId') != paper_id \
                 or audit.get('pagePath') != record['path'] or audit.get('pageSha256') != record['sourceSha256'] \
-                or audit.get('reviewerKind') != 'independent-pdf-source-audit' or failure.get('stage') != 'text':
+                or audit.get('reviewerKind') != 'independent-pdf-source-audit' or failure.get('stage') != 'text' \
+                or (audit['rule'] != _AUDIT_RULE and (audit.get('contract') != _AUDIT_BATCH_CONTRACT
+                    or audit.get('claimTexts') != list(_AUDIT_MARKDOWN_ANCHORS[audit['rule']]))):
             raise ConferencePublicationError('独立会议来源审查失败凭证身份不一致')
         if (not generation_sha256 or audit.get('generationSha256') == generation_sha256) \
                 and (not protocol or failure.get('protocol') == protocol):
@@ -2227,14 +2392,18 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
     在途页面仍可保存自己的通过记录，然后将原错误交回调用方。
     """
     from markdown_hugo_gate import parse_frontmatter_content, validate_markdown_format_gate
-    verified_source_audit = source_audit
+    audits_by_page = {}
     if source_audit is not None:
-        if not isinstance(source_audit, _VerifiedSourceAudit):
+        audits = source_audit if isinstance(source_audit, tuple) else (source_audit,)
+        if not audits or any(not isinstance(audit, _VerifiedSourceAudit) for audit in audits):
             raise ConferencePublicationError('独立来源审查必须经过真实封存来源核验')
-        source_audit = json.loads(source_audit.proof_bytes)
-        if (generation_sha256 and source_audit.get('generationSha256') != generation_sha256) \
-                or sum(record.get('path') == source_audit['pagePath'] for record in records) != 1:
-            raise ConferencePublicationError('独立来源审查未命中整批唯一目标')
+        for audit in audits:
+            proof = json.loads(audit.proof_bytes)
+            path = proof['pagePath']
+            if (generation_sha256 and proof.get('generationSha256') != generation_sha256) \
+                    or path in audits_by_page or sum(record.get('path') == path for record in records) != 1:
+                raise ConferencePublicationError('独立来源审查未命中整批唯一目标')
+            audits_by_page[path] = (audit, proof)
     module = load_publish_to_blog()
     module.BLOG_REPO = str(repo)
     module.CONTENT_DIR = str(repo / 'content' / 'posts')
@@ -2263,17 +2432,24 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
         if issues:
             raise_content_review_failure(record, digest, protocol, 'markdown', issues,
                 f'Markdown gate 失败: {relative}: {issues}')
-        if source_audit is not None and relative == source_audit['pagePath']:
-            table_context = source_audit['claimText'] + _AUDIT_TABLE
-            if record.get('paperId') != source_audit['paperId'] or digest != source_audit['pageSha256'] \
-                    or content.count(table_context) != 1 \
-                    or sha_bytes(table_context.encode()) != source_audit['claimTableContextSha256']:
+        if relative in audits_by_page:
+            verified, proof = audits_by_page[relative]
+            rule = proof['rule']
+            if record.get('paperId') != proof['paperId'] or digest != proof['pageSha256']:
+                raise ConferencePublicationError('独立来源审查未命中同一页面字节')
+            if rule == _AUDIT_RULE:
+                table_context = proof['claimText'] + _AUDIT_TABLE
+                matches = content.count(table_context) == 1 \
+                    and sha_bytes(table_context.encode()) == proof['claimTableContextSha256']
+            else:
+                anchors = _AUDIT_MARKDOWN_ANCHORS[rule]
+                matches = proof['claimTexts'] == list(anchors) and all(content.count(anchor) == 1 for anchor in anchors)
+            if not matches:
                 raise ConferencePublicationError('独立来源审查未命中同一页面的唯一原句')
-            verified_source_audit.assert_unchanged()
-            findings = [{'severity': 'error', 'description': '独立封存 PDF 来源审查：Table 5 中设置 (c) 与 Ours 的 41.84% 和 53.27% '
-                         '属于 VGGSound-Duet 边界框组的 CIoU@0.3。掩膜组对应 25.62 和 33.59，原正文混用了评测分组。'}]
+            verified.assert_unchanged()
+            findings = [{'severity': 'error', 'description': message} for message in _AUDIT_FINDINGS[rule]]
             raise_content_review_failure(record, digest, protocol, 'text', findings,
-                f'独立 PDF 来源审查拒稿: {relative}', sourceAudit=source_audit)
+                f'独立 PDF 来源审查拒稿: {relative}', sourceAudit=proof)
         previous_audit = saved_source_audit_failure(failures_by_page, record,
                                                      generation_sha256=generation_sha256, protocol=protocol)
         if previous_audit:
@@ -2531,7 +2707,7 @@ def validate_review(generation, receipt, *, current=True):
             or {(p.get('path'), p.get('sourceSha256')) for p in pages} != {
                 (r['path'], r['sourceSha256']) for r in page_files}):
         raise ConferencePublicationError('review HTML 页面集合不闭合')
-    audited = [page for page in page_files if page.get('paperId') == _AUDIT_PAPER]
+    audited = [page for page in page_files if page.get('paperId') in _AUDIT_PAPERS_BY_RULE.values()]
     if current and audited:
         failures_by_page = _content_review_failure_index()
         if any(saved_source_audit_failure(failures_by_page, page) for page in audited):
