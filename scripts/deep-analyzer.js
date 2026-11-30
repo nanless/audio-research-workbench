@@ -1029,6 +1029,9 @@ function readerFigureNeedsSourcePayload(figure, paperId) {
     const name = String(figure?.url || '').match(/^https:\/\/(?:www\.)?arxiv\.org\/html\/2609\.15067(?:v\d+)?\/(method\.png|overview\.png)$/i)?.[1]?.toLowerCase();
     return Boolean(name && figure.caption === LEGACY_READER_FIGURE_CAPTIONS[name]);
 }
+function readerPlanNeedsStructuredSourcePayload(plan, article) {
+    return require('./lib/reader-table-pdf-evidence').planNeedsStructuredSourcePayload(plan, article);
+}
 function readerFigureSourcePayloadValid(paper, structuredSha, sourceSha) {
     const paperId = getPaperArxivId(paper), figures = paper?.apiReaderFigures || [];
     const id = String(paperId).trim().toLowerCase().replace(/^arxiv:/, '').replace(/v\d+$/i, '');
@@ -1627,6 +1630,7 @@ function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '')
     }
     return { ...readerResult, article, figures: orderedFigures,
         ...(used.some(figure => readerFigureNeedsSourcePayload(figure, arxivId))
+            || readerPlanNeedsStructuredSourcePayload(readerResult.plan, article)
             ? { plan: { ...readerResult.plan, structuredSourcePayload: readerStructuredSourcePayload(structuredArtifacts) } } : {}) };
 }
 

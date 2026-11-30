@@ -74,6 +74,10 @@ REVIEW_IMAGE_MAX_EDGE = 4096
 REVIEW_IMAGE_MAX_PIXELS = 16 * 1024 * 1024
 REVIEW_IMAGE_DEADLINE_SECONDS = 120
 _RASTER_RECOVERY_SOURCE_READ = object()
+# 独立出版整页派生的原图字节读取：保留 PNG/JPEG/WebP/SVG 原响应，不栅格化，
+# 以便派生器用自己的确定性诊断复算裁切边缘。与坏 PNG 恢复读取共用同一条
+# 受保护下载路径，但缓存键与允许的 MIME 分开。
+_FIGURE_PAGE_VIEW_SOURCE_READ = object()
 _IMAGE_REPO_SUFFIX_MIME = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
     '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
@@ -442,7 +446,8 @@ def validate_response_peer_with_transport(
 
 
 def download_review_image(
-    url: str, *, _recovery_source_read=None, hooks: Mapping | None = None,
+    url: str, *, _recovery_source_read=None, _figure_page_view_source_read=None,
+    hooks: Mapping | None = None,
 ) -> dict:
     """经 CONNECT 下载，并固定到本地预先校验过的公网 IP。"""
     err_cls = _hook(hooks, 'PublishDataValidationError', PublishDataValidationError)
@@ -480,11 +485,17 @@ def download_review_image(
         lambda mt, rw: prepare_raster_for_review(mt, rw, hooks=hooks),
     )
     recovery_sentinel = _hook(hooks, '_RASTER_RECOVERY_SOURCE_READ', _RASTER_RECOVERY_SOURCE_READ)
+    page_view_sentinel = _hook(
+        hooks, '_FIGURE_PAGE_VIEW_SOURCE_READ', _FIGURE_PAGE_VIEW_SOURCE_READ,
+    )
 
     proxy = proxy_fn()
     is_recovery_read = _recovery_source_read is recovery_sentinel
+    is_page_view_read = _figure_page_view_source_read is page_view_sentinel
     active_cache = _ACTIVE_REVIEW_IMAGE_CACHE.get()
-    cache_key = (url, str(proxy or ''), is_recovery_read)
+    cache_key = (url, str(proxy or ''),
+                 'raster-recovery' if is_recovery_read
+                 else 'figure-page-view' if is_page_view_read else 'review')
     if active_cache is not None:
         with _REVIEW_IMAGE_CACHE_LOCK:
             cached_payload = active_cache.get(cache_key)
@@ -574,6 +585,14 @@ def download_review_image(
             if is_recovery_read:
                 if media_type != 'image/png':
                     raise err_cls('显式坏 PNG 恢复只接受原 PNG MIME。')
+                payload = {'media_type': media_type, 'raw': raw}
+                if active_cache is not None:
+                    with _REVIEW_IMAGE_CACHE_LOCK:
+                        active_cache[cache_key] = dict(payload)
+                return payload
+            if is_page_view_read:
+                if media_type not in REVIEW_IMAGE_MIME_TYPES:
+                    raise err_cls('整页派生原图读取只接受已登记的图片 MIME。')
                 payload = {'media_type': media_type, 'raw': raw}
                 if active_cache is not None:
                     with _REVIEW_IMAGE_CACHE_LOCK:

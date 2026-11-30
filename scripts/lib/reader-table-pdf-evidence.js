@@ -204,10 +204,9 @@ function assertSavedPairedDomBindings(paper) {
             })) throw new Error('Paired DOM display must retain every complete original cell, coordinate and literal value');
     }
 }
-function assertSavedScientificDomBindings(paper) {
-    assertSavedPairedDomBindings(paper);
-    const rendered = require('../analysis-contract').extractMarkdownTables(paper?.apiReaderArticle || '');
-    const marked = (paper?.apiReaderPlan?.tableBindings || []).filter(binding =>
+function scientificDomTableBindings(plan, article) {
+    const rendered = require('../analysis-contract').extractMarkdownTables(article || '');
+    return (plan?.tableBindings || []).filter(binding =>
         binding?.sourceType === 'artifact_table' && !binding.pdfCellConfirmation && !binding.sealedPdfTableEvidence && (
         // Reject-only detection uses the actual displayed table. Folding here
         // grants nothing: original source bytes and coordinates are checked below.
@@ -218,6 +217,25 @@ function assertSavedScientificDomBindings(paper) {
             // The display-side trigger cannot be removed by replacing all raw
             // sourceText values with their already-rendered Unicode surfaces.
             || /^[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)×10[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+$/.test(cell.renderedText || ''))));
+}
+
+// A saved plan must carry the sealed structured payload when any displayed
+// artifact table uses the scientific-notation duplicate form; otherwise a
+// resumed Reader from the old plan cannot be revalidated. Older plans that
+// predate this field are still read by recomputing the payload from the sealed
+// source (the table/cell checks below always bind to that source).
+function planNeedsStructuredSourcePayload(plan, article) {
+    return scientificDomTableBindings(plan, article).length > 0;
+}
+
+function savedPlanPayloadMatches(plan, expectedPayload) {
+    if (!Object.prototype.hasOwnProperty.call(plan || {}, 'structuredSourcePayload')) return true;
+    return plan.structuredSourcePayload === expectedPayload;
+}
+
+function assertSavedScientificDomBindings(paper) {
+    assertSavedPairedDomBindings(paper);
+    const marked = scientificDomTableBindings(paper?.apiReaderPlan, paper?.apiReaderArticle);
     if (!marked.length) return;
     // Conference PDF papers bind sealed tables through conference-analysis-adapter / conference-postprocess
     // rather than dailyFreshSourceRunsDir. When every cell in a marked conference table matches its
@@ -247,7 +265,8 @@ function assertSavedScientificDomBindings(paper) {
         || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
         || ['runId', 'sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
             .some(key => provenance[key] !== descriptor[key])
-        || paper.apiReaderPlan.structuredSourcePayload !== require('../deep-analyzer').readerStructuredSourcePayload(source.structuredArtifacts))
+        || !savedPlanPayloadMatches(paper.apiReaderPlan,
+            require('../deep-analyzer').readerStructuredSourcePayload(source.structuredArtifacts)))
         throw new Error('Scientific DOM display four-source identity differs');
     for (const binding of marked) {
         const tables = source.structuredArtifacts.tables.filter(table => table.ordinal === binding.sourceTableOrdinal);
@@ -368,6 +387,7 @@ function appendSourceOriginNotes(article, bindings) {
     }
     return lines.join('\n');
 }
-module.exports = { SELECTION_CONTRACT, evidence, sealedEvidence, bindingEvidence,
+module.exports = { SELECTION_CONTRACT, evidence, sealedEvidence, bindingEvidence, planNeedsStructuredSourcePayload,
+    savedPlanPayloadMatches,
     compiledSelectionEvidence, compiledSelectionDisplayMatches, displayCell, displayMatrix, displayCellMatches,
     validateSavedSelectionBinding, withArtifacts, withSavedPaper, savedCellMatches, appendSourceOriginNotes };

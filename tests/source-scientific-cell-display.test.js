@@ -111,3 +111,20 @@ test('actual 41390 paid draft cold parses against its four sealed sources with u
         assert.throws(() => pdf.withSavedPaper(fakePdf, () => {}));
         for (const [file, expected] of Object.entries(evidence.originals)) assert.equal(sha(fs.readFileSync(file)), expected);
     });
+
+test('saved scientific DOM tables require the sealed structured payload', () => {
+    const plan = { tableBindings: [{
+        sourceType: 'artifact_table', tableIndex: 1,
+        cellBindings: [{
+            sourceText: String.raw`20.61×10220.61\times 10^{2}`,
+            renderedText: '20.61×10²'
+        }]
+    }] };
+    assert.equal(pdf.planNeedsStructuredSourcePayload(plan, ''), true);
+    assert.equal(pdf.planNeedsStructuredSourcePayload({ tableBindings: [] }, ''), false);
+    // Legacy plans written before the field existed remain readable; an
+    // explicitly saved payload must still match the sealed source exactly.
+    assert.equal(pdf.savedPlanPayloadMatches({}, 'expected'), true);
+    assert.equal(pdf.savedPlanPayloadMatches({ structuredSourcePayload: 'expected' }, 'expected'), true);
+    assert.equal(pdf.savedPlanPayloadMatches({ structuredSourcePayload: 'other' }, 'expected'), false);
+});

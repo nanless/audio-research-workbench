@@ -37,6 +37,7 @@ const TRANSPORT_ENV_KEYS = Object.freeze([
 // 受严格核验的进程级输入/运行时标记，不改变模型或代理配置；与 scripts/project_env.py 保持一致。
 const PROCESS_INPUT_KEYS = Object.freeze([
     'PD_PUBLISH_RASTER_RECOVERY_FILE',
+    'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE',
     'PD_PYTHON_RUNTIME_VERIFIED_BIN'
 ]);
 

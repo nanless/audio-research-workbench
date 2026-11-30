@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**493** 个运行时文件（顶层 Node 93 · 顶层 Python 103 · `lib/` 内部库 297）。
+总计：**495** 个运行时文件（顶层 Node 93 · 顶层 Python 105 · `lib/` 内部库 297）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -103,7 +103,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（103）
+## 顶层 Python 入口与共享模块（105）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -120,6 +120,7 @@
 | `blog_review_image_loader.py` | 多模态博客审查安全取图、公网固定 IP 抓取与无网隔离 SVG 光栅化。 |
 | `blog_review_state.py` | 博客审查状态账本：审查凭证读写校验、通过缓存、逐页检查点、失败状态与增量审查计划。 |
 | `blog_tag_catalog.py` | 标签受控词表快照、版本目录、展示策略、确定性序列化缓存与页面标签投影。 |
+| `build-figure-page-view-manifest.py` | Build the explicit cropped-Figure full-page publication manifest for one date. |
 | `build-tag-preview.py` | 根据历史博客元数据生成私有标签预览，不改写论文页面。 |
 | `conference_extractor.py` | 对暂存的会议 PDF 做本地确定性抽取。 |
 | `conference_layout_extractor.py` | 会议 PDF 增强型确定性本地布局抽取器。 |
@@ -182,6 +183,7 @@
 | `push-blog.py` | 推送已审查的博客页面，核对远端提交。 |
 | `reader_authenticated_pdf_footnote_evidence.py` | Literal author-release footnotes from authenticated PDF bytes; no URL fetching. |
 | `reader_authenticated_pdf_hierarchical_table.py` | Complete, uniquely located PDF header hierarchies; no HTML/DOM authority. |
+| `reader_cropped_figure_page_asset.py` | Publication-only whole-page asset for an official Figure raster cut at its edge. |
 | `reader_damaged_raster_pdf_asset.py` | Explicit single-target publication recovery of a structurally truncated PNG. |
 | `reader_grouped_vector_column_units.py` | Complete DOM/PDF vector-grid unit coverage, mirrored from the normal Reader. |
 | `reader_inline_svg_pixel_replay.py` | Reproduce saved model pixels using only this checkout's trusted Git renderers. |

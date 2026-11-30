@@ -860,6 +860,201 @@ def _reader_damaged_raster_pdf_page_asset(paper, figure, recovery, *, hooks: Map
         return result
 
 
+def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
+    """审查判定原图裁切残缺时，显式登记整页出版目标的进程输入。"""
+    with _hooks_scope(hooks):
+        filename = os.environ.get('PD_PUBLISH_FIGURE_PAGE_VIEW_FILE', '')
+        if not filename:
+            return None
+        from reader_cropped_figure_page_asset import (
+            _ACCEPTED_MEDIA_TYPES,
+            _FIGURE_ID_PATTERN,
+            MANIFEST_CONTRACT,
+        )
+        file = Path(filename)
+        if not file.is_absolute() or file != file.resolve():
+            raise _H.PublishDataValidationError('裁切原图整页出版清单须为绝对运行路径。')
+        root = Path(_H.CURRENT_DIR).parent / 'runtime'
+        try:
+            file.resolve().relative_to(root.resolve())
+        except ValueError as exc:
+            raise _H.PublishDataValidationError('裁切原图整页出版清单须在本项目运行目录。') from exc
+        raw = _H._daily_fresh_read_private_file(file, '裁切原图整页出版清单', 4 * 1024 * 1024)
+        value = json.loads(raw)
+        keys = {'paperId', 'figureOrdinal', 'printedFigureNumber', 'sourceUrl',
+                'sourceDomSha256', 'mediaType', 'originalReaderPixelSha256',
+                'readerArticleSha256', 'readerPlanSha256', 'readerFiguresSha256',
+                'caption', 'captionSha256', 'sourceFiles', 'cropObservation'}
+        if (not isinstance(value, dict)
+                or set(value) != {'contract', 'runId', 'batchDate', 'authorization', 'targets'}
+                or value['contract'] != MANIFEST_CONTRACT
+                or not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', str(value['runId']))
+                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(value['batchDate']))
+                or not isinstance(value['authorization'], str) or not value['authorization'].strip()
+                or not isinstance(value['targets'], list) or not 1 <= len(value['targets']) <= 64):
+            raise _H.PublishDataValidationError('裁切原图整页出版清单不是显式登记的完整多目标清单。')
+        seen_ordinals, seen_urls = set(), set()
+        for target in value['targets']:
+            if (not isinstance(target, dict) or set(target) != keys
+                    or not re.fullmatch(r'\d{4}\.\d{4,5}', str(target['paperId']))
+                    or type(target['figureOrdinal']) is not int or target['figureOrdinal'] < 1
+                    or not ((type(target['printedFigureNumber']) is int and target['printedFigureNumber'] > 0)
+                            or (isinstance(target['printedFigureNumber'], str)
+                                and re.fullmatch(r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*',
+                                                 target['printedFigureNumber'])))
+                    or not isinstance(target['sourceUrl'], str)
+                    or not _publication_figure_page_view_source_url(target['sourceUrl'])
+                    or target['mediaType'] not in _ACCEPTED_MEDIA_TYPES
+                    or any(not re.fullmatch(r'[a-f0-9]{64}', str(target[key])) for key in (
+                        'sourceDomSha256', 'originalReaderPixelSha256', 'readerArticleSha256',
+                        'readerPlanSha256', 'readerFiguresSha256', 'captionSha256'))
+                    or not isinstance(target['caption'], str) or not target['caption'].strip()
+                    or not isinstance(target['cropObservation'], str)
+                    or not 0 < len(target['cropObservation']) <= 4000
+                    or not isinstance(target['sourceFiles'], dict)
+                    or set(target['sourceFiles']) != {'source.txt', 'source.pdf',
+                                                      'source-runtime.json', 'source-manifest.json'}
+                    or any(not re.fullmatch(r'[a-f0-9]{64}', str(v))
+                           for v in target['sourceFiles'].values())):
+                raise _H.PublishDataValidationError('裁切原图整页出版目标的逐项来源身份不完整。')
+            if not re.search(r'(?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN, target['caption'], re.I):
+                raise _H.PublishDataValidationError('裁切原图整页出版目标缺少可定位的印刷图号。')
+            key = (target['paperId'], target['figureOrdinal'])
+            url_key = (target['paperId'], target['sourceUrl'])
+            if key in seen_ordinals or url_key in seen_urls:
+                raise _H.PublishDataValidationError('裁切原图整页出版目标重复。')
+            seen_ordinals.add(key)
+            seen_urls.add(url_key)
+        return {'file': str(file.resolve()), 'sha256': hashlib.sha256(raw).hexdigest(), 'value': value}
+
+
+def _publication_figure_page_view_source_url(value):
+    parsed = urlparse(str(value or ''))
+    return (parsed.scheme == 'https' and parsed.hostname in {'arxiv.org', 'www.arxiv.org'}
+            and bool(parsed.path) and not parsed.fragment)
+
+
+def _publication_figure_page_view_target(paper, figure=None, *, hooks: Mapping | None = None):
+    with _hooks_scope(hooks):
+        page_view = _H._publication_figure_page_view_input()
+        if page_view is None:
+            return None
+        paper_id = _H._daily_fresh_normalized_paper_id(paper)
+        targets = [item for item in page_view['value']['targets'] if item['paperId'] == paper_id]
+        if not targets:
+            return None
+        proof = paper.get('freshRewriteProvenance')
+        if (not isinstance(proof, dict) or proof.get('runId') != page_view['value']['runId']):
+            raise _H.PublishDataValidationError('裁切原图整页出版目标与当前封存运行不同。')
+        stage = (paper.get('analysisManifest') or {}).get('stages', {}).get('apiReaderArticle', {})
+        for target in targets:
+            if (target['readerArticleSha256'] != paper.get('apiReaderArticleSha256')
+                    or target['readerPlanSha256'] != paper.get('apiReaderPlanSha256')
+                    or target['readerFiguresSha256'] != stage.get('figuresSha256')
+                    or target['sourceFiles']['source.txt'] != paper.get('sourceSha256')):
+                raise _H.PublishDataValidationError('裁切原图整页出版目标与当前原 Reader 身份不同。')
+        if figure is None:
+            return page_view
+        matches = [target for target in targets
+                   if target['figureOrdinal'] == figure.get('ordinal')
+                   and target['sourceUrl'] == figure.get('url')
+                   and target['sourceDomSha256'] == figure.get('sourceDomSha256')]
+        if len(matches) > 1:
+            raise _H.PublishDataValidationError('裁切原图整页出版目标不唯一。')
+        if not matches:
+            return None
+        if not re.fullmatch(r'[a-f0-9]{64}', str(figure.get('assetSha256') or '')):
+            raise _H.PublishDataValidationError('裁切原图整页出版目标缺少原 Reader 像素 SHA。')
+        return {**page_view, 'target': matches[0]}
+
+
+def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Mapping | None = None):
+    """只有显式登记的目标才能把裁切原图的展示换成同篇完整 PDF 页。"""
+    with _hooks_scope(hooks):
+        from reader_cropped_figure_page_asset import derive_page_asset
+        target = page_view['target']
+        proof = paper['freshRewriteProvenance']
+        paper_id = _H._daily_fresh_normalized_paper_id(paper)
+        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / proof['runId']
+        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+        directory = run_dir / 'sources' / paper_id / 'generation-000001'
+        sources = {name: _H._daily_fresh_read_private_file(directory / name, '裁切原图的四份来源',
+                                                           512 * 1024 * 1024)
+                   for name in ('source.txt', 'source.pdf', 'source-runtime.json',
+                                'source-manifest.json')}
+        run_bytes = _H._daily_fresh_read_private_file(run_dir / 'run.json', '裁切原图原运行身份',
+                                                      32 * 1024 * 1024)
+        if json.loads(run_bytes).get('batchDate') != page_view['value']['batchDate']:
+            raise _H.PublishDataValidationError('裁切原图整页出版日期与原封存运行不同。')
+        files = {name: hashlib.sha256(raw).hexdigest() for name, raw in sources.items()}
+        source_manifest = json.loads(sources['source-manifest.json'])
+        if (files['source-manifest.json'] != proof.get('sourceManifestSha256')
+                or files['source.txt'] != paper.get('sourceSha256')
+                or any(source_manifest.get(key, {}).get('responseSha256') != files[name]
+                       or source_manifest.get(key, {}).get('responseBytes') != len(sources[name])
+                       for key, name in [('pdf', 'source.pdf'),
+                                         ('runtimeMetadata', 'source-runtime.json')])):
+            raise _H.PublishDataValidationError('裁切原图的四份来源在完整核验后发生变化。')
+        runtime = json.loads(sources['source-runtime.json'])
+        originals = [item for item in runtime['structuredArtifacts']['figures']
+                     if item.get('ordinal') == figure['ordinal']
+                     and item.get('sourceDomSha256') == figure['sourceDomSha256']]
+        if len(originals) != 1 or originals[0].get('recoveryStatus') != 'complete':
+            raise _H.PublishDataValidationError('裁切原图缺少唯一封存来源条目。')
+        images = originals[0].get('images')
+        sealed_caption = re.sub(r'\s+', ' ', originals[0].get('caption') or '').strip()
+        sealed_label = re.sub(r'\s+', ' ', originals[0].get('label') or '').strip()
+        reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
+        if (not isinstance(images, list) or len(images) != 1
+                or not isinstance(images[0], dict)
+                or images[0].get('kind') != 'external_url'
+                or images[0].get('url') != figure['url']
+                or images[0].get('mediaType') != figure.get('mediaType')
+                or sealed_label != re.sub(r'\s+', ' ', figure.get('label') or '').strip()
+                or not reader_caption
+                or not (sealed_caption == reader_caption
+                        or sealed_caption.startswith(reader_caption))):
+            raise _H.PublishDataValidationError('裁切原图的原 URL、MIME、图号或完整图注未绑定唯一封存来源。')
+        cache_key = (page_view['sha256'], figure['url'], figure['assetSha256'])
+        with _H._FIGURE_PAGE_VIEW_SOURCE_BYTES_LOCK:
+            original = _H._FIGURE_PAGE_VIEW_SOURCE_BYTES.get(cache_key)
+        if original is None:
+            observed = _H._download_review_image(
+                figure['url'], _figure_page_view_source_read=_H._FIGURE_PAGE_VIEW_SOURCE_READ)
+            if observed.get('media_type') != figure.get('mediaType'):
+                raise _H.PublishDataValidationError('裁切原图的实际响应 MIME 与图片记录不同。')
+            original = observed.get('raw')
+            if (figure.get('mediaType') != 'image/svg+xml'
+                    and hashlib.sha256(original).hexdigest() != figure['assetSha256']):
+                raise _H.PublishDataValidationError('裁切原图的实际像素 SHA 与图片记录不同。')
+            with _H._FIGURE_PAGE_VIEW_SOURCE_BYTES_LOCK:
+                if cache_key not in _H._FIGURE_PAGE_VIEW_SOURCE_BYTES:
+                    _H._FIGURE_PAGE_VIEW_SOURCE_BYTES.clear()
+                    _H._FIGURE_PAGE_VIEW_SOURCE_BYTES[cache_key] = original
+                original = _H._FIGURE_PAGE_VIEW_SOURCE_BYTES[cache_key]
+        try:
+            result = derive_page_asset(
+                paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                target=target, old_pixels=original, pdf_bytes=sources['source.pdf'],
+                source_files=files,
+                page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']})
+        except (ValueError, RuntimeError) as exc:
+            raise _H.PublishDataValidationError(
+                f'裁切原图无法派生唯一完整 PDF 页（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
+            ) from exc
+        after = _H._publication_figure_page_view_input()
+        if after['sha256'] != page_view['sha256']:
+            raise _H.PublishDataValidationError('裁切原图整页出版清单在派生期间发生变化。')
+        if any(hashlib.sha256(_H._daily_fresh_read_private_file(directory / name, '裁切原图派生后来源',
+                                                               512 * 1024 * 1024)).hexdigest() != digest
+               for name, digest in files.items()):
+            raise _H.PublishDataValidationError('裁切原图派生期间原四份来源字节发生变化。')
+        if _H._daily_fresh_read_private_file(run_dir / 'run.json', '裁切原图派生后运行身份',
+                                             32 * 1024 * 1024) != run_bytes:
+            raise _H.PublishDataValidationError('裁切原图派生期间原运行字节发生变化。')
+        return result
+
+
 def _reader_pdf_page_asset(paper, figure, resource, original_pixels, *, hooks: Mapping | None = None):
     """Derive a separate publication asset; never rewrite saved model pixels."""
     with _hooks_scope(hooks):
@@ -2470,6 +2665,61 @@ def _validate_api_reader_author_identity(paper, *, hooks: Mapping | None = None)
         }
 
 
+SOURCE_URL_NORMALIZATION_CONTRACT = 'paper-source-repository-url-normalization-v1'
+_REPOSITORY_SOURCE_HOSTS = {'github.com', 'gitlab.com', 'huggingface.co', 'modelscope.cn'}
+
+
+def _fold_repository_source_token(value):
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    if not token or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', token) \
+            or re.search(r'\r?\n[ \t]*\r?\n', token):
+        return None
+    breaks = list(re.finditer(r'\r?\n[ \t]*', token))
+    if len(breaks) > 3:
+        return None
+    for line_break in breaks:
+        previous = token[line_break.start() - 1] if line_break.start() else ''
+        next_character = token[line_break.end()] if line_break.end() < len(token) else ''
+        if not (previous == '/' or next_character == '/' or previous in '._~-'
+                or next_character in '._~-'):
+            return None
+    return re.sub(r'\r?\n[ \t]*', '', token)
+
+
+def _normalized_repository_source_token(value):
+    token = _fold_repository_source_token(value)
+    if not token:
+        return None
+    parsed = urlparse(token if token.lower().startswith('https://') else f'https://{token}')
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    segments = [item for item in parsed.path.split('/') if item]
+    if parsed.scheme != 'https' or parsed.username or parsed.password or port \
+            or parsed.query or parsed.fragment \
+            or (parsed.hostname or '').lower() not in _REPOSITORY_SOURCE_HOSTS \
+            or len(segments) < 2 or any(item in {'.', '..'} \
+                                        or not re.fullmatch(r'[A-Za-z0-9._~-]+', item) for item in segments):
+        return None
+    return f"https://{parsed.hostname.lower()}/{('/'.join(segments))}"
+
+
+def _paper_source_quote_binds_original_url(resource, original_url):
+    quote = resource.get('sourceQuote')
+    if not isinstance(quote, str):
+        return False
+    if original_url in quote:
+        return True
+    token = resource.get('sourceUrlToken')
+    return resource.get('sourceUrlBindingContract') == SOURCE_URL_NORMALIZATION_CONTRACT \
+        and isinstance(token, str) and hashlib.sha256(token.encode()).hexdigest() \
+        == resource.get('sourceUrlTokenSha256') and token in quote \
+        and _normalized_repository_source_token(token) == original_url
+
+
 def _validated_https_identity_url(value, label, *, hooks: Mapping | None = None):
     with _hooks_scope(hooks):
         try:
@@ -2521,7 +2771,9 @@ def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = Non
                 'type', 'origin', 'sourceQuote', 'sourceQuoteSha256',
                 'originalUrl', 'finalUrl', 'redirects', 'status', 'availability',
             }
-            allowed = required | {'retryable', 'failureCode', 'documentationEvidence', 'authenticatedPdfFootnoteEvidence'}
+            allowed = required | {'retryable', 'failureCode', 'documentationEvidence',
+                                   'authenticatedPdfFootnoteEvidence', 'sourceUrlBindingContract',
+                                   'sourceUrlToken', 'sourceUrlTokenSha256'}
             if not isinstance(resource, dict) or not required.issubset(resource) \
                     or not set(resource).issubset(allowed):
                 raise _H.PublishDataValidationError(f'资源记录 resources[{index}] 格式无效、缺少必要字段，或含有不允许的字段。')
@@ -2546,7 +2798,7 @@ def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = Non
             )
             source_quote = resource.get('sourceQuote')
             if not isinstance(source_quote, str) or not source_quote.strip() \
-                    or original_url not in source_quote \
+                    or not _paper_source_quote_binds_original_url(resource, original_url) \
                     or resource.get('sourceQuoteSha256') \
                     != _H._javascript_string_sha256(source_quote):
                 raise _H.PublishDataValidationError(f'资源记录 resources[{index}] 缺少有效的来源引文、引文未包含原始地址，或引文 SHA 不一致。')

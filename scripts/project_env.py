@@ -38,6 +38,7 @@ PROJECT_ENV_KEYS = {
 # 仅保留受严格核验的进程级输入/已核验 Python 解释器标记，不改变模型或代理配置。
 PROCESS_INPUT_KEYS = (
     "PD_PUBLISH_RASTER_RECOVERY_FILE",
+    "PD_PUBLISH_FIGURE_PAGE_VIEW_FILE",
     "PD_PYTHON_RUNTIME_VERIFIED_BIN",
 )
 

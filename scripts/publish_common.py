@@ -6235,6 +6235,11 @@ def sanitize_markdown_for_publish(text):
     latex_prefix = opening + frontmatter + sep + closing
     latex_body = escape_literal_source_figure_caption_dollars(latex_body)
     latex_body = normalize_arxiv_math_double_extraction(latex_body)
+    # LaTeXML 把 PDF 目标锚点塞进公式：KaTeX 不支持 \pdfdest，会退回
+    # math-fallback。清洗发布正文；公式来源记录与 SHA 保持原字节。
+    latex_body = re.sub(
+        r'\\smash\{\\raise\s+[0-9.]+pt\\hbox\{\\pdfdest\s+name\{[^{}]*\}\s*xyz\}\}',
+        '', latex_body)
     latex_body = fix_latex_delimiters(latex_body)
     # 嵌套 TeX 花括号里的论文控制记号可能看起来像 Hugo shortcode（如
     # \text{{<tts_start>}}）。Hugo 的字面 shortcode 转义会在 Markdown/公式

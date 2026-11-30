@@ -290,6 +290,8 @@ generation 可从 current 或按完整物理 SHA 唯一匹配的 superseded 找�
 
 完整图注比对仅额外允许连续字母乘积的显式 `\,\cdot\,` 显示为居中点，保留原图注 SHA、完整投影内容及每处替换证据；其他 TeX、词句、数字及图注唯一性要求保持不变。
 
+坏 PNG 原响应和审查判定边缘裁切的原图都不由页面内容自动触发：前者只接受单目标 `daily-publication-damaged-raster-recovery-v1` 清单，后者只接受 1–64 个目标的 `daily-publication-cropped-figure-page-view-v1` 清单；两份清单的文件 SHA 分别记入生成清单的 `rasterRecoveryInput` 与 `figurePageViewInput`，派生证明分别是 `reader-damaged-raster-pdf-page-asset-v1` 和 `reader-cropped-figure-pdf-page-asset-v1`。
+
 页面明确标示原 PDF 页，不冒充精确裁图或旧模型输入；生成、审查和推送均重算该证明。没有这两个新字段的旧清单只按原输入语义、原来源和原 Reader 像素路径及 SHA 只读核验；不能删新证明字段，把新的替代 PNG 伪装成旧格式。替换旧资产经原清单的精确 owned 文件安装事务处理，其他图片不进入删除范围。
 
 会议原 PDF 出版派生另保存于 `conference-publications/<conferenceId>/<processId>/figure-crop-derivations/`，原页视图位于 `figure-publication-views/`。
