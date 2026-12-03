@@ -499,10 +499,39 @@ function currentSourceReceipt({ original, current, issuanceStateFileSha256, base
         currentOutcome: current };
     return { ...body, receiptSha256: stable(body) };
 }
+function validateNarrowTarget(selection, target) {
+    // A narrow write is only a cache completion for one already-declared member
+    // of the complete image-failure universe. It never authorizes a new member,
+    // a new route, or a write outside the selected manifest.
+    const member = (selection.members || []).find(row => row.paperId === target.paperId
+        && row.figureOrdinal === target.figureOrdinal);
+    need(member, '窄目标不是清单成员');
+    const covered = (selection.imageFailureUniverse || []).some(entry => (entry.routes || []).some(route =>
+        ['crop', 'source-page-view'].includes(route.kind)
+        && Array.isArray(route.figureOrdinals) && route.figureOrdinals.includes(target.figureOrdinal)));
+    need(covered, '窄目标不在完整图片拒稿 universe 的真实 crop 路由中');
+    return { member, paperId: target.paperId, figureOrdinal: target.figureOrdinal };
+}
+function replayMissingCacheWriteAllowed({ replay, history, baseView, repair, exists,
+    proofShaMatches = true, pixelShaMatches = true }) {
+    // Only a real replay with an original view (base or maintenance history) may
+    // complete a missing cache file. Existing files are never touched, derive
+    // and current-header writes are outside this path, and a SHA that does not
+    // match the replay's own computed path is rejected.
+    return replay === true && repair === true && exists === false
+        && proofShaMatches === true && pixelShaMatches === true
+        && (Boolean(history) || baseView === true);
+}
 function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false, historicalOwner = null) {
     input = structuredClone(input); // Cache closures never depend on caller mutations.
+    const hasNarrowTarget = input && (input.targetPaperId !== undefined || input.targetFigureOrdinal !== undefined);
+    if (hasNarrowTarget) {
+        need(!replay && typeof input.targetPaperId === 'string'
+            && Number.isInteger(input.targetFigureOrdinal) && input.targetFigureOrdinal > 0,
+            '窄目标只允许写模式且必须同时给出 paperId/ordinal');
+    }
     const expectedInput = ['runtimeRoot', 'conferenceId', 'processId', 'manifestPath', 'expectedGenerationSha256',
-        ...(replay ? ['expectedDerivation'] : [])];
+        ...(replay ? ['expectedDerivation'] : []), ...(hasNarrowTarget ? ['targetPaperId', 'targetFigureOrdinal'] : [])];
     need(input && equal(Object.keys(input).sort(), expectedInput.sort()), '入口含未知字段或缺少固定字段');
     const { runtimeRoot, conferenceId, processId, manifestPath, expectedGenerationSha256 } = input;
     need(runtimeRoot === path.join(root, 'data/runtime') && /^[a-z0-9][a-z0-9-]{0,80}$/.test(conferenceId || '')
@@ -523,6 +552,9 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     const allowedMemberFields = ['paperId', 'figureOrdinal', 'imagePath', 'imageSha256', 'imageSize', 'pagePath',
         'pageSha256', 'analysisSha256', 'sourceSnapshotSha256', 'reviewFailureSha256', 'figureUrl',
         'sourceDomSha256', 'readerArticleSha256', 'readerPlanSha256'];
+    const narrowTarget = hasNarrowTarget
+        ? validateNarrowTarget(selection, { paperId: input.targetPaperId, figureOrdinal: input.targetFigureOrdinal })
+        : null;
     const base = findBaseGeneration(publication, selection.baseGenerationSha256, selection.baseGenerationFileSha256);
     const generationSelector = Object.hasOwn(base.value, 'schemaFingerprint') ? 'contract' : 'version';
     need(codec.hasValidHeader(base.value, 'conference-blog-generation', generationSelector)
@@ -530,6 +562,10 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         && base.value.conferenceId === conferenceId && base.value.processId === processId, '旧生成不属于本会议流程');
     need(maintenanceHandle === undefined || replay === true, '历史来源能力只能只读重放');
     const history = maintenanceHandle === undefined ? null : maintenancePublicationHistory(input, maintenanceHandle);
+    const repairMissingHistoricalProof = replay && Boolean(history)
+        && process.env.ECCV_REPAIR_MISSING_HISTORICAL_PROOF === '1';
+    const repairMissingBaseViewCache = replay && !history && Boolean(input.expectedDerivation)
+        && process.env.ECCV_REPAIR_MISSING_BASE_VIEW_CACHE === '1';
     need(historicalOwner === null || (replay && !history), '只有累计祖先的真实凭证可以替代当前状态用于只读回放');
     const current = history || (historicalOwner ? viewOwnerCompletion(runtimeRoot, historicalOwner.value)
         : actualState(runtimeRoot, processId, conferenceId));
@@ -726,6 +762,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         : { results: [], unsettled: [], retired: [] };
     const inheritedKeys = new Set(inherited.results.map(item => item.paperId + ':' + item.figureOrdinal));
     for (const member of selection.members) {
+        if (narrowTarget && (member.paperId !== narrowTarget.paperId
+            || member.figureOrdinal !== narrowTarget.figureOrdinal)) continue;
         need(equal(Object.keys(member).sort(), allowedMemberFields.slice().sort()), '清单含未知字段或自由几何参数');
         need(Number.isInteger(member.figureOrdinal) && member.figureOrdinal > 0, '原figureOrdinal不合法');
         const key = member.paperId + ':' + member.figureOrdinal;
@@ -894,9 +932,29 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             pins.push({ filename: expectedPath, sha256: previous.sha256 });
         }
         if (replay) {
-            need(regular(derivedSourcePath, 8 * 1024 * 1024).bytes.equals(derived.pixels), '保存的派生图无法冷重放');
+            let savedPixels = null;
+            try { savedPixels = regular(derivedSourcePath, 8 * 1024 * 1024).bytes; }
+            catch (error) {
+                if (!replayMissingCacheWriteAllowed({ replay, history, baseView: !history,
+                    repair: repairMissingHistoricalProof || repairMissingBaseViewCache, exists: false,
+                    pixelShaMatches: hash(derived.pixels) === path.basename(derivedSourcePath, '.png') })) throw error;
+                writeImmutable(derivedSourcePath, derived.pixels);
+                savedPixels = derived.pixels;
+            }
+            need(savedPixels.equals(derived.pixels), '保存的派生图无法冷重放');
             if (revalidation && registerSourceRevalidation) writeImmutable(proofPath, jsonBytes(proof));
-            else need(regular(proofPath).bytes.equals(jsonBytes(proof)), '保存的完整proof无法冷重放');
+            else {
+                let savedProof = null;
+                try { savedProof = regular(proofPath).bytes; }
+                catch (error) {
+                    if (!replayMissingCacheWriteAllowed({ replay, history, baseView: !history,
+                        repair: repairMissingHistoricalProof || repairMissingBaseViewCache, exists: false,
+                        proofShaMatches: proof.proofSha256 === path.basename(proofPath, '.json') })) throw error;
+                    writeImmutable(proofPath, jsonBytes(proof));
+                    savedProof = jsonBytes(proof);
+                }
+                need(savedProof.equals(jsonBytes(proof)), '保存的完整proof无法冷重放');
+            }
         } else { writeImmutable(derivedSourcePath, derived.pixels); writeImmutable(proofPath, jsonBytes(proof)); }
         pins.push({ filename: derivedSourcePath, sha256: hash(derived.pixels) },
             { filename: proofPath, sha256: hash(jsonBytes(proof)) });
@@ -1023,5 +1081,5 @@ function revalidatePublicationFigureCropsForMaintenance(input, maintenanceHandle
     need(input && input.expectedDerivation && maintenanceHandle, '显式当前来源重验需要真实历史能力');
     return require('./analysis-stop-control').withModelRequestsForbidden(() => operation(input, true, maintenanceHandle, true));
 }
-module.exports = { CONTRACT, derivePublicationFigureCrops, replayPublicationFigureCrops, replayPublicationFigureCropsForMaintenance,
+module.exports = { CONTRACT, validateNarrowTarget, replayMissingCacheWriteAllowed, derivePublicationFigureCrops, replayPublicationFigureCrops, replayPublicationFigureCropsForMaintenance,
     revalidatePublicationFigureCropsForMaintenance };

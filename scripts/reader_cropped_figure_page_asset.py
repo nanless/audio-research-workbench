@@ -35,6 +35,12 @@ from reader_pdf_page_asset import (
 CONTRACT = 'reader-cropped-figure-pdf-page-asset-v1'
 MANIFEST_CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 EDGE_GATE_CONTRACT = 'publication-figure-edge-crop-v1'
+# 审查已把图号/图注在全篇的对应关系判为不唯一时，只允许这两篇按显式页
+# 派生完整原页；显式页仍须逐字命中当前 HTML 图注前缀，不能凭页号猜内容。
+EXPLICIT_PAGE_CONTRACT = 'reader-explicit-pdf-page-asset-v1'
+LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
+LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
+EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900'})
 
 # 与发布图片审查的确定性边缘门禁保持同一组阈值。两边必须一起修改，否则派生
 # 证明会声称一个审查并不使用的诊断。
@@ -332,6 +338,508 @@ def _page_matches(document, label, sealed_caption):
                                         'matchedPage': matched_page,
                                         'figureNumberPages': list(label_pages),
                                         'figureNumberUnique': len(label_pages) == 1}
+
+
+_FIGURE_CAPTION_HEAD = re.compile(
+    r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*\S', re.I)
+
+
+def _caption_body_text(sealed_caption):
+    displayed, projection = _caption_display_projection(sealed_caption)
+    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*:\s*',
+                       r'Figure \1: ', displayed, flags=re.I)
+    match = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
+                     canonical, re.I)
+    need(match is not None, 'explicit_page_caption_label_missing')
+    body = canonical[match.end():].strip()
+    need(len(body) >= 16, 'explicit_page_caption_too_short')
+    return body, displayed, projection, match.group(1)
+
+
+def _caption_block_matches(text, full_skeleton, prefix_skeleton):
+    skeleton = _caption_skeleton(text)
+    return bool((full_skeleton and full_skeleton in skeleton)
+                or (prefix_skeleton and prefix_skeleton in skeleton))
+
+
+def _page_caption_blocks(page):
+    blocks = page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT)
+    captions = []
+    for block in blocks:
+        text = _pdf_caption_text(block[4])
+        match = _FIGURE_CAPTION_HEAD.match(text)
+        if match is not None:
+            captions.append((block, match.group(1), text))
+    return blocks, captions
+
+
+def _explicit_page_match(document, sealed_caption, page_number, label):
+    """Bind one explicitly named page to the current HTML caption prefix.
+
+    The page number alone is not evidence. The page must contain the exact
+    caption prefix and at least one printed Figure head; the printed number is
+    recorded, not required to equal the HTML number (the two inventories differ
+    in the two authorized papers).
+    """
+    need(type(page_number) is int and 1 <= page_number <= len(document),
+         'explicit_page_number_out_of_range')
+    body, displayed, projection, html_number = _caption_body_text(sealed_caption)
+    full_skeleton = _caption_skeleton(body)
+    prefix = body[:120]
+    prefix_skeleton = _caption_skeleton(prefix)
+    page = document[page_number - 1]
+    blocks, captions = _page_caption_blocks(page)
+    page_text = ' '.join(_pdf_caption_text(block[4]) for block in blocks)
+    page_skeleton = _caption_skeleton(page_text)
+    need(bool(full_skeleton) and
+         (full_skeleton in page_skeleton or prefix_skeleton in page_skeleton),
+         'explicit_page_caption_prefix_not_found')
+    matched = [(block, number, text) for block, number, text in captions
+               if _caption_block_matches(text, full_skeleton, prefix_skeleton)]
+    need(len(matched) == 1, 'explicit_page_caption_block_not_unique')
+    block, pdf_number, raw_text = matched[0]
+    return {
+        'page': page_number,
+        'captionBlock': block,
+        'rawCaption': block[4],
+        'pdfPrintedFigureNumber': _canonical_figure_number(pdf_number),
+        'htmlPrintedFigureNumber': _canonical_figure_number(html_number),
+        'pageFigureNumbers': [number for _block, number, _text in captions],
+        'pageTextSha256': sha(page_text.encode()),
+        'captionPrefixSha256': sha(prefix.encode()),
+        'captionPrefixMatched': full_skeleton not in page_skeleton,
+        'displayedCaption': displayed,
+        'projection': projection,
+        'wholeBlock': True,
+    }
+
+
+def _finite_rect(rect):
+    return bool(all(math.isfinite(value) for value in
+                    (rect.x0, rect.y0, rect.x1, rect.y1))
+                and rect.width > 0 and rect.height > 0)
+
+
+def _visual_rects(page):
+    width, height = page.rect.width, page.rect.height
+    values = []
+    for info in page.get_image_info(xrefs=True):
+        rect = fitz.Rect(info['bbox'])
+        if _finite_rect(rect) and rect.width >= 1 and rect.height >= 1:
+            values.append(rect)
+    for drawing in page.get_drawings():
+        rect = fitz.Rect(drawing['rect'])
+        if _finite_rect(rect) and rect.width >= 0.5 and rect.height >= 0.5:
+            values.append(rect)
+    seen, unique = set(), []
+    for rect in values:
+        key = tuple(round(value, 3) for value in rect)
+        if key in seen:
+            continue
+        seen.add(key)
+        # A page-filling background/box is not a figure item.
+        if rect.width > 0.9 * width and rect.height > 0.9 * height:
+            continue
+        unique.append(rect)
+    return unique
+
+
+def _cluster_rects(rects, gap=14.0):
+    count = len(rects)
+    parent = list(range(count))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left, right):
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    for left in range(count):
+        a = rects[left]
+        for right in range(left + 1, count):
+            b = rects[right]
+            dx = max(0, max(a.x0, b.x0) - min(a.x1, b.x1))
+            dy = max(0, max(a.y0, b.y0) - min(a.y1, b.y1))
+            if dx <= gap and dy <= gap:
+                union(left, right)
+    groups = {}
+    for index, rect in enumerate(rects):
+        groups.setdefault(find(index), []).append(rect)
+    clusters = []
+    for group in groups.values():
+        union_rect = fitz.Rect(group[0])
+        for rect in group[1:]:
+            union_rect |= rect
+        clusters.append((union_rect, len(group)))
+    return clusters
+
+
+def _caption_for_cluster(cluster, captions):
+    best = None
+    for block, number, _text in captions:
+        caption = fitz.Rect(block[:4])
+        gap = caption.y0 - cluster.y1
+        if gap < -2:
+            continue
+        overlap = min(cluster.x1, caption.x1) - max(cluster.x0, caption.x0)
+        if overlap <= 0.25 * min(cluster.width, caption.width):
+            continue
+        score = (gap, -overlap)
+        if best is None or score < best[0]:
+            best = (score, number)
+    return best[1] if best is not None else None
+
+
+def _merge_same_figure_panels(clusters, page_width):
+    merged = True
+    while merged:
+        merged = False
+        for left in range(len(clusters)):
+            for right in range(left + 1, len(clusters)):
+                a, b = clusters[left], clusters[right]
+                gap = max(0, max(a.x0, b.x0) - min(a.x1, b.x1))
+                overlap = min(a.y1, b.y1) - max(a.y0, b.y0)
+                if gap > 60 or overlap < 0.5 * min(a.height, b.height):
+                    continue
+                union_rect = a | b
+                if union_rect.width > 0.95 * page_width:
+                    continue
+                clusters = [value for index, value in enumerate(clusters)
+                            if index not in (left, right)] + [union_rect]
+                merged = True
+                break
+            if merged:
+                break
+    return clusters
+
+
+def detect_figure_region(document, page_number, sealed_caption, match=None):
+    """Locate the unique figure region on one explicitly named PDF page.
+
+    The region is built only from image/vector block boxes; text is included
+    only when it sits inside the visual box or immediately beside/above it as a
+    row label or prompt. Captions, page headers and page numbers are excluded.
+    Multiple candidate figures or an empty region is a hard failure.
+    """
+    match = match or _explicit_page_match(document, sealed_caption, page_number, '')
+    page = document[page_number - 1]
+    width, height = page.rect.width, page.rect.height
+    caption_block = match['captionBlock']
+    caption_rect = fitz.Rect(caption_block[:4])
+    _blocks, captions = _page_caption_blocks(page)
+    target_number = str(match['pdfPrintedFigureNumber'])
+    clusters = [rect for rect, _count in _cluster_rects(_visual_rects(page))]
+    candidates = []
+    for cluster in clusters:
+        if cluster.width < 0.1 * width or cluster.height < 0.03 * height:
+            continue
+        if cluster.y0 < 0.02 * height or cluster.y1 > 0.98 * height:
+            continue
+        if _caption_for_cluster(cluster, captions) != target_number:
+            continue
+        if cluster.y1 > caption_rect.y0 - 1:
+            continue
+        if caption_rect.y0 - cluster.y1 > 160:
+            continue
+        if cluster.width * cluster.height < 0.005 * width * height:
+            continue
+        candidates.append(cluster)
+    need(bool(candidates), 'layout_figure_region_missing')
+    candidates = _merge_same_figure_panels(candidates, width)
+    need(len(candidates) == 1, 'layout_figure_region_not_unique')
+    visual = candidates[0]
+    figure_bbox = fitz.Rect(visual)
+    region = fitz.Rect(visual)
+    added = 0
+    for block in _blocks:
+        block_rect = fitz.Rect(block[:4])
+        text = _pdf_caption_text(block[4])
+        if _FIGURE_CAPTION_HEAD.match(text) is not None:
+            continue
+        vertical = block_rect.y0 >= visual.y0 - 8 and block_rect.y1 <= visual.y1 + 14
+        above = (block_rect.y1 <= visual.y0 + 2
+                 and block_rect.y1 >= visual.y0 - 12
+                 and min(block_rect.x1, visual.x1) - max(block_rect.x0, visual.x0)
+                 >= 0.4 * min(block_rect.width, visual.width))
+        left = ((block_rect.x1 <= visual.x0 + 14
+                 and block_rect.x1 >= visual.x0 - 14)
+                or (block_rect.x0 < visual.x0 and block_rect.x1 > visual.x0
+                    and block_rect.x0 >= visual.x0 - 14)) \
+            and block_rect.y0 < visual.y1 and block_rect.y1 > visual.y0
+        right = ((block_rect.x0 >= visual.x1 - 14
+                  and block_rect.x0 <= visual.x1 + 14)
+                 or (block_rect.x1 > visual.x1 and block_rect.x0 < visual.x1
+                     and block_rect.x1 <= visual.x1 + 14)) \
+            and block_rect.y0 < visual.y1 and block_rect.y1 > visual.y0
+        inside = visual.contains(block_rect)
+        if (vertical or above) and (left or right or inside or above):
+            region |= block_rect
+            added += 1
+    # Keep the complete target caption with the figure. The caption is the
+    # authoritative printed label; other figures on the page stay excluded by
+    # the assignment above.
+    region |= caption_rect
+    region = fitz.Rect(region.x0 - 2, region.y0 - 2, region.x1 + 2, region.y1 + 2)
+    need(region.x0 >= 0.02 * width and region.x1 <= 0.98 * width
+         and region.y0 >= 0.02 * height and region.y1 <= 0.98 * height,
+         'layout_figure_region_crosses_page_margin')
+    need(region.y1 <= caption_rect.y1 + 3,
+         'layout_figure_region_includes_extra_caption_region')
+    return {
+        'contract': LAYOUT_REGION_CONTRACT,
+        'page': page_number,
+        'bbox': [round(value, 3) for value in region],
+        'figureBBox': [round(value, 3) for value in figure_bbox],
+        'captionBBox': [round(value, 3) for value in caption_rect],
+        'visualBBox': [round(value, 3) for value in visual],
+        'candidateCount': len(candidates),
+        'visualItemCount': len(_visual_rects(page)),
+        'includedTextBlocks': added,
+        'captionTop': round(caption_rect.y0, 3),
+        'pageWidth': round(width, 3),
+        'pageHeight': round(height, 3),
+        'headerBand': [0.0, round(0.02 * height, 3)],
+        'footerBand': [round(0.98 * height, 3), round(height, 3)],
+        'pdfPrintedFigureNumber': match['pdfPrintedFigureNumber'],
+        'htmlPrintedFigureNumber': match['htmlPrintedFigureNumber'],
+        'captionPrefixSha256': match['captionPrefixSha256'],
+    }
+
+
+def _bbox_matches(actual, expected):
+    if not isinstance(expected, list) or len(expected) != 4:
+        return False
+    try:
+        values = [float(value) for value in expected]
+    except (TypeError, ValueError):
+        return False
+    return all(math.isfinite(value) for value in values) and all(
+        abs(left - right) <= 0.002 for left, right in zip(actual, values))
+
+
+def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels,
+                               pdf_bytes, source_files, page_view_manifest,
+                               source_pixels_unavailable=False):
+    """Render one explicitly named page after binding its caption prefix.
+
+    This path exists only for the two papers whose HTML/PDF figure numbering is
+    known to differ. The page number and reason are explicit process inputs; the
+    caption prefix and the unique layout region are recomputed here. A full page
+    is rendered by default; an explicit figure-region bbox may request a crop.
+    """
+    implementation_files = [Path(__file__), Path(__file__).with_name('reader_pdf_page_asset.py')]
+    implementation_before = {str(file): sha(file.read_bytes()) for file in implementation_files}
+    need(paper_id in EXPLICIT_PAGE_PAPERS, 'explicit_page_paper_not_authorized')
+    need(isinstance(target.get('explicitPdfPageReason'), str)
+         and 0 < len(target['explicitPdfPageReason']) <= 500,
+         'explicit_page_reason_missing')
+    page_number = target.get('explicitPdfPage')
+    need(type(page_number) is int and page_number >= 1, 'explicit_page_number_invalid')
+    need(target['paperId'] == paper_id and target['figureOrdinal'] == figure['ordinal']
+         and target['sourceUrl'] == figure['url']
+         and target['sourceDomSha256'] == figure['sourceDomSha256']
+         and target['originalReaderPixelSha256'] == figure['assetSha256'],
+         'explicit_page_target_identity_changed')
+    if source_pixels_unavailable:
+        need(target.get('pdfCropOverride') is True
+             and figure.get('pdfCropContract') == PDF_CROP_CONTRACT,
+             'explicit_page_source_pixels_unavailable_not_authorized')
+        source_response_sha = figure['assetSha256']
+        source_response_bytes = None
+        source_response_matches = None
+    else:
+        need(isinstance(old_pixels, (bytes, bytearray)),
+             'explicit_page_source_pixels_missing')
+        source_response_sha = sha(old_pixels)
+        need(source_response_sha == figure['assetSha256'],
+             'explicit_page_target_identity_changed')
+        source_response_bytes = len(old_pixels)
+        source_response_matches = True
+    caption, label, figure_number = _figure_identity(figure, target)
+    sealed = norm(sealed_caption)
+    need(sealed == caption or sealed.startswith(caption),
+         'explicit_page_sealed_caption_changed')
+    need(set(source_files) == {'source.txt', 'source.pdf', 'source-runtime.json',
+                              'source-manifest.json'}
+         and all(re.fullmatch(r'[a-f0-9]{64}', str(value)) for value in source_files.values()),
+         'explicit_page_four_sources_missing')
+    need(target['sourceFiles'] == source_files, 'explicit_page_sealed_sources_changed')
+    need(isinstance(pdf_bytes, bytes) and pdf_bytes.startswith(b'%PDF-')
+         and len(pdf_bytes) <= 512 * 1024 * 1024
+         and sha(pdf_bytes) == source_files['source.pdf'], 'explicit_page_pdf_changed')
+    observation = target['cropObservation']
+    need(isinstance(observation, str) and 0 < len(observation) <= 4000,
+         'explicit_page_crop_observation_missing')
+    diagnostic = (None if source_pixels_unavailable
+                  else edge_crop_diagnostic(old_pixels, target['mediaType']))
+    forced = False
+    if diagnostic is None:
+        forced = ('强制整页' in observation
+                  and figure.get('pdfCropContract') == PDF_CROP_CONTRACT)
+        need(forced, 'explicit_page_original_is_not_edge_cropped')
+        diagnostic = {'contract': EDGE_GATE_CONTRACT, 'mediaType': target['mediaType'],
+                      'recomputed': False,
+                      'reviewObservationSha256': sha(observation.encode()),
+                      'forcedSourcePageView': True}
+        if source_pixels_unavailable:
+            diagnostic['sourcePixelsUnavailable'] = (
+                'old-publication-crop-bytes-removed-before-review')
+    with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
+        need(not document.needs_pass and 1 <= len(document) <= 2048,
+             'explicit_page_pdf_not_supported')
+        match = _explicit_page_match(document, sealed, page_number, label)
+        page = document[page_number - 1]
+        media = list(page.mediabox)
+        need(page.rotation == 0 and list(page.cropbox) == media and list(page.rect) == media
+             and media[:2] == [0, 0]
+             and 0 < media[2] * DPI / 72 <= 4096 and 0 < media[3] * DPI / 72 <= 4096
+             and media[2] * media[3] * (DPI / 72) ** 2 <= 16_000_000,
+             'explicit_page_media_box_not_supported')
+        region = detect_figure_region(document, page_number, sealed, match=match)
+        bbox = target.get('figureRegionBBox')
+        if bbox is not None:
+            need(target.get('figureRegionContract') == LAYOUT_REGION_TARGET_CONTRACT,
+                 'explicit_page_region_contract_missing')
+            need(_bbox_matches(region['bbox'], bbox),
+                 'explicit_page_region_bbox_changed')
+            clip = fitz.Rect(bbox)
+            need(clip.x0 >= 0 and clip.y0 >= 0
+                 and clip.x1 <= media[2] and clip.y1 <= media[3]
+                 and clip.width >= 20 and clip.height >= 20,
+                 'explicit_page_region_out_of_bounds')
+            pixels = page.get_pixmap(dpi=DPI, clip=clip, alpha=False).tobytes('png')
+            renderer_contract = 'pymupdf-explicit-page-region-png-v1'
+            rendered_bbox = [round(value, 3) for value in clip]
+            mode = 'figure-region'
+        else:
+            pixels = page.get_pixmap(dpi=DPI, alpha=False).tobytes('png')
+            renderer_contract = 'pymupdf-full-media-box-png-v1'
+            rendered_bbox = list(media)
+            mode = 'full-page'
+        need(pixels.startswith(b'\x89PNG\r\n\x1a\n') and len(pixels) <= MAX_OUTPUT_BYTES,
+             'explicit_page_output_png_exceeds_limit')
+        width, height = struct.unpack('>II', pixels[16:24])
+        need(width > 0 and height > 0, 'explicit_page_output_png_invalid')
+        need(edge_crop_diagnostic(pixels, 'image/png') is None,
+             'explicit_page_rendered_pixels_still_edge_cropped')
+        renderer = {'contract': renderer_contract, 'dpi': DPI,
+                    'backend': 'pymupdf', 'version': fitz.version[0],
+                    'helperSha256': sha(Path(__file__).read_bytes()),
+                    'pageHelperSha256': sha(Path(__file__).with_name('reader_pdf_page_asset.py').read_bytes())}
+        page_text = ' '.join(_pdf_caption_text(block[4])
+                             for block in page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT))
+        proof = {
+            'contract': EXPLICIT_PAGE_CONTRACT,
+            'paperId': paper_id,
+            'figureOrdinal': figure['ordinal'],
+            'figureNumber': figure_number,
+            'htmlPrintedFigureNumber': figure_number,
+            'pdfPrintedFigureNumber': match['pdfPrintedFigureNumber'],
+            'sourceUrl': figure['url'],
+            'sourceDomSha256': figure['sourceDomSha256'],
+            'mediaType': target['mediaType'],
+            'originalReaderPixelSha256': figure['assetSha256'],
+            'sourceResponseSha256': source_response_sha,
+            'sourceResponseBytes': source_response_bytes,
+            'sourceResponseMediaType': target['mediaType'],
+            'sourceResponseMatchesReaderPixel': source_response_matches,
+            'sourceFiles': dict(source_files),
+            'caption': sealed,
+            'captionSha256': sha(sealed.encode()),
+            'readerCaptionSha256': sha(caption.encode()),
+            'captionPrefixOfSealed': sealed != caption,
+            'cropDiagnostic': diagnostic,
+            'cropObservation': observation,
+            'cropObservationSha256': sha(observation.encode()),
+            'pageViewManifest': dict(page_view_manifest),
+            'renderer': renderer,
+            'page': page_number,
+            'mediaBox': media,
+            'renderedBBox': rendered_bbox,
+            'renderMode': mode,
+            'rawCaptionSha256': sha(match['rawCaption'].encode()),
+            'pageTextSha256': sha(page_text.encode()),
+            'captionLocatedWholeBlock': True,
+            'captionDisplay': {'displayedCaption': match['displayedCaption'],
+                               **({'projection': match['projection']}
+                                  if match['projection'] else {})},
+            'explicitPdfPage': {
+                'contract': 'reader-explicit-pdf-page-target-v1',
+                'page': page_number,
+                'reason': target['explicitPdfPageReason'],
+                'pageTextSha256': match['pageTextSha256'],
+                'captionPrefixSha256': match['captionPrefixSha256'],
+                'captionPrefixMatched': match['captionPrefixMatched'],
+                'pageFigureNumbers': match['pageFigureNumbers'],
+                'htmlPrintedFigureNumber': figure_number,
+                'pdfPrintedFigureNumber': match['pdfPrintedFigureNumber'],
+                'printedNumberMismatch': str(figure_number) != str(match['pdfPrintedFigureNumber']),
+                'renderMode': mode,
+            },
+            'layoutFigureRegion': region,
+            'assetSha256': sha(pixels),
+            'assetBytes': len(pixels),
+            'assetWidth': width,
+            'assetHeight': height,
+            'displayLabel': f'原论文 PDF 第 {page_number} 页（含图 {match["pdfPrintedFigureNumber"]}）',
+        }
+        if mode == 'figure-region':
+            proof['figureRegionCrop'] = {
+                'contract': LAYOUT_REGION_TARGET_CONTRACT,
+                'bbox': rendered_bbox,
+                'detectedBBox': region['bbox'],
+            }
+        if match['projection']:
+            proof['captionDisplayProjection'] = match['projection']
+    need(all(sha(Path(file).read_bytes()) == value
+             for file, value in implementation_before.items()),
+         'explicit_page_implementation_changed_during_derivation')
+    proof['proofSha256'] = stable(proof)
+    return pixels, proof
+
+
+def _apply_page_asset_binding_rewrite(proof, target, figure):
+    """Narrow 02712 binding rewrite: keep the derived full-page pixels, but bind
+    the page URL to the current certified Reader asset SHA instead of the old
+    derivation SHA. The proof records both paths and hashes.
+    """
+    if target.get('assetBindingRewrite') != 'current-reader-asset-sha256':
+        return proof, None
+    binding_sha = str(figure.get('assetSha256') or '')
+    need(re.fullmatch(r'[a-f0-9]{64}', binding_sha),
+         'page_asset_binding_current_sha_invalid')
+    need(isinstance(proof.get('assetSha256'), str)
+         and re.fullmatch(r'[a-f0-9]{64}', proof['assetSha256']),
+         'page_asset_binding_derived_sha_invalid')
+    old_path = (f"static/images/papers/{proof['paperId']}/"
+                f"figure-{proof['figureOrdinal']}-{proof['assetSha256'][:16]}.png")
+    new_path = (f"static/images/papers/{proof['paperId']}/"
+                f"figure-{proof['figureOrdinal']}-{binding_sha[:16]}.png")
+    need(old_path != new_path, 'page_asset_binding_paths_identical')
+    proof = dict(proof)
+    proof['pageAssetBindingRewrite'] = {
+        'contract': 'publication-figure-asset-binding-rewrite-v1',
+        'paperId': proof['paperId'],
+        'figureOrdinal': proof['figureOrdinal'],
+        'mode': 'derived-page-path-to-current-reader-asset-sha256',
+        'oldPath': old_path,
+        'oldPathPixelSha256': proof['assetSha256'],
+        'newPath': new_path,
+        'newPathBindingSha256': binding_sha,
+        'displayPixelSha256': proof['assetSha256'],
+        'originalReaderPixelSha256': binding_sha,
+        'sourceUrl': proof['sourceUrl'],
+        'sourceDomSha256': proof['sourceDomSha256'],
+    }
+    proof['proofSha256'] = stable({key: value for key, value in proof.items()
+                                   if key != 'proofSha256'})
+    return proof, {'oldPath': old_path, 'newPath': new_path,
+                   'oldSha256': proof['assetSha256'], 'bindingSha256': binding_sha}
 
 
 def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, pdf_bytes,

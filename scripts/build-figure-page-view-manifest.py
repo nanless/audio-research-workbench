@@ -12,7 +12,15 @@ import re
 from pathlib import Path
 import sys
 
+import fitz
+
 from runtime_guard import require_external_runtime
+from reader_cropped_figure_page_asset import (
+    EXPLICIT_PAGE_PAPERS,
+    LAYOUT_REGION_TARGET_CONTRACT,
+    _explicit_page_match,
+    detect_figure_region,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
@@ -53,7 +61,58 @@ def figure_number(figure):
     return int(head) if head.isdigit() else head.upper()
 
 
-def build(date, *, root=REPO_ROOT, previous=None):
+EXPLICIT_SPEC_CONTRACT = 'daily-publication-explicit-figure-pages-v1'
+
+
+def load_explicit_pages(path):
+    """Read the explicit page/bbox/binding spec; every entry must be used."""
+    if not path:
+        return {}
+    value = json.loads(Path(path).read_text())
+    need(isinstance(value, dict) and set(value) == {'contract', 'targets'}
+         and value.get('contract') == EXPLICIT_SPEC_CONTRACT
+         and isinstance(value.get('targets'), list),
+         '显式页清单不是受控的完整目标清单')
+    result = {}
+    for entry in value['targets']:
+        need(isinstance(entry, dict), '显式页清单目标必须是对象')
+        allowed = {'paperId', 'figureOrdinal', 'page', 'bbox', 'reason',
+                   'assetBindingRewrite', 'pdfCropOverride'}
+        need(set(entry) <= allowed, f'显式页清单目标含未知字段: {sorted(set(entry) - allowed)}')
+        paper_id = normalized_id(entry.get('paperId'))
+        ordinal = entry.get('figureOrdinal')
+        need(type(ordinal) is int and ordinal >= 1, f'{paper_id} 显式页目标图号无效')
+        key = (paper_id, ordinal)
+        need(key not in result, f'{paper_id} 图 {ordinal} 显式页目标重复')
+        page = entry.get('page')
+        bbox = entry.get('bbox')
+        binding = entry.get('assetBindingRewrite')
+        need((page is not None) != (binding is not None),
+             f'{paper_id} 图 {ordinal} 显式页与资产绑定只能二选一')
+        if page is not None:
+            need(paper_id in EXPLICIT_PAGE_PAPERS,
+                 f'{paper_id} 不在允许显式页的论文清单内')
+            need(type(page) is int and page >= 1, f'{paper_id} 图 {ordinal} 显式页号无效')
+            need(isinstance(entry.get('reason'), str) and 0 < len(entry['reason']) <= 500,
+                 f'{paper_id} 图 {ordinal} 显式页缺少原因')
+            if bbox is not None:
+                need(isinstance(bbox, list) and len(bbox) == 4
+                     and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in bbox)
+                     and 0 <= bbox[0] < bbox[2] and 0 <= bbox[1] < bbox[3],
+                     f'{paper_id} 图 {ordinal} 图区 bbox 无效')
+            if entry.get('pdfCropOverride'):
+                need(paper_id == '2612.03900' and ordinal == 13 and page == 14
+                     and bbox is not None,
+                     'pdf_crop 显式页覆盖只允许 2612.03900 图 13 第 14 页带 bbox')
+        else:
+            need(binding == 'current-reader-asset-sha256'
+                 and paper_id == '2612.02712' and ordinal == 4,
+                 f'{paper_id} 图 {ordinal} 资产绑定范围不受控')
+        result[key] = entry
+    return result
+
+
+def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
     generation = json.loads((root / f'data/current/blog-generation-manifest-{date}.json').read_text())
     failures = json.loads((root / f'data/current/blog-review-failure-{date}.json').read_text())
     papers = [paper for paper in generation.get('publishedPapers') or [] if isinstance(paper, dict)]
@@ -169,6 +228,21 @@ def build(date, *, root=REPO_ROOT, previous=None):
              and str(figure.get('assetSha256') or '').startswith(pixel_prefix),
              f'{paper_id} 图 {ordinal} 的 PDF 裁切身份与审查资产不符')
         matched.append((figure['url'], paper_id, figure, description))
+    matched_keys = {(paper_id, figure['ordinal'])
+                    for _url, paper_id, figure, _description in matched}
+    for (paper_id, ordinal), entry in (explicit_pages or {}).items():
+        if (paper_id, ordinal) in matched_keys:
+            continue
+        need(entry.get('pdfCropOverride') is True,
+             f'{paper_id} 图 {ordinal} 的显式页目标不在审查失败集中且不是受控源页覆盖')
+        paper = by_id.get(paper_id)
+        need(paper is not None, f'显式页目标论文不在当日生成清单: {paper_id}')
+        figures = [figure for figure in paper.get('apiReaderFigures') or []
+                   if isinstance(figure, dict) and figure.get('ordinal') == ordinal
+                   and isinstance(figure.get('url'), str)]
+        need(len(figures) == 1, f'{paper_id} 图 {ordinal} 的受控源页覆盖目标不唯一')
+        matched.append((figures[0]['url'], paper_id, figures[0],
+                        entry.get('reason') or '受控源页覆盖'))
     run_ids = {
         (by_id[paper_id].get('freshRewriteProvenance') or {}).get('runId')
         for _url, paper_id, _figure, _description in matched
@@ -180,6 +254,7 @@ def build(date, *, root=REPO_ROOT, previous=None):
          '裁切目标的封存运行标识无效')
 
     targets = []
+    used_explicit = set()
     for url, paper_id, figure, description in matched:
         paper = by_id[paper_id]
         need(figure.get('mediaType') in ACCEPTED_MEDIA_TYPES,
@@ -219,7 +294,32 @@ def build(date, *, root=REPO_ROOT, previous=None):
             'sourceFiles': files,
             'cropObservation': description,
         }
-        if figure.get('pdfCropContract'):
+        spec = (explicit_pages or {}).get((paper_id, figure['ordinal']))
+        if spec is not None:
+            used_explicit.add((paper_id, figure['ordinal']))
+            if spec.get('page') is not None:
+                page_number = spec['page']
+                target['explicitPdfPage'] = page_number
+                target['explicitPdfPageReason'] = spec['reason']
+                pdf_bytes = (directory / 'source.pdf').read_bytes()
+                need(sha(pdf_bytes) == files['source.pdf'], '显式页 PDF 字节在读取后变化')
+                with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
+                    match = _explicit_page_match(document, figure['caption'], page_number,
+                                                 figure.get('label') or '')
+                    if spec.get('bbox') is not None:
+                        region = detect_figure_region(document, page_number,
+                                                      figure['caption'], match=match)
+                        need(region['bbox'] == [float(value) for value in spec['bbox']],
+                             f'{paper_id} 图 {figure["ordinal"]} 的版面图区 bbox 与当前 PDF 不符')
+                        target['figureRegionContract'] = LAYOUT_REGION_TARGET_CONTRACT
+                        target['figureRegionBBox'] = list(spec['bbox'])
+            if spec.get('assetBindingRewrite') is not None:
+                target['assetBindingRewrite'] = spec['assetBindingRewrite']
+            if spec.get('pdfCropOverride'):
+                target['pdfCropOverride'] = True
+                target['cropObservation'] = spec['reason']
+        if figure.get('pdfCropContract') and not (
+                spec is not None and spec.get('pdfCropOverride')):
             images = originals[0].get('images')
             need(isinstance(images, list) and len(images) == 1
                  and isinstance(images[0], dict)
@@ -233,14 +333,24 @@ def build(date, *, root=REPO_ROOT, previous=None):
             target['pdfCropSourceSha256'] = figure['pdfCropSourceSha256']
         targets.append(target)
     # 逐目标先自查身份字段，缺项时报出具体论文/图号，不把问题留到生成阶段。
+    need(used_explicit == set(explicit_pages or {}),
+         '显式页清单存在未匹配到当日目标的条目')
     base_keys = {'paperId', 'figureOrdinal', 'printedFigureNumber', 'sourceUrl',
                  'sourceDomSha256', 'mediaType', 'originalReaderPixelSha256',
                  'readerArticleSha256', 'readerPlanSha256', 'readerFiguresSha256',
                  'caption', 'captionSha256', 'sourceFiles', 'cropObservation'}
     pdf_keys = base_keys | {'pdfCropContract', 'pdfCropSourceSha256'}
+    explicit_keys = base_keys | {'explicitPdfPage', 'explicitPdfPageReason'}
+    region_keys = explicit_keys | {'figureRegionContract', 'figureRegionBBox'}
     for target in targets:
         label = f"{target.get('paperId')} 图 {target.get('figureOrdinal')}"
-        expected = pdf_keys if target.get('pdfCropContract') else base_keys
+        expected = (pdf_keys if target.get('pdfCropContract') else
+                    region_keys if target.get('figureRegionContract') else
+                    explicit_keys if target.get('explicitPdfPage') else base_keys)
+        if target.get('assetBindingRewrite') is not None:
+            expected = expected | {'assetBindingRewrite'}
+        if target.get('pdfCropOverride') is not None:
+            expected = expected | {'pdfCropOverride'}
         need(set(target) == expected,
              f'{label} 身份字段集合不完整或多余: 缺 {sorted(expected - set(target))} 多 {sorted(set(target) - expected)}')
         for key in ('sourceDomSha256', 'originalReaderPixelSha256', 'readerArticleSha256',
@@ -267,6 +377,7 @@ def main(argv=None):
     parser.add_argument('--output', help='写入绝对路径；省略时输出到标准输出')
     parser.add_argument('--root', default=str(REPO_ROOT), help=argparse.SUPPRESS)
     parser.add_argument('--include-previous', help='沿用既有整页目标的 JSON（按论文+图号重新绑定当前身份）')
+    parser.add_argument('--explicit-pages', help='显式页/图区/资产绑定清单 JSON')
     options = parser.parse_args(argv)
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', options.date):
         parser.error('日期必须是 YYYY-MM-DD')
@@ -277,7 +388,9 @@ def main(argv=None):
         previous_value = json.loads(previous_path.read_text())
         previous = previous_value.get('targets') if isinstance(previous_value, dict) else None
         need(isinstance(previous, list), '沿用清单缺少 targets')
-    value = build(options.date, root=Path(options.root).resolve(), previous=previous)
+    explicit_pages = load_explicit_pages(options.explicit_pages)
+    value = build(options.date, root=Path(options.root).resolve(), previous=previous,
+                  explicit_pages=explicit_pages)
     text = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
     if not options.output:
         sys.stdout.write(text)

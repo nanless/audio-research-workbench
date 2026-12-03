@@ -17,6 +17,7 @@ import contextvars
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -899,6 +900,9 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
         from reader_cropped_figure_page_asset import (
             _ACCEPTED_MEDIA_TYPES,
             _FIGURE_ID_PATTERN,
+            EXPLICIT_PAGE_CONTRACT,
+            EXPLICIT_PAGE_PAPERS,
+            LAYOUT_REGION_TARGET_CONTRACT,
             MANIFEST_CONTRACT,
         )
         file = Path(filename)
@@ -916,6 +920,9 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                 'readerArticleSha256', 'readerPlanSha256', 'readerFiguresSha256',
                 'caption', 'captionSha256', 'sourceFiles', 'cropObservation'}
         pdf_crop_keys = keys | {'pdfCropContract', 'pdfCropSourceSha256'}
+        explicit_keys = keys | {'explicitPdfPage', 'explicitPdfPageReason'}
+        region_keys = explicit_keys | {'figureRegionContract', 'figureRegionBBox'}
+        binding_key = 'assetBindingRewrite'
         if (not isinstance(value, dict)
                 or set(value) != {'contract', 'runId', 'batchDate', 'authorization', 'targets'}
                 or value['contract'] != MANIFEST_CONTRACT
@@ -928,9 +935,21 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
         for target in value['targets']:
             pdf_crop_target = isinstance(target, dict) and (
                 'pdfCropContract' in target or 'pdfCropSourceSha256' in target)
+            explicit_target = isinstance(target, dict) and 'explicitPdfPage' in target
+            region_target = isinstance(target, dict) and 'figureRegionContract' in target
+            binding_target = isinstance(target, dict) and binding_key in target
+            override_target = isinstance(target, dict) and target.get('pdfCropOverride') is True
+            expected_keys = (pdf_crop_keys if pdf_crop_target else
+                             region_keys if region_target else
+                             explicit_keys if explicit_target else keys)
+            if binding_target:
+                expected_keys = expected_keys | {binding_key}
+            if override_target:
+                expected_keys = expected_keys | {'pdfCropOverride'}
             if (not isinstance(target, dict)
-                    or set(target) not in (keys, pdf_crop_keys)
-                    or (pdf_crop_target and set(target) != pdf_crop_keys)
+                    or set(target) != expected_keys
+                    or (pdf_crop_target and explicit_target)
+                    or (region_target and not explicit_target)
                     or not re.fullmatch(r'\d{4}\.\d{4,5}', str(target['paperId']))
                     or type(target['figureOrdinal']) is not int or target['figureOrdinal'] < 1
                     or not ((type(target['printedFigureNumber']) is int and target['printedFigureNumber'] > 0)
@@ -938,8 +957,10 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                                 and re.fullmatch(r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*',
                                                  target['printedFigureNumber'])))
                     or not isinstance(target['sourceUrl'], str)
-                    or not _publication_figure_page_view_source_url(
+                    or not (_publication_figure_page_view_source_url(
                         target['sourceUrl'], pdf_crop_target=pdf_crop_target)
+                        or (override_target
+                            and _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or ''))))
                     or target['mediaType'] not in _ACCEPTED_MEDIA_TYPES
                     or (pdf_crop_target and target['mediaType'] != 'image/png')
                     or any(not re.fullmatch(r'[a-f0-9]{64}', str(target[key])) for key in (
@@ -953,7 +974,34 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                                                       'source-runtime.json', 'source-manifest.json'}
                     or any(not re.fullmatch(r'[a-f0-9]{64}', str(v))
                            for v in target['sourceFiles'].values())
-                    or (pdf_crop_target and not _pdf_crop_page_view_target_identity(target))):
+                    or (pdf_crop_target and not _pdf_crop_page_view_target_identity(target))
+                    or (explicit_target and (
+                        target['paperId'] not in EXPLICIT_PAGE_PAPERS
+                        or type(target['explicitPdfPage']) is not int
+                        or target['explicitPdfPage'] < 1
+                        or not isinstance(target['explicitPdfPageReason'], str)
+                        or not 0 < len(target['explicitPdfPageReason']) <= 500
+                        or target['mediaType'] != 'image/png'))
+                    or (region_target and (
+                        target.get('figureRegionContract') != LAYOUT_REGION_TARGET_CONTRACT
+                        or not isinstance(target.get('figureRegionBBox'), list)
+                        or len(target['figureRegionBBox']) != 4
+                        or any(not isinstance(value, (int, float)) or isinstance(value, bool)
+                               or not math.isfinite(float(value)) for value in target['figureRegionBBox'])
+                        or not (0 <= target['figureRegionBBox'][0] < target['figureRegionBBox'][2]
+                                and 0 <= target['figureRegionBBox'][1] < target['figureRegionBBox'][3])))
+                    or (binding_target and (
+                        target[binding_key] != 'current-reader-asset-sha256'
+                        or target['paperId'] != '2612.02712'
+                        or target['figureOrdinal'] != 4))
+                    or (override_target and (
+                        target['paperId'] != '2612.03900'
+                        or target['figureOrdinal'] != 13
+                        or target.get('explicitPdfPage') != 14
+                        or target.get('figureRegionContract') != LAYOUT_REGION_TARGET_CONTRACT
+                        or not _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or ''))
+                        or _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or '')).group(1)
+                            != '2612.03900'))):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标的逐项来源身份不完整。')
             if not re.search(r'(?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN, target['caption'], re.I):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标缺少可定位的印刷图号。')
@@ -1031,7 +1079,11 @@ def _publication_figure_page_view_target(paper, figure=None, *, hooks: Mapping |
 def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Mapping | None = None):
     """只有显式登记的目标才能把裁切原图的展示换成同篇完整 PDF 页。"""
     with _hooks_scope(hooks):
-        from reader_cropped_figure_page_asset import derive_page_asset
+        from reader_cropped_figure_page_asset import (
+            _apply_page_asset_binding_rewrite,
+            derive_explicit_page_asset,
+            derive_page_asset,
+        )
         target = page_view['target']
         proof = paper['freshRewriteProvenance']
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
@@ -1065,9 +1117,11 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         sealed_caption = re.sub(r'\s+', ' ', originals[0].get('caption') or '').strip()
         sealed_label = re.sub(r'\s+', ' ', originals[0].get('label') or '').strip()
         reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
+        override = target.get('pdfCropOverride') is True
+        expected_kind = 'pdf_crop' if override else 'external_url'
         if (not isinstance(images, list) or len(images) != 1
                 or not isinstance(images[0], dict)
-                or images[0].get('kind') != 'external_url'
+                or images[0].get('kind') != expected_kind
                 or images[0].get('url') != figure['url']
                 or images[0].get('mediaType') != figure.get('mediaType')
                 or sealed_label != re.sub(r'\s+', ' ', figure.get('label') or '').strip()
@@ -1078,7 +1132,7 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         cache_key = (page_view['sha256'], figure['url'], figure['assetSha256'])
         with _H._FIGURE_PAGE_VIEW_SOURCE_BYTES_LOCK:
             original = _H._FIGURE_PAGE_VIEW_SOURCE_BYTES.get(cache_key)
-        if original is None:
+        if original is None and not override:
             observed = _H._download_review_image(
                 figure['url'], _figure_page_view_source_read=_H._FIGURE_PAGE_VIEW_SOURCE_READ)
             if observed.get('media_type') != figure.get('mediaType'):
@@ -1093,14 +1147,25 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
                     _H._FIGURE_PAGE_VIEW_SOURCE_BYTES[cache_key] = original
                 original = _H._FIGURE_PAGE_VIEW_SOURCE_BYTES[cache_key]
         try:
-            result = derive_page_asset(
-                paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
-                target=target, old_pixels=original, pdf_bytes=sources['source.pdf'],
-                source_files=files,
-                page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']})
+            if target.get('explicitPdfPage'):
+                result = derive_explicit_page_asset(
+                    paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                    target=target, old_pixels=original, pdf_bytes=sources['source.pdf'],
+                    source_files=files,
+                    page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']},
+                    source_pixels_unavailable=override)
+            else:
+                result = derive_page_asset(
+                    paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                    target=target, old_pixels=original, pdf_bytes=sources['source.pdf'],
+                    source_files=files,
+                    page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']})
+            if target.get('assetBindingRewrite'):
+                result = (result[0], _apply_page_asset_binding_rewrite(
+                    result[1], target, figure)[0])
         except (ValueError, RuntimeError) as exc:
             raise _H.PublishDataValidationError(
-                f'裁切原图无法派生唯一完整 PDF 页（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
+                f'裁切原图无法派生唯一完整 PDF 页/图区（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
             ) from exc
         after = _H._publication_figure_page_view_input()
         if after['sha256'] != page_view['sha256']:

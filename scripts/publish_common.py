@@ -6375,6 +6375,27 @@ def normalize_cjk_latin_spacing(text):
         out.append(line)
     return ''.join(out)
 
+def sanitize_katex_unsupported_commands(text):
+    """Replace KaTeX-unsupported upright Greek and stop-gradient macros.
+
+    This is a display-only projection: the source formula bytes and their
+    provenance SHA remain untouched. KaTeX 0.19.1 rejects \\upphi/\\uptheta
+    and \\sg, which would otherwise leave the whole page as math-fallback.
+    """
+    for _greek in ('alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta',
+                   'theta', 'iota', 'kappa', 'lambda', 'mu', 'nu', 'xi',
+                   'omicron', 'pi', 'rho', 'sigma', 'tau', 'upsilon', 'phi',
+                   'chi', 'psi', 'omega'):
+        text = text.replace('\\up' + _greek, '\\' + _greek)
+    text = re.sub(r'\\sg(?![A-Za-z])', r'\\operatorname{sg}', text)
+    text = re.sub(
+        r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
+        r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
+        ' ', text,
+    )
+    return text
+
+
 def sanitize_markdown_for_publish(text):
     """发布前通用 Markdown 清洗。"""
     # LLM 输出偶尔会携带 UTF-8 替换字符；先清理后再进入 staging，

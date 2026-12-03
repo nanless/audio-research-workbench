@@ -399,6 +399,123 @@ def _complete_band_visuals(page, region):
     return items, texts
 
 
+
+CROSS_COLUMN_PROFILE = 'cross-column-complete-caption-band-v1'
+
+
+def _complete_pdf_caption(document, figure_number, reader_caption):
+    """Use the daily authenticated-caption matcher to recover the printed caption.
+
+    The Reader caption may stop mid-sentence; the publication crop must preserve
+    the complete printed caption.  Only the exact unique caption/page is used.
+    """
+    try:
+        from reader_cropped_figure_page_asset import _page_matches
+        page, raw, projection = _page_matches(document, str(figure_number), reader_caption)
+        if isinstance(raw, str) and raw.strip():
+            return page, raw, projection
+    except Exception:
+        pass
+    return None, None, None
+
+
+def cross_column_caption_band_geometry(document, *, figure_number, full_caption, title, authors):
+    """Fixed band between the previous caption (or running header) and the target caption.
+
+    This profile is for cross-column / multi-figure pages where the single-raster
+    profiles cannot isolate one column.  It never guesses a free rectangle:
+    the top is the lower of the previous complete caption bottom and the running
+    header bottom; the bottom is the target complete caption bottom.  If another
+    figure caption or an unrelated page header falls inside that band, it rejects.
+    """
+    page_number, pdf_caption, projection = _complete_pdf_caption(document, figure_number, full_caption)
+    if not pdf_caption:
+        return (_ for _ in ()).throw(ValueError('cross_column_complete_caption_unavailable'))
+    found = locate_caption(document, figure_number, pdf_caption)
+    need(page_number is None or found['page'] == page_number, 'cross_column_caption_page_changed')
+    page = document[found['page'] - 1]
+    media = _page_constraints(page)
+    cap = rect(found['bbox'])
+    lines = text_lines(page)
+    if found['page'] == 1:
+        header = authenticated_header(lines, title, authors, cap[1], media[2], 1)
+        top_min = header['visualBottom']
+        top_source = 'authenticated_page_one_header_bottom'
+    else:
+        top_min = 0.0
+        top_source = 'running_header_bottom'
+        for line in lines:
+            box = line['bbox']
+            if box[3] < 60 and (re.search(r'\b\d{1,3}\b', line['text'])
+                                or (title and compact(title)[:24] in compact(line['text']))):
+                top_min = max(top_min, box[3] + 2)
+    # A previous complete figure caption is a hard top boundary; it also makes
+    # the preceding figure (if any) outside the band.
+    previous_captions = [line for line in lines
+                         if re.match(r'^\s*(?:Figure|Fig\.?)\s+\d+\s*[:.]', line['text'], re.I)
+                         and line['bbox'][3] < cap[1] and line['bbox'][1] >= top_min]
+    if previous_captions:
+        top_min = max(top_min, max(line['bbox'][3] for line in previous_captions) + 2)
+        top_source = 'previous_complete_caption_bottom'
+    visuals = []
+    for image in page.get_image_info(xrefs=True, hashes=True):
+        try:
+            box = rect(image['bbox'])
+        except ValueError:
+            continue
+        if box[3] <= cap[1] and box[1] >= top_min:
+            visuals.append({'kind': 'raster', 'bbox': box, 'sha256': image['digest'].hex()})
+    for drawing in page.get_drawings():
+        raw_box = drawing.get('rect')
+        if raw_box is None or raw_box.is_empty:
+            continue
+        try:
+            box = list(map(float, raw_box))
+            need(box[2] > box[0] and box[3] > box[1], 'invalid drawing box')
+        except (TypeError, ValueError):
+            continue
+        if box[3] <= cap[1] and box[1] >= top_min and (box[2] - box[0]) * (box[3] - box[1]) > 4:
+            visuals.append({'kind': 'vector', 'bbox': box, 'sha256': sha(repr(drawing).encode())})
+    need(visuals, 'cross_column_band_has_no_visual')
+    visuals.sort(key=lambda row: row['bbox'][1])
+    clusters = []
+    for visual in visuals:
+        box = visual['bbox']
+        if clusters and box[1] - clusters[-1]['bottom'] <= 25:
+            clusters[-1]['items'].append(visual)
+            clusters[-1]['bottom'] = max(clusters[-1]['bottom'], box[3])
+        else:
+            clusters.append({'items': [visual], 'top': box[1], 'bottom': box[3]})
+    target = next((cluster for cluster in reversed(clusters) if cap[1] - cluster['bottom'] <= 45), None)
+    need(target is not None, 'cross_column_target_visual_not_adjacent_to_caption')
+    top = max(top_min, target['top'] - 2)
+    bottom = min(media[3], cap[3] + 2)
+    band = [0.0, top, media[2], bottom]
+    need(bottom - top >= 20, 'cross_column_band_too_small')
+    target_text_sha = sha(found['rawText'].encode()) if found.get('rawText') else None
+    for line in lines:
+        if not inside(line['bbox'], band):
+            continue
+        if re.match(r'^\s*(?:Figure|Fig\.?)\s+\d+\s*[:.]', line['text'], re.I) \
+                and not intersect(line['bbox'], cap) \
+                and sha(line['text'].encode()) != target_text_sha:
+            raise ValueError('cross_column_band_contains_another_caption')
+    preserved_visuals = [{'kind': row['kind'], 'bbox': row['bbox'], 'sha256': row['sha256']}
+                         for row in target['items'] if inside(row['bbox'], band)]
+    preserved_text = [{'textSha256': sha(line['text'].encode()), 'bbox': line['bbox']}
+                      for line in lines if inside(line['bbox'], band)]
+    return page, {'profile': CROSS_COLUMN_PROFILE, 'page': found['page'], 'mediaBox': media,
+                  'caption': found, 'completeCaption': True,
+                  'captionProjection': projection,
+                  'figureBand': {'top': top, 'bottom': bottom, 'topSource': top_source,
+                                 'bottomSource': 'target_complete_caption_bottom',
+                                 'previousCaptionCount': len(previous_captions),
+                                 'targetVisualTop': target['top'], 'targetVisualBottom': target['bottom']},
+                  'preservedVisuals': preserved_visuals, 'preservedText': preserved_text,
+                  'cropBox': band,
+                  'pageTextSha256': sha(page.get_text('text', flags=fitz.TEXTFLAGS_TEXT).encode())}
+
+
 def header_band_geometry(document, *, figure_number, full_caption, title, authors):
     found, projection = locate_caption_with_explicit_prefix(document, figure_number, full_caption)
     need(found['page'] == 1 and figure_number == 1, 'header_profile_requires_first_figure_on_page_one')
@@ -663,7 +780,7 @@ def _derive_supported_crop_pass(*, pdf_bytes, pdf_sha256, figure_number, full_ca
     failures = []
     with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
         need(not document.needs_pass and 1 <= len(document) <= 2048, 'unsupported_pdf_document')
-        for selector in [select_geometry, header_band_geometry, ruled_table_then_figure_geometry, between_consecutive_figure_captions_geometry]:
+        for selector in [select_geometry, header_band_geometry, ruled_table_then_figure_geometry, between_consecutive_figure_captions_geometry, cross_column_caption_band_geometry]:
             try:
                 page, geometry = selector(document, figure_number=figure_number,
                     full_caption=full_caption, title=title, authors=authors) if selector is not select_geometry else \

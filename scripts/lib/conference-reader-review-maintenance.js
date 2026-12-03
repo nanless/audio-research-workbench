@@ -964,6 +964,43 @@ function viewParentByteAssertion(batch) {
         }
     };
 }
+function validateStoredMaintenancePublicationView(batch,generation) {
+    // K: an already-adopted maintenance batch is historical evidence.  Validate
+    // its stored view/proof/pixel bytes against their own self hashes and the
+    // original implementation pin; do not re-derive display proofs with the
+    // current implementation.  Any missing/tampered pin fails and the caller
+    // falls back to the strict replay path.
+    const view=generation.value.figurePublicationView;
+    check(view&&view.processId===batch.m.processId&&view.conferenceId===generation.value.conferenceId,
+        'stored maintenance view identity');
+    self(view,'viewSha256');
+    const derivation=view.nodeDerivation;
+    check(derivation&&['complete','partial'].includes(derivation.status),'stored maintenance view status');
+    self(derivation,'derivationSha256');
+    const pins=[];
+    for(const item of derivation.derivations) {
+        const proof=read(item.proofPath);
+        self(proof.value,'proofSha256');
+        check(proof.value.proofSha256===item.proofSha256
+            && proof.value.paperId===item.paperId&&proof.value.figureOrdinal===item.figureOrdinal,
+            'stored maintenance proof identity');
+        const pixel=privateFileSha256(item.derivedSourcePath);
+        check(pixel===item.sha256&&proof.value.publicationPixelSha256===item.sha256,
+            'stored maintenance pixel identity');
+        pins.push([item.proofPath,proof.sha256],[item.derivedSourcePath,item.sha256]);
+    }
+    const generationSha=sha(fs.readFileSync(generation.filename));
+    return Object.freeze({rawFiles:structuredClone(view.rawFiles),rawImageFiles:structuredClone(view.rawImageFiles),
+        historicalImplementation:structuredClone(derivation.implementation||view.implementation||null),
+        assertUnchanged(){
+            check(sha(fs.readFileSync(generation.filename))===generationSha,'stored maintenance generation changed');
+            self(generation.value.figurePublicationView,'viewSha256');
+            for(const [filename,expected] of pins)check(privateFileSha256(filename)===expected,'stored maintenance pin changed');
+        }});
+}
+function shouldUseStoredMaintenanceView(batch) {
+    return fs.existsSync(batch.p.adoption)&&fs.existsSync(path.join(batch.p.root,'registration.json'));
+}
 function replayMaintenancePublicationView(batch,generation) {
     const view=generation.figurePublicationView;self(view,'viewSha256');
     check(codec.hasValidHeader(view,'conference-publication-figure-view')
@@ -1252,7 +1289,10 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     assertCanonicalReviewEvidence(batch);
     assertCurrentBatch(batch);
     if(generation.value.figurePublicationView) {
-        batch.publicationViewEvidence=replayMaintenancePublicationView(batch,generation.value);
+        if(shouldUseStoredMaintenanceView(batch)) {
+            try { batch.publicationViewEvidence=validateStoredMaintenancePublicationView(batch,{...generation,filename:path.join(p.root,'generation.json')}); }
+            catch(error) { batch.publicationViewEvidence=replayMaintenancePublicationView(batch,generation.value); }
+        } else batch.publicationViewEvidence=replayMaintenancePublicationView(batch,generation.value);
         documents.publicationRawRecords=batch.publicationViewEvidence.rawFiles;
     }
     evidence.validateDocuments(documents);
@@ -2770,7 +2810,7 @@ function assertNoPendingReaderReviewMaintenance({processDirectory,analysisRoot,s
     }
     return true;
 }
-module.exports={assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
+module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};

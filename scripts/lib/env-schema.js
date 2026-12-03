@@ -197,7 +197,9 @@ const SCHEMA = Object.freeze([
     { name: 'PD_PYTHON_RUNTIME_DISABLE_VENV', required: false, type: 'bool' },
     { name: 'PD_PUBLISH_RASTER_RECOVERY_FILE', required: false, type: 'path' },
     { name: 'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE', required: false, type: 'path',
-        hint: '审查判定官方原图边缘裁切残缺时，显式登记的完整 PDF 原页出版清单（绝对运行路径，仅本次进程）' }
+        hint: '审查判定官方原图边缘裁切残缺时，显式登记的完整 PDF 原页出版清单（绝对运行路径，仅本次进程）' },
+    { name: 'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE', required: false, type: 'path',
+        hint: '审查已按像素确认的逐句显示修正清单（绝对运行路径，仅本次进程）' }
 ]);
 
 const SCHEMA_BY_NAME = new Map(SCHEMA.map(item => [item.name, item]));

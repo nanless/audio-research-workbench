@@ -760,6 +760,37 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
                         self.assertRaises(publish.PublishDataValidationError):
                     publish._publication_figure_page_view_input()
 
+    def test_manifest_accepts_only_scoped_explicit_page_and_binding_fields(self):
+        explicit = {**self.target, 'paperId': '2612.03219',
+                    'explicitPdfPage': 3,
+                    'explicitPdfPageReason': 'HTML/PDF 图号不唯一，按显式页和逐字图注前缀定位。'}
+        region = {**explicit, 'figureRegionContract': 'reader-pdf-layout-figure-region-target-v1',
+                  'figureRegionBBox': [52.0, 52.093, 559.998, 301.348]}
+        binding = {**self.target, 'paperId': '2612.02712', 'figureOrdinal': 4,
+                   'assetBindingRewrite': 'current-reader-asset-sha256'}
+        for target in (explicit, region, binding):
+            value = {**self.manifest_value, 'targets': [target]}
+            self.manifest_file.write_text(json.dumps(value))
+            with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                    patch.dict(os.environ, self.env):
+                parsed = publish._publication_figure_page_view_input()
+                self.assertEqual(parsed['value']['targets'], [target])
+        for target in (
+            {**explicit, 'paperId': '2610.90001'},
+            {**explicit, 'explicitPdfPageReason': ''},
+            {**explicit, 'explicitPdfPage': 0},
+            {**region, 'figureRegionBBox': [1.0, 2.0, 3.0]},
+            {**binding, 'assetBindingRewrite': 'other-mode'},
+            {**binding, 'paperId': '2612.03219'},
+        ):
+            value = {**self.manifest_value, 'targets': [target]}
+            self.manifest_file.write_text(json.dumps(value))
+            with self.subTest(target=target), \
+                    patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                    patch.dict(os.environ, self.env), \
+                    self.assertRaises(publish.PublishDataValidationError):
+                publish._publication_figure_page_view_input()
+
     def test_target_requires_current_reader_identity_and_exact_figure(self):
         with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
                 patch.dict(os.environ, self.env):
