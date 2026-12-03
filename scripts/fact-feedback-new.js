@@ -146,8 +146,8 @@ function atomicWritePrivateJson(filePath, payload) {
 function extractArxivIdFromFailureEntry(entry) {
     for (const raw of [entry?.arxivId, entry?.paperId, entry?.path, entry?.title]) {
         if (typeof raw !== 'string') continue;
-        const match = raw.match(/\b(\d{4}\.\d{4,5})(?:v\d+)?\b/);
-        if (match) return match[1];
+        const match = raw.match(/\b(\d{4})[.-](\d{4,5})(?:v\d+)?\b/);
+        if (match) return `${match[1]}.${match[2]}`;
     }
     return '';
 }

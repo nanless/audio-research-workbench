@@ -11,7 +11,8 @@ from unittest.mock import patch
 import fitz
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from reader_inline_svg import source_descriptor
-from reader_pdf_page_asset import derive_page_asset, dependency_failure, stable, _CACHE
+from reader_pdf_page_asset import (derive_page_asset, dependency_failure, stable, _CACHE,
+                                   _pdf_caption_text, _caption_label_colon)
 from test_publish_to_blog import publish_to_blog as publish
 
 
@@ -316,6 +317,31 @@ class PdfPageAssetTests(unittest.TestCase):
         bad = {**self.figure, 'label': 'Figure 8:'}
         with self.assertRaisesRegex(ValueError, 'number_or_caption'):
             self.derive(figure=bad)
+
+    def test_pdf_figure_label_period_matches_html_colon_label(self):
+        # 官方印刷 PDF 常把图注标签写成「Figure 9.」，HTML/LaTeXML 写成「Figure 9:」。
+        # 只有标签标点属于排版差异；完整图注正文与图号仍须逐字一致。
+        self.assertEqual(_pdf_caption_text('Figure 9. Complete capability filtering diagram.'),
+                         'Figure 9. Complete capability filtering diagram.')
+        self.assertEqual(_caption_label_colon('Figure 9. Complete capability filtering diagram.'),
+                         'Figure 9: Complete capability filtering diagram.')
+        self.assertEqual(_caption_label_colon('Fig. 9: Complete capability filtering diagram.'),
+                         'Figure 9: Complete capability filtering diagram.')
+        self.assertEqual(_caption_label_colon('Figure 9 shows the pipeline.'),
+                         'Figure 9 shows the pipeline.')
+        # 标签后的句点只在紧接图号时归一；子编号或句子内引用保持原样。
+        self.assertEqual(_caption_label_colon('Figure 9.2 Performance breakdown.'),
+                         'Figure 9.2 Performance breakdown.')
+        self.assertEqual(_caption_label_colon('Figure 90. Complete capability filtering diagram.'),
+                         'Figure 90: Complete capability filtering diagram.')
+        for raw in [pdf(['Figure 9. Complete capability filtering diagram.']),
+                    pdf(['Fig. 9. Complete capability filtering diagram.'])]:
+            self.assertEqual(self.derive(raw)[1]['page'], 1)
+        # 归一化不能把不同图号或不同图注正文当成同一张图。
+        for raw in [pdf(['Figure 90. Complete capability filtering diagram.']),
+                    pdf(['Figure 9. A different diagram.'])]:
+            with self.subTest(sha=sha(raw)), self.assertRaisesRegex(ValueError, 'not_unique'):
+                self.derive(raw)
 
     def test_supplement_letter_figure_label_and_cross_page_prose_reference_disambiguation(self):
         minipage_body = (

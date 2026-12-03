@@ -1215,6 +1215,15 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
             return expandExactDecimalScale(value, scale);
         });
     }
+    // replaceAll 按字面量替换全部同形片段。同一份正文里既有独立的「四分之一」，
+    // 又有「六十四分之一」时，只按表面相同的字符串全量替换会把更长的分数也改错。
+    // 逐处核对左边界：紧跟在数字或中文数目字后面的片段属于更长分数，保持原文。
+    // 已签历史稿仍按当时的全量替换规则冷重放，只有当前生成才启用边界核对。
+    const replaceStandaloneFraction = options.legacyFractionNormalization === true
+        ? (text, surface, replacement) => text.replaceAll(surface, replacement)
+        : (text, surface, replacement) => text.replaceAll(surface,
+            (value, offset, whole) => /[\d零〇一二两三四五六七八九十百千万亿]$/u.test(whole.slice(0, offset))
+                ? value : replacement);
     for (const issue of quantitativeIssues) {
         if (issue?.code !== 'quantitative_chinese_numeral'
             || isAllowedReaderNarrativeNumeralIssue(issue, text)) continue;
@@ -1243,7 +1252,7 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
             const numerator = chineseInteger(fractionMatch[2]);
             if (Number.isSafeInteger(denominator) && denominator > 0
                 && Number.isSafeInteger(numerator) && numerator >= 0) {
-                normalized = normalized.replaceAll(match, numerator + '/' + denominator);
+                normalized = replaceStandaloneFraction(normalized, match, numerator + '/' + denominator);
                 continue;
             }
         }
@@ -1253,7 +1262,7 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
             const numerator = chineseInteger(widthFractionMatch[2]);
             if (Number.isSafeInteger(denominator) && denominator > 0
                 && Number.isSafeInteger(numerator) && numerator >= 0) {
-                normalized = normalized.replaceAll(match, `${numerator}/${denominator} 宽`);
+                normalized = replaceStandaloneFraction(normalized, match, `${numerator}/${denominator} 宽`);
                 continue;
             }
         }

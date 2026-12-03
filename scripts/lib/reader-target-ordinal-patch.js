@@ -1031,7 +1031,8 @@ function replayNormalCompletion(paper,{source,last,saved}){
         requireSourceBindings:true,allowDeterministicQuoteRepair:true,
         allowDeterministicUnsupportedClaimPruning:true,enforceResourceAvailabilityClaims:true,
         verifiedResourceIdentity:deep.replayVerifiedReaderResourceIdentity(paper.apiReaderResources,source.text),
-        sourceText:source.text,structuredArtifacts:source.structuredArtifacts});
+        sourceText:source.text,structuredArtifacts:source.structuredArtifacts,
+        editorialEpochSha256:saved.identity.editorialImplementationSha256});
     const final=deep.replayApiReaderFinalDisplay(parsed,source,paper.apiReaderFigures,paper.arxivId);
     if(final.article!==paper.apiReaderArticle||!isDeepStrictEqual(final.plan,paper.apiReaderPlan))fail('cold compiler/parser/final display differs','run');
     return true;

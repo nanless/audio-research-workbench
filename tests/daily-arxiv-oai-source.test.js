@@ -792,3 +792,26 @@ test('OAI cold replay accepts pinned fetchedAt + fetchBatchDate (incl. midnight 
     ];
     assert.equal(hasVerifiedOaiCoverage(midnightPapers._sourceHealth, midnightBase, 'eess.AS', partialBatchDates), false);
 });
+
+test('Atom HTTP 403 service rejection replaces the dual-429 trigger but keeps every OAI check', async t => {
+    const b = boundary(), opts = setup(t, b);
+    opts.triggerFailure = { categoryId: 'eess.AS', source: 'arxiv-api-since', ok: false, attempts: 5,
+        successfulRequests: 0, fetched: 0, failures: [{ error: 'HTTP 403' }],
+        provider: { boundaryIdentity: b.identitySha256, window: { since: b.since, until: b.until, covered: false } } };
+    const papers = await fetchDailyOaiCategory('eess.AS', b, [], opts);
+    assert.equal(papers.length, 1);
+    assert.equal(papers._sourceHealth.coverageComplete, true);
+    assert.equal(hasVerifiedOaiCoverage(papers._sourceHealth, b, 'eess.AS', papers), true);
+    const broken = structuredClone(papers._sourceHealth);
+    broken.provider.oai.triggerFailure.failures[0].error = 'HTTP 500';
+    assert.equal(hasVerifiedOaiCoverage(broken, b, 'eess.AS', papers), false);
+});
+
+test('a mixed 403/429 trigger is not an Atom service rejection and still refuses OAI', async t => {
+    const b = boundary(), opts = setup(t, b);
+    opts.triggerFailure = { categoryId: 'eess.AS', ok: false, attempts: 5, successfulRequests: 0, fetched: 0,
+        failures: [{ error: 'HTTP 403' }, { error: 'HTTP 429' }],
+        provider: { boundaryIdentity: b.identitySha256, window: { since: b.since, until: b.until, covered: false } } };
+    await assert.rejects(fetchDailyOaiCategory('eess.AS', b, [], opts), /requires original/);
+    assert.equal(opts.calls.length, 0);
+});

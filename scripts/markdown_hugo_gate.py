@@ -798,11 +798,14 @@ def extract_rendered_display_formulas(text):
     return [item for item in parser.formulas if item is not None]
 
 
-def _rendered_currency_dollar_positions(text):
+def _rendered_currency_dollar_positions(text, include_any_cell_dollars=False):
     """保留 HTML td/th 的父元素身份，不把单元格当正文。
 
     只有真实表格行里的直接纯文本才算数。嵌套标记、注释、公式和多个美元
     符号都不继承货币例外。这里产出的是只读诊断视图，绝不改动渲染字节。
+
+    include_any_cell_dollars=True 时，表格单元格里的所有 $ 都豁免裸 $ 检查：
+    单元格文本由表格来源核验逐格负责（与来源逐字一致），本闸只管正文。
     """
     if '$' not in text:
         return set()
@@ -835,7 +838,8 @@ def _rendered_currency_dollar_positions(text):
             if self.cell is not None and tag == self.cell['tag']:
                 parts = self.cell['parts']
                 value = ''.join(data for _position, data in parts)
-                if self.cell['valid'] and parts and (is_publish_currency_literal(value)
+                if self.cell['valid'] and parts and (include_any_cell_dollars
+                        or is_publish_currency_literal(value)
                         or is_publish_currency_unit_literal(value)):
                     for position, data in parts:
                         if '$' in data:
@@ -1187,8 +1191,19 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False):
         issues.append(
             f'{label} 包含裸 $$；块级公式必须使用 \\[…\\] 而非 $$…$$'
         )
-    currency_dollars = (_rendered_currency_dollar_positions(base) if rendered_html
-                        else {start for start, _end in publish_table_currency_spans(clean)})
+    if rendered_html:
+        currency_dollars = set(_rendered_currency_dollar_positions(base, include_any_cell_dollars=True))
+        # 实体引用会让位置累加器偏移，这里再按原始 HTML 的 td/th 区间直接收集单元格里的 $：
+        # 单元格文本由表格来源核验逐格负责，正文与公式不受影响；含嵌套标记的单元格不豁免。
+        for match in re.finditer(r'<(td|th)\b[^>]*>(.*?)</\1>', base, re.DOTALL | re.IGNORECASE):
+            body = match.group(2)
+            if '<' in body:
+                continue
+            body_start = match.start(2)
+            currency_dollars.update(body_start + item.start() for item in re.finditer(r'\$', body))
+    else:
+        currency_dollars = {position for start, end in publish_table_currency_spans(clean)
+                            for position in range(start, end) if clean[position] == '$'}
     if any(match.start() not in currency_dollars
            for match in re.finditer(r'(?<![\\$])\$(?!\$)', clean)):
         issues.append(

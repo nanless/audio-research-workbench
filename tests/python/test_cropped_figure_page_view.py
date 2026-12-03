@@ -20,8 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reader_cropped_figure_page_asset import (
     CONTRACT,
+    _page_matches,
     MANIFEST_CONTRACT,
+    PDF_CROP_PAGE_CONTRACT,
     derive_page_asset,
+    derive_pdf_crop_page_asset,
     edge_crop_diagnostic,
     stable,
 )
@@ -156,6 +159,215 @@ class CroppedFigurePageViewTests(unittest.TestCase):
         self.assertEqual(proof['sourceResponseSha256'], sha(SVG))
         self.assertFalse(proof['sourceResponseMatchesReaderPixel'])
         self.assertTrue(pixels.startswith(b'\x89PNG\r\n\x1a\n'))
+
+    def test_hatted_bold_glyph_pdf_b_artifact_is_recorded_and_bounded(self):
+        # PDF 文本抽取会把带帽粗体单字母的帽记成前缀 b（印刷 ŵ → 抽取 bw）。
+        # 仅对封存图注中显式 \widehat{\mathbf{单字母}} 允许该投影，并记录证明。
+        sealed = 'Figure 2: The generator outputs \\widehat{\\mathbf{w}} for the control filter.'
+        printed = 'Figure 2: The generator outputs bw for the control filter.'
+        figure = {**self.figure, 'caption': sealed}
+        target = {**self.target, 'caption': sealed, 'captionSha256': sha(sealed.encode())}
+        raw = pdf([printed])
+        sources = {**self.sources, 'source.pdf': sha(raw)}
+        pixels, proof = self.derive(
+            figure=figure, target={**target, 'sourceFiles': sources},
+            sealed_caption=sealed, pdf_bytes=raw, source_files=sources,
+        )
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        projection = proof['captionExtractionProjection']
+        self.assertEqual(projection['contract'],
+                         'reader-cropped-figure-hat-glyph-pdf-b-artifact-v1')
+        self.assertEqual(projection['sourceCaptionSha256'], sha(sealed.encode()))
+        self.assertRegex(projection['pdfRawCaptionSha256'], r'^[0-9a-f]{64}$')
+        self.assertEqual(projection['pdfRawCaptionSha256'], proof['rawCaptionSha256'])
+        self.assertIn('450dpi', projection['visualVerification'])
+        # 反例：普通单词 w 不能借投影变成 bw；错误字母与多页重复图号仍拒绝。
+        plain = 'Figure 2: The generator outputs w for the control filter.'
+        wrong_letter = pdf([
+            'Figure 2: The generator outputs bx for the control filter.'
+        ])
+        cases = [
+            (plain, printed),
+            (sealed, 'Figure 2: The generator outputs bx for the control filter.'),
+            (sealed, printed),
+        ]
+        for index, (caption_text, pdf_text) in enumerate(cases):
+            case_figure = {**self.figure, 'caption': caption_text}
+            case_target = {**self.target, 'caption': caption_text,
+                           'captionSha256': sha(caption_text.encode())}
+            if index == 0:
+                case_pdf = pdf([pdf_text])
+            elif index == 1:
+                case_pdf = wrong_letter
+            else:
+                case_pdf = pdf([pdf_text, pdf_text])
+            case_sources = {**self.sources, 'source.pdf': sha(case_pdf)}
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'not_unique'):
+                self.derive(
+                    figure=case_figure,
+                    target={**case_target, 'sourceFiles': case_sources},
+                    sealed_caption=caption_text, pdf_bytes=case_pdf,
+                    source_files=case_sources,
+                )
+
+
+
+    def test_citation_list_order_projection_is_bounded(self):
+        sealed = ('Figure 2: Scores across 9 models [7, 8, 56, 26, 41, 69] '
+                  'and 3 audio models.')
+        printed = ('Figure 2: Scores across 9 models [7, 8, 26, 41, 56, 69] '
+                   'and 3 audio models.')
+        figure = {**self.figure, 'caption': sealed}
+        target = {**self.target, 'caption': sealed, 'captionSha256': sha(sealed.encode())}
+        raw = pdf([printed])
+        sources = {**self.sources, 'source.pdf': sha(raw)}
+        _pixels, proof = self.derive(
+            figure=figure, target={**target, 'sourceFiles': sources},
+            sealed_caption=sealed, pdf_bytes=raw, source_files=sources,
+        )
+        projection = proof['captionCitationOrderProjection']
+        self.assertEqual(projection['contract'],
+                         'reader-cropped-figure-citation-order-projection-v1')
+        self.assertEqual(projection['sourceCaptionSha256'], sha(sealed.encode()))
+        self.assertRegex(projection['pdfRawCaptionSha256'], r'^[0-9a-f]{64}$')
+        # 反例：集合不同、缺项、多项、非数字内容都必须拒绝。
+        for bad in (
+            'Figure 2: Scores across 9 models [7, 8, 26, 41, 56, 70] and 3 audio models.',
+            'Figure 2: Scores across 9 models [7, 8, 26, 41, 56] and 3 audio models.',
+            'Figure 2: Scores across 9 models [7, 8, 26, 41, 56, 69, 70] and 3 audio models.',
+        ):
+            bad_raw = pdf([bad])
+            bad_sources = {**self.sources, 'source.pdf': sha(bad_raw)}
+            with self.subTest(bad=bad[:40]), self.assertRaisesRegex(ValueError, 'not_unique'):
+                self.derive(figure=figure, target={**target, 'sourceFiles': bad_sources},
+                            sealed_caption=sealed, pdf_bytes=bad_raw,
+                            source_files=bad_sources)
+        letters_sealed = 'Figure 2: Appendix lists [A, B] references.'
+        letters_printed = 'Figure 2: Appendix lists [B, A] references.'
+        letters_figure = {**self.figure, 'caption': letters_sealed}
+        letters_target = {**self.target, 'caption': letters_sealed,
+                          'captionSha256': sha(letters_sealed.encode())}
+        letters_raw = pdf([letters_printed])
+        letters_sources = {**self.sources, 'source.pdf': sha(letters_raw)}
+        with self.assertRaisesRegex(ValueError, 'not_unique'):
+            self.derive(figure=letters_figure,
+                        target={**letters_target, 'sourceFiles': letters_sources},
+                        sealed_caption=letters_sealed, pdf_bytes=letters_raw,
+                        source_files=letters_sources)
+
+    def test_pdf_crop_page_asset_binds_original_crop_and_page(self):
+        crop = self.old
+        crop_sha = sha(crop)
+        url = f'https://arxiv.org/pdf/2610.90001.pdf#pd-pdf-figure-2-{crop_sha[:16]}'
+        figure = {**self.figure, 'url': url,
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        target = {**self.target, 'sourceUrl': url,
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        resource = {'kind': 'pdf_crop', 'cropContract': 'reader-pdf-figure-crop-v1',
+                    'cropSha256': crop_sha, 'pdfSha256': sha(self.pdf), 'page': 1,
+                    'bbox': [18.0, 32.0, 594.0, 461.0], 'dpi': 288,
+                    'mediaType': 'image/png', 'url': url}
+        pixels, proof = derive_pdf_crop_page_asset(
+            paper_id='2610.90001', figure=figure, sealed_caption=CAPTION,
+            target=target, old_pixels=crop, pdf_bytes=self.pdf,
+            source_files=self.sources, page_view_manifest=self.manifest,
+            crop_resource=resource,
+        )
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['contract'], PDF_CROP_PAGE_CONTRACT)
+        self.assertEqual(proof['page'], 1)
+        self.assertEqual(proof['originalPdfCrop']['page'], 1)
+        self.assertEqual(proof['originalPdfCrop']['sourceSha256'], crop_sha)
+        self.assertEqual(proof['originalPdfCrop']['pdfSha256'], sha(self.pdf))
+        self.assertEqual(proof['originalPdfCrop']['originalReaderPixelSha256'],
+                         figure['assetSha256'])
+        self.assertEqual(proof['proofSha256'],
+                         stable({k: v for k, v in proof.items() if k != 'proofSha256'}))
+        # 反例：缺裁切身份、换页、非 pdf_crop 资源都必须拒绝。
+        for bad_figure, bad_target, bad_resource, expected in [
+            (figure, {**target, 'pdfCropContract': 'other'}, resource,
+             'pdf_crop_target_identity_changed'),
+            (figure, target, {**resource, 'page': 2},
+             'pdf_crop_page_differs_from_crop_source'),
+            (figure, target, {**resource, 'kind': 'external_url'},
+             'pdf_crop_resource_missing'),
+        ]:
+            with self.subTest(expected=expected), \
+                    self.assertRaisesRegex(ValueError, expected):
+                derive_pdf_crop_page_asset(
+                    paper_id='2610.90001', figure=bad_figure, sealed_caption=CAPTION,
+                    target=bad_target, old_pixels=crop, pdf_bytes=self.pdf,
+                    source_files=self.sources, page_view_manifest=self.manifest,
+                    crop_resource=bad_resource,
+                )
+
+    def test_math_script_extraction_order_is_normalized_only_inside_scripts(self):
+        # LaTeXML 写「下标在前、上标在后」，PDF 抽取常先给上标：S_{m,j}^{l} →
+        # 抽取为 Slmj。仅交换数学片段内的上下标组，允许该图注匹配；其余文字、
+        # 数字与图号仍须逐字一致，且普通单词不能借此重排。
+        sealed = 'Figure 2: Diagram where scores S_{m,j}^{l} decide the pruning order.'
+        printed = 'Figure 2: Diagram where scores Slmj decide the pruning order.'
+        caption = sealed
+        figure = {**self.figure, 'caption': caption}
+        target = {**self.target, 'caption': caption, 'captionSha256': sha(caption.encode())}
+        raw = pdf([printed])
+        sources = {**self.sources, 'source.pdf': sha(raw)}
+        pixels, proof = self.derive(
+            figure=figure, target={**target, 'sourceFiles': sources},
+            sealed_caption=caption, pdf_bytes=raw, source_files=sources,
+        )
+        self.assertEqual(proof['page'], 1)
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        # 反例：词中改字、插入数字、普通单词重排与多页同图号都必须拒绝。
+        for bad_raw in [
+            pdf(['Figure 2: Diagram where values Slmj decide the pruning order.']),
+            pdf(['Figure 2: Diagram where scores Slmj decide 3 the pruning order.']),
+            pdf(['Figure 2: Diagram where scores mSjl decide the pruning order.']),
+            pdf([printed, printed]),
+        ]:
+            bad_sources = {**self.sources, 'source.pdf': sha(bad_raw)}
+            with self.subTest(sha=sha(bad_raw)), self.assertRaisesRegex(ValueError, 'not_unique'):
+                self.derive(
+                    figure=figure, target={**target, 'sourceFiles': bad_sources},
+                    sealed_caption=caption, pdf_bytes=bad_raw, source_files=bad_sources,
+                )
+
+    def test_narrow_prefix_fallback_binds_unique_page_and_number(self):
+        # HTML 图注尾部（引用编号）与 PDF 不同：完整骨架失配时，只允许
+        # “图号唯一命中 + 图注前缀（≥160 字骨架）唯一包含于同一页”的窄回退。
+        body = ('Overview of the distribution and performance of methods across tasks '
+                'and datasets. ') * 4
+        body = body.strip()
+        self.assertGreaterEqual(len(body), 160)
+        sealed = 'Figure 2: ' + body + ' An extra closing note absent from the printed PDF.'
+        page_caption = 'Figure 2. ' + body
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_textbox(fitz.Rect(40, 80, 570, 720), page_caption, fontsize=8)
+            number, raw, proof = _page_matches(document, '2', sealed)
+            self.assertEqual(number, 1)
+            self.assertTrue(raw)
+            self.assertTrue(proof['prefixMatched'])
+            self.assertEqual(proof['matchedPage'], 1)
+            self.assertTrue(proof['figureNumberUnique'])
+            self.assertEqual(proof['prefixLength'], 160)
+            self.assertRegex(proof['prefixSha256'], r'^[a-f0-9]{64}$')
+        # 多页同图号：拒绝。
+        with fitz.open() as document:
+            for caption in (page_caption, 'Figure 2. ' + body):
+                page = document.new_page(width=612, height=792)
+                page.insert_textbox(fitz.Rect(40, 80, 570, 720), caption, fontsize=8)
+            with self.assertRaises(ValueError):
+                _page_matches(document, '2', sealed)
+        # 前缀不足 160 字：拒绝（图注与页面不完全一致，回退条件要求 ≥160 字）。
+        short = 'Figure 2: Short note with an added tail'
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_textbox(fitz.Rect(40, 80, 570, 720), 'Figure 2. Short note', fontsize=8)
+            with self.assertRaises(ValueError):
+                _page_matches(document, '2', short)
 
     def test_wrong_page_wrong_number_and_duplicate_caption_are_rejected(self):
         for raw in [pdf(['Figure 2: A different caption entirely.']),
@@ -317,6 +529,58 @@ class ManifestBuilderTests(unittest.TestCase):
                          {'source.txt', 'source.pdf', 'source-runtime.json',
                           'source-manifest.json'})
         self.assertIn('裁切残缺', value['targets'][0]['cropObservation'])
+
+
+    def test_builds_pdf_crop_target_from_published_asset_observation(self):
+        paper_id = '2610.90009'
+        crop_sha = '9' * 64
+        pdf_bytes = b'%PDF-1.4 pdf-crop'
+        url = f'https://arxiv.org/pdf/{paper_id}.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {'ordinal': 1, 'label': 'Figure 1:',
+                  'caption': 'Figure 1: Cropped overview of the pipeline.',
+                  'url': url, 'mediaType': 'image/png',
+                  'sourceDomSha256': '8' * 64, 'assetSha256': crop_sha,
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        paper = {'arxivId': f'{paper_id}v1',
+                 'freshRewriteProvenance': {'runId': self.RUN},
+                 'apiReaderArticleSha256': 'c' * 64, 'apiReaderPlanSha256': 'd' * 64,
+                 'apiReaderFigures': [figure],
+                 'analysisManifest': {'stages': {'apiReaderArticle': {'figuresSha256': 'e' * 64}}}}
+        directory = (self.root / 'data/runtime/daily-fresh-source-runs' / self.RUN
+                     / 'sources' / paper_id / 'generation-000001')
+        directory.mkdir(parents=True)
+        runtime = json.dumps({'structuredArtifacts': {'figures': [{
+            'ordinal': 1, 'label': 'Figure 1:',
+            'caption': figure['caption'], 'recoveryStatus': 'complete',
+            'sourceDomSha256': figure['sourceDomSha256'],
+            'images': [{'alt': '', 'kind': 'pdf_crop', 'mediaType': 'image/png',
+                        'url': url, 'cropContract': 'reader-pdf-figure-crop-v1',
+                        'cropSha256': crop_sha, 'pdfSha256': sha(pdf_bytes),
+                        'page': 3, 'bbox': [18.0, 32.0, 594.0, 461.0], 'dpi': 288}],
+        }]}}).encode()
+        for name, raw in (('source.txt', b'text'), ('source.pdf', pdf_bytes),
+                          ('source-runtime.json', runtime),
+                          ('source-manifest.json', b'{}')):
+            (directory / name).write_bytes(raw)
+        self.write_inputs(
+            generation={'publishedPapers': [paper]},
+            failure={'files': [{'issues': [{
+                'severity': 'error',
+                'description': (f'图片 1（/audio-research-portal/images/papers/{paper_id}/'
+                                f'figure-1-{crop_sha[:16]}.png）疑似裁切残缺：'
+                                '底部边缘切穿图内元素或图注(bot2_dark=0.095)。')}]}]})
+        value = page_view_manifest_builder.build(self.DATE, root=self.root)
+        target = value['targets'][0]
+        self.assertEqual((target['paperId'], target['figureOrdinal']), (paper_id, 1))
+        self.assertEqual(target['pdfCropContract'], 'reader-pdf-figure-crop-v1')
+        self.assertEqual(target['pdfCropSourceSha256'], crop_sha)
+        self.assertIn('/audio-research-portal/images/papers/', target['cropObservation'])
+        self.assertEqual(target['sourceUrl'], url)
+        # 反例：封存来源不是 pdf_crop 时拒绝。
+        (directory / 'source-runtime.json').write_bytes(runtime.replace(b'"pdf_crop"', b'"external_url"'))
+        with self.assertRaises(ValueError):
+            page_view_manifest_builder.build(self.DATE, root=self.root)
 
     def test_rejects_missing_review_url_and_non_crop_issues(self):
         self.write_inputs(failure={'files': [{'issues': [

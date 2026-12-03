@@ -19,8 +19,11 @@ CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'}
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
-CROP_ISSUE = '裁切残缺'
+CROP_ISSUES = ('裁切残缺', '裁切残留', '拦腰切断', '边缘切断', '边缘残缺')
 ISSUE_URL = re.compile(r'（(https://[^）\s]+)）')
+PAGE_PAPER_ID = re.compile(r'(\d{4})[-.](\d{4,5})')
+ISSUE_ASSET = re.compile(
+    r'（/audio-research-portal/images/papers/(\d{4}\.\d{4,5})/figure-(\d+)-([0-9a-f]{16})\.png）')
 
 
 def need(condition, reason):
@@ -50,7 +53,7 @@ def figure_number(figure):
     return int(head) if head.isdigit() else head.upper()
 
 
-def build(date, *, root=REPO_ROOT):
+def build(date, *, root=REPO_ROOT, previous=None):
     generation = json.loads((root / f'data/current/blog-generation-manifest-{date}.json').read_text())
     failures = json.loads((root / f'data/current/blog-review-failure-{date}.json').read_text())
     papers = [paper for paper in generation.get('publishedPapers') or [] if isinstance(paper, dict)]
@@ -67,16 +70,77 @@ def build(date, *, root=REPO_ROOT):
     need(len(by_id) == len(papers), '当日生成清单存在重复论文')
 
     observations = {}
+    crop_assets = {}
+    page_issues = []
     for record in failures.get('files') or []:
         for issue in record.get('issues') or []:
             description = issue.get('description') if isinstance(issue, dict) else None
             if issue.get('severity') != 'error' or not isinstance(description, str) \
-                    or CROP_ISSUE not in description:
+                    or not any(marker in description for marker in CROP_ISSUES):
                 continue
             match = ISSUE_URL.search(description)
             if match:
                 observations.setdefault(match.group(1), description)
-    need(bool(observations), '审查失败记录没有边缘裁切目标')
+                continue
+            asset = ISSUE_ASSET.search(description)
+            if asset:
+                crop_assets.setdefault(
+                    (asset.group(1), int(asset.group(2)), asset.group(3)), description)
+                continue
+            # 描述里没有 URL/资产路径时，只能按页面文件本身定位论文；图号从
+            # “图片 K”“Figure N”里取，取不到且该页只有一张图时才接受，否则拒绝。
+            page_match = PAGE_PAPER_ID.search(str(record.get('path') or ''))
+            if page_match is None:
+                # 资产记录本身没有论文编号时无法映射到 Reader 图，跳过；
+                # 真正的页面级裁切会在 content/posts 记录上命中。
+                continue
+            page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description))
+    for paper_id, description in page_issues:
+        paper = by_id.get(paper_id)
+        need(paper is not None, f'裁切失败页面不在当日论文中: {paper_id}')
+        figures = [figure for figure in paper.get('apiReaderFigures') or []
+                   if isinstance(figure, dict) and isinstance(figure.get('url'), str)]
+        need(bool(figures), f'{paper_id} 没有可映射的 Reader 图')
+        label_match = re.search(r'(?:图片\s*(\d+)|Figure\s*(\d+))', description)
+        if label_match and label_match.group(1):
+            index = int(label_match.group(1))
+            need(1 <= index <= len(figures), f'{paper_id} 图片序号越界: {index}')
+            target = figures[index - 1]
+        elif label_match:
+            number = int(label_match.group(2))
+            matches = [figure for figure in figures
+                       if str(figure.get('label') or '').strip().rstrip(':') == f'Figure {number}']
+            need(len(matches) == 1,
+                 f'{paper_id} Figure {number} 目标不唯一: {[figure.get("label") for figure in figures]}')
+            target = matches[0]
+        else:
+            if len(figures) == 1:
+                target = figures[0]
+            else:
+                # 无图号时只接受“页面内唯一的印刷 PDF 裁切图”：这类图片的像素里
+                # 才带印刷图注（失败描述说的正是像素底部图注被切断），其余候选
+                # （SVG/HTML 图）不含印刷图注，不猜。
+                crop_figures = [figure for figure in figures if figure.get('pdfCropContract')]
+                need(len(crop_figures) == 1,
+                     f'{paper_id} 裁切失败缺少图号且候选不唯一: '
+                     f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
+                target = crop_figures[0]
+        observations.setdefault(target['url'], description)
+    # 已发布的整页目标必须保留在清单里，否则重新生成会把它们退回裁切图。
+    for item in previous or []:
+        paper_id = normalized_id(item.get('paperId'))
+        paper = by_id.get(paper_id)
+        need(paper is not None, f'既有整页目标不在当日论文中: {paper_id}')
+        ordinal = item.get('figureOrdinal')
+        figures = [figure for figure in paper.get('apiReaderFigures') or []
+                   if isinstance(figure, dict) and figure.get('ordinal') == ordinal
+                   and isinstance(figure.get('url'), str)]
+        need(len(figures) == 1, f'{paper_id} 图 {ordinal} 的既有整页目标不唯一')
+        description = item.get('cropObservation')
+        need(isinstance(description, str) and description.strip(),
+             f'{paper_id} 图 {ordinal} 的既有整页目标缺少裁切说明')
+        observations.setdefault(figures[0]['url'], description)
+    need(bool(observations) or bool(crop_assets), '审查失败记录没有边缘裁切目标')
 
     supplies = {}
     for paper_id, paper in by_id.items():
@@ -89,10 +153,25 @@ def build(date, *, root=REPO_ROOT):
     for url in sorted(observations):
         matches = supplies.get(url) or []
         need(len(matches) == 1, f'裁切原图 URL 在当日论文中不唯一或缺失: {url}')
-        matched.append((url, matches[0][0], matches[0][1]))
+        matched.append((url, matches[0][0], matches[0][1], observations[url]))
+    # 已认证 PDF 裁切图（pd-pdf-figure-*）的审查只给发布资产路径；按论文、图号
+    # 与原裁切像素 SHA 反解唯一 Reader 图，不按文件名猜内容。
+    for (paper_id, ordinal, pixel_prefix), description in sorted(crop_assets.items()):
+        paper = by_id.get(paper_id)
+        need(paper is not None, f'PDF 裁切图目标不在当日论文中: {paper_id}')
+        figures = [figure for figure in paper.get('apiReaderFigures') or []
+                   if isinstance(figure, dict) and figure.get('ordinal') == ordinal]
+        need(len(figures) == 1, f'{paper_id} 图 {ordinal} 的 PDF 裁切目标不唯一')
+        figure = figures[0]
+        need(figure.get('pdfCropContract') == 'reader-pdf-figure-crop-v1'
+             and isinstance(figure.get('pdfCropSourceSha256'), str)
+             and re.fullmatch(r'[a-f0-9]{64}', figure['pdfCropSourceSha256'])
+             and str(figure.get('assetSha256') or '').startswith(pixel_prefix),
+             f'{paper_id} 图 {ordinal} 的 PDF 裁切身份与审查资产不符')
+        matched.append((figure['url'], paper_id, figure, description))
     run_ids = {
         (by_id[paper_id].get('freshRewriteProvenance') or {}).get('runId')
-        for _url, paper_id, _figure in matched
+        for _url, paper_id, _figure, _description in matched
     }
     need(len(run_ids) == 1, '裁切目标的封存运行不唯一，无法绑定同一批来源')
     run_id = next(iter(run_ids))
@@ -101,7 +180,7 @@ def build(date, *, root=REPO_ROOT):
          '裁切目标的封存运行标识无效')
 
     targets = []
-    for url, paper_id, figure in matched:
+    for url, paper_id, figure, description in matched:
         paper = by_id[paper_id]
         need(figure.get('mediaType') in ACCEPTED_MEDIA_TYPES,
              f'{paper_id} 图 {figure.get("ordinal")} 的 MIME 不受支持')
@@ -124,7 +203,7 @@ def build(date, *, root=REPO_ROOT):
         need(bool(reader_caption) and (sealed_caption == reader_caption
                                        or sealed_caption.startswith(reader_caption)),
              f'{paper_id} 图 {figure.get("ordinal")} 的完整图注与封存来源不同')
-        targets.append({
+        target = {
             'paperId': paper_id,
             'figureOrdinal': figure['ordinal'],
             'printedFigureNumber': figure_number(figure),
@@ -138,8 +217,40 @@ def build(date, *, root=REPO_ROOT):
             'caption': figure['caption'],
             'captionSha256': sha(figure['caption'].encode()),
             'sourceFiles': files,
-            'cropObservation': observations[url],
-        })
+            'cropObservation': description,
+        }
+        if figure.get('pdfCropContract'):
+            images = originals[0].get('images')
+            need(isinstance(images, list) and len(images) == 1
+                 and isinstance(images[0], dict)
+                 and images[0].get('kind') == 'pdf_crop'
+                 and images[0].get('cropContract') == 'reader-pdf-figure-crop-v1'
+                 and images[0].get('cropSha256') == figure['pdfCropSourceSha256']
+                 and images[0].get('pdfSha256') == files['source.pdf']
+                 and type(images[0].get('page')) is int,
+                 f'{paper_id} 图 {figure["ordinal"]} 的 PDF 裁切来源与封存记录不一致')
+            target['pdfCropContract'] = figure['pdfCropContract']
+            target['pdfCropSourceSha256'] = figure['pdfCropSourceSha256']
+        targets.append(target)
+    # 逐目标先自查身份字段，缺项时报出具体论文/图号，不把问题留到生成阶段。
+    base_keys = {'paperId', 'figureOrdinal', 'printedFigureNumber', 'sourceUrl',
+                 'sourceDomSha256', 'mediaType', 'originalReaderPixelSha256',
+                 'readerArticleSha256', 'readerPlanSha256', 'readerFiguresSha256',
+                 'caption', 'captionSha256', 'sourceFiles', 'cropObservation'}
+    pdf_keys = base_keys | {'pdfCropContract', 'pdfCropSourceSha256'}
+    for target in targets:
+        label = f"{target.get('paperId')} 图 {target.get('figureOrdinal')}"
+        expected = pdf_keys if target.get('pdfCropContract') else base_keys
+        need(set(target) == expected,
+             f'{label} 身份字段集合不完整或多余: 缺 {sorted(expected - set(target))} 多 {sorted(set(target) - expected)}')
+        for key in ('sourceDomSha256', 'originalReaderPixelSha256', 'readerArticleSha256',
+                    'readerPlanSha256', 'readerFiguresSha256', 'captionSha256'):
+            need(re.fullmatch(r'[a-f0-9]{64}', str(target[key] or '')), f'{label} 的 {key} 不是 SHA256')
+        need(isinstance(target['caption'], str) and re.search(r'(?:Figure|Fig\.?)\s+' + FIGURE_ID, target['caption'], re.I),
+             f'{label} 的 caption 缺少可定位的印刷图号')
+        need(isinstance(target['cropObservation'], str) and 0 < len(target['cropObservation']) <= 4000,
+             f'{label} 的 cropObservation 为空或过长')
+        need(set(target['sourceFiles']) == set(SOURCE_FILES), f'{label} 的 sourceFiles 不完整')
     targets.sort(key=lambda item: (item['paperId'], item['figureOrdinal']))
     return {
         'contract': CONTRACT,
@@ -155,10 +266,18 @@ def main(argv=None):
     parser.add_argument('date', help='YYYY-MM-DD')
     parser.add_argument('--output', help='写入绝对路径；省略时输出到标准输出')
     parser.add_argument('--root', default=str(REPO_ROOT), help=argparse.SUPPRESS)
+    parser.add_argument('--include-previous', help='沿用既有整页目标的 JSON（按论文+图号重新绑定当前身份）')
     options = parser.parse_args(argv)
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', options.date):
         parser.error('日期必须是 YYYY-MM-DD')
-    value = build(options.date, root=Path(options.root).resolve())
+    previous = None
+    if options.include_previous:
+        previous_path = Path(options.include_previous)
+        need(previous_path.is_file(), '沿用清单不存在')
+        previous_value = json.loads(previous_path.read_text())
+        previous = previous_value.get('targets') if isinstance(previous_value, dict) else None
+        need(isinstance(previous, list), '沿用清单缺少 targets')
+    value = build(options.date, root=Path(options.root).resolve(), previous=previous)
     text = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
     if not options.output:
         sys.stdout.write(text)

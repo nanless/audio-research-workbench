@@ -233,9 +233,34 @@ async function fetchCategoryPrefix(categoryId, boundary, existingIds, options = 
     }
 }
 
+// Atom 服务级拒绝：整类官方 Atom 查询持续返回 HTTP 403、一次成功页都没有。
+// 与双查询 429 一样，它证明“本次 Atom 抓取不可用”，因此允许改走官方 OAI；
+// 但不放宽任何 OAI/公告校验——两条来源仍须各自完整分页并通过官方 RSS 公告回放。
+// 只认这种整类全失败形态：混入其它错误、有成功请求或已有论文的记录一律不认。
+function hasAtomServiceRejection(health, boundary, categoryId) {
+    if (!health || health.ok !== false) return false;
+    if (!boundary || !SHA256.test(boundary.identitySha256 || '')
+        || !Number.isFinite(Date.parse(boundary.since)) || !Number.isFinite(Date.parse(boundary.until))) return false;
+    const provider = health.provider;
+    if ((health.categoryId || health.id) !== categoryId
+        || (health.categoryId !== undefined && health.categoryId !== categoryId)
+        || (health.id !== undefined && health.id !== categoryId)) return false;
+    if (provider?.oai) return false;
+    if (!Number.isSafeInteger(health.attempts) || health.attempts < 1) return false;
+    if (health.successfulRequests !== 0) return false;
+    if (health.fetched !== undefined && health.fetched !== 0) return false;
+    if (!Array.isArray(health.failures) || health.failures.length === 0
+        || !health.failures.every(item => item?.error === 'HTTP 403')) return false;
+    return provider?.boundaryIdentity === boundary.identitySha256
+        && provider.window?.since === boundary.since
+        && provider.window?.until === boundary.until
+        && provider.window.covered === false;
+}
+
 function hasEligibleOaiTrigger(health, boundary, categoryId) {
     if (!boundary || !SHA256.test(boundary.identitySha256 || '')
         || !Number.isFinite(Date.parse(boundary.since)) || !Number.isFinite(Date.parse(boundary.until))) return false;
+    if (hasAtomServiceRejection(health, boundary, categoryId)) return true;
     const provider = health?.provider, prefix = provider?.categoryPrefix;
     const original = prefix?.dateQueryFailure?.health;
     const limited = h => Array.isArray(h?.failures) && h.failures.length > 0
@@ -517,4 +542,4 @@ async function fetchDailyAtomCategory(categoryId, boundary, existingIds, options
     }
 }
 
-module.exports = { CONTRACT, fetchCategoryPrefix, fetchDailyArxivCategory, hasVerifiedCategoryPrefix, hasEligibleOaiTrigger, verifyFailedAnnouncementSource };
+module.exports = { CONTRACT, fetchCategoryPrefix, fetchDailyArxivCategory, hasVerifiedCategoryPrefix, hasEligibleOaiTrigger, hasAtomServiceRejection, verifyFailedAnnouncementSource };

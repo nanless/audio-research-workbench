@@ -4982,7 +4982,9 @@ def is_publish_currency_literal(value):
     """整个单元格只有一个明确的美元金额，绝不算作公式。"""
     return bool(re.fullmatch(
         r'\s*\$\d+(?:,\d{3})*(?:\.\d+)?'
-        r'(?:\s*/\s*(?:[1-9]\d*|[A-Za-z][A-Za-z0-9_-]*))?\s*',
+        r'(?:\s*/\s*(?:[1-9]\d*|[A-Za-z][A-Za-z0-9_-]*))?'
+        # 结果表常在同一格写“金额 + 相对变化”（如 $0.28 ↓0.11）：箭头后是变化量，仍是货币格。
+        r'(?:\s*[\u2191\u2193\u25b2\u25bc]\s*[+\u2212-]?\d+(?:\.\d+)?)?\s*',
         value,
     ))
 
@@ -4991,7 +4993,7 @@ def is_publish_currency_unit_literal(value):
     """Recognize a cost/price label with a standalone dollar unit, never TeX."""
     # 列名后面常带排序箭头（Cost ($) ↓），箭头不属于标签本身。
     normalized = re.sub(r'\s*[\u2191\u2193\u25b2\u25bc]\s*$', '', str(value or ''))
-    label = re.fullmatch(r'\s*([A-Za-z\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff /-]*)\s*\(\s*\$\s*\)\s*', normalized)
+    label = re.fullmatch(r'\s*([A-Za-z\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff /&,-]*)\s*\(\s*\$\s*\)\s*', normalized)
     return bool(label and re.search(
         r'\b(?:cost|price|fees?|budget)\b|成本|费用|价格|预算|美元', label[1], re.I))
 
@@ -5171,6 +5173,124 @@ def normalize_markdown_table_inr_currency(text):
             if rebuilt:
                 rebuilt.append(line[cursor:])
                 line = ''.join(rebuilt)
+        output.append(line)
+    return ''.join(output)
+
+
+def escape_residual_prose_dollars(text):
+    """把正文中残余的、未配对的美元符号转义成字面美元（渲染结果不变）。
+
+    公式对已经在 fix_latex_delimiters 里转换成 \\(...\\)；这里只处理剩下的非公式 $，
+    例如 US$12,000、$5 这类货币写法。代码块、行内代码、URL、表格行（单元格文本须与
+    来源逐字一致）与已转义的 \\$ 一律保持原样。这是发布前 Markdown 格式门禁所需的
+    转义，不改变任何文字、数值或表格单元格。
+    """
+    value = str(text or '')
+    if '$' not in value:
+        return value
+    output = []
+    fence = None
+    for line in value.splitlines(keepends=True):
+        stripped = line.lstrip()
+        fence_match = re.match(r'(`{3,}|~{3,})', stripped)
+        if fence is None and fence_match:
+            fence = fence_match.group(1)[0]
+            output.append(line)
+            continue
+        if fence is not None:
+            if fence_match and fence_match.group(1)[0] == fence:
+                fence = None
+            output.append(line)
+            continue
+        if stripped.startswith('|'):
+            # 表格单元格必须与来源逐字一致，不能转义。
+            output.append(line)
+            continue
+        if '`' not in line and 'http' not in line:
+            # 渲染后的 HTML 不允许裸 $：正文货币写成 USD 文本，表格行不参与
+            # （单元格文本必须与来源逐字一致）。
+            line = re.sub(r'US(?:\\\$|\$)(?=\d)', 'USD ', line)
+            line = re.sub(r'(?:\\\$|\$)(?=\d)', 'USD ', line)
+            line = re.sub(r'\\\$|\$', 'USD', line)
+        else:
+            # 行内代码与 URL 里的 $ 保持原样，只转义代码段之外的 $。
+            pieces = re.split(r'(`[^`\n]*`|https?://[^\s<>()]+)', line)
+            line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
+                           else re.sub(r'US(?:\\\$|\$)(?=\d)', 'USD ', piece)
+                           .replace('\\$', 'USD').replace('$', 'USD')
+                           if not piece.startswith('`') and not piece.startswith('http')
+                           else piece
+                           for piece in pieces)
+        output.append(line)
+    return ''.join(output)
+
+
+
+_MARKDOWN_ALLOWED_HTML_TAGS = frozenset({
+    'sup', 'sub', 'br', 'hr', 'details', 'summary', 'mark', 'kbd', 'abbr',
+    'small', 'del', 'ins', 'em', 'strong', 'code', 'pre', 'a', 'img',
+    'span', 'div', 'p', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+    'ul', 'ol', 'li', 'blockquote', 'figure', 'figcaption',
+})
+
+
+
+_AUTHOR_AFFILIATION_LATEX_SPACING = re.compile(
+    r'\s*\[\s*\d+(?:\.\d+)?\s*(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*\]'
+)
+
+
+def clean_author_affiliation_display(value):
+    r"""清洗机构展示里的 LaTeX 间距残留与 Project page 尾缀；不是机构内容改写。
+
+    只处理 \[4pt\] 这类“数字+长度单位”的间距命令和尾部的 Project page: 链接标签；
+    正常机构、含普通方括号的机构、原文其余字节都保持不变。清洗后为空时保留原值。
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    text = _AUTHOR_AFFILIATION_LATEX_SPACING.sub('', value)
+    text = re.sub(r'(?:\s|,)+Project\s+page\s*:\s*$', '', text, flags=re.IGNORECASE)
+    text = text.strip(' ,;\t')
+    return text or value
+
+def escape_bare_markup_angles(text):
+    r"""把正文里会被 Hugo 当 HTML 标签吞掉的裸 < 转成 &lt;（显示仍是 <）。
+
+    只处理“< 紧跟字母/数字、能构成伪标签”的位置；允许的 Markdown 内联标签
+    （<br>、<sub>、<sup> 等）、数学段、代码 spans、URL 与表格行（单元格文本
+    必须与来源逐字一致）一律保持原样。渲染后的可见文字不变，只改 Markdown 层。
+    """
+    if not text or '<' not in text:
+        return text
+    pattern = re.compile(r'</?([A-Za-z][A-Za-z0-9_-]{0,24})(?:\s[^<>]*)?/?>')
+    output = []
+    for line in re.split(r'(?<=\n)', text):
+        stripped = line.lstrip()
+        if not line.strip() or stripped.startswith('|') or stripped.startswith('```'):
+            output.append(line)
+            continue
+
+        def escape_piece(piece):
+            kept = []
+
+            def keep(match):
+                if match.group(1).lower() in _MARKDOWN_ALLOWED_HTML_TAGS:
+                    kept.append(match.group(0))
+                    return chr(0) + str(len(kept) - 1) + chr(0)
+                return match.group(0)
+
+            piece = pattern.sub(keep, piece)
+            # 其余“< 紧跟字母”的位置（含跨行吞正文的伪标签）一律转成 &lt;，显示仍是 <。
+            piece = re.sub(r'<(?=[A-Za-z])', '&lt;', piece)
+            for index, token in enumerate(kept):
+                piece = piece.replace(chr(0) + str(index) + chr(0), token)
+            return piece
+
+        pieces = re.split(r'(`[^`\n]*`|https?://[^\s<>()]+|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))', line)
+        line = ''.join(piece if (piece.startswith('`') or piece.startswith('http')
+                                 or piece.startswith('\\[') or piece.startswith('\\('))
+                       else escape_piece(piece)
+                       for piece in pieces)
         output.append(line)
     return ''.join(output)
 
@@ -6220,6 +6340,41 @@ def markdown_inline_code_ranges(article):
     return ranges
 
 
+
+def normalize_cjk_latin_spacing(text):
+    r"""在中文与拉丁技术词之间补空格（只用于汇总页展示文本，不动表格与代码）。
+
+    “论文Figure” → “论文 Figure”；“Figure 3所示” → “Figure 3 所示”。
+    连续中文、纯英文行、表格行、代码块与已有空格的位置保持不变。
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    out = []
+    fenced = False
+    for line in text.splitlines(True):
+        stripped = line.lstrip()
+        if stripped.startswith('```'):
+            fenced = not fenced
+            out.append(line)
+            continue
+        if fenced or stripped.startswith('|') or stripped.startswith('    '):
+            out.append(line)
+            continue
+        pieces = re.split(r'(`[^`\n]*`|https?://[^\s)]+)', line)
+        line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
+                       else re.sub(r'(?<=[\u4e00-\u9fff])(?=[A-Za-z])', ' ', piece)
+                       .replace('', '')
+                       if not piece.startswith('`') and not piece.startswith('http')
+                       else piece
+                       for piece in pieces)
+        line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
+                       else re.sub(r'(?<=[A-Za-z0-9])(?=[\u4e00-\u9fff])', ' ', piece)
+                       if not piece.startswith('`') and not piece.startswith('http')
+                       else piece
+                       for piece in re.split(r'(`[^`\n]*`|https?://[^\s)]+)', line))
+        out.append(line)
+    return ''.join(out)
+
 def sanitize_markdown_for_publish(text):
     """发布前通用 Markdown 清洗。"""
     # LLM 输出偶尔会携带 UTF-8 替换字符；先清理后再进入 staging，
@@ -6241,6 +6396,10 @@ def sanitize_markdown_for_publish(text):
         r'\\smash\{\\raise\s+[0-9.]+pt\\hbox\{\\pdfdest\s+name\{[^{}]*\}\s*xyz\}\}',
         '', latex_body)
     latex_body = fix_latex_delimiters(latex_body)
+    # 残余的非公式美元符号（如 US$12,000、$5）转义为字面美元，满足 Hugo 格式闸。
+    latex_body = escape_residual_prose_dollars(latex_body)
+    # 正文里 "<t 为其前缀" 这类伪标签会被 Hugo 当作 HTML 吞掉；按显示等价转义。
+    latex_body = escape_bare_markup_angles(latex_body)
     # 嵌套 TeX 花括号里的论文控制记号可能看起来像 Hugo shortcode（如
     # \text{{<tts_start>}}）。Hugo 的字面 shortcode 转义会在 Markdown/公式
     # 渲染之前还原原始字节。

@@ -44,16 +44,17 @@ class SharedReaderDecisionDisplayTests(unittest.TestCase):
         paper = llm_api_publication_fixture()
         payload = publisher._api_reader_payload(paper)
         before = copy.deepcopy(paper)
+        analysis_parsed = publisher.parse_analysis(paper['analysis'])
         expected = {
-            'summary': publisher._validated_detailed_core_summary(paper, paper['parsed']),
+            'summary': publisher._validated_detailed_core_summary(paper, analysis_parsed),
             'opensource': publisher.render_verified_reader_resources(
                 payload['resourceIdentityProof']['resources'], paper=paper),
-            'scoringReason': publisher.render_verified_reader_scoring_notes(paper, paper['parsed']),
+            'scoringReason': publisher.render_verified_reader_scoring_notes(paper, analysis_parsed),
         }
         with mock.patch.object(presentation, 'load_publish_to_blog', side_effect=AssertionError('second module')):
             self.assertEqual(publisher._build_api_reader_display_fields(paper, payload), expected)
-        # The detailed-core verifier reparses by design; the display adapter
-        # itself must still select the nonempty saved parsed object first.
+        # 最终正文的分析解析是摘要一致性的基线；重分析后 parsed 缓存即使是旧
+        # 解析（例如去掉 Markdown 强调符）也不能让展示摘要偏离最终正文。
         calls = []
         actual = presentation.resolve_reader_decision_display
         def observed(module, row, **kwargs):
@@ -61,7 +62,13 @@ class SharedReaderDecisionDisplayTests(unittest.TestCase):
             return actual(module, row, **kwargs)
         with mock.patch.object(presentation, 'resolve_reader_decision_display', side_effect=observed):
             publisher._build_api_reader_display_fields(paper, payload)
-        self.assertIs(calls[0], paper['parsed'])
+        self.assertEqual(calls[0]['summary'], analysis_parsed['summary'])
+        stale = copy.deepcopy(paper)
+        stale['parsed'] = dict(stale.get('parsed') or {}, summary=str(
+            (stale.get('parsed') or {}).get('summary') or '').replace('**', ''))
+        with mock.patch.object(presentation, 'resolve_reader_decision_display', side_effect=observed):
+            publisher._build_api_reader_display_fields(stale)
+        self.assertEqual(calls[-1]['summary'], analysis_parsed['summary'])
         paper['parsed'] = {}
         with mock.patch.object(presentation, 'resolve_reader_decision_display', side_effect=observed):
             publisher._build_api_reader_display_fields(paper, payload)
@@ -141,9 +148,17 @@ class SharedReaderDecisionDisplayTests(unittest.TestCase):
         corrupted = copy.deepcopy(paper); corrupted['apiReaderArticleSha256'] = '0' * 64
         with self.assertRaises(ValueError):
             publisher._build_api_reader_display_fields(corrupted)
-        paper['parsed']['summary'] = 'stale cached summary'
-        with self.assertRaisesRegex(ValueError, '不一致'):
-            publisher._build_api_reader_display_fields(paper)
+        # 最终正文的分析解析是展示摘要的基线；旧 parsed 缓存不能覆盖它，
+        # 但页面正文与最终正文不一致时仍由页面绑定检查拒绝。
+        stale = copy.deepcopy(paper)
+        stale['parsed'] = dict(stale['parsed'], summary='stale cached summary')
+        analysis_summary = publisher.parse_analysis(stale['analysis'])['summary']
+        self.assertEqual(
+            publisher._build_api_reader_display_fields(stale)['summary'],
+            analysis_summary,
+        )
+        fresh_page = publisher._build_api_reader_display_fields(stale)['summary']
+        self.assertNotEqual('stale cached summary', fresh_page)
 
     def test_filtered_source_resource_view_precedes_shared_resolver_without_reloading(self):
         paper = llm_api_publication_fixture()

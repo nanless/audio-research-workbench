@@ -1395,6 +1395,42 @@ function readMaintenanceRecoveryGrantMember(handle,paperId) {
         ...(failed.recoveryWindow?{continuation:{grantId:failed.revision.grantId,grantSha256:failed.revision.grantSha256,
             materialsSha256:row.materialsSha256,ledgerFileSha256:row.ledgerFileSha256}}:{}),files,assertUnchanged});
 }
+// A later normal maintenance batch may continue an older batch's adopted
+// paper through a registered recovery window. The window child is a real
+// descendant of the same completed parent, but its immutable revision uses the
+// registered recovery-window format instead of the ordinary source-revision
+// format. Verify the window declaration, member identity, failed-child parent
+// and registration before following that revision to its parent.
+function assertRegisteredWindowRevision(batch,revision) {
+    const loc=revision.readerReviewMaintenance;
+    check(isMaintenanceFormat(loc,'member')&&loc.window&&UUID.test(loc.batchId)
+        &&UUID.test(loc.window.windowId)&&SHA.test(loc.window.manifestSha256)
+        &&revision.grantId===loc.window.windowId&&revision.grantSha256===loc.window.manifestSha256,
+        'window revision locator');
+    const directory=path.join(batch.processDirectory,'review-reader-maintenance',loc.batchId,
+        'windows',loc.window.windowId);
+    const record=read(path.join(directory,'manifest.json')),w=record.value;self(w,'manifestSha256');
+    check(codec.hasValidHeader(w,'conference-reader-review-maintenance-window')
+        &&w.windowId===loc.window.windowId&&w.batchId===loc.batchId&&w.processId===batch.m.processId
+        &&w.baseManifestSha256===loc.manifestSha256&&w.manifestSha256===revision.grantSha256,
+        'window revision declaration');
+    const member=w.members.find(row=>row.paperId===revision.paperId);
+    check(member&&member.expectedExecutionId===revision.executionId
+        &&member.failedExecutionId===revision.failedExecutionId
+        &&member.failedAnalysisFileSha256===revision.failedAnalysisFileSha256
+        &&member.failedRunFileSha256===revision.failedRunFileSha256
+        &&member.failedSourceFileSha256===revision.failedSourceFileSha256
+        &&member.failedRevisionFileSha256===revision.failedRevisionFileSha256,
+        'window revision member identity');
+    const failed=read(path.join(batch.analysisRoot,revision.failedExecutionId,'reader-revision.json'));
+    check(failed.sha256===member.failedRevisionFileSha256
+        &&failed.value.parentExecutionId===revision.parentExecutionId,
+        'window revision failed-child parent');
+    const registration=read(path.join(directory,'registration.json')).value;
+    check(isMaintenanceFormat(registration,'window-registration')
+        &&registration.windowId===w.windowId&&registration.manifestSha256===w.manifestSha256
+        &&registration.manifestFileSha256===record.sha256,'window revision registration');
+}
 function isCurrentOrVerifiedDescendant(batch,item,adopted) {
     const direct=item?.analysisRunId===adopted.executionId;
     const identity=stable({executionId:adopted.executionId,analysis:adopted.analysisFileSha256,
@@ -1448,14 +1484,17 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
         // Raw immutable ordinary-chain verification avoids a recursive call
         // through a later maintenance batch's own cold admission gate.
         const revision=read(file).value;self(revision,'revisionSha256');
-        check(codec.hasValidHeader(revision, 'conference-reader-source-revision')
+        const sourceRevision=codec.hasValidHeader(revision,'conference-reader-source-revision');
+        const windowRevision=codec.hasValidHeader(revision,'conference-reader-recovery-window');
+        check((sourceRevision||windowRevision)
             &&revision.executionId===current.run.executionId&&revision.paperId===item.paperId
             &&revision.sourceSnapshotSha256===current.run.sourceSnapshotSha256,'ordinary descendant revision');
+        if(windowRevision)assertRegisteredWindowRevision(batch,revision);
         const parent=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,executionId:revision.parentExecutionId});
         check(parent.run.status==='complete'&&parent.analysis.status==='complete'
             &&parent.analysisFileSha256===revision.parentAnalysisFileSha256&&parent.runFileSha256===revision.parentRunFileSha256
             &&parent.sourceFileSha256===current.sourceFileSha256
-            &&adapter().readerRevisionExecutionId(parent.run.executionId,parent.analysisFileSha256,revision)===current.run.executionId,'real descendant parent CAS');
+            &&(windowRevision||adapter().readerRevisionExecutionId(parent.run.executionId,parent.analysisFileSha256,revision)===current.run.executionId),'real descendant parent CAS');
         current=parent;
     }
     fail('maintenance descendant chain too deep');
@@ -2731,7 +2770,7 @@ function assertNoPendingReaderReviewMaintenance({processDirectory,analysisRoot,s
     }
     return true;
 }
-module.exports={openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
+module.exports={assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};

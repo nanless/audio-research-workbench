@@ -392,6 +392,28 @@ describe('Manual v4 编辑质量的基础函数', () => {
             .some(item => item.match === '千万条'));
     });
 
+    it('「六十四分之一」不再被截成「六十 1/4」，独立「四分之一」仍数字化', () => {
+        // 2026-12-01 2611.40293：装配时把「六十四分之一」当成「四分之一」替换，
+        // 正文出现「六十 1/4」。更长分数的左边界必须先核，替换也要逐处核对。
+        assert.deepEqual(findQuantitativeChineseNumerals('步长从约束的八分之一线性降至六十四分之一。')
+            .filter(item => item.reason === 'exact_fraction'), []);
+        assert.deepEqual(findQuantitativeChineseNumerals('取二十四分之一与六十四分之一两档。')
+            .filter(item => item.reason === 'exact_fraction'), []);
+        const standalone = findQuantitativeChineseNumerals('只保留四分之一帧。')
+            .filter(item => item.reason === 'exact_fraction');
+        assert.deepEqual(standalone.map(item => item.match), ['四分之一']);
+        const prose = require('../scripts/lib/reader-prose-normalization');
+        const text = '二十四分之一与六十四分之一都是精确分数，四分之一单独出现仍要改写。';
+        const issues = findQuantitativeChineseNumerals(text)
+            .map(item => ({ ...item, code: 'quantitative_chinese_numeral' }));
+        assert.equal(prose.normalizeReaderProseFormatting(text, issues),
+            '二十四分之一与六十四分之一都是精确分数，1/4 单独出现仍要改写。');
+        const sentence = '步长从约束的八分之一线性降至六十四分之一，每步取一批图像。';
+        assert.equal(prose.normalizeReaderProseFormatting(sentence,
+            findQuantitativeChineseNumerals(sentence)
+                .map(item => ({ ...item, code: 'quantitative_chinese_numeral' }))), sentence);
+    });
+
     it('人物介绍中的一位保留白话，实验人数和位宽仍按数值检查', () => {
         assert.deepEqual(findQuantitativeChineseNumerals(
             '说话人信息以“这是一位 <gender> 性别、说 <language> 语言的说话人的录音”的形式给出。'

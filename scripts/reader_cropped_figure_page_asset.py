@@ -165,6 +165,49 @@ def _figure_identity(figure, target):
     return caption, numbered[1], figure_number
 
 
+def _math_script_order_variants(canonical):
+    """图注骨架比较的回退：只交换数学片段内紧邻的下标/上标两组脚本。
+
+    LaTeXML 按「下标在前、上标在后」书写（如 S_{m,j}^{l}），PDF 文本抽取常
+    先给出上标（S l m j）。这里只交换 _{...}^{...} 两组内容的位置，字符集、
+    数字、图号与其余文字逐字不变；每个变体仍须在单页完整出现且图号唯一。
+    """
+    pattern = re.compile(r'_\{([^{}]*)\}\^\{([^{}]*)\}')
+    swapped = pattern.sub(lambda match: '^{' + match.group(2) + '}_{' + match.group(1) + '}', canonical)
+    return [swapped] if swapped != canonical else []
+
+
+_CITATION_LIST = re.compile(r'\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]')
+
+
+def _sorted_citation_text(value):
+    """把方括号内的纯数字引用列表按数值排序（LaTeXML 与印刷体顺序可能不同）。"""
+    def sort_group(match):
+        numbers = re.split(r'\s*[,;]\s*', match.group(1))
+        return '[' + ','.join(sorted(numbers, key=int)) + ']'
+    return _CITATION_LIST.sub(sort_group, value)
+
+
+def _citation_order_variants(canonical):
+    """仅归一方括号数字引用列表的顺序；数字集合与其余文字逐字不变。"""
+    variant = _sorted_citation_text(canonical)
+    return [variant] if variant != canonical else []
+
+
+def _hat_bold_glyph_variants(canonical):
+    """PDF 抽取把带帽粗体字母的帽伪影记成前缀 b：印刷 ŵ 抽成 bw。
+
+    只对图注中显式的 ``\\widehat{\\mathbf{单字母}}`` / ``\\hat{\\mathbf{单字母}}``
+    生成回退变体；普通单词、数字、图号与其余文字仍逐字不变。该投影仅供整页
+    图注骨架比较，且证明须记录投影与 PDF 原始图注 SHA。
+    """
+    pattern = re.compile(
+        r'\\widehat\{\\mathbf\{([^{}])\}\}|\\hat\{\\mathbf\{([^{}])\}\}'
+    )
+    variant = pattern.sub(lambda match: 'b' + (match.group(1) or match.group(2)), canonical)
+    return [variant] if variant != canonical else []
+
+
 def _page_matches(document, label, sealed_caption):
     """Require one page whose complete caption and printed number agree."""
     displayed, projection = _caption_display_projection(sealed_caption)
@@ -176,7 +219,18 @@ def _page_matches(document, label, sealed_caption):
                            r'\1 ', displayed, flags=re.I)
     variants = {displayed, canonical, colonless, raw_colonless}
     skeleton = _caption_skeleton(canonical)
+    order_skeletons = [value for value in (
+        _caption_skeleton(item) for item in _math_script_order_variants(canonical)
+    ) if value and value != skeleton]
+    hat_skeletons = [value for value in (
+        _caption_skeleton(item) for item in _hat_bold_glyph_variants(canonical)
+    ) if value and value != skeleton]
+    citation_skeletons = [value for value in (
+        _caption_skeleton(item) for item in _citation_order_variants(canonical)
+    ) if value and value != skeleton]
+    variant_skeletons = order_skeletons + hat_skeletons
     need(bool(skeleton), 'cropped_figure_caption_has_no_text')
+
     # 只把带分隔符的图注头算作印刷编号出现；正文里以 “Figure 2 shows ...” 开头的
     # 散文句不构成冲突。真正的无标点图注由完整无冒号候选文本单独识别。
     label_head = re.compile(
@@ -185,28 +239,99 @@ def _page_matches(document, label, sealed_caption):
     )
     label_pages, caption_pages = [], []
     raw_caption, whole_block = '', False
+    hat_glyph_pages, citation_pages = set(), set()
     for page in document:
         blocks = page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT)
         page_text = ' '.join(_pdf_caption_text(block[4]) for block in blocks)
         page_skeleton = _caption_skeleton(page_text)
-        if skeleton in page_skeleton:
+        sorted_page_skeleton = _caption_skeleton(_sorted_citation_text(page_text))
+        exact_page = skeleton in page_skeleton
+        hat_page = (not exact_page) and any(
+            value in page_skeleton for value in hat_skeletons)
+        citation_page = (not exact_page) and any(
+            value in sorted_page_skeleton for value in citation_skeletons)
+        if exact_page or any(value in page_skeleton for value in variant_skeletons) \
+                or citation_page:
             caption_pages.append(page.number + 1)
+            if hat_page:
+                hat_glyph_pages.add(page.number + 1)
+            if citation_page:
+                citation_pages.add(page.number + 1)
         page_label = False
         for block in blocks:
             text = _pdf_caption_text(block[4])
             if label_head.match(text) or text in {colonless, raw_colonless}:
                 page_label = True
-            if text in variants or (skeleton and _caption_skeleton(text) == skeleton):
+            block_skeleton = _caption_skeleton(text)
+            sorted_block_skeleton = _caption_skeleton(_sorted_citation_text(text))
+            if text in variants or (skeleton and block_skeleton == skeleton) \
+                    or block_skeleton in variant_skeletons \
+                    or sorted_block_skeleton in citation_skeletons:
                 whole_block = True
                 if not raw_caption:
                     raw_caption = block[4]
         if page_label:
             label_pages.append(page.number + 1)
-    need(len(caption_pages) == 1 and label_pages == caption_pages,
+        if not raw_caption and page.number + 1 in caption_pages:
+            # 图注被 PDF 拆进多个块时，从带图号的块起按页内顺序拼接，记录真实
+            # 图注原文供证明与后续复算；不把整页正文当成图注。
+            start = next((index for index, block in enumerate(blocks)
+                          if label_head.match(_pdf_caption_text(block[4]))), None)
+            if start is not None:
+                collected = []
+                for block in blocks[start:]:
+                    collected.append(block[4])
+                    combined_text = ' '.join(
+                        _pdf_caption_text(value) for value in collected)
+                    combined = _caption_skeleton(combined_text)
+                    sorted_combined = _caption_skeleton(_sorted_citation_text(combined_text))
+                    if skeleton in combined or any(value in combined for value in variant_skeletons) \
+                            or any(value in sorted_combined for value in citation_skeletons):
+                        raw_caption = '\n'.join(collected)
+                        break
+    if len(caption_pages) == 1 and label_pages == caption_pages:
+        return caption_pages[0], raw_caption, {'displayedCaption': displayed,
+                                                'projection': projection,
+                                                'wholeBlock': whole_block,
+                                                'hatGlyphExtractionUsed':
+                                                    caption_pages[0] in hat_glyph_pages,
+                                                'citationListOrderUsed':
+                                                    caption_pages[0] in citation_pages}
+    # 窄回退：HTML 图注尾部（引用编号排序/格式）常与印刷 PDF 不同，完整骨架因此
+    # 无法包含于单页。只有“图号在 PDF 中恰好命中一页 + 图注前缀（≥160 字骨架）
+    # 也恰好只包含于同一页”时才接受，且把前缀 SHA、命中页与图号唯一性写进证明；
+    # 多页同号、前缀多页、前缀过短一律拒绝。
+    need(len(caption_pages) <= 1 and len(label_pages) == 1 and len(colonless) >= 160,
          'cropped_figure_full_caption_or_number_not_unique')
-    return caption_pages[0], raw_caption, {'displayedCaption': displayed,
-                                            'projection': projection,
-                                            'wholeBlock': whole_block}
+    prefix = colonless[:160]
+    prefix_skeleton = _caption_skeleton(prefix)
+    need(bool(prefix_skeleton), 'cropped_figure_full_caption_or_number_not_unique')
+    prefix_pages = []
+    for page in document:
+        blocks = page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT)
+        page_text = ' '.join(_pdf_caption_text(block[4]) for block in blocks)
+        if prefix_skeleton in _caption_skeleton(page_text):
+            prefix_pages.append(page.number + 1)
+    need(len(label_pages) == 1 and prefix_pages == label_pages,
+         'cropped_figure_full_caption_or_number_not_unique')
+    matched_page = label_pages[0]
+    if not raw_caption:
+        for block in document[matched_page - 1].get_text('blocks', flags=fitz.TEXTFLAGS_TEXT):
+            text = block[4]
+            if label_head.match(_pdf_caption_text(text)):
+                raw_caption = text
+                break
+    return matched_page, raw_caption, {'displayedCaption': displayed,
+                                        'projection': projection,
+                                        'wholeBlock': whole_block,
+                                        'hatGlyphExtractionUsed': False,
+                                        'citationListOrderUsed': False,
+                                        'prefixMatched': True,
+                                        'prefixLength': len(prefix),
+                                        'prefixSha256': sha(prefix.encode()),
+                                        'matchedPage': matched_page,
+                                        'figureNumberPages': list(label_pages),
+                                        'figureNumberUnique': len(label_pages) == 1}
 
 
 def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, pdf_bytes,
@@ -246,7 +371,18 @@ def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, p
     if target['mediaType'] in _VECTOR_MEDIA_TYPES:
         diagnostic = {'contract': EDGE_GATE_CONTRACT, 'mediaType': target['mediaType'],
                       'recomputed': False, 'reviewObservationSha256': sha(observation.encode())}
-    need(diagnostic is not None, 'cropped_figure_original_is_not_edge_cropped')
+    # 窄强制整页：授权目标在 cropObservation 中显式写明“强制整页”并给出被裁证据时，
+    # 允许跳过“像素边缘仍有裁切特征”的自检，改用同篇完整来源页；页号/图号/图注
+    # 的唯一性校验不变，不能用于跳页或同号多页。
+    forced_source_page_view = False
+    if diagnostic is None:
+        forced_source_page_view = ('强制整页' in observation
+                                   and figure.get('pdfCropContract') == 'reader-pdf-figure-crop-v1')
+        need(forced_source_page_view, 'cropped_figure_original_is_not_edge_cropped')
+        diagnostic = {'contract': EDGE_GATE_CONTRACT, 'mediaType': target['mediaType'],
+                      'recomputed': False,
+                      'reviewObservationSha256': sha(observation.encode()),
+                      'forcedSourcePageView': True}
     with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
         need(not document.needs_pass and 1 <= len(document) <= 2048,
              'cropped_figure_pdf_not_supported')
@@ -303,10 +439,87 @@ def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, p
             'assetHeight': height,
             'displayLabel': f'原论文 PDF 第 {index} 页（含图 {figure_number}）',
         }
+        if forced_source_page_view:
+            proof['forcedSourcePageView'] = {
+                'contract': 'reader-forced-source-page-view-v1',
+                'reason': 'authorized-observation-explicitly-declares-cropped-panel',
+                'cropObservationSha256': sha(observation.encode()),
+                'sourceFiles': dict(source_files),
+                'page': index,
+            }
         if caption_view['projection']:
             proof['captionDisplayProjection'] = caption_view['projection']
+        if caption_view.get('hatGlyphExtractionUsed'):
+            # 显式记录这一处“帽伪影”投影：封存 HTML 图注含 \widehat/\hat{\mathbf{单字母}}，
+            # 印刷 PDF 文本抽取把帽记成字母 b（如 ŵ → bw）。已按 450dpi 渲染原页
+            # 视觉核对印刷体为带帽粗体字母；其余图注文字仍逐字比较。
+            proof['captionExtractionProjection'] = {
+                'contract': 'reader-cropped-figure-hat-glyph-pdf-b-artifact-v1',
+                'sourceCaptionSha256': sha(sealed.encode()),
+                'pdfRawCaptionSha256': sha(raw_caption.encode()),
+                'visualVerification': ('450dpi-rendered-printed-caption-shows-hatted-bold-letter-'
+                                       'without-prefixed-b'),
+            }
+        if caption_view.get('citationListOrderUsed'):
+            # 显式记录引用编号顺序投影：HTML 与印刷 PDF 的方括号数字列表顺序
+            # 可能不同，比较前双方按数值排序；数字集合与其余文字仍逐字一致。
+            proof['captionCitationOrderProjection'] = {
+                'contract': 'reader-cropped-figure-citation-order-projection-v1',
+                'sourceCaptionSha256': sha(sealed.encode()),
+                'pdfRawCaptionSha256': sha(raw_caption.encode()),
+                'note': ('bracketed numeric citation lists are sorted on both sides '
+                         'before skeleton comparison; digit multisets unchanged'),
+            }
     need(all(sha(Path(file).read_bytes()) == value
              for file, value in implementation_before.items()),
          'cropped_figure_implementation_changed_during_derivation')
     proof['proofSha256'] = stable(proof)
+    return pixels, proof
+
+
+PDF_CROP_PAGE_CONTRACT = 'reader-pdf-crop-figure-page-asset-v1'
+PDF_CROP_CONTRACT = 'reader-pdf-figure-crop-v1'
+
+
+def derive_pdf_crop_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels,
+                               pdf_bytes, source_files, page_view_manifest, crop_resource):
+    """把已认证 PDF 裁切图出版为同页完整原页，保留原裁切资产与像素证明。
+
+    仅接受显式登记的 ``pd-pdf-figure-*`` 裁切资源：原裁切合同、裁切源 SHA、
+    原图 URL、封存 PDF 页号与四份来源必须一致；整页内完整图注与印刷图号仍须
+    唯一，且派生页必须等于裁切资源声明的页。普通图、inline SVG 与 raster 图
+    不走本路径。
+    """
+    need(isinstance(crop_resource, dict) and crop_resource.get('kind') == 'pdf_crop',
+         'pdf_crop_resource_missing')
+    need(target.get('pdfCropContract') == PDF_CROP_CONTRACT
+         and crop_resource.get('cropContract') == PDF_CROP_CONTRACT
+         and target.get('pdfCropSourceSha256') == crop_resource.get('cropSha256'),
+         'pdf_crop_target_identity_changed')
+    need(crop_resource.get('url') == figure.get('url')
+         and crop_resource.get('mediaType') == figure.get('mediaType'),
+         'pdf_crop_source_url_changed')
+    need(crop_resource.get('pdfSha256') == source_files.get('source.pdf'),
+         'pdf_crop_pdf_sha_changed')
+    page = crop_resource.get('page')
+    need(type(page) is int and page >= 1, 'pdf_crop_page_number_invalid')
+    pixels, proof = derive_page_asset(
+        paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+        target=target, old_pixels=old_pixels, pdf_bytes=pdf_bytes,
+        source_files=source_files, page_view_manifest=page_view_manifest,
+    )
+    need(proof.get('page') == page, 'pdf_crop_page_differs_from_crop_source')
+    proof = dict(proof)
+    proof['contract'] = PDF_CROP_PAGE_CONTRACT
+    proof['originalPdfCrop'] = {
+        'contract': PDF_CROP_CONTRACT,
+        'sourceSha256': crop_resource.get('cropSha256'),
+        'pdfSha256': crop_resource.get('pdfSha256'),
+        'page': page,
+        'bbox': list(crop_resource.get('bbox') or []),
+        'dpi': crop_resource.get('dpi'),
+        'originalReaderPixelSha256': figure.get('assetSha256'),
+    }
+    proof['proofSha256'] = stable({key: value for key, value in proof.items()
+                                   if key != 'proofSha256'})
     return pixels, proof

@@ -23,7 +23,7 @@ const { formatAnalysisStatus, formatAnalysisCount, formatAnalysisSources } = req
 const path = require('path');
 const crypto = require('crypto');
 const { DAILY_ARXIV_API_PAGE_SIZE, filterPapersWithLLM, buildFilterInputSha256 } = require('./fetch-papers.js');
-const { fetchDailyArxivCategory, hasVerifiedCategoryPrefix, verifyFailedAnnouncementSource } = require('./lib/daily-arxiv-prefix-source');
+const { fetchDailyArxivCategory, hasVerifiedCategoryPrefix, hasAtomServiceRejection, verifyFailedAnnouncementSource } = require('./lib/daily-arxiv-prefix-source');
 const { isDailyXmlOperationalError } = require('./lib/daily-xml-file-stdin');
 const { KEYWORD_PREFILTER_PROFILE } = require('./lib/keyword-prefilter.js');
 const { DAILY_FILTER_PREFILTER_SHA256 } = require('./lib/daily-filter-prefilter.js');
@@ -1645,15 +1645,21 @@ function validateFailedAnnouncementRound(checkpoint, raw, today, previous, finge
         throw new Error('公告截止恢复要求完整保存且身份有效的当日来源检查点');
     }
     const staleAnnouncements = {};
+    const atomServiceRejections = {};
     for (const id of suppliedCategories) {
         const entry = entries[id];
         if (entry.status === 'failed') {
             const evidence = verifyFailedAnnouncementSource(entry.health, previous, id, publishedIds);
             if (evidence) staleAnnouncements[id] = evidence;
+            else if (hasAtomServiceRejection(entry.health, previous, id)) {
+                // Atom 服务级 403 拒绝：整类 Atom 查询不可用且没有成功页。它是真实失败证据，
+                // 允许用纽约当地午夜重开抓取；OAI 双格式、官方公告和完整分页仍须重新通过。
+                atomServiceRejections[id] = { categoryId: id, failures: entry.health.failures.map(row => row.error) };
+            }
         }
     }
-    if (!Object.keys(staleAnnouncements).length) {
-        throw new Error('公告截止恢复缺少真实双429后的官方公告时间失败');
+    if (!Object.keys(staleAnnouncements).length && !Object.keys(atomServiceRejections).length) {
+        throw new Error('公告截止恢复缺少真实双429后的官方公告时间失败或 Atom HTTP 403 服务级拒绝');
     }
     if (raw && (!matching(raw) || raw.batchId !== checkpoint.batchId
             || raw.fetchSourcesSha256 !== checkpoint.fetchSourcesSha256
@@ -1663,7 +1669,8 @@ function validateFailedAnnouncementRound(checkpoint, raw, today, previous, finge
         throw new Error('公告截止恢复不能重用来源已完整或身份不符的原候选文件');
     }
     return { arxiv: Object.fromEntries(categories.map(id => [id, entries[id]?.status ?? 'absent'])),
-        huggingface: checkpoint.huggingface?.status ?? 'absent', staleAnnouncements };
+        huggingface: checkpoint.huggingface?.status ?? 'absent', staleAnnouncements,
+        ...(Object.keys(atomServiceRejections).length ? { atomServiceRejections } : {}) };
 }
 
 // 跨零点后仍要跑「上一个自然日」的日更时，批次日期必须显式声明，不能靠时钟漂移。
@@ -2757,6 +2764,7 @@ module.exports = {
     resolveBatchDateOverride,
     fullFetch,
     parseFullFetchArgs,
+    validateFailedAnnouncementRound,
     verifyRefilterRawFromCheckpoint,
     refreshCommittedPublishedPaperIds,
     runFullFetch,

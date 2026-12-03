@@ -860,6 +860,36 @@ def _reader_damaged_raster_pdf_page_asset(paper, figure, recovery, *, hooks: Map
         return result
 
 
+_ROW_CITATION = re.compile(r'\(([^()]*(?:et al\.|&|and)[^()]*?,\s*(?:19|20)\d{2}[a-z]?)\)')
+
+
+def _reader_table_citation_conflicts(tables):
+    """同一方法名在不同表格里出现不同作者/年份引用时返回冲突明细。
+
+    只比较带引用的行标签（去掉尾部括号后的方法名）；无引用的普通行不参与。
+    这能在发布前拦住“同一基线在不同表格写成不同作者”的来源错配。
+    """
+    seen = {}
+    for index, rendered in enumerate(tables or [], 1):
+        rows = [rendered.get('header') or [], *(rendered.get('rows') or [])] \
+            if isinstance(rendered, dict) else []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or not row:
+                continue
+            label = str(row[0]).strip()
+            base = re.sub(r'\s*\([^()]*\)\s*$', '', label).strip()
+            if not base:
+                continue
+            citations = []
+            for cell in [label, *(str(value) for value in row[1:])]:
+                citations.extend(_ROW_CITATION.findall(cell))
+            citations = [re.sub(r'\s+', ' ', value).strip() for value in citations]
+            if not citations:
+                continue
+            seen.setdefault(base, {}).setdefault(tuple(sorted(set(citations))), []).append(index)
+    return {base: groups for base, groups in seen.items() if len(groups) > 1}
+
+
 def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
     """审查判定原图裁切残缺时，显式登记整页出版目标的进程输入。"""
     with _hooks_scope(hooks):
@@ -885,6 +915,7 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                 'sourceDomSha256', 'mediaType', 'originalReaderPixelSha256',
                 'readerArticleSha256', 'readerPlanSha256', 'readerFiguresSha256',
                 'caption', 'captionSha256', 'sourceFiles', 'cropObservation'}
+        pdf_crop_keys = keys | {'pdfCropContract', 'pdfCropSourceSha256'}
         if (not isinstance(value, dict)
                 or set(value) != {'contract', 'runId', 'batchDate', 'authorization', 'targets'}
                 or value['contract'] != MANIFEST_CONTRACT
@@ -895,7 +926,11 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
             raise _H.PublishDataValidationError('裁切原图整页出版清单不是显式登记的完整多目标清单。')
         seen_ordinals, seen_urls = set(), set()
         for target in value['targets']:
-            if (not isinstance(target, dict) or set(target) != keys
+            pdf_crop_target = isinstance(target, dict) and (
+                'pdfCropContract' in target or 'pdfCropSourceSha256' in target)
+            if (not isinstance(target, dict)
+                    or set(target) not in (keys, pdf_crop_keys)
+                    or (pdf_crop_target and set(target) != pdf_crop_keys)
                     or not re.fullmatch(r'\d{4}\.\d{4,5}', str(target['paperId']))
                     or type(target['figureOrdinal']) is not int or target['figureOrdinal'] < 1
                     or not ((type(target['printedFigureNumber']) is int and target['printedFigureNumber'] > 0)
@@ -903,8 +938,10 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                                 and re.fullmatch(r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*',
                                                  target['printedFigureNumber'])))
                     or not isinstance(target['sourceUrl'], str)
-                    or not _publication_figure_page_view_source_url(target['sourceUrl'])
+                    or not _publication_figure_page_view_source_url(
+                        target['sourceUrl'], pdf_crop_target=pdf_crop_target)
                     or target['mediaType'] not in _ACCEPTED_MEDIA_TYPES
+                    or (pdf_crop_target and target['mediaType'] != 'image/png')
                     or any(not re.fullmatch(r'[a-f0-9]{64}', str(target[key])) for key in (
                         'sourceDomSha256', 'originalReaderPixelSha256', 'readerArticleSha256',
                         'readerPlanSha256', 'readerFiguresSha256', 'captionSha256'))
@@ -915,7 +952,8 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                     or set(target['sourceFiles']) != {'source.txt', 'source.pdf',
                                                       'source-runtime.json', 'source-manifest.json'}
                     or any(not re.fullmatch(r'[a-f0-9]{64}', str(v))
-                           for v in target['sourceFiles'].values())):
+                           for v in target['sourceFiles'].values())
+                    or (pdf_crop_target and not _pdf_crop_page_view_target_identity(target))):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标的逐项来源身份不完整。')
             if not re.search(r'(?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN, target['caption'], re.I):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标缺少可定位的印刷图号。')
@@ -928,7 +966,29 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
         return {'file': str(file.resolve()), 'sha256': hashlib.sha256(raw).hexdigest(), 'value': value}
 
 
-def _publication_figure_page_view_source_url(value):
+_PDF_CROP_FIGURE_URL = re.compile(
+    r'^https://(?:www\.)?arxiv\.org/pdf/(\d{4}\.\d{4,5})(?:v\d+)?\.pdf'
+    r'#pd-pdf-figure-(\d+)-([0-9a-f]{16})$'
+)
+
+
+def _pdf_crop_page_view_target_identity(target):
+    """认证 PDF 裁切图的整页出版目标：URL/图号/裁切源 SHA 必须互相绑定。"""
+    match = _PDF_CROP_FIGURE_URL.fullmatch(str(target.get('sourceUrl') or ''))
+    crop_sha = str(target.get('pdfCropSourceSha256') or '')
+    return bool(
+        match
+        and target.get('pdfCropContract') == 'reader-pdf-figure-crop-v1'
+        and re.fullmatch(r'[0-9a-f]{64}', crop_sha)
+        and match.group(1) == normalize_publish_arxiv_id(target.get('paperId'))
+        and int(match.group(2)) == target.get('figureOrdinal')
+        and crop_sha.startswith(match.group(3))
+    )
+
+
+def _publication_figure_page_view_source_url(value, *, pdf_crop_target=False):
+    if pdf_crop_target:
+        return bool(_PDF_CROP_FIGURE_URL.fullmatch(str(value or '')))
     parsed = urlparse(str(value or ''))
     return (parsed.scheme == 'https' and parsed.hostname in {'arxiv.org', 'www.arxiv.org'}
             and bool(parsed.path) and not parsed.fragment)
@@ -1107,6 +1167,73 @@ def _reader_pdf_page_asset(paper, figure, resource, original_pixels, *, hooks: M
             raise _H.PublishDataValidationError(
                 f'PDF 整页派生图片无法严格重验（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
             ) from exc
+
+
+def _reader_pdf_crop_page_asset(paper, figure, page_view, *, hooks: Mapping | None = None):
+    """把已认证 PDF 裁切图出版为同页完整原页；原裁切资产与像素证明保留不改。"""
+    with _hooks_scope(hooks):
+        from pdf_figure_table_extract import pdf_crop_source_descriptor
+        from reader_cropped_figure_page_asset import derive_pdf_crop_page_asset
+        target = page_view['target']
+        proof = paper['freshRewriteProvenance']
+        paper_id = _H._daily_fresh_normalized_paper_id(paper)
+        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / proof['runId']
+        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+        directory = run_dir / 'sources' / paper_id / 'generation-000001'
+        sources = {name: _H._daily_fresh_read_private_file(directory / name, 'PDF 裁切图四份来源',
+                                                           512 * 1024 * 1024)
+                   for name in ('source.txt', 'source.pdf', 'source-runtime.json',
+                                'source-manifest.json')}
+        files = {name: hashlib.sha256(raw).hexdigest() for name, raw in sources.items()}
+        source_manifest = json.loads(sources['source-manifest.json'])
+        if (files['source-manifest.json'] != proof.get('sourceManifestSha256')
+                or files['source.txt'] != paper.get('sourceSha256')
+                or any(source_manifest.get(key, {}).get('responseSha256') != files[name]
+                       or source_manifest.get(key, {}).get('responseBytes') != len(sources[name])
+                       for key, name in [('pdf', 'source.pdf'),
+                                         ('runtimeMetadata', 'source-runtime.json')])):
+            raise _H.PublishDataValidationError('PDF 裁切图的四份来源在完整核验后发生变化。')
+        runtime = json.loads(sources['source-runtime.json'])
+        originals = [item for item in runtime['structuredArtifacts']['figures']
+                     if item.get('ordinal') == figure['ordinal']
+                     and item.get('sourceDomSha256') == figure['sourceDomSha256']]
+        if len(originals) != 1 or originals[0].get('recoveryStatus') != 'complete':
+            raise _H.PublishDataValidationError('PDF 裁切图缺少唯一封存来源条目。')
+        images = originals[0].get('images')
+        if (not isinstance(images, list) or len(images) != 1
+                or not isinstance(images[0], dict) or images[0].get('kind') != 'pdf_crop'):
+            raise _H.PublishDataValidationError('PDF 裁切图不再绑定唯一裁切资源。')
+        resource = images[0]
+        try:
+            descriptor = pdf_crop_source_descriptor(resource, paper_id)
+        except ValueError as exc:
+            raise _H.PublishDataValidationError('PDF 裁切图的原始坐标或来源已失效。') from exc
+        if (any(descriptor[key] != figure.get(key) for key in (
+                'url', 'sourceLocationUrl', 'pdfCropSourceSha256', 'pdfCropContract'))
+                or resource.get('pdfSha256') != files['source.pdf']
+                or type(resource.get('page')) is not int
+                or resource['page'] < 1):
+            raise _H.PublishDataValidationError('PDF 裁切图的页号、PDF SHA 或来源身份不一致。')
+        sealed_caption = re.sub(r'\s+', ' ', originals[0].get('caption') or '').strip()
+        reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
+        if not reader_caption or not (sealed_caption == reader_caption
+                                      or sealed_caption.startswith(reader_caption)):
+            raise _H.PublishDataValidationError('PDF 裁切图的完整图注未绑定唯一封存来源。')
+        crop_pixels = _H._render_reader_pdf_crop_pixels(paper, resource)
+        if hashlib.sha256(crop_pixels).hexdigest() != figure.get('assetSha256'):
+            raise _H.PublishDataValidationError('PDF 裁切图重新裁切的像素与 Reader 实际输入不一致。')
+        try:
+            return derive_pdf_crop_page_asset(
+                paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                target=target, old_pixels=crop_pixels, pdf_bytes=sources['source.pdf'],
+                source_files=files,
+                page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']},
+                crop_resource=resource)
+        except (ValueError, RuntimeError) as exc:
+            raise _H.PublishDataValidationError(
+                f'PDF 裁切图无法派生同页完整原页（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
+            ) from exc
+
 
 
 def _is_pdf_crop_figure(figure):
@@ -2295,6 +2422,14 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
             raise _H.PublishDataValidationError('独立封存 PDF 逐字引文不能重放：' + str(error)) from error
 
         rendered_tables = _H._api_reader_markdown_tables(article)
+        citation_conflicts = _reader_table_citation_conflicts(rendered_tables)
+        if citation_conflicts:
+            detail = '；'.join(
+                f'{base}: ' + ' vs '.join(' / '.join(citations) for citations in groups)
+                for base, groups in sorted(citation_conflicts.items())[:3]
+            )
+            raise _H.PublishDataValidationError(
+                '同一方法在不同表格中的作者/年份引用不一致：' + detail)
         publication_tables = {}
         if publication_table_evidence is not None:
             evidence = publication_table_evidence
@@ -2404,7 +2539,8 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
                             != _H._reader_cell_comparison(pdf_values[index][(rendered_row, rendered_column)] if index in pdf_values else cell.get('sourceText')) \
                             and not (_H._reader_merged_cell_matches(paper, binding, cell, display_source_text)
                                 if index in pdf_values or not paper.get('freshRewriteProvenance')
-                                else (index, rendered_row, rendered_column) in html_blank_span_keys)) \
+                                else ((index, rendered_row, rendered_column) in html_blank_span_keys
+                                      or _H._reader_merged_cell_matches(paper, binding, cell, display_source_text)))) \
                             or not re.fullmatch(r'[0-9a-f]{64}', str(cell.get('sourceDomSha256') or '')):
                         raise _H.PublishDataValidationError(
                             f'第 {index} 个表格的单元格文本与显示内容或来源文本不一致，或来源 DOM 的 SHA 无效。'

@@ -2955,6 +2955,35 @@ primary_task_tag: #音视频生成
                 .map(item => item.ordinal),
             [2]
         );
+        // arXiv 官方 HTML 把图内引用资源标记为缺失（ltx_missing_image/空 src）时，
+        // 封存 SVG 只剩占位符，渲染器无法取得完整像素。此类图不得进入读者展示
+        // 清单，否则计划会要求一张必然被拒绝的原图；正常内联图不受影响。
+        const inlineSvgFigure = (ordinal, body) => {
+            const raw = '<svg xmlns="http://www.w3.org/2000/svg" id="S1.F' + ordinal
+                + '.pic1" viewBox="0 0 10 10">' + body + '</svg>';
+            const bytes = Buffer.from(raw, 'utf8');
+            return {
+                ordinal,
+                label: 'Figure ' + ordinal + ':',
+                caption: 'Figure ' + ordinal + ': Inline caption.',
+                sourceDomSha256: String(ordinal).repeat(64),
+                recoveryStatus: 'complete',
+                images: [{
+                    kind: 'inline_svg', mediaType: 'image/svg+xml',
+                    inlineSvg: raw, inlineSvgBytes: bytes.length,
+                    inlineSvgSha256: crypto.createHash('sha256').update(bytes).digest('hex')
+                }]
+            };
+        };
+        const missingImageFigure = inlineSvgFigure(1,
+            '<g class="ltx_missing_image"><text>placeholder</text></g>');
+        const healthyInlineFigure = inlineSvgFigure(2, '<text>ok</text>');
+        assert.deepStrictEqual(
+            getApiReaderFigureInventory({
+                figures: [missingImageFigure, healthyInlineFigure]
+            }, '2610.90001').map(item => item.ordinal),
+            [2]
+        );
         assert.match(buildApiReaderArtifactEvidence(artifacts, '2608.28422'), /FORMULA_1/);
         assert.deepStrictEqual(
             rebindApiReaderFigurePlacementQuotes(
@@ -8057,5 +8086,44 @@ describe('结构归一化和标签证据的新运行身份', () => {
         assert.strictEqual(paper.analysisStageCheckpoints.apiReaderArticle, 'unchanged reader checkpoint');
         assert.strictEqual(paper.apiReaderArticle, 'unchanged reader article');
         assert.strictEqual(paper.analysisManifest.contracts?.taxonomy, undefined);
+    });
+});
+
+describe('Reader 纯文本登记与图位要求', () => {
+    const sha = 'a'.repeat(64);
+    const artifacts = { figures: [{
+        ordinal: 1, recoveryStatus: 'complete', sourceDomSha256: sha,
+        label: 'Figure 1', caption: 'A test caption.',
+        images: [{ kind: 'external_url', mediaType: 'image/png',
+            url: 'https://arxiv.org/html/2612.99999v1/fig1.png' }]
+    }] };
+    const readerResult = { article: '普通正文。', plan: { sections: [], figurePlacements: [] } };
+
+    it('普通论文有原图但 figurePlacements 为空仍然必须拒绝', () => {
+        const deep = require('../scripts/deep-analyzer.js');
+        assert.equal(deep.getApiReaderFigureInventory(artifacts, '2612.99999', { limit: Infinity }).length, 1);
+        assert.throws(() => deep.injectApiReaderFigures(readerResult, artifacts, '2612.99999'),
+            /figurePlacements 为空/);
+        assert.throws(() => deep.injectApiReaderFigures(readerResult, artifacts, '2612.99999',
+            { textOnly: deep.isReaderTextOnlyPaper({ arxivId: '2612.99999v1' }) }), /figurePlacements 为空/);
+    });
+
+    it('登记为纯文本解读的论文允许 0 图通过，且不注入任何图片', () => {
+        const deep = require('../scripts/deep-analyzer.js');
+        assert.equal(deep.isReaderTextOnlyPaper({ arxivId: '2612.00553v1' }), true);
+        assert.equal(deep.isReaderTextOnlyPaper({ arxivId: '2612.01745' }), true);
+        assert.equal(deep.isReaderTextOnlyPaper({ arxivId: '2612.99999v1' }), false);
+        assert.equal(deep.isReaderTextOnlyPaper({ arxivId: '2612.99999v1', readerTextOnly: true }), true);
+        const rendered = deep.injectApiReaderFigures(readerResult, artifacts, '2612.01745',
+            { textOnly: deep.isReaderTextOnlyPaper({ arxivId: '2612.01745' }) });
+        assert.deepEqual(rendered.figures, []);
+        assert.equal(rendered.article, readerResult.article);
+    });
+
+    it('纯文本登记下若正文残留未装配图标记仍拒绝，不伪造图片', () => {
+        const deep = require('../scripts/deep-analyzer.js');
+        assert.throws(() => deep.injectApiReaderFigures(
+            { article: '正文 [[FIGURE_1]]', plan: { sections: [], figurePlacements: [] } },
+            artifacts, '2612.01745', { textOnly: true }), /未装配的图片标记/);
     });
 });

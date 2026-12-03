@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { fetchCategoryPrefix, fetchDailyArxivCategory, hasVerifiedCategoryPrefix, hasEligibleOaiTrigger } = require('../scripts/lib/daily-arxiv-prefix-source');
+const { fetchCategoryPrefix, fetchDailyArxivCategory, hasVerifiedCategoryPrefix, hasEligibleOaiTrigger, hasAtomServiceRejection } = require('../scripts/lib/daily-arxiv-prefix-source');
 const boundary = { contract: 'daily-fetch-boundary-v1', since: '2026-10-15T12:00:00.000Z', until: '2026-10-19T02:00:00.000Z',
     identitySha256: 'a'.repeat(64), continuity: { required: true, witnesses: { arxiv: [
         { categoryId: 'eess.AS', status: 'expected', arxivId: '2610.00003', published: '2026-10-15T12:00:00Z' }
@@ -651,4 +651,41 @@ test('when categoryPrefix is already active and officialOaiRecovery=true, a 429 
     assert.equal(windowCalls2, 1);
     assert.equal(oaiCalls, 1);
     assert.equal(fromOai, oaiResult);
+});
+
+function atom403Health(b, categoryId = 'eess.AS', overrides = {}) {
+    return {
+        categoryId, source: 'arxiv-api-since', ok: false, attempts: 5, successfulRequests: 0, fetched: 0,
+        failures: [{ error: 'HTTP 403' }],
+        provider: { boundaryIdentity: b.identitySha256, window: { since: b.since, until: b.until, covered: false } },
+        ...overrides
+    };
+}
+
+test('Atom HTTP 403 service rejection is a real OAI trigger only for the whole category', () => {
+    const b = { ...boundary };
+    assert.equal(hasAtomServiceRejection(atom403Health(b), b, 'eess.AS'), true);
+    assert.equal(hasEligibleOaiTrigger(atom403Health(b), b, 'eess.AS'), true);
+});
+
+test('Atom service rejection must stay a whole-category 403 without success, papers or foreign evidence', () => {
+    const b = { ...boundary };
+    const rejected = [
+        atom403Health(b, 'eess.AS', { failures: [{ error: 'HTTP 500' }] }),
+        atom403Health(b, 'eess.AS', { failures: [{ error: 'HTTP 403' }, { error: 'HTTP 429' }] }),
+        atom403Health(b, 'eess.AS', { successfulRequests: 1 }),
+        atom403Health(b, 'eess.AS', { fetched: 2 }),
+        atom403Health(b, 'eess.AS', { attempts: 0 }),
+        atom403Health(b, 'eess.AS', { ok: true }),
+        atom403Health(b, 'cs.SD'),
+        atom403Health(b, 'eess.AS', { provider: { boundaryIdentity: 'b'.repeat(64), window: { since: b.since, until: b.until, covered: false } } }),
+        atom403Health(b, 'eess.AS', { provider: { boundaryIdentity: b.identitySha256, window: { since: b.since, until: b.until, covered: true } } }),
+        atom403Health(b, 'eess.AS', { provider: { boundaryIdentity: b.identitySha256, window: { since: b.since, until: b.until, covered: false }, oai: {} } })
+    ];
+    for (const health of rejected) {
+        assert.equal(hasAtomServiceRejection(health, b, 'eess.AS'), false);
+        assert.equal(hasEligibleOaiTrigger(health, b, 'eess.AS'), false);
+    }
+    const limited = atom403Health(b, 'eess.AS', { failures: [{ error: 'HTTP 429' }] });
+    assert.equal(hasAtomServiceRejection(limited, b, 'eess.AS'), false);
 });

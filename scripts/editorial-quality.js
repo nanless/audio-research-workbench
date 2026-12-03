@@ -337,8 +337,10 @@ function isDiscourseTaskConditionNumeral(text, index, surface) {
 }
 
 let cachedQuantitativePatterns = null;
-function getQuantitativePatterns(isCohesiveEditorial) {
-    if (!cachedQuantitativePatterns) {
+function getQuantitativePatterns(isCohesiveEditorial, legacyFractionNormalization = false) {
+    const cacheKey = `${isCohesiveEditorial ? 'modern' : 'legacy'}:${legacyFractionNormalization ? 'legacy-fraction' : 'bounded-fraction'}`;
+    cachedQuantitativePatterns = cachedQuantitativePatterns || {};
+    if (!cachedQuantitativePatterns[cacheKey]) {
         const unitAlternation = EMPIRICAL_COUNT_UNITS
             .slice()
             .sort((a, b) => b.length - a.length)
@@ -354,6 +356,11 @@ function getQuantitativePatterns(isCohesiveEditorial) {
             .sort((a, b) => b.length - a.length)
             .map(item => item.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
             .join('|');
+        // 「四分之一」只有独立成词时才是精确分数。若前面紧挨数字或中文数目字，
+        // 它只是更长分数（「六十四分之一」「二十四分之一」）的尾部；此前没有左边界
+        // 会把「六十四分之一」改成「六十 1/4」，把原意六十四分之一错写成 60 又 1/4。
+        // 已签历史稿仍按当时的无边界规则冷重放，当前生成的正文才用带边界规则。
+        const fractionBoundary = legacyFractionNormalization ? '' : `(?<![\\d${CHINESE_DIGITS}])`;
         const makePatterns = cohesive => [
             [new RegExp(`百分之[${CHINESE_DIGITS}]+(?:点[${CHINESE_DIGITS}]+)?`, 'gu'), 'percentage'],
             [new RegExp(`[负正]?[${CHINESE_DIGITS}]+点[${CHINESE_DIGITS}]+`, 'gu'), 'decimal'],
@@ -368,19 +375,16 @@ function getQuantitativePatterns(isCohesiveEditorial) {
             [new RegExp(`\\d+(?:\\.\\d+)?\\s*(?:万亿|百万|千万|万|亿)(?=\\s*(?:${scaledArabicUnitAlternation}))`, 'giu'), 'mixed_magnitude'],
             [/(?<![负正零〇一二两三四五六七八九十百千万亿点\d])[一二两三四五六七八九]成?\s*(?:到|至|–|—|-)\s*[一二两三四五六七八九]成(?![零〇一二两三四五六七八九十百千万亿点\d半])/gu, 'exact_fraction_range'],
             [new RegExp(cohesive
-                ? `(?:至少)?一半|四分之一(?!宽)|[一二两三四五六七八九]成(?=(?:左右|上下|或|以内|以上|比例|占比|水平|样本|数据|案例|[，,。；;、]|$))`
-                : `(?:至少)?一半|半宽|四分之一(?:宽)?|[一二两三四五六七八九]成(?=(?:左右|上下|或|以内|以上|比例|占比|水平|样本|数据|案例|[，,。；;、]|$))`, 'gu'), 'exact_fraction'],
+                ? `(?:至少)?一半|${fractionBoundary}四分之一(?!宽)|[一二两三四五六七八九]成(?=(?:左右|上下|或|以内|以上|比例|占比|水平|样本|数据|案例|[，,。；;、]|$))`
+                : `(?:至少)?一半|半宽|${fractionBoundary}四分之一(?:宽)?|[一二两三四五六七八九]成(?=(?:左右|上下|或|以内|以上|比例|占比|水平|样本|数据|案例|[，,。；;、]|$))`, 'gu'), 'exact_fraction'],
             [new RegExp(`(?:排名第[${CHINESE_DIGITS}]+|第[${CHINESE_DIGITS}]+名)`, 'gu'), 'exact_rank'],
             [new RegExp(`(?:最高|满分|得分|评分|至少|超过|低于|高于|达到)\\s*[${CHINESE_DIGITS}]+\\s*分|[${CHINESE_DIGITS}]+\\s*分(?:制|量表|以上|以下|满分)|[${CHINESE_DIGITS}]+\\s*分(?=\\s*(?:[，,。；;、]|$))`, 'gu'), 'exact_score'],
             [/[几数]\s*\d+(?=\s*(?:毫秒|秒|分钟|小时|天|Hz|kHz|MHz|MB|GB|KB|mJ|dB|帧|步|倍))/giu, 'vague_arabic_magnitude'],
             [TECHNICAL_NUMERAL_PREFIX_RE, 'technical_parameter']
         ];
-        cachedQuantitativePatterns = {
-            modern: makePatterns(true),
-            legacy: makePatterns(false)
-        };
+        cachedQuantitativePatterns[cacheKey] = makePatterns(isCohesiveEditorial);
     }
-    return isCohesiveEditorial ? cachedQuantitativePatterns.modern : cachedQuantitativePatterns.legacy;
+    return cachedQuantitativePatterns[cacheKey];
 }
 
 function maskStructuredNaturalNumerals(text, replacer) {
@@ -489,7 +493,8 @@ function findQuantitativeChineseNumerals(text, options = {}) {
             value = maskStructuredNaturalNumerals(value, match => ' '.repeat(match.length));
         }
     }
-    const patterns = getQuantitativePatterns(isCohesiveEditorial);
+    const patterns = getQuantitativePatterns(isCohesiveEditorial,
+        options?.legacyFractionNormalization === true);
     const candidates = [];
     for (const [regex, reason] of patterns) {
         for (const finding of collectRegexMatches(value, regex, reason)) {
@@ -2752,7 +2757,8 @@ function validateEditorialQuality(input, options = {}) {
         for (const finding of languageFindings) {
             issues.push(issue(finding.code, finding.message, { section, ...finding }));
         }
-        for (const finding of findQuantitativeChineseNumerals(body, { editorialProfile: options.editorialProfile })) {
+        for (const finding of findQuantitativeChineseNumerals(body, { editorialProfile: options.editorialProfile,
+            legacyFractionNormalization: options.legacyFractionNormalization === true })) {
             issues.push(issue('quantitative_chinese_numeral', '精确定量信息必须使用阿拉伯数字', { section, ...finding }));
         }
         for (const finding of findDoubleNumbering(body, { implicitList: section === 'innovations' })) {

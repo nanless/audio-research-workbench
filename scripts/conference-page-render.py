@@ -4327,6 +4327,87 @@ def repair_formula_delimiters(markdown):
     return fm_prefix + ''.join(rebuilt)
 
 
+def normalize_conference_inline_math(article):
+    """把成对的 `$...$` 数学改为 `\\(...\\)`，并把货币/字面美元符号转义。
+
+    Markdown 门禁禁止裸 `$`；只把内含 TeX 记号（反斜杠、上下标、运算符、
+    花括号）的成对片段视为数学，其余 `$` 一律写成 `\\$`。代码围栏内不动。
+    """
+    if not isinstance(article, str) or '$' not in article:
+        return article
+    lines = article.splitlines()
+    out = []
+    in_fence = False
+    math_pair = re.compile(r'(?<!\\)\$([^$\n]{1,300}?)(?<!\\)\$')
+    math_signal = re.compile(r'\\[A-Za-z]+|[_^{}=<>+\-]')
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence or '$' not in line:
+            out.append(line)
+            continue
+        spans = []
+        for match in math_pair.finditer(line):
+            if math_signal.search(match.group(1)):
+                spans.append(match.span())
+        if spans:
+            pieces = []
+            cursor = 0
+            for start, end in spans:
+                pieces.append(line[cursor:start].replace('$', '\\$'))
+                pieces.append('\\(' + line[start + 1:end - 1] + '\\)')
+                cursor = end
+            pieces.append(line[cursor:].replace('$', '\\$'))
+            line = ''.join(pieces)
+        else:
+            line = line.replace('$', '\\$')
+        out.append(line)
+    return '\n'.join(out) + ('\n' if article.endswith('\n') else '')
+
+
+def repair_merged_markdown_table_rows(article):
+    """把“标签 + 多个数值挤在第一格、其余格为空”的表格行拆回等宽列。
+
+    只处理表头列数明确、行内唯一非空格以 2 个以上数值结尾、且拆出的数字个数
+    恰好等于剩余列数的行；不新增数据、不改动其他单元格。
+    """
+    if not isinstance(article, str) or '|' not in article:
+        return article
+    lines = article.splitlines()
+    out = []
+    i = 0
+    separator = re.compile(r'^\|(?:\s*:?-{3,}:?\s*\|)+\s*$')
+    number = re.compile(r'[-+]?\d+(?:\.\d+)?')
+    while i < len(lines):
+        line = lines[i]
+        if (line.strip().startswith('|') and i + 1 < len(lines)
+                and separator.match(lines[i + 1].strip())):
+            header_cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            width = len(header_cells)
+            out.extend([line, lines[i + 1]])
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith('|'):
+                row = lines[i]
+                cells = [c.strip() for c in row.strip().strip('|').split('|')]
+                if (width >= 3 and len(cells) == width
+                        and sum(1 for c in cells if c) == 1 and cells[0]):
+                    values = number.findall(cells[0])
+                    if len(values) == width - 1:
+                        label = number.sub('', cells[0]).strip()
+                        if label and not number.search(cells[0][:len(cells[0]) - len(' '.join(values))]):
+                            cells = [label] + values
+                            row = '| ' + ' | '.join(cells) + ' |'
+                out.append(row)
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+    return '\n'.join(out) + ('\n' if article.endswith('\n') else '')
+
+
 def merge_pdf_wrapped_table_hyphens(article):
     """Display-only repair for PDF-wrapped hyphenated continuation rows in Markdown tables.
 
@@ -4454,6 +4535,8 @@ def render_packet(packet):
         article = publisher._project_source_quoted_codec_display(article, paper)
     article = normalize_repeated_bold_prefixes(article)
     article = merge_pdf_wrapped_table_hyphens(article)
+    article = normalize_conference_inline_math(article)
+    article = repair_merged_markdown_table_rows(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):
         asset_by_url = {}

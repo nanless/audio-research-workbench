@@ -96,6 +96,9 @@ function validateBoundary(categoryId, boundary) {
 
 function validateTrigger(trigger, boundary, categoryId) {
     const health = trigger?.health || trigger?.sourceHealth || trigger;
+    // Atom HTTP 403 服务级拒绝：官方 Atom 整类查询都不可用时允许改走官方 OAI，
+    // 但 OAI 的两种官方格式、官方 RSS 公告和完整分页校验一条都不放宽。
+    if (require('./daily-arxiv-prefix-source').hasAtomServiceRejection(health, boundary, categoryId)) return;
     const prefix = health?.provider?.categoryPrefix;
     const date = prefix?.dateQueryFailure?.health;
     const windowMatches = provider => provider?.boundaryIdentity === boundary.identitySha256
@@ -114,7 +117,7 @@ function validateTrigger(trigger, boundary, categoryId) {
         || (date.categoryId !== undefined && date.categoryId !== categoryId)
         || (date.id !== undefined && date.id !== categoryId)
         || date?.provider?.boundaryIdentity !== boundary.identitySha256) {
-        throw new Error('OAI recovery requires original date-query and category-prefix HTTP 429 evidence');
+        throw new Error('OAI recovery requires original date-query and category-prefix HTTP 429 evidence or an Atom HTTP 403 service rejection');
     }
 }
 

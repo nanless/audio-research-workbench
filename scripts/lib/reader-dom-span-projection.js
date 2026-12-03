@@ -62,7 +62,11 @@ function isPublicationZeroWidthDuplicateMsCellView(canonical, displayed, sourceT
 
 function fullWidthLabelBlankMatches(table, binding, cell, displayed, renderedTable) {
     const projection = require('./reader-pdf-cell-evidence');
-    const normalize = require('./reader-source-display').normalizeReaderSourceDisplayArtifacts;
+    const normalizeDisplay = require('./reader-source-display').normalizeReaderSourceDisplayArtifacts;
+    // 发布页面会删除零宽字符，而封存原表与正文可能保留它们（如 LaTeXML 的
+    // 「7​B」）。零宽字符不占可见位置，只在空白跨列显示的比对里忽略；整表绑定、
+    // 坐标、来源 DOM SHA 与来源文本仍按原字节核验。
+    const normalize = value => normalizeDisplay(value).replace(/[\u200B-\u200D\u2060\uFEFF]/gu, '');
     const width = table?.matrix?.[0]?.length;
     if (displayed !== '' || cell?.renderedText !== '' || binding?.pdfCellConfirmation
         || !Number.isSafeInteger(cell?.sourceRow) || cell.sourceRow < 0

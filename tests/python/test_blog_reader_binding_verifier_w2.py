@@ -100,3 +100,24 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+    def test_cross_table_method_citation_conflicts_are_rejected(self):
+        from blog_reader_binding_verifier import _reader_table_citation_conflicts
+        tables = [
+            {'header': ['Method', 'Speedup'],
+             'rows': [['DICE-Talk (ACM MM’25) (Tan et al., 2025)', '1.63']]},
+            {'header': ['Method', 'Latency'],
+             'rows': [['DICE-Talk (Tu et al., 2025)', '22.18'],
+                      ['AToM (Wu et al., 2024)', '1.20']]},
+        ]
+        conflicts = _reader_table_citation_conflicts(tables)
+        self.assertIn('DICE-Talk', conflicts)
+        self.assertNotIn('AToM', conflicts)
+        same = [
+            {'header': ['Method', 'Score'],
+             'rows': [['DICE-Talk (Tan et al., 2025)', '1.0']]},
+            {'header': ['Method', 'Score'],
+             'rows': [['DICE-Talk (Tan et al., 2025)', '2.0']]},
+        ]
+        self.assertEqual(_reader_table_citation_conflicts(same), {})
+

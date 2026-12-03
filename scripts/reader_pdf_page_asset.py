@@ -57,6 +57,20 @@ def _pdf_caption_text(value):
     return re.sub(r'^Fig\.\s*((?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*)\s*[:.]\s*', r'Figure \1: ', text, flags=re.I)
 
 
+def _caption_label_colon(text):
+    """比对用：印刷版「Figure 9.」与 HTML「Figure 9:」只有标签标点不同。
+
+    仅在完整图注相等性比对里使用，不改写证明中记录的 PDF 原始排版文本；图号
+    后面的句点若紧跟数字（如子编号 Figure 7.1）不算标签标点。
+    """
+    match = re.match(
+        r'^(?:Figure|Fig\.?)\s+((?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*)\s*[.:](?!\d)\s*',
+        text, flags=re.I)
+    if not match:
+        return text
+    return f'Figure {match.group(1)}: ' + text[match.end():]
+
+
 def _caption_skeleton(value):
     """图注的文字骨架：只保留字母、数字与汉字，去掉数学排版差异。
 
@@ -515,9 +529,10 @@ def derive_page_asset(*, paper_id, figure, resource, old_pixels, pdf_bytes, sour
                 # 完整图注已知时，跨页散文引用句（如 "Figure S1 summarizes..."，无冒号/句号分隔
                 # 且不等于冒号省略版完整图注）不是图注头，不计入图注头冲突计数。
                 colonless_candidates = {colonless_caption, raw_colonless_caption}
-                if delimited_label or text in colonless_candidates:
+                comparison_text = _caption_label_colon(text)
+                if delimited_label or comparison_text in colonless_candidates:
                     numbers.append(page.number + 1)
-                if text in ({displayed_caption, canonical_displayed_caption} | colonless_candidates):
+                if comparison_text in ({displayed_caption, canonical_displayed_caption} | colonless_candidates):
                     matches.append((page.number, block[4]))
                 elif failure['reason'] == 'unmapped_latexml_minipage_layout':
                     # PDF line-wrap hyphens may split a word, and its caption

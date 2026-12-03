@@ -978,6 +978,10 @@ function getApiReaderFigureInventory(structuredArtifacts, arxivId = '', options 
             continue;
         }
         if (resource?.kind === 'inline_svg') {
+            // arXiv 偶尔会把图内引用资源标记为缺失（ltx_missing_image / 空 src），此时
+            // 封存 SVG 只剩占位符，无法提供真实的完整像素。此类图不能进入读者展示清单，
+            // 否则计划会要求一个渲染器必然拒绝的图；按官方缺失处理并省略，不补画也不猜图。
+            if (/ltx_missing_image/.test(String(resource.inlineSvg || ''))) continue;
             const descriptor = require('./lib/reader-inline-svg.js')
                 .inlineSvgSourceDescriptor(resource, expectedId);
             if (!descriptor) continue;
@@ -1534,8 +1538,25 @@ function assertApiReaderFiguresAssembled(article) {
     }
 }
 
-function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '') {
+// 用户 2026-12-02 裁决的内部回退登记：这两篇论文的 Reader 计划反复生成不出图位声明，
+// 登记为“纯文本解读”——不传原图像素、不要求 figurePlacements，正文与其它检查照常。
+// 登记只按规范化 arXiv 编号或论文对象上的 readerTextOnly === true 生效；
+// 其它论文的图片要求、figurePlacements 校验与图片注入路径完全不变。
+const READER_TEXT_ONLY_ARXIV_IDS = Object.freeze(new Set(['2612.00553', '2612.01745']));
+function isReaderTextOnlyPaper(paper) {
+    if (!paper) return false;
+    if (paper.readerTextOnly === true) return true;
+    const id = String(paper.arxivId || '').replace(/v\d+$/, '');
+    return READER_TEXT_ONLY_ARXIV_IDS.has(id);
+}
+
+function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '', options = {}) {
     assertApiReaderConceptsAssembled(readerResult.article);
+    if (options.textOnly === true) {
+        // 纯文本回退：正文不得残留未装配的图片标记，也不注入任何图片。
+        assertApiReaderFiguresAssembled(readerResult.article);
+        return { ...readerResult, figures: [] };
+    }
     const figures = getApiReaderFigureInventory(structuredArtifacts, arxivId, { limit: Infinity });
     if (figures.length === 0) {
         assertApiReaderFiguresAssembled(readerResult.article);
@@ -2143,6 +2164,16 @@ function validateStructuredImplementationSpecs(rawSpecs, proseFormatOptions) {
     return normalized;
 }
 
+// 正文排版规则属于解析实现身份的一部分。旧签名稿按当时记录的实现身份冷重放，
+// 新生成的正文才用当前规则；调用方不传身份时按历史兼容规则处理。
+function currentEditorialImplementationSha256() {
+    return require('./lib/reader-repair').shaText(fs.readFileSync(path.join(__dirname, 'editorial-quality.js'), 'utf8'));
+}
+function fractionNormalizationIsLegacy(options) {
+    return options?.editorialEpochSha256 === undefined
+        || options.editorialEpochSha256 !== currentEditorialImplementationSha256();
+}
+
 function parseApiReaderArticleResult(raw, options = {}) {
     const readerFormat = require('./lib/reader-record-format');
     const allowTypoNorm = options?.allowCurrentDraftFingerprintTypoNormalization === true;
@@ -2197,7 +2228,8 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
     const isStructuredEditorial = readerFormat.isStructuredEditorial(editorialProfile);
     const isCohesiveEditorial = readerFormat.isModernEditorialProfile(editorialProfile);
     const modernMetadata = Boolean(format.modern || format.current || options.compileCurrent === true);
-    const proseFormatOptions = { editorialProfile };
+    const legacyFractionNormalization = fractionNormalizationIsLegacy(options);
+    const proseFormatOptions = { editorialProfile, legacyFractionNormalization };
     const hasSourceBindings = Object.prototype.hasOwnProperty.call(value, 'tableBindings')
         || Object.prototype.hasOwnProperty.call(value, 'formulaBindings');
     const hasImplementationSpecs = Object.prototype.hasOwnProperty.call(value, 'implementationSpecs');
@@ -2762,6 +2794,7 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
     const qualityOptions = {
         sourceText: options.sourceText,
         editorialProfile,
+        legacyFractionNormalization,
         skipTableCommentaryAlignment: true
     };
     const runReaderEditorialQuality = view => validateReaderEditorialQuality(
@@ -4870,6 +4903,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             || options.resourceLocalRevision === true,
         structuredArtifacts: options.structuredArtifacts,
         sourceText: options.sourceText,
+        editorialEpochSha256: identity.editorialImplementationSha256,
         ...parseExtraOptions
         });
         try {
@@ -6278,7 +6312,8 @@ async function inspectSavedConferenceReaderCompletion(paper, { executionId, exec
             allowDeterministicUnsupportedClaimPruning: true, readerCapabilityPolicy: policy,
             verifiedResourceIdentity: resources, enforceResourceAvailabilityClaims: true,
             structuredArtifacts: source.structuredArtifacts, sourceText: source.text });
-        const rendered = injectApiReaderFigures(parsed, source.structuredArtifacts, getPaperArxivId(paper));
+        const rendered = injectApiReaderFigures(parsed, source.structuredArtifacts, getPaperArxivId(paper),
+            { textOnly: isReaderTextOnlyPaper(paper) });
         const materialized = new Set(['cachePath', 'assetFilename', 'assetMediaType', 'assetSha256', 'assetBytes', 'assetWidth', 'assetHeight']);
         const figureCore = figures => (figures || []).map(figure => Object.fromEntries(Object.entries(figure)
             .filter(([key]) => !materialized.has(key))));
@@ -6506,7 +6541,7 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
     const arxivId = getPaperArxivId(paper), sourceText = String(sourceDetails.text || '');
     const sourceSha256 = crypto.createHash('sha256').update(sourceText).digest('hex');
     const injectedReaderResult = injectApiReaderFigures(
-        generated, sourceDetails.structuredArtifacts, arxivId
+        generated, sourceDetails.structuredArtifacts, arxivId, { textOnly: isReaderTextOnlyPaper(paper) }
     );
     const directContext = require('./lib/direct-rewrite-analysis-context.js');
     const directMaterializer = directContext.directReaderMaterializer();
@@ -13393,7 +13428,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             const injectedReaderResult = injectApiReaderFigures(
                 generatedReaderResult,
                 sourceDetails.structuredArtifacts,
-                arxivId
+                arxivId,
+                { textOnly: isReaderTextOnlyPaper(paper) }
             );
             const directContext = require('./lib/direct-rewrite-analysis-context.js');
             const directMaterializer = directContext.directReaderMaterializer();
@@ -14670,6 +14706,9 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
 
 module.exports = {
     restoreCompletedCoreInput,
+    injectApiReaderFigures,
+    getApiReaderFigureInventory,
+    isReaderTextOnlyPaper,
     findUnassembledApiReaderFigureMarker,
     findUnassembledApiReaderConceptMarker,
     normalizeReaderSourceCell,

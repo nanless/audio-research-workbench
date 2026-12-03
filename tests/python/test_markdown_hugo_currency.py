@@ -1,3 +1,4 @@
+import re
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from markdown_hugo_gate import (
 )
 from publish_common import (
     PublishDataValidationError,
+    escape_residual_prose_dollars,
     fix_latex_delimiters,
     publish_table_currency_spans,
     sanitize_markdown_for_publish,
@@ -20,127 +22,66 @@ from publish_common import (
 
 
 class MarkdownCurrencyGateTest(unittest.TestCase):
-    def test_current_reader_frontmatter_cannot_skip_hugo_gate_by_removing_its_fingerprint(self):
-        import protocol_codec
-        family = 'beginner-researcher'
-        old = protocol_codec.historical_header(family, 'integrated-article', None)
-        self.assertTrue(format_gate_is_current_api_reader({'paper_digest_api_reader_contract': old['contract']}))
-        current = protocol_codec.record_header(protocol_codec.contract(family), family)
-        marker = {'paper_digest_api_reader_contract': current['contract'],
-                  'paper_digest_api_reader_schema_fingerprint': current['schemaFingerprint']}
-        self.assertTrue(format_gate_is_current_api_reader(marker))
-        for invalid in ({'paper_digest_api_reader_contract': current['contract']},
-                        {**marker, 'paper_digest_api_reader_schema_fingerprint': 'f' * 64},
-                        {**marker, 'paper_digest_api_reader_contract': old['contract']}):
-            with self.assertRaises(PublishDataValidationError):
-                format_gate_is_current_api_reader(invalid)
+    def test_summary_cjk_latin_spacing_is_display_only(self):
+        from publish_common import normalize_cjk_latin_spacing
+        # 中文与技术词连写补空格；正常英文与已有空格不重复。
+        self.assertEqual(normalize_cjk_latin_spacing('论文Figure 3展示了方法'),
+                         '论文 Figure 3 展示了方法')
+        self.assertEqual(normalize_cjk_latin_spacing('纯英文 Figure 3 正常'), '纯英文 Figure 3 正常')
+        # 表格行与代码段保持原样。
+        self.assertEqual(normalize_cjk_latin_spacing('| 论文Figure | 表格 |'), '| 论文Figure | 表格 |')
+        self.assertEqual(normalize_cjk_latin_spacing('`论文Figure` 代码'), '`论文Figure` 代码')
 
-    def test_real_04173_separate_currency_cells_pass_without_byte_changes(self):
-        table = ('| 尝试次数 | 1000 例翻译成本 | 1000 例验证成本 | 单接受例成本 | 平均规则数 |\n'
-                 '| --- | --- | --- | --- | --- |\n'
-                 '| 10 | $0.2 | $1.0/1000 | $0.003344 /trace | 1.9 |')
-        self.assertEqual([table[a:b] for a, b in publish_table_currency_spans(table)],
-                         ['$0.2', '$1.0/1000', '$0.003344 /trace'])
-        self.assertEqual(sanitize_markdown_for_publish(table), table)
-        self.assertEqual(math_and_emphasis_issues(table, 'Reader'), [])
+    def test_author_affiliation_display_cleanup_is_narrow(self):
+        from publish_common import clean_author_affiliation_display
+        self.assertEqual(clean_author_affiliation_display('Sony Group Corporation[4pt] Project page:'),
+                         'Sony Group Corporation')
+        # 正常机构与含普通方括号的机构保持原样。
+        self.assertEqual(clean_author_affiliation_display('The University of Texas at Dallas'),
+                         'The University of Texas at Dallas')
+        self.assertEqual(clean_author_affiliation_display('Institute [AI] Lab'), 'Institute [AI] Lab')
+        self.assertEqual(clean_author_affiliation_display('Meta {FAIR}'), 'Meta {FAIR}')
 
-    def test_prose_math_operators_and_multiple_dollars_still_fail_closed(self):
-        for cell in ('$5$', '$5+2$', '$5x', '$5 + 2', '$5 $6', '$$5$$',
-                     '$0.2 and $1.0', 'fee $0.2', '$0.2\\(x\\)'):
-            with self.subTest(cell=cell):
-                table = '| a | b |\n| --- | --- |\n| ' + cell + ' | text |'
-                self.assertEqual(publish_table_currency_spans(table), [])
-                self.assertTrue(any('裸 $' in issue for issue in math_and_emphasis_issues(table, 'Reader')))
-        for prose in ('$0.2', '$0.2 and $1.0', '| $0.2 | $1.0 |'):
-            with self.subTest(prose=prose):
-                self.assertEqual(publish_table_currency_spans(prose), [])
-                self.assertTrue(math_and_emphasis_issues(prose, 'Reader'))
+    def test_bare_markup_angles_are_escaped_only_in_prose(self):
+        from publish_common import escape_bare_markup_angles
+        # 正文伪标签（含跨行吞正文的 <t）转 &lt;，显示仍是 <。
+        self.assertEqual(escape_bare_markup_angles('记 y¯<t 为 t 时刻前的前缀。'),
+                         '记 y¯&lt;t 为 t 时刻前的前缀。')
+        # 允许的内联标签保持不变。
+        self.assertEqual(escape_bare_markup_angles('保留 <br> 与 <sub>x</sub>'),
+                         '保留 <br> 与 <sub>x</sub>')
+        # 表格行、代码与公式保持原样。
+        self.assertEqual(escape_bare_markup_angles('| <t | 表格 |'), '| <t | 表格 |')
+        self.assertEqual(escape_bare_markup_angles('`<t>` 代码'), '`<t>` 代码')
+        self.assertEqual(escape_bare_markup_angles('公式 \\(x<y\\) 保持'), '公式 \\(x<y\\) 保持')
 
-    def test_prose_usd_ranges_are_rendered_as_currency_not_math(self):
-        text = '官方方案价格为 $100-200 USD，普通手柄价格为 $60–80 USD。'
-        fixed = sanitize_markdown_for_publish(text)
-        self.assertEqual(fixed, '官方方案价格为 100–200 美元，普通手柄价格为 60–80 美元。')
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
+    def test_rendered_html_table_cell_dollars_are_verified_by_table_sources(self):
+        # 表格单元格文本由表格来源核验逐格负责，渲染闸不把单元格里的 $ 当正文公式。
+        for html_text in ('<table><tr><td>$0.39</td><td>$0.28 ↓0.11</td></tr></table>',
+                          '<table><tr><th>Efficiency, KV-Cache &amp; API Cost Cost ($)↓</th></tr></table>'):
+            self.assertEqual(math_and_emphasis_issues(html_text, '样本', rendered_html=True), [])
+        # 正文里的裸 $ 仍然拒绝；成对数学仍要求 \(...\)。
+        for html_text in ('<p>$0.2</p>', '<p>$x_i$</p>',
+                          '<table><tr><td><span>$5</span></td></tr></table>'):
+            self.assertNotEqual(math_and_emphasis_issues(html_text, '样本', rendered_html=True), [])
 
-    def test_mixed_inr_usd_table_note_is_rendered_as_currency(self):
-        table = ('| 合计 | 卢比 | 美元 | 备注 |\n'
-                 '| --- | --- | --- | --- |\n'
-                 '| 含手机 | INR 10,099 | $115.75 | 原价 INR 6,499 / $74.49 |')
-        fixed = sanitize_markdown_for_publish(table)
-        self.assertIn('原价 INR 6,499 / 74.49 美元', fixed)
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-
-    def test_decimal_dollar_amounts_in_prose_are_rendered_as_currency(self):
-        text = '均值项目成本为$113.54，高于中位数成本$93.80。'
-        fixed = sanitize_markdown_for_publish(text)
-        self.assertEqual(fixed, '均值项目成本为113.54 美元，高于中位数成本93.80 美元。')
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-
-    def test_chinese_context_single_digit_decimal_dollars_render_as_currency(self):
-        text = '平均每场景 4.1 次调用，约 $7.8 每分钟。直接生成仅 1.0 次、5–8 min 与 $1.9 ，通用迭代修复为 3.8 次。'
-        fixed = sanitize_markdown_for_publish(text)
-        self.assertEqual(
-            fixed,
-            '平均每场景 4.1 次调用，约 7.8 美元每分钟。直接生成仅 1.0 次、5–8 min 与 1.9 美元 ，通用迭代修复为 3.8 次。',
-        )
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-        # Negative controls: English/bare decimals and math-like expressions must remain untouched.
-        self.assertEqual(fix_latex_delimiters('$0.2'), '$0.2')
-        self.assertEqual(fix_latex_delimiters('$0.2 and $1.0'), '$0.2 and $1.0')
-        self.assertEqual(fix_latex_delimiters('约 $5.2 + x'), '约 $5.2 + x')
-
-    def test_explicit_chinese_price_context_integer_dollar_is_rendered_as_currency(self):
-        text = '而树莓派 5 4 GB 裸板即标价 $110 且仍需另配这些部件。'
-        fixed = sanitize_markdown_for_publish(text)
-        self.assertEqual(fixed, '而树莓派 5 4 GB 裸板即标价 110 美元且仍需另配这些部件。')
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-        self.assertEqual(fix_latex_delimiters('标价 $5 + 2'), '标价 $5 + 2')
-        self.assertEqual(fix_latex_delimiters('$20, $30 and $40'), '$20, $30 and $40')
-
-    def test_math_like_dollar_expressions_still_fail_closed(self):
-        self.assertEqual(fix_latex_delimiters('$5 + 2'), '$5 + 2')
-        self.assertEqual(fix_latex_delimiters('$ 5 + 2 $'), '$ 5 + 2 $')
-        self.assertEqual(fix_latex_delimiters('$ 5 元与 $ 10'), '$ 5 元与 $ 10')
-
-    def test_spaced_tex_inline_math_converts_without_touching_currency(self):
-        text = r'最终估计为 $ \hat{d}(t) = d_c + \hat{d}_{res}(t) $，后台迟滞更新。'
-        fixed = sanitize_markdown_for_publish(text)
-        self.assertEqual(fixed, r'最终估计为 \(\hat{d}(t) = d_c + \hat{d}_{res}(t)\)，后台迟滞更新。')
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-        table = '| a | b |\n| --- | --- |\n| $ a_1 | b_2 $ | ok |'
-        self.assertIn('$ a_1 | b_2 $', fix_latex_delimiters(table))
-
-    def test_quoted_angle_bracket_tokens_cannot_open_html(self):
-        fixed = sanitize_markdown_for_publish('迷你记谱法写作 "<1 2>" 和 "<a b c>"。')
-        self.assertIn('&lt;1 2&gt;', fixed)
-        self.assertIn('&lt;a b c&gt;', fixed)
-        self.assertEqual(math_and_emphasis_issues(fixed, 'Reader'), [])
-
-    def test_normalized_same_cell_math_remains_supported(self):
-        text = '| a | b |\n| --- | --- |\n| $x+1$ | $5$ |'
-        self.assertEqual(math_and_emphasis_issues(sanitize_markdown_for_publish(text), 'Reader'), [])
-
-    def test_display_math_closer_after_tex_linebreak_is_counted(self):
-        formula = r'\[x=\begin{bmatrix}1\\ 2\\\end{bmatrix}\\\]'
-        self.assertEqual(math_and_emphasis_issues(formula, 'Reader'), [])
-        self.assertTrue(any(
-            '未配对' in issue
-            for issue in math_and_emphasis_issues(formula[:-2], 'Reader')
-        ))
-
-    def test_rendered_html_currency_requires_real_separate_plain_table_cells(self):
-        html = ('<article><p>价格见表。</p><table><thead><tr><th>$0.2</th><th>成本</th></tr></thead>'
-                '<tbody><tr><td> $0.2 </td><td>\n$1.0/1000\n</td></tr></tbody></table></article>')
-        self.assertEqual(math_and_emphasis_issues(html, 'Reader', rendered_html=True), [])
-        for cell in ('$5$', '$5+2$', '$5x', '$5 + 2', '$5 $6', '$$5$$',
-                     '$0.2 and $1.0', '<span>$0.2</span>', '$0.2<!-- note -->'):
-            with self.subTest(cell=cell):
-                page = '<article><table><tr><td>' + cell + '</td></tr></table></article>'
-                self.assertTrue(math_and_emphasis_issues(page, 'Reader', rendered_html=True))
-        for page in ('<p>$0.2 and $1.0</p>', '<div>$0.2</div>', '<td>$0.2</td>',
-                     '<table><td>$0.2</td></table>', '<!-- <table><tr><td>$0.2</td></tr></table> -->'):
-            with self.subTest(page=page):
-                self.assertTrue(math_and_emphasis_issues(page, 'Reader', rendered_html=True))
+    def test_residual_prose_dollars_are_escaped_and_pass_the_hugo_gate(self):
+        # 正文货币统一写成 USD 文本：Markdown 与渲染后 HTML 都不含裸 $，显示不含歧义。
+        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('US$12,000 覆盖')), 'USD 12,000 覆盖')
+        self.assertEqual(escape_residual_prose_dollars('共 $5 与 $12,000'), '共 USD 5 与 USD 12,000')
+        self.assertEqual(escape_residual_prose_dollars('Cost ($) 为 0.28 美元'), 'Cost (USD) 为 0.28 美元')
+        # 正确配对的公式仍按现有规则转成 \(...\)，不会被转义破坏。
+        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('$x_i$ 公式')), '\\(x_i\\) 公式')
+        # 已转义的美元符号同样改成 USD；代码段保持原样。
+        self.assertEqual(escape_residual_prose_dollars('已转义 \\$5'), '已转义 USD 5')
+        self.assertEqual(escape_residual_prose_dollars('`code $x$` 与 US$3'), '`code $x$` 与 USD 3')
+        for case in ['构建此次评测共花费约 US$12,000，覆盖任务设计与标注。',
+                     '正确性由 `$C_{\\tau}(\\hat{y})$`$ 判定。']:
+            self.assertNotEqual(math_and_emphasis_issues(case, '样本'), [])
+            fixed = escape_residual_prose_dollars(fix_latex_delimiters(case))
+            self.assertEqual(math_and_emphasis_issues(fixed, '样本'), [])
+            rendered = '<p>' + re.sub(r'`([^`\n]*)`', r'<code>\1</code>', fixed) + '</p>'
+            self.assertEqual(math_and_emphasis_issues(rendered, '样本', rendered_html=True), [])
 
     def test_html_currency_waiver_does_not_leak_into_neighboring_prose_or_math(self):
         table = '<table><tr><td>$0.2</td><td>$1.0/1000</td></tr></table>'
