@@ -4368,6 +4368,65 @@ def normalize_conference_inline_math(article):
     return '\n'.join(out) + ('\n' if article.endswith('\n') else '')
 
 
+def heal_pdf_accent_math(article):
+    """把 PDF 文本层错位的重音符号按 TeX 记法重新投影。
+
+    PDF 抽取常把重音放在基字母之后（如 ``sˆint`` 表示 ``\\hat{s}_{int}``），
+    直接交给 KaTeX 会渲染失败并退化成纯文本。这里只在数学定界符内重排：
+    基字母后的重音按 TeX 重音命令写回，紧随其后的纯字母串视为下标词。
+    代码围栏、正文和表格字面量不动；已经合规的公式保持字节不变。
+    """
+    if not isinstance(article, str):
+        return article
+    accents = {'ˆ': '\\hat', '˜': '\\tilde', '¯': '\\bar'}
+    if not any(mark in article for mark in accents):
+        return article
+
+    def heal_span(match):
+        opening, inner, closing = match.group(1), match.group(2), match.group(3)
+        for mark, command in accents.items():
+            inner = re.sub(
+                rf'([A-Za-z]){re.escape(mark)}([A-Za-z]{{2,}})',
+                lambda m: f'{command}{{{m.group(1)}}}_{{\\text{{{m.group(2)}}}}}',
+                inner,
+            )
+            inner = re.sub(
+                rf'([A-Za-z]){re.escape(mark)}',
+                lambda m: f'{command}{{{m.group(1)}}}',
+                inner,
+            )
+        return f'{opening}{inner}{closing}'
+
+    inline_pattern = re.compile(r'(\\\()(.*?)(\\\))', re.DOTALL)
+    display_pattern = re.compile(r'(\\\[)(.*?)(\\\])', re.DOTALL)
+
+    def heal_text(text):
+        text = inline_pattern.sub(heal_span, text)
+        return display_pattern.sub(heal_span, text)
+
+    out = []
+    chunk = []
+    in_fence = False
+    for line in article.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            if in_fence:
+                in_fence = False
+                out.append(line)
+            else:
+                out.append(heal_text(''.join(chunk)))
+                chunk = []
+                in_fence = True
+                out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+        else:
+            chunk.append(line)
+    out.append(heal_text(''.join(chunk)))
+    return ''.join(out)
+
+
 def repair_merged_markdown_table_rows(article):
     """把“标签 + 多个数值挤在第一格、其余格为空”的表格行拆回等宽列。
 
@@ -4536,6 +4595,7 @@ def render_packet(packet):
     article = normalize_repeated_bold_prefixes(article)
     article = merge_pdf_wrapped_table_hyphens(article)
     article = normalize_conference_inline_math(article)
+    article = heal_pdf_accent_math(article)
     article = repair_merged_markdown_table_rows(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):

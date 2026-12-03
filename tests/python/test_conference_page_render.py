@@ -32,6 +32,16 @@ def stable_sha(value):
 
 
 class ConferencePageRenderTest(unittest.TestCase):
+    def test_pdf_accent_formula_projection_heals_hat_artifacts(self):
+        source = '前文 \\(sˆ = sˆint + 0.1 sˆfrac\\) 后文'
+        expected = '前文 \\(\\hat{s} = \\hat{s}_{\\text{int}} + 0.1 \\hat{s}_{\\text{frac}}\\) 后文'
+        healed = MODULE.heal_pdf_accent_math(source)
+        self.assertEqual(healed, expected)
+        self.assertEqual(MODULE.heal_pdf_accent_math(healed), healed)
+        fenced = '```\n\\(sˆ = sˆint\\)\n```'
+        self.assertEqual(MODULE.heal_pdf_accent_math(fenced), fenced)
+        self.assertEqual(MODULE.heal_pdf_accent_math('正文 $5 与 3ˆ2'), '正文 $5 与 3ˆ2')
+
     def test_collapsed_metric_spans_follow_pdf_glyph_boundaries(self):
         from conference_pdf_table_header_display import _metric_segments
 
