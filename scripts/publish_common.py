@@ -6416,6 +6416,15 @@ def sanitize_markdown_for_publish(text):
     latex_body = re.sub(
         r'\\smash\{\\raise\s+[0-9.]+pt\\hbox\{\\pdfdest\s+name\{[^{}]*\}\s*xyz\}\}',
         '', latex_body)
+    # 表格线命令（\colrule/\toprule/...）是排版记号，不是单元格内容；KaTeX/Hugo
+    # 不认，留在表格里会触发“未渲染 TeX”门禁。显示层直接去掉。
+    latex_body = re.sub(
+        r'\\(?:colrule|toprule|midrule|bottomrule|hline|hdashline|addlinespace|cmidrule)\b'
+        r'(?:\([^)]*\))?\{[^{}]*\}?',
+        '', latex_body)
+    # 独立三星号（如注视点 *** 提示）会被 Markdown 当粗斜体起点，Hugo HTML
+    # 里还会留下 ** 残片；显示层改为数学星号 ∗∗∗，既保留视觉又不触发加粗门禁。
+    latex_body = re.sub(r'(?<!\\)\*\*\*(?=\s)', '∗∗∗', latex_body)
     latex_body = fix_latex_delimiters(latex_body)
     # 残余的非公式美元符号（如 US$12,000、$5）转义为字面美元，满足 Hugo 格式闸。
     latex_body = escape_residual_prose_dollars(latex_body)

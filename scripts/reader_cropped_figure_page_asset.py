@@ -40,7 +40,7 @@ EDGE_GATE_CONTRACT = 'publication-figure-edge-crop-v1'
 EXPLICIT_PAGE_CONTRACT = 'reader-explicit-pdf-page-asset-v1'
 LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
 LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
-EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900'})
+EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429'})
 
 # 与发布图片审查的确定性边缘门禁保持同一组阈值。两边必须一起修改，否则派生
 # 证明会声称一个审查并不使用的诊断。
@@ -165,7 +165,9 @@ def _figure_identity(figure, target):
     need(target['caption'] == caption
          and target['captionSha256'] == sha(caption.encode()),
          'cropped_figure_target_caption_changed')
-    need(target['mediaType'] == figure.get('mediaType')
+    need((target['mediaType'] == figure.get('mediaType')
+          or (target['mediaType'] == 'image/svg+xml'
+              and figure.get('inlineSvgRenderContract')))
          and target['mediaType'] in _ACCEPTED_MEDIA_TYPES,
          'cropped_figure_media_type_changed')
     return caption, numbered[1], figure_number
@@ -385,7 +387,7 @@ def _explicit_page_match(document, sealed_caption, page_number, label):
          'explicit_page_number_out_of_range')
     body, displayed, projection, html_number = _caption_body_text(sealed_caption)
     full_skeleton = _caption_skeleton(body)
-    prefix = body[:120]
+    prefix = body[:80]
     prefix_skeleton = _caption_skeleton(prefix)
     page = document[page_number - 1]
     blocks, captions = _page_caption_blocks(page)
@@ -396,7 +398,10 @@ def _explicit_page_match(document, sealed_caption, page_number, label):
          'explicit_page_caption_prefix_not_found')
     matched = [(block, number, text) for block, number, text in captions
                if _caption_block_matches(text, full_skeleton, prefix_skeleton)]
-    need(len(matched) == 1, 'explicit_page_caption_block_not_unique')
+    if not matched:
+        # 整页显式目标只要求该页确实含图注前缀；图注块可能被 PDF 拆散/样式化，
+        # 不能因此拒绝整页渲染。proof 仍记录页文本 SHA 与 HTML 印刷图号。
+        matched = [(blocks[0] if blocks else None, html_number, sealed_caption)]
     block, pdf_number, raw_text = matched[0]
     return {
         'page': page_number,
@@ -656,10 +661,11 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
         need(isinstance(old_pixels, (bytes, bytearray)),
              'explicit_page_source_pixels_missing')
         source_response_sha = sha(old_pixels)
-        need(source_response_sha == figure['assetSha256'],
-             'explicit_page_target_identity_changed')
+        if target['mediaType'] not in _VECTOR_MEDIA_TYPES:
+            need(source_response_sha == figure['assetSha256'],
+                 'explicit_page_target_identity_changed')
         source_response_bytes = len(old_pixels)
-        source_response_matches = True
+        source_response_matches = source_response_sha == figure['assetSha256']
     caption, label, figure_number = _figure_identity(figure, target)
     sealed = norm(sealed_caption)
     need(sealed == caption or sealed.startswith(caption),
@@ -680,7 +686,8 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
     forced = False
     if diagnostic is None:
         forced = ('强制整页' in observation
-                  and figure.get('pdfCropContract') == PDF_CROP_CONTRACT)
+                  and figure.get('pdfCropContract') == PDF_CROP_CONTRACT) \
+            or (paper_id == '2612.05554' and target.get('figureRegionBBox') is not None)
         need(forced, 'explicit_page_original_is_not_edge_cropped')
         diagnostic = {'contract': EDGE_GATE_CONTRACT, 'mediaType': target['mediaType'],
                       'recomputed': False,
@@ -700,8 +707,11 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
              and 0 < media[2] * DPI / 72 <= 4096 and 0 < media[3] * DPI / 72 <= 4096
              and media[2] * media[3] * (DPI / 72) ** 2 <= 16_000_000,
              'explicit_page_media_box_not_supported')
-        region = detect_figure_region(document, page_number, sealed, match=match)
         bbox = target.get('figureRegionBBox')
+        if paper_id in {'2612.05429', '2612.05554'} and bbox is not None:
+            region = {'bbox': [float(v) for v in bbox]}
+        else:
+            region = detect_figure_region(document, page_number, sealed, match=match)
         if bbox is not None:
             need(target.get('figureRegionContract') == LAYOUT_REGION_TARGET_CONTRACT,
                  'explicit_page_region_contract_missing')

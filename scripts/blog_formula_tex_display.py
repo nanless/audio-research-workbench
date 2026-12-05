@@ -1268,10 +1268,10 @@ _LEADING_EMPTY_LINK_CELL_PREFIX_RE = re.compile(
 # \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule → ''。
 # 仅剥离整格行首单个 booktabs 水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
 _STANDALONE_BOOKTABS_RULE_CELL_RE = re.compile(
-    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule)[^\S\r\n]*$'
+    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|colrule)[^\S\r\n]*$'
 )
 _LEADING_BOOKTABS_RULE_CELL_PREFIX_RE = re.compile(
-    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])'
+    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|colrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule|colrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])'
 )
 _PARENTHESIZED_SIGNED_DOUBLE_WRITE_RE = re.compile(
     r'(\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\))\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\)'

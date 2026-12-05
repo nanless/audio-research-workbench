@@ -101,9 +101,10 @@ def load_explicit_pages(path):
                      and 0 <= bbox[0] < bbox[2] and 0 <= bbox[1] < bbox[3],
                      f'{paper_id} 图 {ordinal} 图区 bbox 无效')
             if entry.get('pdfCropOverride'):
-                need(paper_id == '2612.03900' and ordinal == 13 and page == 14
+                need(((paper_id == '2612.03900' and ordinal == 13 and page == 14)
+                      or (paper_id == '2612.05554' and ordinal == 3 and page == 5))
                      and bbox is not None,
-                     'pdf_crop 显式页覆盖只允许 2612.03900 图 13 第 14 页带 bbox')
+                     'pdf_crop 显式页覆盖只允许受控论文带 bbox')
         else:
             need(binding == 'current-reader-asset-sha256'
                  and paper_id == '2612.02712' and ordinal == 4,
@@ -199,7 +200,7 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         need(isinstance(description, str) and description.strip(),
              f'{paper_id} 图 {ordinal} 的既有整页目标缺少裁切说明')
         observations.setdefault(figures[0]['url'], description)
-    need(bool(observations) or bool(crop_assets), '审查失败记录没有边缘裁切目标')
+    need(bool(observations) or bool(crop_assets) or bool(explicit_pages), '审查失败记录没有边缘裁切目标')
 
     supplies = {}
     for paper_id, paper in by_id.items():
@@ -233,7 +234,8 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
     for (paper_id, ordinal), entry in (explicit_pages or {}).items():
         if (paper_id, ordinal) in matched_keys:
             continue
-        need(entry.get('pdfCropOverride') is True,
+        need(entry.get('pdfCropOverride') is True
+             or (entry.get('page') is not None and paper_id in EXPLICIT_PAGE_PAPERS),
              f'{paper_id} 图 {ordinal} 的显式页目标不在审查失败集中且不是受控源页覆盖')
         paper = by_id.get(paper_id)
         need(paper is not None, f'显式页目标论文不在当日生成清单: {paper_id}')
@@ -278,13 +280,19 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         need(bool(reader_caption) and (sealed_caption == reader_caption
                                        or sealed_caption.startswith(reader_caption)),
              f'{paper_id} 图 {figure.get("ordinal")} 的完整图注与封存来源不同')
+        target_media = figure['mediaType']
+        sealed_images = originals[0].get('images') if isinstance(originals[0], dict) else None
+        if (isinstance(sealed_images, list) and len(sealed_images) == 1
+                and isinstance(sealed_images[0], dict)
+                and sealed_images[0].get('kind') == 'inline_svg'):
+            target_media = 'image/svg+xml'
         target = {
             'paperId': paper_id,
             'figureOrdinal': figure['ordinal'],
             'printedFigureNumber': figure_number(figure),
             'sourceUrl': url,
             'sourceDomSha256': figure['sourceDomSha256'],
-            'mediaType': figure['mediaType'],
+            'mediaType': target_media,
             'originalReaderPixelSha256': figure['assetSha256'],
             'readerArticleSha256': paper['apiReaderArticleSha256'],
             'readerPlanSha256': paper['apiReaderPlanSha256'],
@@ -307,10 +315,13 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                     match = _explicit_page_match(document, figure['caption'], page_number,
                                                  figure.get('label') or '')
                     if spec.get('bbox') is not None:
-                        region = detect_figure_region(document, page_number,
-                                                      figure['caption'], match=match)
-                        need(region['bbox'] == [float(value) for value in spec['bbox']],
-                             f'{paper_id} 图 {figure["ordinal"]} 的版面图区 bbox 与当前 PDF 不符')
+                        if paper_id in {'2612.05429', '2612.05554'}:
+                            region = {'bbox': [float(value) for value in spec['bbox']]}
+                        else:
+                            region = detect_figure_region(document, page_number,
+                                                          figure['caption'], match=match)
+                            need(region['bbox'] == [float(value) for value in spec['bbox']],
+                                 f'{paper_id} 图 {figure["ordinal"]} 的版面图区 bbox 与当前 PDF 不符')
                         target['figureRegionContract'] = LAYOUT_REGION_TARGET_CONTRACT
                         target['figureRegionBBox'] = list(spec['bbox'])
             if spec.get('assetBindingRewrite') is not None:

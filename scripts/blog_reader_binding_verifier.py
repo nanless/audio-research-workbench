@@ -981,7 +981,7 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                         or target['explicitPdfPage'] < 1
                         or not isinstance(target['explicitPdfPageReason'], str)
                         or not 0 < len(target['explicitPdfPageReason']) <= 500
-                        or target['mediaType'] != 'image/png'))
+                        or target['mediaType'] not in {'image/png', 'image/svg+xml'}))
                     or (region_target and (
                         target.get('figureRegionContract') != LAYOUT_REGION_TARGET_CONTRACT
                         or not isinstance(target.get('figureRegionBBox'), list)
@@ -994,14 +994,17 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
                         target[binding_key] != 'current-reader-asset-sha256'
                         or target['paperId'] != '2612.02712'
                         or target['figureOrdinal'] != 4))
-                    or (override_target and (
-                        target['paperId'] != '2612.03900'
-                        or target['figureOrdinal'] != 13
-                        or target.get('explicitPdfPage') != 14
-                        or target.get('figureRegionContract') != LAYOUT_REGION_TARGET_CONTRACT
-                        or not _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or ''))
-                        or _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or '')).group(1)
-                            != '2612.03900'))):
+                    or (override_target and not (
+                        (target['paperId'] == '2612.03900'
+                         and target['figureOrdinal'] == 13
+                         and target.get('explicitPdfPage') == 14
+                         and target.get('figureRegionContract') == LAYOUT_REGION_TARGET_CONTRACT
+                         and _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or ''))
+                         and _PDF_CROP_FIGURE_URL.fullmatch(str(target['sourceUrl'] or '')).group(1) == '2612.03900')
+                        or (target['paperId'] == '2612.05554'
+                            and target['figureOrdinal'] == 3
+                            and target.get('explicitPdfPage') == 5
+                            and target.get('figureRegionContract') == LAYOUT_REGION_TARGET_CONTRACT)))):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标的逐项来源身份不完整。')
             if not re.search(r'(?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN, target['caption'], re.I):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标缺少可定位的印刷图号。')
@@ -1038,8 +1041,11 @@ def _publication_figure_page_view_source_url(value, *, pdf_crop_target=False):
     if pdf_crop_target:
         return bool(_PDF_CROP_FIGURE_URL.fullmatch(str(value or '')))
     parsed = urlparse(str(value or ''))
+    # 显式页目标可能来自 HTML 图锚点（如 arxiv.org/html/<id>#S5.F5.pic1）；允许
+    # /html/ 路径携带 fragment，其余仍要求无 fragment。
     return (parsed.scheme == 'https' and parsed.hostname in {'arxiv.org', 'www.arxiv.org'}
-            and bool(parsed.path) and not parsed.fragment)
+            and bool(parsed.path)
+            and (not parsed.fragment or parsed.path.startswith('/html/') or parsed.path.startswith('/pdf/')))
 
 
 def _publication_figure_page_view_target(paper, figure=None, *, hooks: Mapping | None = None):
@@ -1119,11 +1125,14 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
         override = target.get('pdfCropOverride') is True
         expected_kind = 'pdf_crop' if override else 'external_url'
+        inline_svg = (isinstance(images, list) and len(images) == 1
+                      and isinstance(images[0], dict)
+                      and images[0].get('kind') == 'inline_svg')
         if (not isinstance(images, list) or len(images) != 1
                 or not isinstance(images[0], dict)
-                or images[0].get('kind') != expected_kind
-                or images[0].get('url') != figure['url']
-                or images[0].get('mediaType') != figure.get('mediaType')
+                or (images[0].get('kind') != expected_kind and not inline_svg)
+                or (not inline_svg and images[0].get('url') != figure['url'])
+                or (not inline_svg and images[0].get('mediaType') != figure.get('mediaType'))
                 or sealed_label != re.sub(r'\s+', ' ', figure.get('label') or '').strip()
                 or not reader_caption
                 or not (sealed_caption == reader_caption
@@ -1132,6 +1141,10 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         cache_key = (page_view['sha256'], figure['url'], figure['assetSha256'])
         with _H._FIGURE_PAGE_VIEW_SOURCE_BYTES_LOCK:
             original = _H._FIGURE_PAGE_VIEW_SOURCE_BYTES.get(cache_key)
+        if inline_svg:
+            original = str(images[0].get('inlineSvg') or '').encode('utf-8')
+            if not original:
+                raise _H.PublishDataValidationError('封存 inline SVG 内容为空。')
         if original is None and not override:
             observed = _H._download_review_image(
                 figure['url'], _figure_page_view_source_read=_H._FIGURE_PAGE_VIEW_SOURCE_READ)

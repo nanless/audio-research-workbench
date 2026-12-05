@@ -5644,6 +5644,23 @@ def render_verified_reader_resources(resources, *, paper=None):
     return '\n\n'.join(lines)
 
 
+def _apply_publication_scoring_corrections(text, paper):
+    corrections = _publication_display_corrections_input()
+    if corrections is None or not text:
+        return text
+    paper_id = normalize_publish_arxiv_id(paper.get('arxivId') or '')
+    if paper.get('fetchBatchDate') != corrections['value']['batchDate']:
+        return text
+    for item in corrections['value']['corrections']:
+        if item['paperId'] != paper_id:
+            continue
+        if (item.get('evidence') or {}).get('kind') != 'scoring':
+            continue
+        if item['oldText'] in text:
+            text = text.replace(item['oldText'], item['newText'], 1)
+    return text
+
+
 def render_verified_reader_scoring_notes(paper, parsed=None):
     """Use the same assessment explanation in all three publication adapters."""
     import scoring_rubric as _scoring
@@ -5814,7 +5831,8 @@ def render_verified_reader_scoring_notes(paper, parsed=None):
                         break
                     safe_item = _sanitize_scoring_claim(raw_item)
                     if safe_item:
-                        scoring_note_lines.append(f'- {item_label}：{safe_item}')
+                        scoring_note_lines.append(
+                            f'- {item_label}：{_apply_publication_scoring_corrections(safe_item, paper)}')
                         emitted += 1
     return '\n\n'.join(scoring_note_lines)
 
@@ -7850,6 +7868,8 @@ def _apply_publication_display_corrections(rendered_article, paper):
     for item in corrections['value']['corrections']:
         if item['paperId'] != paper_id:
             continue
+        if (item.get('evidence') or {}).get('kind') == 'scoring':
+            continue
         count = rendered_article.count(item['oldText'])
         if count != 1:
             raise PublishDataValidationError(
@@ -8757,8 +8777,12 @@ def _api_reader_payload_uncached(paper):
                         'destination': (Path('static') / 'images' / 'papers' / paper_id / filename).as_posix(),
                         'publicUrl': f'{BASE_PATH.rstrip("/")}/images/papers/{paper_id}/{filename}',
                         'sourceUrl': item['url'], 'sha256': actual_sha, 'derivedAssetProof': derived_proof})
-                page_view = (_publication_figure_page_view_target(paper, item)
-                             if not inline_svg else None)
+                page_view = _publication_figure_page_view_target(paper, item)
+                # inline SVG 默认不用 PDF 整页；但显式登记页的目标必须生效，
+                # 否则 05410 图 5 会回退到普通整页派生并因图注不唯一失败。
+                if inline_svg and not (page_view is not None
+                                       and page_view['target'].get('explicitPdfPage')):
+                    page_view = None
                 if page_view is not None and raster_recovery is not None:
                     raise PublishDataValidationError('同一张原图不能同时登记坏 PNG 恢复与裁切整页出版。')
                 explicit_page_view = (page_view is not None
@@ -8832,7 +8856,9 @@ def _api_reader_payload_uncached(paper):
                     actual_sha = hashlib.sha256(raw_asset).hexdigest()
                     if actual_sha != item.get('assetSha256'):
                         raise PublishDataValidationError('内联论文图重新渲染的像素与 Reader 实际输入不一致。')
-                    derived = _reader_pdf_page_asset(paper, item, resource, raw_asset)
+                    # 内联 SVG 已由 replay_saved_inline_svg_pixels 完整重放；不要再走
+                    # PDF 整页派生（05410 图5 会因图注/图号不唯一误失败）。
+                    derived = None
                     derived_proof = None
                     if derived is not None:
                         raw_asset, derived_proof = derived
