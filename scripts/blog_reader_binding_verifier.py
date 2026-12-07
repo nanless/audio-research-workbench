@@ -862,32 +862,49 @@ def _reader_damaged_raster_pdf_page_asset(paper, figure, recovery, *, hooks: Map
 
 
 _ROW_CITATION = re.compile(r'\(([^()]*(?:et al\.|&|and)[^()]*?,\s*(?:19|20)\d{2}[a-z]?)\)')
+_METHOD_VENUE_TRAILER = re.compile(r"\s*\([A-Z][A-Z0-9/&+ -]*[\s’'](?:19|20)?\d{2}\)\s*$")
+_METHOD_COLUMNS = frozenset({
+    'method', 'methods', 'model', 'models', 'system', 'systems', 'approach', 'baseline',
+    'algorithm', '方法', '模型', '系统', '算法', '基线',
+})
+_CITATION_COLUMNS = frozenset({
+    'citation', 'citations', 'reference', 'references', '引文', '引用', '文献', '参考文献',
+})
+_OTHER_ROW_ID_COLUMNS = frozenset({
+    'task', 'tasks', 'dataset', 'datasets', 'benchmark', 'metric', 'metrics',
+    '任务', '数据集', '基准', '指标', '分组',
+})
 
 
 def _reader_table_citation_conflicts(tables):
-    """同一方法名在不同表格里出现不同作者/年份引用时返回冲突明细。
-
-    只比较带引用的行标签（去掉尾部括号后的方法名）；无引用的普通行不参与。
-    这能在发布前拦住“同一基线在不同表格写成不同作者”的来源错配。
-    """
+    """比较方法标签及专用引用列中的作者年份，保留其所在表序号。"""
     seen = {}
     for index, rendered in enumerate(tables or [], 1):
-        rows = [rendered.get('header') or [], *(rendered.get('rows') or [])] \
-            if isinstance(rendered, dict) else []
-        for row in rows:
-            if not isinstance(row, (list, tuple)) or not row:
+        if not isinstance(rendered, dict):
+            continue
+        headings = [str(cell).strip().casefold() for cell in rendered.get('header') or []]
+        methods = [column for column, heading in enumerate(headings) if heading in _METHOD_COLUMNS]
+        if not methods and (not headings or headings[0] not in _OTHER_ROW_ID_COLUMNS):
+            methods = [0]
+        references = [column for column, heading in enumerate(headings)
+                      if heading in _CITATION_COLUMNS and len(methods) == 1]
+        for row in rendered.get('rows') or []:
+            if not isinstance(row, (list, tuple)):
                 continue
-            label = str(row[0]).strip()
-            base = re.sub(r'\s*\([^()]*\)\s*$', '', label).strip()
-            if not base:
-                continue
-            citations = []
-            for cell in [label, *(str(value) for value in row[1:])]:
-                citations.extend(_ROW_CITATION.findall(cell))
-            citations = [re.sub(r'\s+', ' ', value).strip() for value in citations]
-            if not citations:
-                continue
-            seen.setdefault(base, {}).setdefault(tuple(sorted(set(citations))), []).append(index)
+            for column in methods:
+                if column >= len(row):
+                    continue
+                label = str(row[column]).strip()
+                base = _METHOD_VENUE_TRAILER.sub('', _ROW_CITATION.sub('', label)).strip()
+                if not base:
+                    continue
+                citations = _ROW_CITATION.findall(label)
+                for ref in references:
+                    if ref < len(row):
+                        citations.extend(_ROW_CITATION.findall(str(row[ref])))
+                if citations:
+                    normalized = tuple(sorted({re.sub(r'\s+', ' ', value).strip() for value in citations}))
+                    seen.setdefault(base, {}).setdefault(normalized, []).append(index)
     return {base: groups for base, groups in seen.items() if len(groups) > 1}
 
 

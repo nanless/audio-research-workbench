@@ -97,10 +97,6 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
         self.assertIsNone(formula_display._rendered_table_bare_tex('| A | \\(\\alpha\\) |'))
         self.assertIsNotNone(formula_display._rendered_table_bare_tex('| A | \\alpha |'))
 
-
-if __name__ == '__main__':
-    unittest.main()
-
     def test_cross_table_method_citation_conflicts_are_rejected(self):
         from blog_reader_binding_verifier import _reader_table_citation_conflicts
         tables = [
@@ -121,3 +117,37 @@ if __name__ == '__main__':
         ]
         self.assertEqual(_reader_table_citation_conflicts(same), {})
 
+
+    def test_table_group_does_not_inherit_dataset_citations(self):
+        from blog_reader_binding_verifier import _reader_table_citation_conflicts
+        downstream = {
+            'header': ['Task', 'Dataset', 'D-CPT-FT', 'LM-CPT-FT', 'SPT-FT'],
+            'rows': [
+                ['P1', 'PublicSG (Wang et al., 2025)', '36.2', '37.5', '37.3'],
+                ['P1', 'SLUE-SQA5 (Shon et al., 2023)', '14.7', '15.8', '16.1'],
+                ['P1', 'SpokenSQuAD (Lee et al., 2018)', '11.2', '11.4', '11.4'],
+                ['P2', 'CN College (Hu et al., 2024)', '35.5', '35.4', '35.7'],
+                ['P2', 'DREAM-TTS (Sun et al., 2019)', '36.1', '35.4', '40.3'],
+            ],
+        }
+        self.assertEqual(_reader_table_citation_conflicts([downstream]), {})
+
+    def test_real_method_uses_its_label_or_dedicated_reference(self):
+        from blog_reader_binding_verifier import _reader_table_citation_conflicts
+        benchmark_a = {
+            'header': ['Task', 'Method', 'Dataset', 'Reference'],
+            'rows': [['P1', 'Baseline-A', 'Corpus (Wang et al., 2025)', '(Tan et al., 2025)']],
+        }
+        benchmark_b = {
+            'header': ['Task', 'Method', 'Dataset', 'Accuracy'],
+            'rows': [['P2', 'Baseline-A (Tu et al., 2025)', 'Corpus (Shon et al., 2023)', '12.9']],
+        }
+        self.assertEqual(_reader_table_citation_conflicts([benchmark_a, benchmark_b]), {
+            'Baseline-A': {('Tan et al., 2025',): [1], ('Tu et al., 2025',): [2]},
+        })
+        benchmark_b['rows'][0][1] = 'Baseline-A (Tan et al., 2025)'
+        self.assertEqual(_reader_table_citation_conflicts([benchmark_a, benchmark_b]), {})
+
+
+if __name__ == '__main__':
+    unittest.main()
