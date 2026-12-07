@@ -329,3 +329,16 @@ test('源绑定 Reader 重试从签名父稿派生输入并保留实际失败正
         analysis: {...loaded.analysis, papers: [{...child, analysis: '改写受保护事实'}]}}),
     /actual prior response and protected parent/);
 });
+
+test('来源绑定的表格旧句只开放实际包含该句的原节点', () => {
+    const { rejectedMaintenanceDraftIssues } = require('../scripts/lib/conference-reader-review-maintenance');
+    const { buildRepairTargets } = require('../scripts/lib/reader-repair');
+    const quote = '|  | dev-clean and dev-other test-clean and test-other |  |';
+    const draft = {sections: [{body: '正确来源说明'}, {body: quote}]};
+    const claims = [{path: '/sections/1/body', quote}];
+    const issues = rejectedMaintenanceDraftIssues(draft, quote, claims);
+    assert.deepEqual(buildRepairTargets(draft, issues).map(target => target.path), ['/sections/1/body']);
+    assert.deepEqual(rejectedMaintenanceDraftIssues(draft, '已改写的有效表头', claims), []);
+    assert.deepEqual(buildRepairTargets(draft, rejectedMaintenanceDraftIssues(
+        draft, quote, [{path: '/sections/0/body', quote}])), []);
+});

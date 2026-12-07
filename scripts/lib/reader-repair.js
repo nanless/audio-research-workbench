@@ -1733,7 +1733,8 @@ function collectDraftIssues(draft, parserError, options = {}) {
         'READER_INVALID_IMPLEMENTATION_SPECS',
         'READER_INVALID_CHINESE_CAPTION',
         'READER_RESULT_ABLATION_MISPLACEMENT',
-        'READER_TABLE_EXTREMA_CONTRADICTION'
+        'READER_TABLE_EXTREMA_CONTRADICTION',
+        'READER_CONFERENCE_MAINTENANCE_CLAIM'
     ]);
     const preciseStructuredError = Boolean(parserError && STRUCTURED_ERROR_CODES.has(parserError.code) && parserIssues.length > 0);
     if (parserError && !hasSameCountIssue && !hasTableMisalignmentIssues && !languageError && !preciseFactError && !preciseSelectionError && !preciseStructuredError) {
@@ -2880,6 +2881,20 @@ function readerFactLocalSelectionIssues(draft, issues, allowedPaths, claims, opt
 }
 
 function buildRepairTargets(draft, issues, options = {}) {
+    const blockingReviewIssues = issues.filter(issue => issue.diagnosticOnly !== true);
+    if (blockingReviewIssues.length && blockingReviewIssues.every(
+        issue => issue.code === 'conference_reader_review_claim_remaining')) {
+        const values = new Map();
+        for (const issue of blockingReviewIssues) {
+            let node;
+            try { node = nodeAt(draft, issue.path); } catch { return []; }
+            if (typeof node !== 'string' || !node.includes(issue.claim)) return [];
+            values.set(issue.path, node);
+        }
+        if (values.size > MAX_READER_PATCH_NODES) return [];
+        return [...values].map(([pointer, value]) => ({path:pointer, oldSha256:hashDraft(value), value,
+            repairInstruction:'仅按同篇封存原文和原审查意见改写这个节点中的已登记旧句，保留其他已核表格、数值和来源。'}));
+    }
     if (issues.some(issue => issue?.code === 'reader_verified_fact_unlocated')) return [];
     const compiledFacts = issues.filter(issue => issue?.code === 'reader_verified_compiled_table_claim');
     if (compiledFacts.length) {

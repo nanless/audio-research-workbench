@@ -3942,14 +3942,14 @@ function buildApiReaderGenerationStart(paper, options = {}) {
     }
     const display = options.signedRevisionMinimalDisplay === true
         ? require('./lib/signed-reader-recovery-draft').minimalDisplay(seed) : null;
-    const rejectedMaintenanceQuotes = options.rephraseRejectedMaintenanceClaims === true
-        ? require('./lib/conference-reader-review-maintenance').verifiedRejectedReaderRetryQuotes(
+    const rejectedMaintenanceClaims = options.rephraseRejectedMaintenanceClaims === true
+        ? require('./lib/conference-reader-review-maintenance').verifiedRejectedReaderRetryClaims(
             options.readerReviewParentSeedHandle, { paper, sourceText: options.sourceText,
                 reviewFeedback: externalReviewFeedback, revisionSeed: seed })
         : [];
-    const requiredRephrasing = rejectedMaintenanceQuotes.length
-        ? '\n以下逐字原句出现在已保存的失败稿，必须完整改写相应段落，不能仅追加说明后保留原句：\n'
-            + rejectedMaintenanceQuotes.map(quote => JSON.stringify(quote)).join('\n')
+    const requiredRephrasing = rejectedMaintenanceClaims.length
+        ? '\n以下逐字原句出现在已保存的失败稿，完整改写对应节点，不能仅追加说明后保留原句：\n'
+            + rejectedMaintenanceClaims.map(({path, quote}) => `${path} ${JSON.stringify(quote)}`).join('\n')
         : '';
     const reviewFeedbackIntro = externalReviewFeedback
         ? '上一轮只读发布审查发现以下事实或图文对应问题，请逐项修正，'
@@ -3972,7 +3972,8 @@ function buildApiReaderGenerationStart(paper, options = {}) {
         + (externalReviewFeedback
             ? '\n本轮局部修复只返回提示要求的补丁 JSON 与已授权字段，不返回整篇文章 JSON 或参考用的 {article,plan}。未授权的事实问题保留反馈，等待后续重新核验并授权。全部来源与整篇检查仍须通过。'
             : '');
-    const signedRecoveryDraft = (options.resourceLocalRevision === true || options.readerFactLocalRevision === true) && seed
+    const signedRecoveryDraft = seed && (options.resourceLocalRevision === true || options.readerFactLocalRevision === true
+        || rejectedMaintenanceClaims.length > 0)
         ? require('./lib/signed-reader-recovery-draft').convert(seed) : null;
     const readerFactLocalPaths = options.readerFactLocalRevision === true
         ? [...new Set(require('./lib/reader-repair').assertReaderFactLocalCoverage(signedRecoveryDraft,
@@ -3980,6 +3981,7 @@ function buildApiReaderGenerationStart(paper, options = {}) {
             .map(issue => issue.path))] : undefined;
     return {
         signedRecoveryDraft, readerFactLocalPaths,
+        ...(rejectedMaintenanceClaims.length ? { rejectedMaintenanceClaims } : {}),
         previousDraft: display?.text || seed?.initialDraft || '无',
         legacyPreviousDraft: display ? seed.initialDraft : null,
         signedRevisionDisplayFields: display?.fields || {},
@@ -4915,6 +4917,14 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         editorialEpochSha256: identity.editorialImplementationSha256,
         ...parseExtraOptions
         });
+        if (start.rejectedMaintenanceClaims?.length) {
+            const readerIssues = require('./lib/conference-reader-review-maintenance').rejectedMaintenanceDraftIssues(
+                repair.parseRecoveryDraft(raw), parsed.article, start.rejectedMaintenanceClaims);
+            if (readerIssues.length) {
+                throw Object.assign(new Error('来源绑定的旧陈述仍在解读正文中，须修订已定位的节点。'),
+                    {code:'READER_CONFERENCE_MAINTENANCE_CLAIM', readerIssues});
+            }
+        }
         try {
             require('./lib/daily-fact-review').validateRepairedClaims('apiReaderArticle', parsed.article, getPaperArxivId(paper));
         } catch (error) {

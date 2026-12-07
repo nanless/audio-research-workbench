@@ -2210,12 +2210,24 @@ function rejectedReaderRetryInput(loaded) {
     return retryInput;
 }
 
-function verifiedRejectedReaderRetryQuotes(handle, input) {
+function verifiedRejectedReaderRetryClaims(handle, input) {
     readVerifiedParentReaderSeed(handle, input);
     const member = parentReaderSeedHandles.get(handle).scientificReplay.member;
     check(member?.feedbackMode === 'corrective-assertion-v1' && member.rejectedClaims?.length > 0,
         'rephrasing guidance requires source-bound rejected claims');
-    return [...new Set(member.rejectedClaims.map(claim => claim.quote))];
+    return member.rejectedClaims.map(({path, quote}) => ({path, quote}));
+}
+
+function rejectedMaintenanceDraftIssues(draft, article, claims) {
+    return claims.filter(claim => article.includes(claim.quote)).map(claim => {
+        const current = claim.path.split('/').slice(1).reduce((node, key) =>
+            node && Object.hasOwn(node, key) ? node[key] : undefined, draft);
+        const hasBoundQuote = typeof current === 'string' && current.includes(claim.quote);
+        return {path: hasBoundQuote ? claim.path : null, code: 'conference_reader_review_claim_remaining',
+            claim: claim.quote, message: hasBoundQuote
+                ? '按原审查反馈及封存引文改写这个已有节点中仍保留的旧表述。'
+                : '发布正文仍含已登记旧表述，但当前草稿无法绑定同一已有节点。'};
+    });
 }
 
 function assertReaderOutput(loaded,paper,parent) {
@@ -2850,5 +2862,5 @@ function assertNoPendingReaderReviewMaintenance({processDirectory,analysisRoot,s
 module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
-    rejectedReaderRetryInput,verifiedRejectedReaderRetryQuotes,
+    rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};
