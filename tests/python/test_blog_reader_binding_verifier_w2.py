@@ -3,6 +3,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -147,6 +148,32 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
         })
         benchmark_b['rows'][0][1] = 'Baseline-A (Tan et al., 2025)'
         self.assertEqual(_reader_table_citation_conflicts([benchmark_a, benchmark_b]), {})
+
+    def test_final_table_may_split_an_authenticated_mean_and_stddev(self):
+        import blog_reader_binding_verifier as verifier
+        from protocol_codec import record_header
+        paper = {'freshRewriteProvenance': record_header('fresh-source-analysis', 'fresh-source-analysis'),
+                 'apiReaderPlan': {}}
+        original = {'row': 1, 'column': 1, 'rowspan': 1, 'colspan': 2, 'header': False,
+                    'text': '85.90± 1.15', 'sourceDomSha256': 'a' * 64}
+        table = {'ordinal': 3, 'sourceDomSha256': 'b' * 64, 'recoveryStatus': 'complete', 'cells': [original]}
+        saved = [['Ratio', 'Audio', 'Audio'], ['130:70', '85.90 ± 1.15', '85.90 ± 1.15']]
+        displayed = [saved[0], ['130:70', '85.90 ±', '1.15']]
+        binding = {'sourceTableOrdinal': 3, 'sourceTableDomSha256': table['sourceDomSha256'], 'cellBindings': [
+            {'renderedRow': 1, 'renderedColumn': col, 'sourceRow': 1, 'sourceColumn': col,
+             'renderedText': saved[1][col], 'sourceText': original['text'], 'sourceDomSha256': original['sourceDomSha256']}
+            for col in (1, 2)
+        ]}
+        with patch.object(publish, '_reader_source_payload_artifacts', return_value={'tables': [table]}):
+            with verifier._hooks_scope(vars(publish)):
+                read = verifier._reader_mean_stddev_split_keys
+                self.assertEqual(read(paper, binding, saved, displayed), {(1, 1), (1, 2)})
+                self.assertEqual(read(paper, binding, saved, [saved[0], ['130:70', '85.90 ±', '1.16']]), set())
+                original['colspan'] = 1
+                self.assertEqual(read(paper, binding, saved, displayed), set())
+                original['colspan'] = 2
+                binding['cellBindings'][1]['sourceDomSha256'] = 'c' * 64
+                self.assertEqual(read(paper, binding, saved, displayed), set())
 
 
 if __name__ == '__main__':

@@ -1589,6 +1589,49 @@ def _reader_merged_cell_matches(paper, binding, cell, displayed, *, hooks: Mappi
                 and text == cell.get('sourceText'))
 
 
+_MEAN_STDDEV_CELL = re.compile(r'([+−-]?\d+(?:\.\d+)?)\s*±\s*(\d+(?:\.\d+)?)')
+
+
+def _reader_mean_stddev_split_keys(paper, binding, saved, displayed):
+    """确认日更最终展示把一个跨两列的统计格拆成原样的均值和标准差。"""
+    source = (paper.get('analysisManifest') or {}).get('sourceAcquisition') or {}
+    if not is_fresh_source_provenance(paper.get('freshRewriteProvenance')) \
+            or saved == displayed or binding.get('pdfCellConfirmation') or binding.get('sealedPdfTableEvidence'):
+        return set()
+    artifacts = _H._reader_source_payload_artifacts(paper['apiReaderPlan'].get('structuredSourcePayload'),
+        source.get('structuredArtifactsSha256'), source.get('sourceSha256'))
+    tables = [table for table in (artifacts or {}).get('tables', [])
+              if table.get('ordinal') == binding.get('sourceTableOrdinal')
+              and table.get('sourceDomSha256') == binding.get('sourceTableDomSha256')
+              and table.get('recoveryStatus') == 'complete']
+    if len(tables) != 1:
+        return set()
+    bindings = {(cell.get('renderedRow'), cell.get('renderedColumn')): cell
+                for cell in binding['cellBindings'] if isinstance(cell, dict)}
+    keys = set()
+    for original in tables[0]['cells']:
+        match = _MEAN_STDDEV_CELL.fullmatch(original['text'])
+        row, column = original['row'], original['column']
+        if not match or original['header'] or original['rowspan'] != 1 or original['colspan'] != 2 \
+                or row >= len(saved) or row >= len(displayed):
+            continue
+        positions = [(row, column), (row, column + 1)]
+        expected = [f'{match[1]} ±', match[2]]
+        if displayed[row][column:column + 2] != expected or len(saved[row][column:column + 2]) != 2:
+            continue
+        for coordinate, text in zip(positions, saved[row][column:column + 2]):
+            bound = bindings.get(coordinate, {})
+            signed_value = _MEAN_STDDEV_CELL.fullmatch(text)
+            if ((bound.get('sourceRow'), bound.get('sourceColumn')) != coordinate
+                    or bound.get('sourceDomSha256') != original['sourceDomSha256']
+                    or bound.get('sourceText') != original['text'] or bound.get('renderedText') != text
+                    or signed_value is None or signed_value.groups() != match.groups()):
+                break
+        else:
+            keys.update(positions)
+    return keys
+
+
 def _reader_html_blank_span_keys(paper, article, rendered_tables, *, hooks: Mapping | None = None):
     """Batch replay only actual blank/source mismatches through the shared Node DOM rule."""
     with _hooks_scope(hooks):
@@ -2588,6 +2631,8 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
                 expected_cells = sum(len(row) for row in rendered_rows)
                 if len(binding['cellBindings']) != expected_cells:
                     raise _H.PublishDataValidationError(f'第 {index} 个表格的单元格来源记录条数与显示的单元格数不一致。')
+                split_cells = _reader_mean_stddev_split_keys(
+                    paper, binding, [saved_rendered_table['header'], *saved_rendered_table['rows']], rendered_rows)
                 seen = set()
                 for cell_index, cell in enumerate(binding['cellBindings']):
                     cell_keys = {
@@ -2617,6 +2662,8 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
                         if article is not None and isinstance(cell.get('renderedText'), str) \
                         and is_publish_currency_unit_literal(cell['renderedText']) else actual_text
                     canonical_comparison_text = cell.get('renderedText')
+                    if key in split_cells:
+                        display_source_text = canonical_comparison_text
                     if is_publication_technical_asterisk_cell_view(canonical_comparison_text, actual_text, cell.get('sourceText')):
                         # Exact published view only; source text, DOM identity,
                         # canonical table/article hashes and all other cells stay strict.
