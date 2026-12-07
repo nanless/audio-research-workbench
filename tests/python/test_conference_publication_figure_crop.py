@@ -200,7 +200,7 @@ class CompleteSourcePageFallback(unittest.TestCase):
         pixels, proof = derive_supported_crop(pdf_bytes=raw, pdf_sha256=hashlib.sha256(raw).hexdigest(),
             figure_number=2, full_caption=caption, title=TITLE, authors=AUTHORS)
         self.assertTrue(proof['geometry']['fullPage'])
-        self.assertEqual(len(proof['geometry']['priorConservativeCropFailures']), 4)
+        self.assertGreaterEqual(len(proof['geometry']['priorConservativeCropFailures']), 4)
         self.assertEqual(pixels, self.full(raw,figure_number=2,full_caption=caption)[0])
 
     def test_existing_valid_crop_stays_exact_old_profile_pixels(self):
@@ -232,6 +232,29 @@ class CompleteSourcePageFallback(unittest.TestCase):
     def test_no_caller_rectangle_profile_or_page_selector(self):
         for field,value in [('rect',[0,0,5,5]),('profile','free'),('page',2)]:
             with self.assertRaises(TypeError): self.full(example(), **{field:value})
+
+
+class CroppedEdgeClipFallback(unittest.TestCase):
+    """The crop gate mirror must choose the complete page instead of publishing an edge-cut band."""
+    def test_gate_mirror_detects_top_and_bottom_cuts_only(self):
+        from conference_publication_figure_crop import _cropped_edge_clip_reasons
+        clean = fitz.open(); page = clean.new_page(width=200, height=120)
+        page.draw_rect(fitz.Rect(20, 30, 180, 90))
+        clean_pix = page.get_pixmap(dpi=72, alpha=False); clean.close()
+        self.assertEqual(_cropped_edge_clip_reasons(clean_pix), [])
+        dirty = fitz.open(); page = dirty.new_page(width=200, height=120)
+        page.draw_rect(fitz.Rect(0, 0, 200, 20), color=(0, 0, 0), fill=(0, 0, 0))
+        dirty_pix = page.get_pixmap(dpi=72, alpha=False); dirty.close()
+        self.assertIn('top_edge_crosses_content', _cropped_edge_clip_reasons(dirty_pix))
+
+    def test_clean_complete_figure_keeps_band_pixels(self):
+        from conference_publication_figure_crop import derive_supported_crop
+        raw = example(); old, _ = derive(raw)
+        pixels, proof = derive_supported_crop(pdf_bytes=raw, pdf_sha256=hashlib.sha256(raw).hexdigest(),
+            figure_number=1, full_caption=CAPTION, title=TITLE, authors=AUTHORS)
+        self.assertEqual(pixels, old)
+        self.assertNotIn('fullPage', proof['geometry'])
+        self.assertNotIn('priorConservativeCropFailures', proof['geometry'])
 
 
 class AttestedSourcePage(unittest.TestCase):

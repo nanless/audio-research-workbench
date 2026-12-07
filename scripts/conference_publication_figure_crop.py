@@ -813,7 +813,42 @@ def _derive_supported_crop_pass(*, pdf_bytes, pdf_sha256, figure_number, full_ca
         need((crop[2] - crop[0]) * DPI / 72 <= 4096 and (crop[3] - crop[1]) * DPI / 72 <= 4096
              and (crop[2] - crop[0]) * (crop[3] - crop[1]) * (DPI / 72) ** 2 <= MAX_PIXELS,
              'crop_pixel_budget_exceeded')
-        pixels = page.get_pixmap(dpi=DPI, clip=fitz.Rect(crop), alpha=False).tobytes('png')
+        pixmap = page.get_pixmap(dpi=DPI, clip=fitz.Rect(crop), alpha=False)
+        pixels = pixmap.tobytes('png')
+        _clip_reasons = _cropped_edge_clip_reasons(pixmap)
+        if _clip_reasons:
+            # The fixed band would be published with an edge that cuts adjacent
+            # text/table/rule content. Never trim or forge a rectangle: fall
+            # back to the existing complete authenticated page render instead.
+            failures.append({'profile': geometry.get('profile'),
+                             'reason': 'cropped_edges_cross_foreign_content',
+                             'reasons': _clip_reasons})
+            try:
+                pixels, proof = derive_authenticated_complete_page(pdf_bytes=pdf_bytes,
+                    pdf_sha256=pdf_sha256, figure_number=figure_number,
+                    full_caption=full_caption, title=title, authors=authors)
+                proof['geometry']['priorConservativeCropFailures'] = failures
+                proof['proofSha256'] = stable({key: value for key, value in proof.items()
+                                               if key != 'proofSha256'})
+                return pixels, proof
+            except ValueError as error:
+                failures.append({'profile': 'complete_source_page_geometry',
+                                 'reason': str(error)})
+                if attested_source_ref is not None:
+                    try:
+                        pixels, proof = derive_attested_source_page(pdf_bytes=pdf_bytes,
+                            pdf_sha256=pdf_sha256, figure_number=figure_number,
+                            full_caption=full_caption,
+                            attested_source_ref=attested_source_ref)
+                        proof['geometry']['priorConservativeCaptionFailures'] = failures
+                        proof['proofSha256'] = stable({key: value for key, value in proof.items()
+                                                       if key != 'proofSha256'})
+                        return pixels, proof
+                    except ValueError as limited_error:
+                        failures.append({'profile': 'attested_source_page_only',
+                                         'reason': str(limited_error)})
+                raise ValueError('no_supported_complete_figure_geometry:'
+                                 + json.dumps(failures, sort_keys=True))
     need(pixels.startswith(b'\x89PNG\r\n\x1a\n') and len(pixels) <= MAX_OUTPUT_BYTES,
          'crop_png_budget_exceeded')
     width, height = struct.unpack('>II', pixels[16:24])
@@ -825,6 +860,48 @@ def _derive_supported_crop_pass(*, pdf_bytes, pdf_sha256, figure_number, full_ca
              'assetSha256': sha(pixels), 'assetBytes': len(pixels), 'assetWidth': width, 'assetHeight': height}
     proof['proofSha256'] = stable(proof)
     return pixels, proof
+
+
+def _cropped_edge_clip_reasons(pixmap):
+    """Mirror the publication image gate on the deterministic crop pixels.
+
+    A conservative profile is only accepted when its own top/bottom edge does
+    not cut adjacent content. This never loosens the publication gate; it only
+    selects the existing complete-page fallback for a crop the gate would
+    reject.
+    """
+    width, height = pixmap.width, pixmap.height
+    if width < 80 or height < 40:
+        return []
+    stride, samples = pixmap.stride, pixmap.samples
+
+    def ratio(xs, ys, threshold):
+        count = total = 0
+        for yy in ys:
+            offset = yy * stride
+            for xx in xs:
+                base = offset + xx * 3
+                r, g, b = samples[base], samples[base + 1], samples[base + 2]
+                total += 1
+                if r < threshold or g < threshold or b < threshold:
+                    count += 1
+        return count / max(1, total)
+
+    left2 = ratio(range(min(2, width)), range(height), 220)
+    right2 = ratio(range(max(0, width - 2), width), range(height), 220)
+    fullbleed = left2 > 0.25 and right2 > 0.25
+    top2_150 = ratio(range(width), range(min(2, height)), 150)
+    top2_220 = ratio(range(width), range(min(2, height)), 220)
+    bottom2_150 = ratio(range(width), range(max(0, height - 2), height), 150)
+    top3_240 = ratio(range(width), range(min(3, height)), 240)
+    reasons = []
+    if not fullbleed and (top2_150 > 0.030 or top2_220 > 0.045):
+        reasons.append('top_edge_crosses_content')
+    if not fullbleed and bottom2_150 > 0.080:
+        reasons.append('bottom_edge_crosses_content')
+    if (width / height) > 4.2 and top3_240 > 0.15:
+        reasons.append('extreme_letterbox_sliver')
+    return reasons
 
 
 def derive_supported_crop(*, pdf_bytes, pdf_sha256, figure_number, full_caption, title, authors, attested_source_ref=None):
