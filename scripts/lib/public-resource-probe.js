@@ -27,6 +27,7 @@ const {
     inferContextFacetsForRetraction,
     classifyRepositoryHostFacets,
     extractPaperSourceRepositoryCandidates,
+    numberedCodeDatasetReleaseCandidates,
     normalizePaperSourceRepositoryToken,
     normalizedSourceUrlBinding,
     paperSourceQuoteBindsOriginalUrl,
@@ -3323,9 +3324,13 @@ async function buildApiReaderResourceIdentity(analysis, sourceText, demoStage = 
                     && ['code', 'model', 'dataset', 'reproduction'].includes(c.type))
                 && !analysisCanonUrls.has(canonicalRepositoryDedupUrl(c.url)))
         : [];
+    const conferenceSource = conference.getConferenceAnalysisContext();
+    const numberedRelease = conferenceSource?.readerPdfSourceHandle && conferenceSource.sourceDetails.text === sourceText
+        ? numberedCodeDatasetReleaseCandidates(sourceText) : [];
     const sourceCandidates = [
         ...(weakConferencePolicy ? extractWeakConferenceSourceResourceCandidates(sourceText) : []),
         ...dailyMissingSourceCandidates,
+        ...numberedRelease,
         ...require('./reader-authenticated-pdf-footnote-evidence').deriveCandidates(sourceText)
     ];
     const demoHostResourceType = rawUrl => {
@@ -3494,10 +3499,9 @@ async function buildApiReaderResourceIdentity(analysis, sourceText, demoStage = 
             authenticatedPdfFootnoteEvidence: footnoteProof
         }, sourceText);
         const effectiveSourceToken = resolveSourceTokenForUrl(candidate.url, candidate.sourceToken || '');
-        const sourceLine = footnoteProof?.sourceQuote || exactResourceSourceQuote(
-            sourceText,
-            effectiveSourceToken
-        );
+        const sourceLine = footnoteProof?.sourceQuote
+            || numberedRelease.find(footnote => footnote.sourceToken === effectiveSourceToken)?.line
+            || exactResourceSourceQuote(sourceText, effectiveSourceToken);
         const resolvedUrl = sourceLine && !footnoteProof && effectiveSourceToken !== candidate.url
             ? (normalizePaperSourceRepositoryToken(effectiveSourceToken) || candidate.url)
             : candidate.url;

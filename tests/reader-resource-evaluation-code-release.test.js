@@ -110,3 +110,29 @@ test('正常重建同地址的旧第三方记录并同步正文，额外作者�
         assert.equal(deep.applyApiReaderResourceAvailability(analysis, rejected).includes(oldLine), true);
     }
 });
+
+
+test('双编号作者声明将断行代码仓和数据集逐项绑定，拒绝调换脚注或引用第三方', () => {
+    const binding = require('../scripts/lib/reader-resource-binding');
+    const source = 'The summary describes our own benchmark. The\ncode1 and dataset2 are publicly available under\nthe MIT license.\n1https://github.com/example/\nBenchmark\n2https://huggingface.co/datasets/example/\nBenchmark\n1\nIntroduction';
+    const candidates = binding.numberedCodeDatasetReleaseCandidates(source);
+    assert.deepEqual(candidates.map(({type,url}) => [type,url]), [
+        ['code','https://github.com/example/Benchmark'],
+        ['dataset','https://huggingface.co/datasets/example/Benchmark']
+    ]);
+    for (const candidate of candidates) {
+        assert.ok(source.includes(candidate.line));
+        assert.deepEqual(binding.paperSourceResourceFacets(source,candidate.sourceToken),[candidate.type]);
+        assert.equal(binding.paperSourceResourceQuote(source,candidate.sourceToken),candidate.line);
+        assert.equal(binding.resourceClassificationIsCurrent({type:'third_party',origin:'paper_source',
+            originalUrl:candidate.url,sourceUrlToken:candidate.sourceToken},source),false);
+        assert.ok(binding.paperSourceQuoteBindsOriginalUrl({type:candidate.type,origin:'paper_source',
+            originalUrl:candidate.url,sourceQuote:candidate.line,
+            ...binding.normalizedSourceUrlBinding(candidate.sourceToken,candidate.url)}));
+    }
+    for (const other of [source.replace('code1 and dataset2','code2 and dataset1'),
+        source.replace('/datasets/example/','/datasets/someone/'),
+        'Another paper was quoted. ' + source]) {
+        assert.deepEqual(binding.numberedCodeDatasetReleaseCandidates(other),[]);
+    }
+});

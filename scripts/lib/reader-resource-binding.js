@@ -1638,12 +1638,40 @@ function replaceBoundedTokenInQuote(quote, token, replacement) {
     return quote.slice(0, idx) + replacement + quote.slice(idx + token.length);
 }
 
+// A PDF abstract can attach numbered notes directly to the two nouns, then
+// wrap each of the author's repository URLs after a slash. Bind the declared
+// resource to its own number and preserve the entire literal release block.
+function numberedCodeDatasetReleaseCandidates(sourceText) {
+    const source = String(sourceText || '');
+    const opening = source.slice(0, 6000);
+    const release = /(?:^|[.!?][ \t\r\n]+)(The[ \t\r\n]+code([1-9]\d{0,2})[ \t]+and[ \t]+dataset([1-9]\d{0,2})[ \t]+are publicly available under[ \t\r\n]+the MIT license\.)\r?\n/gu;
+    const matches = [...opening.matchAll(release)];
+    if (matches.length !== 1) return [];
+    const [claim] = matches;
+    const [, declaration, codeNumber, datasetNumber] = claim;
+    const start = claim.index + claim[0].indexOf(declaration);
+    if (codeNumber === datasetNumber || hasUnclosedFenceBefore(source, start)) return [];
+    const preceding = source.slice(Math.max(0, start - 360), start);
+    if (preceding.lastIndexOf('<!--') > preceding.lastIndexOf('-->') || /^\s*>/m.test(preceding)
+        || /\b(?:quoted|quotation|other authors|third[- ]party|prior work)\b/i.test(preceding)) return [];
+    const notes = /^([1-9]\d{0,2})[ \t]*(https:\/\/github\.com\/[A-Za-z0-9._-]+\/\r?\n[ \t]*[A-Za-z0-9._-]+)\r?\n([1-9]\d{0,2})[ \t]*(https:\/\/huggingface\.co\/datasets\/[A-Za-z0-9._-]+\/\r?\n[ \t]*[A-Za-z0-9._-]+)(?=\r?\n|$)/u
+        .exec(opening.slice(claim.index + claim[0].length));
+    if (!notes || notes[1] !== codeNumber || notes[3] !== datasetNumber) return [];
+    const code = normalizePaperSourceRepositoryToken(notes[2]);
+    const dataset = normalizePaperSourceRepositoryToken(notes[4]);
+    if (!code || !dataset || new URL(code).pathname !== new URL(dataset).pathname.slice('/datasets'.length)) return [];
+    const line = opening.slice(start, claim.index + claim[0].length + notes[0].length);
+    return [{type:'code', url:code, sourceToken:notes[2], line},
+        {type:'dataset', url:dataset, sourceToken:notes[4], line}];
+}
+
 function paperSourceResourceQuote(sourceText, sourceToken) {
     const source = String(sourceText || '');
     const token = String(sourceToken || '');
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
     if (start < 0) return '';
-    return authorProvidedCodeRepositoryQuote(source, token, start)
+    return numberedCodeDatasetReleaseCandidates(source).find(candidate => candidate.sourceToken === token)?.line
+        || authorProvidedCodeRepositoryQuote(source, token, start)
         || presentedLibraryRepositoryQuote(source, token, start)
         || standaloneReleaseBlockMatch(source, token, start)?.quote
         || conciseAuthorResourceBadgeMatch(source, token, start)?.quote
@@ -1665,7 +1693,8 @@ function resourceClassificationIsCurrent(resource, sourceText) {
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
     if (start < 0) return true;
     if (resource.type === 'third_party') {
-        return !authorAudioExamplesContext(source, token, start)
+        return !numberedCodeDatasetReleaseCandidates(source).some(candidate => candidate.sourceToken === token)
+            && !authorAudioExamplesContext(source, token, start)
             && !authorProvidedCodeRepositoryQuote(source, token, start)
             && !presentedLibraryRepositoryQuote(source, token, start)
             && !standaloneReleaseBlockMatch(source, token, start)
@@ -1679,6 +1708,8 @@ function paperSourceResourceFacets(sourceText, sourceToken) {
     const source = String(sourceText || '');
     const token = String(sourceToken || '');
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
+    const numbered = numberedCodeDatasetReleaseCandidates(source).find(candidate => candidate.sourceToken === token);
+    if (numbered) return [numbered.type];
     if (start >= 0 && authorAudioExamplesContext(source, token, start)) return ['demo'];
     if (start >= 0 && (authorProvidedCodeRepositoryQuote(source, token, start)
         || presentedLibraryRepositoryQuote(source, token, start))) return ['code'];
@@ -2077,6 +2108,7 @@ module.exports = {
     hasExplicitThirdPartySourceAttribution,
     inferContextFacetsForRetraction,
     classifyRepositoryHostFacets,
+    numberedCodeDatasetReleaseCandidates,
     normalizePaperSourceRepositoryToken,
     classifySingleClauseFirstPartyFacets,
     classifyPaperSourceResourceFacets,
