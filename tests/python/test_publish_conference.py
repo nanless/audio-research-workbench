@@ -521,6 +521,23 @@ class ConferencePublishTests(unittest.TestCase):
             with self.subTest(body=body[:40]):
                 self.assertFalse(M._audit_visible_table_anchors(body, (anchor,)))
 
+    def test_table_audit_recognizes_expanded_merged_cells_without_ignoring_new_values(self):
+        rule = M._AUDIT_RULE_4882
+        originals = M._AUDIT_MARKDOWN_ANCHORS[rule]
+        def repeat_first(table):
+            rows = []
+            for row in table.splitlines():
+                _, first, *remaining, _ = row.split('|')
+                rows.append('|' + '|'.join([first, first, *remaining]) + '|')
+            return '\n'.join(rows)
+        first = repeat_first(originals[0])
+        second = repeat_first(originals[1])
+        self.assertTrue(M._audit_matches_registered_tables(rule, [first, second]))
+        self.assertFalse(M._audit_matches_registered_tables(rule, [second, first]))
+        self.assertFalse(M._audit_matches_registered_tables(rule, [first.replace('0.8843', '0.8844'), second]))
+        self.assertFalse(M._audit_matches_registered_tables(rule, [first, second.replace('Dual Rewards', 'Solo Reward')]))
+        self.assertFalse(M._audit_visible_table_anchors(f'```\n{first}\n{second}\n```', [first, second]))
+
     def test_native_image_review_without_view_context_does_not_enter_derived_target_adapter(self):
         record = self.record(data=b'---\ntitle: native\n---\n![image](https://example.invalid/native.png)\n')
         reviewer = FakeReviewer()

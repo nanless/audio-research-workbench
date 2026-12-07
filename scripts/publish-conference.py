@@ -2211,6 +2211,36 @@ def _audit_visible_table_anchors(content, anchors):
                for anchor in anchors)
 
 
+def _audit_merged_table_signature(markdown):
+    from itertools import groupby
+
+    rows = markdown.splitlines()
+    if len(rows) < 3 or not re.fullmatch(r'\|(?:[ \t]*:?-{3,}:?[ \t]*\|)+', rows[1]):
+        return None
+    signature = []
+    for row in (rows[0], *rows[2:]):
+        if not row.startswith('|') or not row.endswith('|'):
+            return None
+        cells = tuple(text for text, _ in groupby(cell.strip() for cell in row[1:-1].split('|')))
+        signature.append(cells[:-1] if cells[-1:] == ('',) else cells)
+    return signature
+
+
+def _audit_matches_registered_tables(rule, claims):
+    anchors = _AUDIT_MARKDOWN_ANCHORS.get(rule)
+    if not anchors or not isinstance(claims, (tuple, list)) or len(claims) != len(anchors) \
+            or not all(isinstance(claim, str) for claim in claims):
+        return False
+    if tuple(claims) == anchors:
+        return True
+    # Table extraction can repeat one merged cell across its underlying columns.
+    # The source audit still requires the exact erroneous labels and values in
+    # the same rows. Exact visible claim bytes and original PDF replay follow.
+    return rule == _AUDIT_RULE_4882 and all(
+        _audit_merged_table_signature(claim) == _audit_merged_table_signature(anchor)
+        for claim, anchor in zip(claims, anchors))
+
+
 def load_source_audit(filename, generation):
     """Read approved assertions after the normal process bundle is verified."""
     from git_file_bytes import read_regular_bytes
@@ -2333,12 +2363,11 @@ def _load_source_audit_entry(audit, generation, state, shared):
     else:
         claims = tuple(_audit_excerpt(reader, span, '待核正文表格') for span in audit['claims'])
         excerpts = [_audit_excerpt(text, span, '原表封存证据') for span in audit['excerpts']]
-        anchors = _AUDIT_MARKDOWN_ANCHORS[rule]
-        if claims != anchors or not _audit_visible_table_anchors(reader.decode(), anchors):
+        if not _audit_matches_registered_tables(rule, claims) or not _audit_visible_table_anchors(reader.decode(), claims):
             raise ConferencePublicationError('来源审查与正式 Reader 的原表错误字节不一致')
         page_file = resolve_runtime_source_path(pages[0]['sourcePath'])
         page_bytes = read_regular_bytes(page_file)
-        if sha_bytes(page_bytes) != audit['pageSha256'] or not _audit_visible_table_anchors(page_bytes.decode(), anchors):
+        if sha_bytes(page_bytes) != audit['pageSha256'] or not _audit_visible_table_anchors(page_bytes.decode(), claims):
             raise ConferencePublicationError('来源审查未命中当批发布页的原表错误字节')
         inputs.append((page_file, page_bytes))
         proof.update(claimTexts=list(claims), tableEvidence=_audit_pdf_tables(pdf, rule, excerpts))
@@ -2363,7 +2392,7 @@ def saved_source_audit_failure(index, record, *, generation_sha256=None, protoco
                 or audit.get('pagePath') != record['path'] or audit.get('pageSha256') != record['sourceSha256'] \
                 or audit.get('reviewerKind') != 'independent-pdf-source-audit' or failure.get('stage') != 'text' \
                 or (audit['rule'] != _AUDIT_RULE and (audit.get('contract') != _AUDIT_BATCH_CONTRACT
-                    or audit.get('claimTexts') != list(_AUDIT_MARKDOWN_ANCHORS[audit['rule']]))):
+                    or not _audit_matches_registered_tables(audit['rule'], audit.get('claimTexts')))):
             raise ConferencePublicationError('独立会议来源审查失败凭证身份不一致')
         if (not generation_sha256 or audit.get('generationSha256') == generation_sha256) \
                 and (not protocol or failure.get('protocol') == protocol):
@@ -2442,8 +2471,8 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 matches = content.count(table_context) == 1 \
                     and sha_bytes(table_context.encode()) == proof['claimTableContextSha256']
             else:
-                anchors = _AUDIT_MARKDOWN_ANCHORS[rule]
-                matches = proof['claimTexts'] == list(anchors) and all(content.count(anchor) == 1 for anchor in anchors)
+                claims = proof.get('claimTexts')
+                matches = _audit_matches_registered_tables(rule, claims) and _audit_visible_table_anchors(content, claims)
             if not matches:
                 raise ConferencePublicationError('独立来源审查未命中同一页面的唯一原句')
             verified.assert_unchanged()
