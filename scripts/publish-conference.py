@@ -2045,9 +2045,22 @@ _AUDIT_RULE_2618 = 'emnlp2026-main2618-table8-misaligned-columns'
 _AUDIT_RULE_1272 = 'emnlp2026-findings1272-density-count-unit'
 _AUDIT_RULE_91 = 'emnlp2026-findings91-table2-evidence-conditions'
 _AUDIT_RULE_3374_IMAGE = 'eccv2026-3374-figure3-truncated-table-overlap'
-_AUDIT_3374_CROP_SHA256 = 'f03c0e36805ccafaa7a973a641ba7217aa096d7e3cdccb05f70094dae11c3853'
+_AUDIT_RULE_2199_IMAGE = 'emnlp2026-findings2199-figure4-truncated-column-headings'
+_AUDIT_IMAGE_CROPS = {
+    _AUDIT_RULE_3374_IMAGE: {
+        'ordinal': 2, 'printed': 3, 'pdfPage': 13,
+        'sha256': 'f03c0e36805ccafaa7a973a641ba7217aa096d7e3cdccb05f70094dae11c3853',
+        'caption': 'Fig. 3: Qualitative comparison on single-person text-to-motion',
+    },
+    _AUDIT_RULE_2199_IMAGE: {
+        'ordinal': 3, 'printed': 4, 'pdfPage': 9,
+        'sha256': 'fafeed2aeb395577bbea972736dd980274af422786109b57c6f75b7297c57044',
+        'caption': 'Figure 4: Representative qualitative comparisons',
+    },
+}
 _AUDIT_PAPERS_BY_RULE = {
     _AUDIT_RULE_3374_IMAGE: 'conference:eccv:2026:conference-paper-id:eccv2026-3374',
+    _AUDIT_RULE_2199_IMAGE: 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.2199',
     _AUDIT_RULE: _AUDIT_PAPER,
     _AUDIT_RULE_4833: 'conference:eccv:2026:conference-paper-id:eccv2026-4833',
     _AUDIT_RULE_4882: 'conference:eccv:2026:conference-paper-id:eccv2026-4882',
@@ -2057,6 +2070,7 @@ _AUDIT_PAPERS_BY_RULE = {
 }
 _AUDIT_PROSE_ANCHORS = {
     _AUDIT_RULE_3374_IMAGE: ('原论文 Figure 3：Qualitative comparison on single-person text-to-motion.',),
+    _AUDIT_RULE_2199_IMAGE: ('原论文 Figure 4：Representative qualitative comparisons with compact, truncated model-generated scene descriptions…',),
     _AUDIT_RULE_1272: ('统计感知单元字符在整体中的占比',),
 }
 _AUDIT_MARKDOWN_ANCHORS = {
@@ -2090,6 +2104,10 @@ _AUDIT_MARKDOWN_ANCHORS = {
     ),
 }
 _AUDIT_FINDINGS = {
+    _AUDIT_RULE_2199_IMAGE: (
+        '独立封存 PDF 来源审查：当前 Figure 4 的裁切顶部切穿五个横向列名，从 Uni-MoE-2.0 到 Ground Truth。'
+        '封存 PDF 第 9 页上这些标签标明各列所用模型与最右真值列，属于该图的比较依据。须以完整原页显示，'
+        '或保留原图的全部列名和原图注。',),
     _AUDIT_RULE_3374_IMAGE: (
         '独立封存 PDF 来源审查：当前出版裁切的图像顶部包含上方表格被截断的残留，'
         '可以读到 Pred、Btw 和 0.423 等表格项。它们位于封存 PDF 第 13 页 Figure 3 上方，'
@@ -2292,18 +2310,19 @@ def _audit_pdf_tables(pdf, rule, excerpts):
     return proofs
 
 
-def _audit_eccv3374_cropped_image(generation, paper_id, page_body, pdf, excerpts):
+def _audit_cropped_image(generation, paper_id, page_body, pdf, rule, excerpts):
     import fitz
     from git_file_bytes import read_regular_bytes
     from publish_common import parse_markdown_images
 
-    label = 'ECCV 3374 Figure 3 来源审查'
-    if len(excerpts) != 1 or 'Qualitative comparison on single-person text-to-motion' not in excerpts[0]:
+    crop_spec = _AUDIT_IMAGE_CROPS[rule]
+    label = f'{rule} 来源审查'
+    if len(excerpts) != 1 or crop_spec['caption'].partition(': ')[2] not in excerpts[0]:
         raise ConferencePublicationError(f'{label} 缺少同篇已封存图片图注')
     view = generation.get('figurePublicationView') or {}
     matches = [item for item in view.get('nodeDerivation', {}).get('derivations', [])
-               if item.get('paperId') == paper_id and item.get('figureOrdinal') == 2
-               and item.get('sha256') == _AUDIT_3374_CROP_SHA256]
+               if item.get('paperId') == paper_id and item.get('figureOrdinal') == crop_spec['ordinal']
+               and item.get('sha256') == crop_spec['sha256']]
     if len(matches) != 1:
         raise ConferencePublicationError(f'{label} 未命中所登记的裁切图像字节')
     item = matches[0]
@@ -2313,8 +2332,9 @@ def _audit_eccv3374_cropped_image(generation, paper_id, page_body, pdf, excerpts
               and asset.get('sourceSha256') == item['sha256']]
     images = parse_markdown_images(page_body)
     if len(frames) != 1 or sum(image['url'] == item.get('newUrl') for image in images) != 1 \
-            or target.get('displayMode') != 'source-pdf-figure-crop' or target.get('targetPrintedFigureNumber') != 3 \
-            or target.get('pdfPage') != 13 or target.get('originalPdfSha256') != sha_bytes(pdf):
+            or target.get('displayMode') != 'source-pdf-figure-crop' \
+            or target.get('targetPrintedFigureNumber') != crop_spec['printed'] \
+            or target.get('pdfPage') != crop_spec['pdfPage'] or target.get('originalPdfSha256') != sha_bytes(pdf):
         raise ConferencePublicationError(f'{label} 未绑定实际页面的认证裁切图')
     image_file = resolve_runtime_source_path(frames[0]['sourcePath'])
     proof_file = resolve_runtime_source_path(item['proofPath'])
@@ -2331,16 +2351,34 @@ def _audit_eccv3374_cropped_image(generation, paper_id, page_body, pdf, excerpts
         raise ConferencePublicationError(f'{label} 裁切实物或派生证明字节不一致')
     crop = crop_proof['geometryProof']['geometry']['cropBox']
     with fitz.open(stream=pdf, filetype='pdf') as document:
-        page = document[12]
-        caption = page.search_for('Fig. 3: Qualitative comparison on single-person text-to-motion')
-        table_words = [word for word in page.get_text('words') if word[4] in {'Pred', '0.423'}
-                       and crop[0] <= word[0] < crop[2] and crop[1] <= word[1] < crop[1] + 9]
-        if len(caption) != 1 or not crop[1] + 100 < caption[0].y0 < crop[3] \
-                or sorted(word[4] for word in table_words) != ['0.423', 'Pred']:
-            raise ConferencePublicationError(f'{label} 原页未能证明所登记的顶部表格残片')
-    return {'pdfPage': 13, 'figureNumber': 3, 'pngSha256': item['sha256'], 'cropProofSha256': item['proofSha256'],
-            'cropBox': crop, 'retainedTableWords': [{'text': word[4], 'bbox': list(word[:4])} for word in table_words]}, \
-        [(image_file, png), (proof_file, attached)]
+        page = document[crop_spec['pdfPage'] - 1]
+        caption = page.search_for(crop_spec['caption'])
+        if len(caption) != 1 or not crop[1] + 100 < caption[0].y0 < crop[3]:
+            raise ConferencePublicationError(f'{label} 裁切与原页图注坐标不符')
+        if rule == _AUDIT_RULE_3374_IMAGE:
+            table_words = [word for word in page.get_text('words') if word[4] in {'Pred', '0.423'}
+                           and crop[0] <= word[0] < crop[2] and crop[1] <= word[1] < crop[1] + 9]
+            if sorted(word[4] for word in table_words) != ['0.423', 'Pred']:
+                raise ConferencePublicationError(f'{label} 原页未能证明所登记的顶部表格残片')
+            geometry = {'retainedTableWords': [{'text': word[4], 'bbox': list(word[:4])} for word in table_words]}
+        else:
+            geometry = {'clippedColumnHeadings': _audit_emnlp2199_column_headings(page, crop, label)}
+    figure_evidence = {
+        'pdfPage': crop_spec['pdfPage'], 'figureNumber': crop_spec['printed'], 'pngSha256': item['sha256'],
+        'cropProofSha256': item['proofSha256'], 'cropBox': crop, **geometry,
+    }
+    return figure_evidence, [(image_file, png), (proof_file, attached)]
+
+
+def _audit_emnlp2199_column_headings(page, crop, label):
+    headings = []
+    for text in ('Uni-MoE-2.0', 'Ming-flash-omni', 'Qwen-3', 'Gemini-2.5-flash', 'Ground Truth'):
+        matches = [box for box in page.search_for(text)
+                   if crop[0] <= box.x0 < box.x1 <= crop[2] and box.y0 < crop[1] < box.y1]
+        if len(matches) != 1 or (headings and headings[-1]['bbox'][2] >= matches[0].x0):
+            raise ConferencePublicationError(f'{label} 原页未能证明裁切线切穿完整的五个列名')
+        headings.append({'text': text, 'bbox': list(matches[0])})
+    return headings
 
 
 def _audit_pdf_density_units(pdf, excerpts):
@@ -2555,9 +2593,9 @@ def _load_source_audit_entry(audit, generation, state, shared):
             raise ConferencePublicationError('来源审查未命中当批发布页的原表错误字节')
         inputs.append((page_file, page_bytes))
         proof['claimTexts'] = list(claims)
-        if rule == _AUDIT_RULE_3374_IMAGE:
-            proof['figureEvidence'], image_inputs = _audit_eccv3374_cropped_image(
-                generation, paper_id, page_body, pdf, excerpts)
+        if rule in _AUDIT_IMAGE_CROPS:
+            proof['figureEvidence'], image_inputs = _audit_cropped_image(
+                generation, paper_id, page_body, pdf, rule, excerpts)
             inputs.extend(image_inputs)
         elif rule in _AUDIT_PROSE_ANCHORS:
             proof['definitionEvidence'] = _audit_pdf_density_units(pdf, excerpts)
@@ -2569,7 +2607,7 @@ def _load_source_audit_entry(audit, generation, state, shared):
 
 
 def _source_audit_stage(rule):
-    return 'image' if rule == _AUDIT_RULE_3374_IMAGE else 'text'
+    return 'image' if rule in _AUDIT_IMAGE_CROPS else 'text'
 
 
 def saved_source_audit_failure(index, record, *, generation_sha256=None, protocol=None):

@@ -575,6 +575,19 @@ class ConferencePublishTests(unittest.TestCase):
                 M.git(self.repo, 'push', 'origin', 'main')
             pause.assert_not_called()
 
+    def test_emnlp_crop_audit_requires_top_edge_to_cut_all_five_headings(self):
+        import fitz
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            texts = ['Uni-MoE-2.0', 'Ming-flash-omni', 'Qwen-3', 'Gemini-2.5-flash', 'Ground Truth']
+            for index, label in enumerate(texts):
+                page.insert_text((15 + 107 * index, 50), label, fontsize=10)
+            affected = M._audit_emnlp2199_column_headings(page, [0, 48, 595, 420], 'test')
+            self.assertEqual([heading['text'] for heading in affected], texts)
+            self.assertEqual(M._source_audit_stage(M._AUDIT_RULE_2199_IMAGE), 'image')
+            with self.assertRaisesRegex(M.ConferencePublicationError, '裁切线'):
+                M._audit_emnlp2199_column_headings(page, [0, 30, 595, 420], 'test')
+
     def test_registered_crop_audit_records_an_image_stage_refusal(self):
         rule = M._AUDIT_RULE_3374_IMAGE
         anchor, = M._AUDIT_PROSE_ANCHORS[rule]
