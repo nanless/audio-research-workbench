@@ -1702,6 +1702,20 @@ class RepoRenameAndHardeningTest(unittest.TestCase):
                         collect_metadata=lambda _oid: {'status': 'failed', 'metadataOutcome': 'failure', 'issues': ['boom']},
                     )
 
+    def test_aggregate_text_scopes_keep_split_and_adjacent_papers_separate(self):
+        chunks = [
+            '汇总导览\n\n### 44. [音频推理](/posts/conference-emnlp-2026-paper-44/)\n\n评分理由\n',
+            '该论文未给出演示链接。\n\n### 45. [唇到语音](/posts/conference-emnlp-2026-paper-45/)\n\n演示链接。\n',
+            '第 45 篇延续内容。\n',
+            '### 46. [另一论文](/posts/conference-emnlp-2026-paper-46/)\n',
+        ]
+        notes = M._conference_aggregate_text_scopes(chunks)
+        self.assertTrue(all('同一论文条目内核实' in note for note in notes))
+        self.assertNotIn('延续论文', notes[0])
+        self.assertIn('延续论文 44', notes[1])
+        self.assertIn('延续论文 45', notes[2])
+        self.assertNotIn('延续论文', notes[3])
+
     def test_review_pages_reuses_passed_image_registry_passes_source_figure_note_and_raises_worker_cap(self):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:

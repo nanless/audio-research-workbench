@@ -2611,6 +2611,25 @@ def _conference_source_figure_note(frontmatter, body):
     )
 
 
+def _conference_aggregate_text_scopes(chunks):
+    """为分块开头沿用最近的论文标题，避免把相邻论文的陈述相互比较。"""
+    heading = re.compile(r'^### ([1-9]\d*)\. \[.+\]\(/posts/conference-[^ )]+/\)\s*$', re.MULTILINE)
+    previous = None
+    notes = []
+    for chunk in chunks:
+        entries = list(heading.finditer(chunk))
+        note = (
+            '会议汇总按「### N. [论文题目]」分隔。每条核心摘要、评分理由、开源资源仅归属'
+            '紧邻的上方编号标题。跨栏目矛盾须在同一论文条目内核实，不能将相邻论文混为一篇。'
+        )
+        if previous is not None and (not entries or chunk[:entries[0].start()].strip()):
+            note += f'本分块第一个编号标题之前的内容延续论文 {previous}；若本块无编号标题，全文延续该论文。'
+        if entries:
+            previous = entries[-1].group(1)
+        notes.append(note)
+    return notes
+
+
 def review_pages(repo, records, workers=None, *, figure_review_contexts=None, source_audit=None, generation_sha256=None):
     """只复用「路径 + 字节」都通过的证据；确定性检查每次都要重跑。
 
@@ -2715,6 +2734,7 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 message = ('同一字节的内容拒稿须先修正页面或变更有效审查协议；'
                            f'失败原因记录: {failure_path}')
                 raise ConferenceContentReviewFailure(message, {**previous, 'message': message})
+        aggregate_scopes = _conference_aggregate_text_scopes(chunks) if record.get('kind') == 'aggregate' else None
         found = []
         for index, chunk in enumerate(chunks):
             chunk_sha = sha_bytes(chunk.encode('utf-8'))
@@ -2723,8 +2743,11 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 found.extend(saved_unit['issues'])
                 continue
             chunk_kwargs = {'required': True, 'chunk_label': f'{index + 1}/{len(chunks)}'}
-            if chunk_accepts_source_note and source_figure_note:
-                chunk_kwargs['source_figure_note'] = source_figure_note
+            if chunk_accepts_source_note:
+                scope = aggregate_scopes[index] if aggregate_scopes else ''
+                text_context = '\n'.join(filter(None, (source_figure_note, scope)))
+                if text_context:
+                    chunk_kwargs['source_figure_note'] = text_context
             with with_llm_usage_context({
                 'stage': 'publish.text',
                 'paperId': record.get('paperId') or relative,

@@ -388,6 +388,8 @@ ECCV 2026 的 `eccv2026-3374` 在 Figure 3 的一版出版裁切中保留了上�
 
 全部 image/content 同样保留完整原 SHA，可先 `deferred-review` 交独立出版视图与正常复审，不能假称都是裁切或已修。
 
+汇总页文字审查在正文分块中保留最近的编号论文归属。分块开头延续前一篇时，审查提示标出前一篇的编号，跨栏目一致性按同一篇论文的各栏目判断。
+
 汇总页自己的内容拒稿不作为单篇 Reader 成员。清单用 `aggregateClassifications` 完整保留原 aggregate failure，固定 `deferred-aggregate-generation`、`pending-new-page-review` 和 `normal-aggregate-generation-then-normal-review`，交正常汇总重建及新页审查，不宣称原拒稿已修。
 
 已结算的 transient 另用 `nativeReviewClassifications` 完整保留原阶段及 failure，固定 `deferred-native-review`、待正常出版复审；不当作科学事实发送 Reader，缺失或尚未结算不能冒完整批次。单篇作者等来源问题须先正常修复，不能由汇总渲染器假补。
