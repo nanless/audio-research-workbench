@@ -1,4 +1,5 @@
 """Portable geometry-only tests: these synthetic PDFs have no source authority."""
+import base64
 import hashlib
 import importlib.util
 import io
@@ -54,6 +55,19 @@ def derive(raw, **overrides):
 
 
 class ConferencePublicationFigureCrop(unittest.TestCase):
+    def test_explicit_complete_page_uses_original_media_box(self):
+        from conference_publication_original_page import derive_original_page
+        raw = example()
+        request = {'pdfBase64': base64.b64encode(raw).decode(), 'pdfSha256': hashlib.sha256(raw).hexdigest(),
+                   'figureNumber': 1, 'fullCaption': CAPTION, 'title': TITLE, 'authors': AUTHORS}
+        pixels, proof = derive_original_page(request)
+        self.assertTrue(pixels.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertTrue(proof['geometry']['fullPage'])
+        self.assertEqual(proof['geometry']['cropBox'], [0., 0., 600., 800.])
+        self.assertFalse(proof['geometry']['pageContentModified'])
+        with self.assertRaisesRegex(ValueError, 'original_pdf_sha_changed'):
+            derive_original_page({**request, 'pdfSha256': '0' * 64})
+
     def test_complete_two_panel_raster_and_header_exclusion(self):
         raw = example(); pixels, proof = derive(raw)
         self.assertEqual(proof['purpose'], 'publication-display-only')

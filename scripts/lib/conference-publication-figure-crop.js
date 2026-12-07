@@ -10,6 +10,9 @@ const root = path.resolve(__dirname, '../..');
 const CONTRACT = codec.contract('conference-publication-figure-crops');
 const PROOF_CONTRACT = codec.contract('conference-publication-figure-crop-proof');
 const MANIFEST = codec.contract('conference-publication-figure-crop-manifest');
+const COMPLETE_PAGE_ROUTE = 'source-complete-page';
+const PUBLICATION_VIEW_ROUTES = Object.freeze(['crop', 'source-page-view', COMPLETE_PAGE_ROUTE]);
+const ORIGINAL_PAGE_PROGRAM = 'conference_publication_original_page.py';
 const SHA = /^[a-f0-9]{64}$/, UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const canonical = value => Array.isArray(value) ? value.map(canonical)
@@ -216,7 +219,7 @@ function retainNonblockingObservation(issue, context) {
     return { ...context, issueSha256: stable(issue), originalIssue: structuredClone(issue), doesNotGrantReviewPass: true };
 }
 function validatePublicationViewRoute(route, runtimeRoot) {
-    need(route && ['crop', 'source-page-view'].includes(route.kind), '不是固定出版来源展示路由');
+    need(route && PUBLICATION_VIEW_ROUTES.includes(route.kind), '不是固定出版来源展示路由');
     const fields = route.kind === 'crop' ? ['evidencePath', 'evidenceSha256', 'figureOrdinals', 'issueIndex', 'kind']
         : ['figureOrdinals', 'issueIndex', 'kind'];
     need(equal(Object.keys(route).sort(), fields) && Number.isInteger(route.issueIndex) && route.issueIndex >= 0
@@ -224,26 +227,27 @@ function validatePublicationViewRoute(route, runtimeRoot) {
         && route.figureOrdinals.every(value => Number.isInteger(value) && value >= 1)
         && new Set(route.figureOrdinals).size === route.figureOrdinals.length,
         '出版来源展示路由必须明确唯一原图序号且不得携带自由矩形或profile');
-    if (route.kind === 'source-page-view') return null;
+    if (route.kind !== 'crop') return null;
     const resolvedEvidence = relocatePathWithinRoot(route.evidencePath, runtimeRoot) || path.resolve(route.evidencePath);
     need(SHA.test(route.evidenceSha256 || '') && regular(resolvedEvidence).sha256 === route.evidenceSha256,
         'crop来源分类实证SHA不闭合');
     return { filename: resolvedEvidence, sha256: route.evidenceSha256 };
 }
-function runGeometry(source, paper, figure, attestedSourceRef) {
+function runGeometry(source, paper, figure, attestedSourceRef, completePage = false) {
     const number = /^Figure\s+([1-9][0-9]*)\s*[:.]?$/i.exec(figure.label || '');
     need(number, '原作者Figure编号不明确');
     const input = { pdfBase64: source.pdf.toString('base64'), pdfSha256: source.pdfSha256,
         figureNumber: Number(number[1]), fullCaption: figure.caption, title: paper.title, authors: paper.authors };
     if (attestedSourceRef?.eligible === true) input.attestedSourceRef = attestedSourceRef;
     const os = require('node:os'), child = require('node:child_process');
+    const program = completePage ? ORIGINAL_PAGE_PROGRAM : 'conference_publication_figure_crop.py';
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'conference-publication-crop-')); let fd;
     try {
         fs.chmodSync(temporary, 0o700); const filename = path.join(temporary, 'input.json');
         fs.writeFileSync(filename, JSON.stringify(input), { mode: 0o600, flag: 'wx' });
         fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         const raw = child.execFileSync('bash', [path.join(root, 'scripts/python-runtime.sh'),
-            path.join(root, 'scripts/conference_publication_figure_crop.py'), '3'], {
+            path.join(root, 'scripts', program), '3'], {
             cwd: root, timeout: 60000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe', fd] });
         const returned = JSON.parse(raw.toString('utf8'));
         if (returned.eligible === false && returned.reasonCode === 'unsupported_complete_figure_geometry') {
@@ -261,6 +265,8 @@ function runGeometry(source, paper, figure, attestedSourceRef) {
             && proof.assetSha256 === hash(pixels) && proof.assetBytes === pixels.length && pixels.length <= 8 * 1024 * 1024
             && proof.renderer.implementationSha256 === hash(regular(path.join(root, 'scripts/conference_publication_figure_crop.py')).bytes),
             '几何程序返回身份或像素不闭合');
+        if (completePage) need(proof.geometry.fullPage === true && proof.geometry.pageContentModified === false,
+            '明确原页路线须返回未经裁切的原页');
         if (proof.geometry.limitedSourcePageOnly === true) {
             need(attestedSourceRef?.eligible === true && equal(proof.geometry.sourceRefAttestation, attestedSourceRef)
                 && proof.geometry.page === attestedSourceRef.page && proof.geometry.fullPage === true
@@ -312,6 +318,8 @@ const SOURCE_REVALIDATION = codec.contract('conference-publication-current-sourc
 const LEGACY_SOURCE_COMMIT = 'd1a9e292d5b91b83dfc3f3ac036027a9a82fa397';
 const BEFORE_CUMULATIVE_VIEW_COMMIT = 'fba3c35eeb035f0631fc015daea84e17d1edb948';
 const BEFORE_CUMULATIVE_VIEW_MODULE_SHA = 'aaf36de8aa7c0d0768549d5f6a84ba3ec9f6c943ae4b9574746d3dea96a3e239';
+const BEFORE_COMPLETE_PAGE_COMMIT = 'b63fbb8704f7ba576684b63f03c44f99372d975f';
+const BEFORE_COMPLETE_PAGE_MODULE_SHA = '0746f60299402faf38202ae22cd39e2ee5a2a0ce0e8a035b3e7a71bf15f02c58';
 const LEGACY_SOURCE_IMPLEMENTATION = Object.freeze({
     moduleSha256: '561b6f6539ca3c5e0b56098cfb90439e88c0174f176caf6888aa1250e4a88673',
     cliSha256: 'e4842546e5b4778e627f3e1aea0270e67548be36b00a7ac12c8e5ae2eb46c7f9',
@@ -334,13 +342,16 @@ function verifyLegacySourceImplementation(original, implementationFiles) {
     }
 }
 
-function compatibleReplayImplementation(saved, live) {
-    if (saved?.moduleSha256 !== BEFORE_CUMULATIVE_VIEW_MODULE_SHA
-        || !equal(saved, { ...live, moduleSha256: BEFORE_CUMULATIVE_VIEW_MODULE_SHA })) return live;
+function compatibleReplayImplementation(saved, live, cumulative) {
+    const commits = new Map([[BEFORE_COMPLETE_PAGE_MODULE_SHA, BEFORE_COMPLETE_PAGE_COMMIT]]);
+    if (!cumulative) commits.set(BEFORE_CUMULATIVE_VIEW_MODULE_SHA, BEFORE_CUMULATIVE_VIEW_COMMIT);
+    const moduleSha256 = saved?.moduleSha256;
+    const commit = commits.get(moduleSha256);
+    if (!commit || !equal(saved, { ...live, moduleSha256 })) return live;
     const bytes = require('node:child_process').execFileSync('git', ['show',
-        BEFORE_CUMULATIVE_VIEW_COMMIT + ':scripts/lib/conference-publication-figure-crop.js'],
+        commit + ':scripts/lib/conference-publication-figure-crop.js'],
     { cwd: root, maxBuffer: 2 * 1024 * 1024, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
-    need(hash(bytes) === BEFORE_CUMULATIVE_VIEW_MODULE_SHA, '原非累计派生实现的Git证据不闭合');
+    need(hash(bytes) === moduleSha256, '原图片派生实现的 Git 证据不闭合');
     return saved;
 }
 
@@ -507,7 +518,7 @@ function validateNarrowTarget(selection, target) {
         && row.figureOrdinal === target.figureOrdinal);
     need(member, '窄目标不是清单成员');
     const covered = (selection.imageFailureUniverse || []).some(entry => (entry.routes || []).some(route =>
-        ['crop', 'source-page-view'].includes(route.kind)
+        PUBLICATION_VIEW_ROUTES.includes(route.kind)
         && Array.isArray(route.figureOrdinals) && route.figureOrdinals.includes(target.figureOrdinal)));
     need(covered, '窄目标不在完整图片拒稿 universe 的真实 crop 路由中');
     return { member, paperId: target.paperId, figureOrdinal: target.figureOrdinal };
@@ -614,7 +625,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         && new Set(originalFailureSet).size === originalFailureSet.length
         && equal(selection.imageFailureUniverse.map(record => record.failureSha256).sort(), originalFailureSet),
         '清单没有逐项记录原同协议完整图片拒稿universe');
-    const cropRoutes = new Set(), deferredRoutes = [], unresolvedRoutes = [], nonblockingObservations = [], routeEvidencePins = [];
+    const cropRoutes = new Set(), completePageRoutes = new Set();
+    const deferredRoutes = [], unresolvedRoutes = [], nonblockingObservations = [], routeEvidencePins = [];
     for (const entry of selection.imageFailureUniverse) {
         need(equal(Object.keys(entry).sort(), ['failureSha256', 'routes']), '拒稿universe含未知字段');
         const failureFile = path.join(failureDirectory, entry.failureSha256 + '.json');
@@ -631,7 +643,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         const covered = new Set();
         for (const route of entry.routes) {
             need(Number.isInteger(route.issueIndex) && route.issueIndex >= 0 && route.issueIndex < failure.issues.length
-                && ['crop', 'source-page-view', 'reader-maintenance', 'review-reanalysis', 'protocol-replay', 'unresolved', 'nonblocking-observation'].includes(route.kind), 'issue路由索引或类型不合法');
+                && [...PUBLICATION_VIEW_ROUTES, 'reader-maintenance', 'review-reanalysis', 'protocol-replay',
+                    'unresolved', 'nonblocking-observation'].includes(route.kind), 'issue路由索引或类型不合法');
             covered.add(route.issueIndex);
             const originalIssue = failure.issues[route.issueIndex];
             if (route.kind === 'nonblocking-observation') {
@@ -644,12 +657,16 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             }
             if (route.kind !== 'unresolved') need(originalIssue && typeof originalIssue.severity === 'string'
                 && originalIssue.severity.toLowerCase() === 'error', '实际修复路由只能用于原真实blocking error');
-            if (['crop', 'source-page-view'].includes(route.kind)) {
+            if (PUBLICATION_VIEW_ROUTES.includes(route.kind)) {
                 const evidencePin = validatePublicationViewRoute(route, runtimeRoot);
                 if (evidencePin) routeEvidencePins.push(evidencePin);
                 // source-page-view makes no diagnosis or scientific repair
                 // claim. Real member/PDF/Figure/source pins remain mandatory.
-                for (const ordinal of route.figureOrdinals) cropRoutes.add(entry.failureSha256 + ':' + ordinal);
+                for (const ordinal of route.figureOrdinals) {
+                    const routeKey = entry.failureSha256 + ':' + ordinal;
+                    cropRoutes.add(routeKey);
+                    if (route.kind === COMPLETE_PAGE_ROUTE) completePageRoutes.add(routeKey);
+                }
             } else {
                 // This module records other real routes without declaring them
                 // scientifically fixed or authorizing a changed review protocol.
@@ -696,9 +713,11 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         ['canonicalPdfReplaySha256', path.join(__dirname, 'conference-reader-publication-evidence.js')],
         ['retainedSourceReplaySha256', path.join(__dirname, 'conference-retained-source-replay.js')],
     ];
+    if (completePageRoutes.size) implementationFiles.push(['completePageCliSha256', path.join(root, 'scripts', ORIGINAL_PAGE_PROGRAM)]);
     const liveImplementation = Object.fromEntries(implementationFiles.map(([key, filename]) => [key, regular(filename).sha256]));
-    const implementation = replay && !previousView
-        ? compatibleReplayImplementation(input.expectedDerivation.implementation, liveImplementation) : liveImplementation;
+    const implementation = replay
+        ? compatibleReplayImplementation(input.expectedDerivation.implementation, liveImplementation, Boolean(previousView))
+        : liveImplementation;
     const revalidation = history && !equal(implementation, input.expectedDerivation.implementation);
     const originalOutcomeHeader = replay ? cropHeader(input.expectedDerivation) : null;
     if (replay) selfHash(input.expectedDerivation, 'derivationSha256');
@@ -760,14 +779,19 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     if (revalidation) pins.push(currentStatePin, { filename: issuanceStateSnapshotPath, sha256: receiptState.sha256 });
     const inherited = parent ? inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins)
         : { results: [], unsettled: [], retired: [] };
-    const inheritedKeys = new Set(inherited.results.map(item => item.paperId + ':' + item.figureOrdinal));
+    const inheritedByKey = new Map(inherited.results.map(item => [item.paperId + ':' + item.figureOrdinal, item]));
     for (const member of selection.members) {
         if (narrowTarget && (member.paperId !== narrowTarget.paperId
             || member.figureOrdinal !== narrowTarget.figureOrdinal)) continue;
         need(equal(Object.keys(member).sort(), allowedMemberFields.slice().sort()), '清单含未知字段或自由几何参数');
         need(Number.isInteger(member.figureOrdinal) && member.figureOrdinal > 0, '原figureOrdinal不合法');
         const key = member.paperId + ':' + member.figureOrdinal;
-        need(!seen.has(key) && !inheritedKeys.has(key), '派生成员重复或试图替换已绑定的旧视图'); seen.add(key);
+        const completePage = completePageRoutes.has(member.reviewFailureSha256 + ':' + member.figureOrdinal);
+        const previousDerivation = inheritedByKey.get(key);
+        need(!seen.has(key) && (!previousDerivation || (completePage && parent
+            && displayModeFamily(previousDerivation.reviewTarget.displayMode) === 'source-pdf-figure-crop')),
+        '派生成员重复或试图替换已绑定的旧视图');
+        seen.add(key);
         imagePath(member.imagePath, conferenceId);
         const item = current.state.value.items[member.paperId]; need(item, '论文不在当前规范成员中');
         const failure = validateFailure(runtimeRoot, member);
@@ -780,14 +804,28 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             && oldImage[0].sourceSha256 === member.imageSha256
             && oldImage[0].size === member.imageSize, '原生成图片及页面身份不闭合');
         if (previousView) {
-            const reviewedImage = base.value.imageFiles.find(image => image.path === member.imagePath);
-            need(equal(reviewedImage, oldImage[0]), '第二轮拒稿图片必须确为父视图中原 Reader 图片');
+            const reviewedImage = base.value.imageFiles.find(image => image.paperId === member.paperId
+                && image.path === (previousDerivation?.newImagePath ?? member.imagePath));
+            if (previousDerivation) {
+                need(reviewedImage?.sourceSha256 === previousDerivation.sha256
+                    && reviewedImage.size === previousDerivation.size,
+                '完整原页替换须对应父视图中确切送审的裁切图');
+                const reviewedPixelsPath = relocatePathWithinRoot(reviewedImage.sourcePath,
+                    path.join(publication, 'figure-crop-derivations'));
+                need(reviewedPixelsPath, '被拒裁切图不在父视图派生目录');
+                const pixels = regular(reviewedPixelsPath);
+                need(pixels.sha256 === reviewedImage.sourceSha256 && pixels.bytes.length === reviewedImage.size,
+                    '被拒裁切图的真实像素与父视图不一致');
+                pins.push({ filename: reviewedPixelsPath, sha256: pixels.sha256 });
+            } else {
+                need(equal(reviewedImage, oldImage[0]), '第二轮拒稿图片必须确为父视图中原 Reader 图片');
+            }
             const reviewedPath = [path.join(publication, 'figure-publication-views'), path.join(runtimeRoot, 'conference-page-staging')]
                 .map(directory => relocatePathWithinRoot(reviewed.sourcePath, directory)).find(Boolean);
             need(reviewedPath, '第二轮被拒页面不在父视图或原暂存根');
             const saved = regular(reviewedPath);
             need(saved.sha256 === member.pageSha256 && saved.bytes.length === reviewed.size
-                && reviewContainsImage(saved.bytes, oldImage[0]), '第二轮被拒页面没有实际送审的目标图片节点');
+                && reviewContainsImage(saved.bytes, reviewedImage), '第二轮被拒页面没有实际送审的目标图片节点');
             pins.push({ filename: reviewedPath, sha256: saved.sha256 });
         }
         const rawPageSha = oldPage[0].sourceSha256;
@@ -868,7 +906,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
                 && attested.originalCaptionSha256 === hash(originalSource[0].caption) && attested.readerCaptionSha256 === hash(figure.caption) && attested.pdfSha256 === source.pdfSha256
                 && figure.label === `Figure ${attested.figureNumber}`), '原图原始页码证明未绑定本次真实来源能力');
         let derived;
-        try { derived = runGeometry(source, paper, figure, attested); }
+        try { derived = runGeometry(source, paper, figure, attested, completePage); }
         catch (error) {
             if (error.code !== 'CROP_UNSUPPORTED_GEOMETRY') throw error;
             source.assertUnchanged();
@@ -1011,11 +1049,13 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             if (!replaced && !hasNewReviewTarget(blockedItem.paperId, previousPage?.path)) blocked.push(blockedItem);
         }
     }
+    const newlyDerived = new Set(results.map(item => item.paperId + ':' + item.figureOrdinal));
+    const retained = inherited.results.filter(item => !newlyDerived.has(item.paperId + ':' + item.figureOrdinal));
     const body = { ...outcomeHeader, purpose: 'publication-display-only', conferenceId, processId,
         baseGenerationSha256: selection.baseGenerationSha256, baseGenerationFileSha256: selection.baseGenerationFileSha256,
         manifestFileSha256: manifest.sha256, implementation, status: blocked.length || unresolvedRoutes.length ? 'partial' : 'complete',
         ...(parent ? { parentGenerationViewSha256: previousView.viewSha256 } : {}),
-        publicationPassed: false, derivations: [...inherited.results, ...results], blocked, deferredRoutes, unresolvedRoutes, nonblockingObservations };
+        publicationPassed: false, derivations: [...retained, ...results], blocked, deferredRoutes, unresolvedRoutes, nonblockingObservations };
     const outcome = { ...body, derivationSha256: stable(body) };
     if (revalidation) {
         const receipt = currentSourceReceipt({ original: input.expectedDerivation, current: outcome,

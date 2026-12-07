@@ -34,7 +34,7 @@ const PLAN_CONTRACT = 'historical-direct-publication-plan';
 const MEMBER_FIELDS = ['paperId', 'figureOrdinal', 'imagePath', 'imageSha256', 'imageSize', 'pagePath',
     'pageSha256', 'analysisSha256', 'sourceSnapshotSha256', 'reviewFailureSha256', 'figureUrl',
     'sourceDomSha256', 'readerArticleSha256', 'readerPlanSha256'];
-const ROUTE_KINDS = ['crop', 'source-page-view', 'reader-maintenance', 'protocol-replay', 'unresolved',
+const ROUTE_KINDS = ['crop', 'source-page-view', 'source-complete-page', 'reader-maintenance', 'protocol-replay', 'unresolved',
     'nonblocking-observation'];
 
 const USAGE = [
@@ -311,7 +311,7 @@ function exportConference(options) {
         'members 当前是每个失败页的占位条目：figureOrdinal 及图片、分析、Reader 字段必须按真实 crop 路由逐图补齐，'
             + '最终与 imageFailureUniverse 中 crop 路由的 (reviewFailureSha256, figureOrdinal) 一一相等；不能带自由几何参数。',
         `每条 routes 必须覆盖该失败的全部 issue，kind 取 ${ROUTE_KINDS.join(' / ')}；`
-            + 'crop 与 source-page-view 必须给 figureOrdinals，reader-maintenance 另需维护清单路径与 SHA，unresolved 必须写原因。',
+            + 'crop、source-page-view 与 source-complete-page 必须给 figureOrdinals，reader-maintenance 另需维护清单路径与 SHA，unresolved 必须写原因。',
         `members 的 14 个固定字段：${MEMBER_FIELDS.join(', ')}。`,
         `baseGenerationSha256/baseGenerationFileSha256 取自 ${path.basename(generationFile)}；`
             + '若本目录存在 superseded 生成，请人工确认原生成选择。'

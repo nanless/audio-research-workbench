@@ -94,6 +94,13 @@ test('source-page-view still requires unique positive actual ordinal identities'
         assert.throws(()=>api.validatePublicationViewRoute({issueIndex:0,kind:'source-page-view',figureOrdinals:ordinals}), /序号/);
     }
 });
+test('explicit complete source page can name only the rejected issue and original figure ordinal', () => {
+    const route = { issueIndex: 2, kind: 'source-complete-page', figureOrdinals: [3] };
+    assert.equal(api.validatePublicationViewRoute(route), null);
+    for (const extra of [{ page: 8 }, { profile: 'complete' }, { cropBox: [0, 0, 200, 500] }]) {
+        assert.throws(() => api.validatePublicationViewRoute({ ...route, ...extra }), /不得/);
+    }
+});
 test('cumulative input requires a complete real review surface with no omitted pages', t => {
     const f = fixture(t), codec = require('../scripts/lib/protocol-codec');
     const location = path.join(f.directory, 'conference-publications', 'page-review-batch-failures');

@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**495** 个运行时文件（顶层 Node 93 · 顶层 Python 105 · `lib/` 内部库 297）。
+总计：**496** 个运行时文件（顶层 Node 93 · 顶层 Python 106 · `lib/` 内部库 297）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -103,7 +103,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（105）
+## 顶层 Python 入口与共享模块（106）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -129,6 +129,7 @@
 | `conference_publication_figure_view_replay.py` | Pure read-only view transform; output is NEVER source/review/publication authority. |
 | `conference_publication_figure_view.py` | Immutable publication-only figure views. |
 | `conference_publication_gate.py` | 对 HTML 与已部署 URL 做机械检查，不涉及语义或视觉判断。 |
+| `conference_publication_original_page.py` | Render a complete, authenticated conference PDF page for publication review. |
 | `conference_source_correction_format.py` | Identify source-correction record formats before the actual local replay. |
 | `conference-extract.py` | 对已暂存的一篇会议 PDF 做文本与视觉审计抽取，产物不再改动；这是它的命令行入口。 |
 | `conference-filter-evidence-extract.py` | 按工作区角色放行的适配层，在证据项根目录里调用现有的确定性抽取器。 |
