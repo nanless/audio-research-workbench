@@ -2188,13 +2188,18 @@ function rejectedReaderRetryInput(loaded) {
     const {member, locator: feedback} = loaded.readerReview || {};
     if (member?.feedbackMode !== 'corrective-assertion-v1' || loaded.analysis.status !== 'partial'
         || loaded.revision.mode !== 'reader-only') return null;
-    const previous = loaded.recoveryWindow?.failed || loaded;
-    const failures = previous.analysis.readerRevisionProgress?.failures || [];
-    const reachedOutputCheck = failures.some(failure =>
+    // Grant loaders have already authenticated the fixed predecessor chain.
+    // A later window can fail before the output check while carrying the same
+    // rejected signed surface. Find the actual older output failure, rather
+    // than treating the follow-up seed failure as output evidence.
+    let previous = loaded.recoveryWindow?.failed || loaded;
+    while (previous && !(previous.analysis.readerRevisionProgress?.failures || []).some(failure =>
         (failure.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
             && failure.message === 'Text maintenance: rejected original claim survived')
-        || failure.code === 'CONFERENCE_READER_REVIEW_CLAIM_REMAINS');
-    if (!reachedOutputCheck) return null;
+        || failure.code === 'CONFERENCE_READER_REVIEW_CLAIM_REMAINS')) {
+        previous = previous.recoveryWindow?.failed;
+    }
+    if (!previous) return null;
     const paper = loaded.analysis.papers[0], parent = loaded.parent.analysis.papers[0];
     const stage = paper.analysisManifest?.stages?.apiReaderArticle;
     check(stage?.status === 'complete' && stage.reviewFeedbackSha256 === feedback.reviewFeedbackSha256
