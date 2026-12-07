@@ -3942,9 +3942,18 @@ function buildApiReaderGenerationStart(paper, options = {}) {
     }
     const display = options.signedRevisionMinimalDisplay === true
         ? require('./lib/signed-reader-recovery-draft').minimalDisplay(seed) : null;
+    const rejectedMaintenanceQuotes = options.rephraseRejectedMaintenanceClaims === true
+        ? require('./lib/conference-reader-review-maintenance').verifiedRejectedReaderRetryQuotes(
+            options.readerReviewParentSeedHandle, { paper, sourceText: options.sourceText,
+                reviewFeedback: externalReviewFeedback, revisionSeed: seed })
+        : [];
+    const requiredRephrasing = rejectedMaintenanceQuotes.length
+        ? '\n以下逐字原句出现在已保存的失败稿，必须完整改写相应段落，不能仅追加说明后保留原句：\n'
+            + rejectedMaintenanceQuotes.map(quote => JSON.stringify(quote)).join('\n')
+        : '';
     const reviewFeedbackIntro = externalReviewFeedback
         ? '上一轮只读发布审查发现以下事实或图文对应问题，请逐项修正，'
-            + `不能只复述问题而不修改内容：${externalReviewFeedback}`
+            + `不能只复述问题而不修改内容：${externalReviewFeedback}` + requiredRephrasing
         : '';
     const revisionReferenceGuidance = externalReviewFeedback && seed
         ? (display ? '\n本次基于已核验的读者文章进行定向修订。previousDraft 中的标准 version=3 草稿 '
@@ -6015,6 +6024,7 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
                     reviewFeedback,initialDraft:revisionSeed.initialDraft,revisionSeed,sourceText,
                     structuredArtifacts:sourceDetails.structuredArtifacts,readerResources,naturalResourceProse,
                     signedRevisionMinimalDisplay:minimal,readerReviewParentSeedHandle:options.readerReviewParentSeedHandle,
+                    rephraseRejectedMaintenanceClaims: options.rephraseRejectedMaintenanceClaims === true,
                     readerIdentityOnly:true });
                 choices.push({minimal,identity:prepared.identity});
             }
@@ -6053,6 +6063,7 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
             resourceLocalRevision: options.resourceLocalRevision === true,
             readerFactLocalRevision: options.readerFactLocalRevision === true,
             signedRevisionMinimalDisplay: options.signedRevisionMinimalDisplay === true,
+            rephraseRejectedMaintenanceClaims: options.rephraseRejectedMaintenanceClaims === true,
             ...(options.readerReviewParentSeedHandle ? { readerReviewParentSeedHandle: options.readerReviewParentSeedHandle } : {}),
             ...(options.paidReaderResponseReplay !== undefined
                 ? { paidReaderResponseReplay: options.paidReaderResponseReplay } : {}),

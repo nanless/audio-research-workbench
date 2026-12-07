@@ -287,3 +287,45 @@ test('final surface rejects changed signed article plan figures, unknown contrac
   const input=finalSurfaceInput();alter(input);input.resealManifest();assert.throws(()=>validateDocuments(input),/signed final Reader surface mismatch/);
  }
 });
+
+test('源绑定 Reader 重试从签名父稿派生输入并保留实际失败正文和次数', () => {
+    const { rejectedReaderRetryInput } = require('../scripts/lib/conference-reader-review-maintenance');
+    const feedbackSha = 'a'.repeat(64);
+    const parent = {
+        analysis: '原科学内容', sourceSha256: 'b'.repeat(64),
+        apiReaderArticle: '已签父稿', apiReaderArticleSha256: '父正文 SHA',
+        apiReaderPlan: {title: '旧标题'}, apiReaderPlanSha256: '父计划 SHA',
+        apiReaderFigures: [{ordinal: 1}], apiReaderAuthors: [{name: '作者'}],
+    };
+    const child = {
+        ...structuredClone(parent), apiReaderArticle: '子稿仍复述原句，补有其他说明',
+        apiReaderArticleSha256: '失败正文 SHA', apiReaderPlan: {title: '子标题'},
+        apiReaderPlanSha256: '失败计划 SHA', apiReaderFigures: [{ordinal: 2}],
+        analysisManifest: {stages: {apiReaderArticle: {status: 'complete', reviewFeedbackSha256: feedbackSha}}},
+    };
+    const oldFailure = {code:'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY',
+        message:'Text maintenance: rejected original claim survived'};
+    const loaded = {
+        parent: {analysis: {papers: [parent]}},
+        analysis: {status: 'partial', papers: [child], readerRevisionProgress: {attempts: 3, failures: [oldFailure]}},
+        revision: {mode: 'reader-only'},
+        readerReview: {member: {feedbackMode: 'corrective-assertion-v1', rejectedClaims: [{quote: '复述原句'}]},
+            locator: {reviewFeedbackSha256: feedbackSha}},
+    };
+    const original = structuredClone(loaded);
+    const retry = rejectedReaderRetryInput(loaded);
+    assert.equal(retry.apiReaderArticle, parent.apiReaderArticle);
+    assert.equal(retry.apiReaderArticleSha256, parent.apiReaderArticleSha256);
+    assert.deepEqual(retry.apiReaderPlan, parent.apiReaderPlan);
+    assert.deepEqual(retry.apiReaderFigures, parent.apiReaderFigures);
+    assert.equal(retry.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256, feedbackSha);
+    assert.deepEqual(loaded, original);
+
+    const scoped = {...loaded, analysis: {...loaded.analysis, readerRevisionProgress: {attempts: 0, failures: []}},
+        recoveryWindow: {failed: loaded}};
+    assert.deepEqual(rejectedReaderRetryInput(scoped), retry);
+    assert.equal(rejectedReaderRetryInput({...scoped, recoveryWindow: null}), null);
+    assert.throws(() => rejectedReaderRetryInput({...loaded,
+        analysis: {...loaded.analysis, papers: [{...child, analysis: '改写受保护事实'}]}}),
+    /actual prior response and protected parent/);
+});

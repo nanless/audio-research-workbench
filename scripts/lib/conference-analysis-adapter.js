@@ -1654,6 +1654,8 @@ async function continueConferenceRevision({ loaded, parent, planHandle, sourceRo
         if (loaded.resourcePreflight && !savedScoring) paper.apiReaderResources = clone(loaded.resourcePreflight);
         if (loaded.readerReview?.unissuedScoringRecovery && !savedScoring) paper = require('./conference-reader-review-maintenance')
             .prepareUnissuedScoringPaper(loaded, paper);
+        const rejectedReaderInput = loaded.readerReview
+            ? require('./conference-reader-review-maintenance').rejectedReaderRetryInput(loaded) : null;
         let current = { ...loaded.analysis, generation: loaded.analysis.generation + 1,
             readerRevisionProgress: { ...progress, attempts: progress.attempts + 1,
                 ...(loaded.revision.mode === 'normal-analysis' ? { blockedAuxiliaryModelStages: failedStages } : {}) } };
@@ -1711,8 +1713,9 @@ async function continueConferenceRevision({ loaded, parent, planHandle, sourceRo
                                         scoringCheckpoint: checkpoint } }, saved.sha256);
                             }
                         })
-                        : deep.refreshApiReaderArticleFromSource(paper, loaded.source.sourceDetails,
+                        : deep.refreshApiReaderArticleFromSource(rejectedReaderInput || paper, loaded.source.sourceDetails,
                             { resumeSavedSourceReader: true,
+                                ...(rejectedReaderInput ? { rephraseRejectedMaintenanceClaims: true } : {}),
                                 ...(loaded.readerReview ? { reviewFeedback: loaded.readerReview.modelFeedback,
                                     preserveScientificUpstream: true,
                                     revisionSeed: loaded.readerReview.revisionSeed,

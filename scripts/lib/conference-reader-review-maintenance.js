@@ -2184,14 +2184,51 @@ function readVerifiedReaderScientificParent(paper) {
     };
     assertUnchanged();return {parent,assertUnchanged,scientificReplayHandle:bound.scientificReplayHandle};
 }
+function rejectedReaderRetryInput(loaded) {
+    const {member, locator: feedback} = loaded.readerReview || {};
+    if (member?.feedbackMode !== 'corrective-assertion-v1' || loaded.analysis.status !== 'partial'
+        || loaded.revision.mode !== 'reader-only') return null;
+    const previous = loaded.recoveryWindow?.failed || loaded;
+    const failures = previous.analysis.readerRevisionProgress?.failures || [];
+    const reachedOutputCheck = failures.some(failure =>
+        (failure.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
+            && failure.message === 'Text maintenance: rejected original claim survived')
+        || failure.code === 'CONFERENCE_READER_REVIEW_CLAIM_REMAINS');
+    if (!reachedOutputCheck) return null;
+    const paper = loaded.analysis.papers[0], parent = loaded.parent.analysis.papers[0];
+    const stage = paper.analysisManifest?.stages?.apiReaderArticle;
+    check(stage?.status === 'complete' && stage.reviewFeedbackSha256 === feedback.reviewFeedbackSha256
+        && same(protectedScience(paper), protectedScience(parent))
+        && member.rejectedClaims.some(claim => paper.apiReaderArticle.includes(claim.quote)),
+        'rejected Reader retry must bind the actual prior response and protected parent');
+    const retryInput = structuredClone(paper);
+    for (const key of ['apiReaderArticle', 'apiReaderArticleSha256', 'apiReaderPlan',
+        'apiReaderPlanSha256', 'apiReaderFigures', 'apiReaderAuthors']) {
+        if (Object.hasOwn(parent, key)) retryInput[key] = structuredClone(parent[key]);
+        else delete retryInput[key];
+    }
+    return retryInput;
+}
+
+function verifiedRejectedReaderRetryQuotes(handle, input) {
+    readVerifiedParentReaderSeed(handle, input);
+    const member = parentReaderSeedHandles.get(handle).scientificReplay.member;
+    check(member?.feedbackMode === 'corrective-assertion-v1' && member.rejectedClaims?.length > 0,
+        'rephrasing guidance requires source-bound rejected claims');
+    return [...new Set(member.rejectedClaims.map(claim => claim.quote))];
+}
+
 function assertReaderOutput(loaded,paper,parent) {
     const bound=loaded.readerReview||replayRevisionFeedback(loaded),stage=paper.analysisManifest?.stages?.apiReaderArticle;
     check(stage?.status==='complete'&&stage.reviewFeedbackSha256===bound.locator.reviewFeedbackSha256,'actual new Reader feedback identity');
     if(bound.unissuedScoringRecovery){scoringRecoveryProjection(parent,paper);assertActualUnissuedScoringCheckpoint({...loaded,readerReview:bound},paper);}
     else check(same(protectedScience(paper),protectedScience(parent)),'protected scientific upstream changed');
     assertSavedMaintenanceReaderRecovery(loaded,paper);
-    if(bound.member?.feedbackMode==='corrective-assertion-v1')for(const claim of bound.member.rejectedClaims)
-        check(!paper.apiReaderArticle.includes(claim.quote),'rejected original claim survived');
+    if (bound.member?.feedbackMode === 'corrective-assertion-v1'
+        && bound.member.rejectedClaims.some(claim => paper.apiReaderArticle.includes(claim.quote))) {
+        throw Object.assign(new Error('来源绑定的旧陈述仍在解读正文中，须重新措辞并通过复审。'),
+            {code:'CONFERENCE_READER_REVIEW_CLAIM_REMAINS', category:'paper', scope:'paper', retryable:true});
+    }
     // Issuance, source, model bytes, normal semantic and full-paper qualification
     // remain mandatory in the adapter; feedback SHA alone is never completion.
 }
@@ -2813,4 +2850,5 @@ function assertNoPendingReaderReviewMaintenance({processDirectory,analysisRoot,s
 module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
+    rejectedReaderRetryInput,verifiedRejectedReaderRetryQuotes,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};
