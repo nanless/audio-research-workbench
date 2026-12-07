@@ -534,6 +534,47 @@ class ConferencePublishTests(unittest.TestCase):
         prose, = M._AUDIT_PROSE_ANCHORS[M._AUDIT_RULE_1272]
         self.assertFalse(M._audit_visible_claims(M._AUDIT_RULE_1272, f'`{prose}`', [prose]))
 
+    def test_review_reconnects_affected_page_after_ssl_eof_only(self):
+        reviewer = FakeReviewer()
+        outage = M.PublishLLMUnavailable('<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] peer closed>')
+        record = self.record('content/posts/reconnect.md')
+        original_review = reviewer._llm_review_post_chunk
+
+        def fail_then_review(*args, **kwargs):
+            if reviewer._llm_review_post_chunk.call_count == 1:
+                raise outage
+            return original_review(*args, **kwargs)
+
+        reviewer._llm_review_post_chunk = mock.Mock(side_effect=fail_then_review)
+        with mock.patch.object(M, 'load_publish_to_blog', return_value=reviewer), \
+                mock.patch.object(M.time, 'sleep') as pause, \
+                mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'offline-mock'}):
+            self.assertEqual(M.review_pages(self.repo, [record], workers=1)['status'], 'passed')
+            pause.assert_called_once_with(45)
+            self.assertEqual(reviewer._llm_review_post_chunk.call_count, 2)
+            pause.reset_mock()
+            reviewer._llm_review_post_chunk.side_effect = M.PublishLLMUnavailable('HTTP 401')
+            with self.assertRaisesRegex(M.PublishLLMUnavailable, 'HTTP 401'):
+                M.review_pages(self.repo, [self.record('content/posts/no-reconnect.md')], workers=1)
+            pause.assert_not_called()
+
+    def test_git_remote_query_reconnects_without_retrying_push(self):
+        failure = mock.Mock(returncode=128, timed_out=False, output_truncated=False,
+                            stdout=b'', stderr=b'LibreSSL SSL_connect: SSL_ERROR_SYSCALL')
+        success = mock.Mock(returncode=0, timed_out=False, output_truncated=False,
+                            stdout=b'published-oid\trefs/heads/main\n', stderr=b'')
+        runner = mock.Mock()
+        runner._run_bounded_subprocess.side_effect = [failure, success, failure]
+        with mock.patch.object(M, '_git_process_runtime', return_value=runner), \
+                mock.patch.object(M.time, 'sleep') as pause:
+            result = M.git(self.repo, 'ls-remote', 'origin', 'refs/heads/main')
+            self.assertEqual(result.stdout, 'published-oid\trefs/heads/main\n')
+            pause.assert_called_once_with(20)
+            pause.reset_mock()
+            with self.assertRaisesRegex(M.ConferencePublicationError, 'Git push 失败（exit 128）'):
+                M.git(self.repo, 'push', 'origin', 'main')
+            pause.assert_not_called()
+
     def test_table_audit_needs_one_visible_complete_markdown_anchor(self):
         anchor, = M._AUDIT_MARKDOWN_ANCHORS[M._AUDIT_RULE_4833]
         self.assertTrue(M._audit_visible_table_anchors(f'正文。\n\n{anchor}\n', (anchor,)))

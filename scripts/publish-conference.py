@@ -30,7 +30,7 @@ from blog_repository_lock import shared_blog_repository_lock
 from blog_entry_loader import load_publish_to_blog
 from conference_publication_figure_view import (matches_relocated_repo_path,
                                                 relocate_path_within_root)
-from publish_common import (run_bounded_llm_tasks, classify_review_failure,
+from publish_common import (PublishLLMUnavailable, run_bounded_llm_tasks, classify_review_failure,
                             unchanged_content_rejection_blocks_retry,
                             interpret_readonly_text_unit, with_llm_usage_context)
 from project_env import VCS_CHILD_ENV_KEYS, build_child_process_env
@@ -374,12 +374,19 @@ def git(repo, *args, check=True, binary=False):
         f'PD_GIT_{kind}_TIMEOUT_SECONDS', 180 if kind == 'ARCHIVE' else getattr(runtime, f'GIT_{kind}_TIMEOUT_SECONDS'),
         5 if kind == 'LOCAL' else 10, 300 if kind == 'LOCAL' else 900)
     command = ['git', '-C', str(repo), *args]
-    try:
-        raw = runtime._run_bounded_subprocess(
-            command, cwd=ROOT, env=env, timeout_seconds=timeout,
-            text=False, check=False, max_output_bytes=(1024 if kind == 'ARCHIVE' else 128) * 1024 * 1024)
-    except (OSError, subprocess.SubprocessError):
-        raise ConferencePublicationError('Git 子进程无法完整执行') from None
+    delays = (20, 45, None) if args[0] == 'ls-remote' else (None,)
+    for delay in delays:
+        try:
+            raw = runtime._run_bounded_subprocess(
+                command, cwd=ROOT, env=env, timeout_seconds=timeout,
+                text=False, check=False, max_output_bytes=(1024 if kind == 'ARCHIVE' else 128) * 1024 * 1024)
+        except (OSError, subprocess.SubprocessError):
+            raise ConferencePublicationError('Git 子进程无法完整执行') from None
+        if delay is None or raw.returncode != 128 or raw.timed_out or raw.output_truncated \
+                or b'SSL_ERROR_SYSCALL' not in raw.stderr:
+            break
+        print(f'[publish-conference] Git 远端查询连接中断，{delay}s 后重新核验。', file=sys.stderr, flush=True)
+        time.sleep(delay)
     if raw.timed_out or raw.output_truncated or type(raw.returncode) is not int or raw.returncode < 0:
         raise ConferencePublicationError('Git 子进程未完整正常退出（期限、信号或输出限制）')
     def output(value):
@@ -2722,10 +2729,19 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
     # 支持 1–32 并发范围（与日更一致），默认保持 5。
     workers = max(1, min(int(workers), 32))
     def _collect_page(record):
-        try:
-            return _review_one(record)
-        except ConferenceContentReviewFailure as rejected:
-            return rejected.result
+        for delay in (45, 60, None):
+            try:
+                return _review_one(record)
+            except ConferenceContentReviewFailure as rejected:
+                return rejected.result
+            except PublishLLMUnavailable as error:
+                # The review client has already applied its normal transport
+                # retries. Give a short-lived SSL outage time to clear before
+                # retrying only this page through its existing caches.
+                if delay is None or '<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING]' not in str(error):
+                    raise
+                print(f'[publish-conference] 页面审查连接中断，{delay}s 后续审该页。', file=sys.stderr, flush=True)
+                time.sleep(delay)
 
     # Only explicit, durably recorded content rejections are collected. Provider,
     # storage, changed bytes and corrupt receipts still escape the worker and
