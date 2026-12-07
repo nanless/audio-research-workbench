@@ -40,6 +40,60 @@ function assertExactObjectKeys(value, expectedKeys, context) {
     if (extra.length > 0) throw new Error(`${context} 包含额外字段: ${extra.join(', ')}`);
 }
 
+// 表 4 的 PDF 第 13 页分别在左右两列显示 dev 和 test 子集。旧抽取把
+// 两组表头都放进 dev 格。已正确分列的草稿可以改用这段原表逐字引文；
+// 其它行仍必须和封存表逐格一致，不能靠数字出现在引文中就交换单元格。
+function asrQuotedTableBinding(draft, sourceTable, sourceQuote) {
+    if (!Array.isArray(draft?.tableBindings) || !Array.isArray(draft?.sections)) return null;
+    const bound = draft.tableBindings.filter(binding => binding?.sourceType === 'artifact_table'
+        && binding.sourceTableOrdinal === sourceTable.ordinal);
+    if (bound.length !== 1) return null;
+    const [binding] = bound;
+    const tables = locateReaderDraftTables(draft);
+    const table = tables[binding.tableIndex - 1]?.table;
+    if (tables.length !== draft.tableBindings.length || !table) return null;
+    const rows = [table.header, ...table.rows];
+    const matrix = sourceTable.matrix;
+    const cells = binding.cellBindings;
+    if (matrix.length !== rows.length || matrix[1]?.[1] !== 'dev-clean | dev-other test-clean | test-other'
+        || matrix[1]?.[2] !== '' || !Array.isArray(cells) || cells.length !== matrix.length * 3
+        || cells.some(cell => !Number.isSafeInteger(cell?.sourceRow) || cell.sourceRow < 0 || cell.sourceRow >= matrix.length
+            || !Number.isSafeInteger(cell.sourceColumn) || cell.sourceColumn < 0 || cell.sourceColumn >= 3
+            || cell.renderedRow !== cell.sourceRow || cell.renderedColumn !== cell.sourceColumn)
+        || new Set(cells.map(cell => cell.sourceRow * 3 + cell.sourceColumn)).size !== cells.length) return null;
+    const { unescapeMarkdownTableCell } = require('./reader-tables');
+    const isExactTable = rows.every((row, rowIndex) => row.length === 3 && row.every((cell, column) => {
+        const expected = rowIndex === 1 ? ['', 'dev-clean | dev-other', 'test-clean | test-other'][column]
+            : matrix[rowIndex][column];
+        return unescapeMarkdownTableCell(cell) === expected;
+    }));
+    if (!isExactTable) return null;
+    return { index: draft.tableBindings.indexOf(binding), binding: { tableIndex: binding.tableIndex,
+        sourceType: 'source_quotes', sourceTableOrdinal: null, cellBindings: [], sourceQuotes: [sourceQuote] } };
+}
+
+function preserveConferenceAsrTableHeaders(draft, { arxivId, sourceText, structuredArtifacts }) {
+    const paperId = 'conference:eccv:2026:conference-paper-id:eccv2026-4632';
+    if (arxivId !== paperId || structuredArtifacts?.sourceKind !== 'conference_pdf') return;
+    const active = require('./conference-analysis-context').getConferenceAnalysisContext();
+    if (active?.paperId !== paperId || !active.readerPdfSourceHandle) return;
+    const source = require('./conference-source-context').readerPdfSourceForContext(active.readerPdfSourceHandle);
+    if (source?.pdfSha256 !== '6f634188ea9d8708ec2b6a5666c9e1753a9353a4dac6c5f55250463ff97c9188'
+        || source.sourceText !== sourceText || source.structuredArtifactsSha256 !== structuredArtifacts.payloadSha256) return;
+    const tables = (structuredArtifacts.tables || []).filter(table => table.ordinal === 3);
+    if (tables.length !== 1 || tables[0].sourceDomSha256 !== 'f056979f71875de232f05f349eb73fdfaa64d4154917b4f4cf7eb90f5e5243cd') return;
+    const begin = sourceText.indexOf('Table 4: Results on ASR.');
+    const end = sourceText.indexOf('\nLRS2. This quantitatively', begin);
+    if (begin < 0 || end <= begin) return;
+    const quote = sourceText.slice(begin, end);
+    if (crypto.createHash('sha256').update(quote).digest('hex')
+        !== 'af114f12f344c5f31914ba48828fc8a38f2abf41193c41a35bbfb88ad4452fe1') return;
+    const replacement = asrQuotedTableBinding(draft, tables[0], quote);
+    if (!replacement) return;
+    source.assertUnchanged();
+    draft.tableBindings[replacement.index] = replacement.binding;
+}
+
 // 来源检查前，按照 artifact_table 记录的原表坐标恢复所选表格，避免正文清理
 // 把 0-12kHz 改成 0-12 kHz 等写法。这个步骤只恢复已对应原表单元格的内容；
 // source_quotes 表格不在此处理，它们的文字内容仍需按引用证据另行核验。
@@ -2165,6 +2219,8 @@ function assertReaderResultTableSemantics(draft) {
 }
 
 module.exports = {
+    asrQuotedTableBinding,
+    preserveConferenceAsrTableHeaders,
     restoreReaderSelectedTableBytes,
     restoreUniquelyMergedReaderHeaderRows,
     normalizeReaderSourceCell,

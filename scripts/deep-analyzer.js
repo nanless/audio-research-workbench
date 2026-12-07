@@ -2221,6 +2221,7 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
         if (checked.typoFixed) value = checked.normalized;
     }
     const inputDraftSha256 = crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    readerSourceEvidenceBinding.preserveConferenceAsrTableHeaders(value, options);
     const format = readerFormat.draftFormat(value);
     readerFormat.assertRequiredProfile(format, options);
     const integrated = format.profile === readerFormat.INTEGRATED;

@@ -125,3 +125,34 @@ test('表号错位的修复授权整组 tableBindings 与全部正文表，而�
     assert.ok(targets.some(target => target.path === '/sections/1/body'));
     assert.ok(targets.length <= 8);
 });
+
+
+test('ECCV ASR 的正确分列表头可用原表连续引文，数值与坐标必须逐格一致', () => {
+    const { asrQuotedTableBinding, preserveConferenceAsrTableHeaders } = require('../scripts/lib/reader-source-evidence-binding');
+    const table = { ordinal: 3, matrix: [
+        ['Method Model Size', 'Librispeech-dev', 'Librispeech-test'],
+        ['', 'dev-clean | dev-other test-clean | test-other', ''],
+        ['Whisper-small [30] 0.3B', '4.4|10.1', '4.6|10.3']
+    ] };
+    const sourceQuote = 'Table 4: Results on ASR.\nLibrispeech-dev\nLibrispeech-test\ndev-clean | dev-other\ntest-clean | test-other';
+    const binding = { ...bindingFor(table), sourceTableOrdinal: 3 };
+    const body = [
+        '| Method Model Size | Librispeech-dev | Librispeech-test |',
+        '| --- | --- | --- |',
+        '|  | dev-clean \\| dev-other | test-clean \\| test-other |',
+        '| Whisper-small [30] 0.3B | 4.4\\|10.1 | 4.6\\|10.3 |'
+    ].join('\n');
+    const draft = { sections: [{ body }], tableBindings: [binding] };
+    assert.deepEqual(asrQuotedTableBinding(draft, table, sourceQuote), { index: 0, binding: {
+        tableIndex: 1, sourceType: 'source_quotes', sourceTableOrdinal: null, cellBindings: [], sourceQuotes: [sourceQuote]
+    } });
+    for (const rewritten of [body.replace('4.4', '4.6'), body.replace('dev-other | test-clean', 'dev-other test-clean')]) {
+        assert.equal(asrQuotedTableBinding({ ...draft, sections: [{ body: rewritten }] }, table, sourceQuote), null);
+    }
+    const moved = structuredClone(draft);
+    moved.tableBindings[0].cellBindings[4].sourceColumn = 2;
+    assert.equal(asrQuotedTableBinding(moved, table, sourceQuote), null);
+    preserveConferenceAsrTableHeaders(draft, { arxivId: 'conference:eccv:2026:conference-paper-id:eccv2026-4632',
+        sourceText: sourceQuote, structuredArtifacts: { sourceKind: 'conference_pdf', tables: [table] } });
+    assert.equal(draft.tableBindings[0], binding);
+});
