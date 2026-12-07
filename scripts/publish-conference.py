@@ -374,7 +374,7 @@ def git(repo, *args, check=True, binary=False):
         f'PD_GIT_{kind}_TIMEOUT_SECONDS', 180 if kind == 'ARCHIVE' else getattr(runtime, f'GIT_{kind}_TIMEOUT_SECONDS'),
         5 if kind == 'LOCAL' else 10, 300 if kind == 'LOCAL' else 900)
     command = ['git', '-C', str(repo), *args]
-    delays = (20, 45, None) if args[0] == 'ls-remote' else (None,)
+    delays = (30, 60, 60, None) if args[0] == 'ls-remote' else (None,)
     for delay in delays:
         try:
             raw = runtime._run_bounded_subprocess(

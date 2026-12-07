@@ -564,12 +564,12 @@ class ConferencePublishTests(unittest.TestCase):
         success = mock.Mock(returncode=0, timed_out=False, output_truncated=False,
                             stdout=b'published-oid\trefs/heads/main\n', stderr=b'')
         runner = mock.Mock()
-        runner._run_bounded_subprocess.side_effect = [failure, success, failure]
+        runner._run_bounded_subprocess.side_effect = [failure, failure, failure, success, failure]
         with mock.patch.object(M, '_git_process_runtime', return_value=runner), \
                 mock.patch.object(M.time, 'sleep') as pause:
             result = M.git(self.repo, 'ls-remote', 'origin', 'refs/heads/main')
             self.assertEqual(result.stdout, 'published-oid\trefs/heads/main\n')
-            pause.assert_called_once_with(20)
+            self.assertEqual(pause.call_args_list, [mock.call(30), mock.call(60), mock.call(60)])
             pause.reset_mock()
             with self.assertRaisesRegex(M.ConferencePublicationError, 'Git push 失败（exit 128）'):
                 M.git(self.repo, 'push', 'origin', 'main')
