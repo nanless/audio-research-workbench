@@ -466,7 +466,8 @@ class ConferencePublishTests(unittest.TestCase):
         generation_sha = 'b' * 64
         records = []
         permits = []
-        for rule, anchors in M._AUDIT_MARKDOWN_ANCHORS.items():
+        for rule in (M._AUDIT_RULE_4833, M._AUDIT_RULE_4882):
+            anchors = M._AUDIT_MARKDOWN_ANCHORS[rule]
             body = '\n\n'.join(anchors)
             record = self.record(f'content/posts/{rule}.md', f'---\ntitle: audit\n---\n{body}\n'.encode())
             record['paperId'] = M._AUDIT_PAPERS_BY_RULE[rule]
@@ -512,6 +513,26 @@ class ConferencePublishTests(unittest.TestCase):
         self.assertEqual([len(failure['issues']) for failure in failures], [1, 2])
         self.assertTrue(all(failure['stage'] == 'text' and 'model' not in failure for failure in failures))
         self.assertIsNone(M.saved_source_audit_failure(index, repaired))
+
+    def test_emnlp_source_audit_requires_visible_wrong_claims_in_the_registered_order(self):
+        for rule, changed in (
+                (M._AUDIT_RULE_2618, ('Turn-Taking Naturalness PP-DG Moshi |  |',
+                                     'Instruction Following PP-DG | Turn-Taking Naturalness Moshi |')),
+                (M._AUDIT_RULE_91, ('PercA | PropI- PropI- PropA', 'PropI-PercA | PropI-PropA')),
+                (M._AUDIT_RULE_1272, ('感知单元字符', '感知词元'))):
+            with self.subTest(rule=rule):
+                anchors = M._AUDIT_PROSE_ANCHORS.get(rule) or M._AUDIT_MARKDOWN_ANCHORS[rule]
+                wrong, = anchors
+                repaired = wrong.replace(*changed)
+                self.assertNotEqual(wrong, repaired)
+                self.assertTrue(M._audit_matches_registered_claims(rule, anchors))
+                self.assertTrue(M._audit_visible_claims(rule, wrong, anchors))
+                self.assertFalse(M._audit_matches_registered_claims(rule, [repaired]))
+                self.assertFalse(M._audit_visible_claims(rule, repaired, anchors))
+                self.assertFalse(M._audit_visible_claims(rule, f'```md\n{wrong}\n```', anchors))
+                self.assertFalse(M._audit_visible_claims(rule, f'{wrong}\n\n{wrong}', anchors))
+        prose, = M._AUDIT_PROSE_ANCHORS[M._AUDIT_RULE_1272]
+        self.assertFalse(M._audit_visible_claims(M._AUDIT_RULE_1272, f'`{prose}`', [prose]))
 
     def test_table_audit_needs_one_visible_complete_markdown_anchor(self):
         anchor, = M._AUDIT_MARKDOWN_ANCHORS[M._AUDIT_RULE_4833]

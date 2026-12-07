@@ -2034,12 +2034,32 @@ _AUDIT_PDF_MAX_BYTES = 64 * 1024 * 1024
 _AUDIT_BATCH_CONTRACT = 'conference-source-audit-batch-v1'
 _AUDIT_RULE_4833 = 'eccv2026-4833-table2-split-model-row'
 _AUDIT_RULE_4882 = 'eccv2026-4882-tables4-and6-merged-cells'
+_AUDIT_RULE_2618 = 'emnlp2026-main2618-table8-misaligned-columns'
+_AUDIT_RULE_1272 = 'emnlp2026-findings1272-density-count-unit'
+_AUDIT_RULE_91 = 'emnlp2026-findings91-table2-evidence-conditions'
 _AUDIT_PAPERS_BY_RULE = {
     _AUDIT_RULE: _AUDIT_PAPER,
     _AUDIT_RULE_4833: 'conference:eccv:2026:conference-paper-id:eccv2026-4833',
     _AUDIT_RULE_4882: 'conference:eccv:2026:conference-paper-id:eccv2026-4882',
+    _AUDIT_RULE_2618: 'conference:emnlp:2026:conference-paper-id:2026.emnlp-main.2618',
+    _AUDIT_RULE_1272: 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.1272',
+    _AUDIT_RULE_91: 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.91',
+}
+_AUDIT_PROSE_ANCHORS = {
+    _AUDIT_RULE_1272: ('统计感知单元字符在整体中的占比',),
 }
 _AUDIT_MARKDOWN_ANCHORS = {
+    _AUDIT_RULE_91: (
+        '| Bias Type | PercI- PercA | PercI- PropA | PercA | PropI- PropI- PropA |\n'
+        '| --- | --- | --- | --- | --- |\n'
+        '| BIAS_IMAGE | 56.2 | 50.0 | 33.0 | 24.0 |',
+    ),
+    _AUDIT_RULE_2618: (
+        '|  | Instruction Following Moshi | Instruction Following PP | Turn-Taking Naturalness PP-DG Moshi |'
+        '  | Turn-Taking Naturalness PP | Turn-Taking Naturalness PP-DG |\n'
+        '| --- | --- | --- | --- | --- | --- | --- |\n'
+        '|  | 1.44 | 2.96 | 3.40 | 3.09 | 3.37 | 3.75 |',
+    ),
     _AUDIT_RULE_4833: (
         '|  | 67.1 | 72.9 | 80.2 | 66.8 65.0 70.4 |\n| Omni-RRM-7B (sft+rl) |  |  |  |  |',
     ),
@@ -2059,6 +2079,19 @@ _AUDIT_MARKDOWN_ANCHORS = {
     ),
 }
 _AUDIT_FINDINGS = {
+    _AUDIT_RULE_91: (
+        '独立封存 PDF 来源审查：PDF 第 7 页 Table 2 的四列依次为 PercI-PercA、PercI-PropA、'
+        'PropI-PercA 和 PropI-PropA。解读表把第三列开头移入第四列，造成条件错配。'
+        'Qwen2.5 的 BIAS_IMAGE 四列为 56.2、50.0、33.0、24.0，'
+        'Gemma4 为 63.1、57.3、53.4、46.5，须保持各数值与原条件的对应。',),
+    _AUDIT_RULE_2618: (
+        '独立封存 PDF 来源审查：PDF 第 9 页 Table 8 依次列出 Instruction Following 与 '
+        'Turn-Taking Naturalness，各组内均为 Moshi、PP、PP-DG。新稿第 4、5 格错合表头，'
+        '还将 TEA 名称与其 1.44、2.96、3.40、3.09、3.37、3.75 六项均值拆行。须逐项恢复原表归属。',),
+    _AUDIT_RULE_1272: (
+        '独立封存 PDF 来源审查：PDF 第 2 页及第 5 页公式 (5) 均以词元为单位计算感知密度。'
+        '分子是感知词元数，分母是完整推理链词元数。新稿“统计感知单元字符在整体中的占比”'
+        '将词元改成了字符，须按原定义修正。',),
     _AUDIT_RULE: ('独立封存 PDF 来源审查：Table 5 中设置 (c) 与 Ours 的 41.84% 和 53.27% '
                   '属于 VGGSound-Duet 边界框组的 CIoU@0.3。掩膜组对应 25.62 和 33.59，原正文混用了评测分组。',),
     _AUDIT_RULE_4833: (
@@ -2080,6 +2113,25 @@ _AUDIT_FINDINGS = {
 # Each rule names the physical page, printed caption, and the source regions
 # containing the header and relevant rows. A row can span two print baselines.
 _AUDIT_PDF_TABLES = {
+    _AUDIT_RULE_91: (
+        (7, 2, 'Table 2: Modality bias distribution averaged over all',
+         (98, 145, 176, 205, 235, 276),
+         ((71, 85, ('Bias Type', 'PercI- PercA', 'PercI- PropA', 'PropI- PercA', 'PropI- PropA')),
+          (97, 101, ('BIAS_IMAGE', '56.2', '50.0', '33.0', '24.0')),
+          (142, 146.5, ('BIAS_IMAGE', '63.1', '57.3', '53.4', '46.5'))),
+         ('PercI-', 'PropI-', 'PercA', 'PropA', 'Qwen2.5', 'Gemma4', '56.2', '50.0', '33.0', '24.0',
+          '63.1', '57.3', '53.4', '46.5')),
+    ),
+    _AUDIT_RULE_2618: (
+        (9, 8, 'Table 8: Multi-turn dialogue evaluation on a 5-point Likert',
+         # Use a separate grouped-header check below. The six sublabels and
+         # TEA means each have an unambiguous left-to-right physical position.
+         (70, 95, 125, 150, 185, 215, 245, 276),
+         ((149, 153, ('', 'Moshi', 'PP', 'PP-DG', 'Moshi', 'PP', 'PP-DG')),
+          (165, 172, ('TEA', '1.44', '2.96', '3.40', '3.09', '3.37', '3.75'))),
+         ('Instruction Following', 'Turn-Taking Naturalness', 'Moshi', 'PP-DG',
+          'TEA', '1.44', '2.96', '3.40', '3.09', '3.37', '3.75')),
+    ),
     _AUDIT_RULE_4833: (
         (10, 2, 'Table 2: Main results on multi-modal preference benchmarks.',
          (130, 226, 264, 327, 379, 415, 447, 484),
@@ -2179,14 +2231,33 @@ def _audit_pdf_tables(pdf, rule, excerpts):
     with fitz.open(stream=pdf, filetype='pdf') as document:
         for (number, table, caption, bounds, expected_rows, tokens), excerpt in zip(tables, excerpts):
             label = f'PDF 第 {number} 页 Table {table}'
-            if not excerpt.startswith(caption) or not all(token in excerpt for token in tokens):
+            caption_below = rule == _AUDIT_RULE_91
+            has_caption = caption in excerpt if caption_below else excerpt.startswith(caption)
+            if not has_caption or not all(token in excerpt for token in tokens):
                 raise ConferencePublicationError(f'{label} 封存逐字引文缺少原表标题或数据')
             if not tokens and any(' '.join(cells) not in ' '.join(excerpt.split()) for _, _, cells in expected_rows):
                 raise ConferencePublicationError(f'{label} 封存逐字引文缺少完整原表行')
             captions = [(page.number, rect) for page in document for rect in page.search_for(caption)]
-            if len(captions) != 1 or captions[0][0] != number - 1 or captions[0][1].y1 >= expected_rows[0][0]:
+            if len(captions) != 1 or captions[0][0] != number - 1:
+                raise ConferencePublicationError(f'{label} 的印刷表标题未能唯一定位')
+            caption_rect = captions[0][1]
+            if (caption_below and caption_rect.y0 <= expected_rows[-1][1]) or (
+                    not caption_below and caption_rect.y1 >= expected_rows[0][0]):
                 raise ConferencePublicationError(f'{label} 的印刷表标题未能唯一定位')
             words = document[number - 1].get_text('words')
+            grouped_header = None
+            if rule == _AUDIT_RULE_2618:
+                headers = []
+                for left, right, expected in (
+                        (96, 185, 'Instruction Following'), (185, 276, 'Turn-Taking Naturalness')):
+                    cells = sorted((word for word in words
+                                    if left <= word[0] < right and 135 <= word[1] <= 140),
+                                   key=lambda word: word[0])
+                    if ' '.join(word[4] for word in cells) != expected:
+                        raise ConferencePublicationError(f'{label} 的两组指标表头未通过核对')
+                    headers.append({'text': expected, 'wordBboxes': [
+                        [round(coord, 3) for coord in word[:4]] for word in cells]})
+                grouped_header = headers
             rows = []
             for top, bottom, expectations in expected_rows:
                 row = []
@@ -2198,9 +2269,32 @@ def _audit_pdf_tables(pdf, rule, excerpts):
                         raise ConferencePublicationError(f'{label} 的行列坐标或原值未通过核对：{expected}')
                     row.append({'text': seen, 'wordBboxes': [[round(coord, 3) for coord in word[:4]] for word in matched]})
                 rows.append(row)
-            proofs.append({'pdfPage': number, 'table': table, 'caption': caption,
-                           'captionBbox': [round(coord, 3) for coord in captions[0][1]], 'rows': rows})
+            proof = {'pdfPage': number, 'table': table, 'caption': caption,
+                     'captionBbox': [round(coord, 3) for coord in captions[0][1]], 'rows': rows}
+            if grouped_header is not None:
+                proof['groupedHeader'] = grouped_header
+            proofs.append(proof)
     return proofs
+
+
+def _audit_pdf_density_units(pdf, excerpts):
+    import fitz
+    phrase = 'ratio of perception tokens'
+    if len(excerpts) != 1 or phrase not in excerpts[0]:
+        raise ConferencePublicationError('感知密度须绑定封存正文中词元定义的逐字引文')
+    targets = (
+        (2, phrase), (5, '4.2 Perception Density Reward'), (5, 'if token'),
+        (5, 'to a perception unit and 0 otherwise'), (5, 'Perception Density Ratio'),
+    )
+    matches = []
+    with fitz.open(stream=pdf, filetype='pdf') as document:
+        for number, target in targets:
+            boxes = document[number - 1].search_for(target) if len(document) >= number else []
+            if not boxes:
+                raise ConferencePublicationError('认证 PDF 缺少预期位置的词元计数定义')
+            matches.append({'pdfPage': number, 'quote': target,
+                            'wordBboxes': [[round(coord, 3) for coord in box] for box in boxes]})
+    return matches
 
 
 def _audit_visible_table_anchors(content, anchors):
@@ -2241,6 +2335,27 @@ def _audit_matches_registered_tables(rule, claims):
         for claim, anchor in zip(claims, anchors))
 
 
+def _audit_matches_registered_claims(rule, claims):
+    if rule in _AUDIT_PROSE_ANCHORS:
+        return isinstance(claims, (tuple, list)) and tuple(claims) == _AUDIT_PROSE_ANCHORS[rule]
+    return _audit_matches_registered_tables(rule, claims)
+
+
+def _audit_visible_claims(rule, content, claims):
+    if rule not in _AUDIT_PROSE_ANCHORS:
+        return _audit_visible_table_anchors(content, claims)
+    from publish_common import mask_protected_markdown_table_regions, markdown_inline_code_ranges
+
+    visible = mask_protected_markdown_table_regions(content)
+    protected = markdown_inline_code_ranges(visible)
+    for claim in claims:
+        position = visible.find(claim)
+        if content.count(claim) != 1 or position < 0 or any(
+                start < position + len(claim) and end > position for start, end in protected):
+            return False
+    return True
+
+
 def load_source_audit(filename, generation):
     """Read approved assertions after the normal process bundle is verified."""
     from git_file_bytes import read_regular_bytes
@@ -2262,14 +2377,14 @@ def load_source_audit(filename, generation):
     except (OSError, ValueError) as error:
         raise ConferencePublicationError('来源审查清单必须是真实、私有的固定路径：' + str(error)) from error
     identity = {key: generation[key] for key in ('conferenceId', 'processId', 'generationSha256')}
-    if not isinstance(manifest, dict) or conference_id != 'eccv-2026' \
+    if not isinstance(manifest, dict) or conference_id not in {'eccv-2026', 'emnlp-2026'} \
             or any(manifest.get(key) != value for key, value in identity.items()):
         raise ConferencePublicationError('来源审查清单格式、规则或 generation 身份不一致')
     batch = manifest.get('contract') == _AUDIT_BATCH_CONTRACT
     if batch:
         entries = manifest.get('assertions')
         if set(manifest) != {*identity, 'contract', 'assertions'} or not isinstance(entries, list) \
-                or not 1 <= len(entries) <= len(_AUDIT_MARKDOWN_ANCHORS) \
+                or not 1 <= len(entries) <= len(_AUDIT_MARKDOWN_ANCHORS) + len(_AUDIT_PROSE_ANCHORS) \
                 or any(not isinstance(entry, dict) for entry in entries):
             raise ConferencePublicationError('来源审查批清单格式不一致')
     else:
@@ -2279,13 +2394,14 @@ def load_source_audit(filename, generation):
     string_fields = {'rule', 'paperId', 'pagePath', 'pageSha256', 'analysisExecutionId', 'analysisSha256',
                      'readerArticleSha256', 'sourceSnapshotSha256', 'sourceTextSha256', 'pdfSha256'}
     span_fields = {'claims', 'excerpts'} if batch else {'claim', 'excerpt'}
-    rules = _AUDIT_MARKDOWN_ANCHORS if batch else {_AUDIT_RULE: None}
+    rules = {**_AUDIT_MARKDOWN_ANCHORS, **_AUDIT_PROSE_ANCHORS} if batch else {_AUDIT_RULE: None}
     for entry in entries:
         if set(entry) != string_fields | span_fields or any(not isinstance(entry[key], str) for key in string_fields) \
-                or entry['rule'] not in rules or entry['paperId'] != _AUDIT_PAPERS_BY_RULE[entry['rule']]:
+                or entry['rule'] not in rules or entry['paperId'] != _AUDIT_PAPERS_BY_RULE[entry['rule']] \
+                or not entry['paperId'].startswith(f"conference:{conference_id.rsplit('-', 1)[0]}:2026:"):
             raise ConferencePublicationError('来源审查清单格式、规则或 generation 身份不一致')
         if batch:
-            count = len(_AUDIT_MARKDOWN_ANCHORS[entry['rule']])
+            count = len(rules[entry['rule']])
             if any(not isinstance(entry[key], list) or len(entry[key]) != count for key in span_fields):
                 raise ConferencePublicationError('来源审查每条规则的正文与原表引文必须完整')
     if len({entry['paperId'] for entry in entries}) != len(entries):
@@ -2340,7 +2456,7 @@ def _load_source_audit_entry(audit, generation, state, shared):
             or binding.get('pdfSha256') != audit['pdfSha256']:
         raise ConferencePublicationError('来源审查的原分析、原全文或封存 PDF 字节有变化')
     filename = paper_id.rsplit(':', 1)[-1] + '.pdf'
-    pdf_file = under(RUNTIME, f'official-conference-acquisitions/eccv-2026/pdfs/{filename}', '来源审查官方 PDF')
+    pdf_file = under(RUNTIME, f"official-conference-acquisitions/{audit['conferenceId']}/pdfs/{filename}", '来源审查官方 PDF')
     pdf_limits = {'limit': _AUDIT_PDF_MAX_BYTES} if rule != _AUDIT_RULE else {}
     pdf = read_regular_bytes(pdf_file, **pdf_limits)
     if sha_bytes(pdf) != audit['pdfSha256']:
@@ -2363,14 +2479,19 @@ def _load_source_audit_entry(audit, generation, state, shared):
     else:
         claims = tuple(_audit_excerpt(reader, span, '待核正文表格') for span in audit['claims'])
         excerpts = [_audit_excerpt(text, span, '原表封存证据') for span in audit['excerpts']]
-        if not _audit_matches_registered_tables(rule, claims) or not _audit_visible_table_anchors(reader.decode(), claims):
+        if not _audit_matches_registered_claims(rule, claims) or not _audit_visible_claims(rule, reader.decode(), claims):
             raise ConferencePublicationError('来源审查与正式 Reader 的原表错误字节不一致')
         page_file = resolve_runtime_source_path(pages[0]['sourcePath'])
         page_bytes = read_regular_bytes(page_file)
-        if sha_bytes(page_bytes) != audit['pageSha256'] or not _audit_visible_table_anchors(page_bytes.decode(), claims):
+        _, page_body = parse_frontmatter_content(pages[0]['path'], page_bytes.decode())
+        if sha_bytes(page_bytes) != audit['pageSha256'] or not _audit_visible_claims(rule, page_body, claims):
             raise ConferencePublicationError('来源审查未命中当批发布页的原表错误字节')
         inputs.append((page_file, page_bytes))
-        proof.update(claimTexts=list(claims), tableEvidence=_audit_pdf_tables(pdf, rule, excerpts))
+        proof['claimTexts'] = list(claims)
+        if rule in _AUDIT_PROSE_ANCHORS:
+            proof['definitionEvidence'] = _audit_pdf_density_units(pdf, excerpts)
+        else:
+            proof['tableEvidence'] = _audit_pdf_tables(pdf, rule, excerpts)
     return _VerifiedSourceAudit({**proof, 'auditSha256': stable(proof)}, _SOURCE_AUDIT_AUTHORITY,
                                 [(filename, sha_bytes(raw), pdf_limits if filename == pdf_file else {})
                                  for filename, raw in inputs])
@@ -2392,7 +2513,7 @@ def saved_source_audit_failure(index, record, *, generation_sha256=None, protoco
                 or audit.get('pagePath') != record['path'] or audit.get('pageSha256') != record['sourceSha256'] \
                 or audit.get('reviewerKind') != 'independent-pdf-source-audit' or failure.get('stage') != 'text' \
                 or (audit['rule'] != _AUDIT_RULE and (audit.get('contract') != _AUDIT_BATCH_CONTRACT
-                    or not _audit_matches_registered_tables(audit['rule'], audit.get('claimTexts')))):
+                    or not _audit_matches_registered_claims(audit['rule'], audit.get('claimTexts')))):
             raise ConferencePublicationError('独立会议来源审查失败凭证身份不一致')
         if (not generation_sha256 or audit.get('generationSha256') == generation_sha256) \
                 and (not protocol or failure.get('protocol') == protocol):
@@ -2472,7 +2593,7 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                     and sha_bytes(table_context.encode()) == proof['claimTableContextSha256']
             else:
                 claims = proof.get('claimTexts')
-                matches = _audit_matches_registered_tables(rule, claims) and _audit_visible_table_anchors(content, claims)
+                matches = _audit_matches_registered_claims(rule, claims) and _audit_visible_claims(rule, body, claims)
             if not matches:
                 raise ConferencePublicationError('独立来源审查未命中同一页面的唯一原句')
             verified.assert_unchanged()
