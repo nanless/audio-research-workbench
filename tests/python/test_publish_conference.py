@@ -575,6 +575,30 @@ class ConferencePublishTests(unittest.TestCase):
                 M.git(self.repo, 'push', 'origin', 'main')
             pause.assert_not_called()
 
+    def test_registered_crop_audit_records_an_image_stage_refusal(self):
+        rule = M._AUDIT_RULE_3374_IMAGE
+        anchor, = M._AUDIT_PROSE_ANCHORS[rule]
+        record = self.record('content/posts/audited-crop.md',
+                             f'---\ntitle: audit\n---\n\n{anchor}\n'.encode())
+        record['paperId'] = M._AUDIT_PAPERS_BY_RULE[rule]
+        proof = {'contract': M._AUDIT_BATCH_CONTRACT, 'rule': rule, 'paperId': record['paperId'],
+                 'generationSha256': 'a' * 64, 'pagePath': record['path'],
+                 'pageSha256': record['sourceSha256'], 'claimTexts': [anchor],
+                 'reviewerKind': 'independent-pdf-source-audit'}
+        proof['auditSha256'] = M.stable(proof)
+        reviewer = FakeReviewer()
+        auditor = M._VerifiedSourceAudit(proof, M._SOURCE_AUDIT_AUTHORITY)
+        with mock.patch.object(M, 'load_publish_to_blog', return_value=reviewer):
+            with self.assertRaisesRegex(M.ConferencePublicationError, '独立 PDF 来源审查拒稿'):
+                M.review_pages(self.repo, [record], workers=1,
+                               source_audit=auditor, generation_sha256='a' * 64)
+        self.assertEqual(reviewer.calls, 0)
+        failure, = (M.PUBLICATION_ROOT / 'page-review-failures').glob('*.json')
+        saved = M.read_json(failure)
+        self.assertEqual(saved['stage'], 'image')
+        self.assertEqual(saved['sourceAudit'], proof)
+        self.assertEqual(M.saved_source_audit_failure(M._content_review_failure_index(), record), saved)
+
     def test_table_audit_needs_one_visible_complete_markdown_anchor(self):
         anchor, = M._AUDIT_MARKDOWN_ANCHORS[M._AUDIT_RULE_4833]
         self.assertTrue(M._audit_visible_table_anchors(f'正文。\n\n{anchor}\n', (anchor,)))

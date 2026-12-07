@@ -2044,7 +2044,10 @@ _AUDIT_RULE_4882 = 'eccv2026-4882-tables4-and6-merged-cells'
 _AUDIT_RULE_2618 = 'emnlp2026-main2618-table8-misaligned-columns'
 _AUDIT_RULE_1272 = 'emnlp2026-findings1272-density-count-unit'
 _AUDIT_RULE_91 = 'emnlp2026-findings91-table2-evidence-conditions'
+_AUDIT_RULE_3374_IMAGE = 'eccv2026-3374-figure3-truncated-table-overlap'
+_AUDIT_3374_CROP_SHA256 = 'f03c0e36805ccafaa7a973a641ba7217aa096d7e3cdccb05f70094dae11c3853'
 _AUDIT_PAPERS_BY_RULE = {
+    _AUDIT_RULE_3374_IMAGE: 'conference:eccv:2026:conference-paper-id:eccv2026-3374',
     _AUDIT_RULE: _AUDIT_PAPER,
     _AUDIT_RULE_4833: 'conference:eccv:2026:conference-paper-id:eccv2026-4833',
     _AUDIT_RULE_4882: 'conference:eccv:2026:conference-paper-id:eccv2026-4882',
@@ -2053,6 +2056,7 @@ _AUDIT_PAPERS_BY_RULE = {
     _AUDIT_RULE_91: 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.91',
 }
 _AUDIT_PROSE_ANCHORS = {
+    _AUDIT_RULE_3374_IMAGE: ('原论文 Figure 3：Qualitative comparison on single-person text-to-motion.',),
     _AUDIT_RULE_1272: ('统计感知单元字符在整体中的占比',),
 }
 _AUDIT_MARKDOWN_ANCHORS = {
@@ -2086,6 +2090,10 @@ _AUDIT_MARKDOWN_ANCHORS = {
     ),
 }
 _AUDIT_FINDINGS = {
+    _AUDIT_RULE_3374_IMAGE: (
+        '独立封存 PDF 来源审查：当前出版裁切的图像顶部包含上方表格被截断的残留，'
+        '可以读到 Pred、Btw 和 0.423 等表格项。它们位于封存 PDF 第 13 页 Figure 3 上方，'
+        '不属于动作序列与原图图注。须以完整原页显示，或确保裁切不再带入截断表格。',),
     _AUDIT_RULE_91: (
         '独立封存 PDF 来源审查：PDF 第 7 页 Table 2 的四列依次为 PercI-PercA、PercI-PropA、'
         'PropI-PercA 和 PropI-PropA。解读表把第三列开头移入第四列，造成条件错配。'
@@ -2282,6 +2290,57 @@ def _audit_pdf_tables(pdf, rule, excerpts):
                 proof['groupedHeader'] = grouped_header
             proofs.append(proof)
     return proofs
+
+
+def _audit_eccv3374_cropped_image(generation, paper_id, page_body, pdf, excerpts):
+    import fitz
+    from git_file_bytes import read_regular_bytes
+    from publish_common import parse_markdown_images
+
+    label = 'ECCV 3374 Figure 3 来源审查'
+    if len(excerpts) != 1 or 'Qualitative comparison on single-person text-to-motion' not in excerpts[0]:
+        raise ConferencePublicationError(f'{label} 缺少同篇已封存图片图注')
+    view = generation.get('figurePublicationView') or {}
+    matches = [item for item in view.get('nodeDerivation', {}).get('derivations', [])
+               if item.get('paperId') == paper_id and item.get('figureOrdinal') == 2
+               and item.get('sha256') == _AUDIT_3374_CROP_SHA256]
+    if len(matches) != 1:
+        raise ConferencePublicationError(f'{label} 未命中所登记的裁切图像字节')
+    item = matches[0]
+    target = item.get('reviewTarget', {})
+    frames = [asset for asset in generation.get('imageFiles', [])
+              if asset.get('path') == item.get('newImagePath') and asset.get('paperId') == paper_id
+              and asset.get('sourceSha256') == item['sha256']]
+    images = parse_markdown_images(page_body)
+    if len(frames) != 1 or sum(image['url'] == item.get('newUrl') for image in images) != 1 \
+            or target.get('displayMode') != 'source-pdf-figure-crop' or target.get('targetPrintedFigureNumber') != 3 \
+            or target.get('pdfPage') != 13 or target.get('originalPdfSha256') != sha_bytes(pdf):
+        raise ConferencePublicationError(f'{label} 未绑定实际页面的认证裁切图')
+    image_file = resolve_runtime_source_path(frames[0]['sourcePath'])
+    proof_file = resolve_runtime_source_path(item['proofPath'])
+    dirname = publication_dir(generation['conferenceId'], generation['processId']) / 'figure-crop-derivations'
+    if not image_file.is_relative_to(dirname) or not proof_file.is_relative_to(dirname):
+        raise ConferencePublicationError(f'{label} 裁切材料在固定目录之外')
+    png = read_regular_bytes(image_file, limit=_AUDIT_PDF_MAX_BYTES)
+    attached = read_regular_bytes(proof_file, limit=_AUDIT_PDF_MAX_BYTES)
+    crop_proof = parse_json_bytes(attached, proof_file)
+    check_self_hash(crop_proof, 'proofSha256')
+    if sha_bytes(png) != item['sha256'] or len(png) != frames[0]['size'] \
+            or crop_proof['proofSha256'] != item['proofSha256'] \
+            or crop_proof.get('originalPdfSha256') != sha_bytes(pdf):
+        raise ConferencePublicationError(f'{label} 裁切实物或派生证明字节不一致')
+    crop = crop_proof['geometryProof']['geometry']['cropBox']
+    with fitz.open(stream=pdf, filetype='pdf') as document:
+        page = document[12]
+        caption = page.search_for('Fig. 3: Qualitative comparison on single-person text-to-motion')
+        table_words = [word for word in page.get_text('words') if word[4] in {'Pred', '0.423'}
+                       and crop[0] <= word[0] < crop[2] and crop[1] <= word[1] < crop[1] + 9]
+        if len(caption) != 1 or not crop[1] + 100 < caption[0].y0 < crop[3] \
+                or sorted(word[4] for word in table_words) != ['0.423', 'Pred']:
+            raise ConferencePublicationError(f'{label} 原页未能证明所登记的顶部表格残片')
+    return {'pdfPage': 13, 'figureNumber': 3, 'pngSha256': item['sha256'], 'cropProofSha256': item['proofSha256'],
+            'cropBox': crop, 'retainedTableWords': [{'text': word[4], 'bbox': list(word[:4])} for word in table_words]}, \
+        [(image_file, png), (proof_file, attached)]
 
 
 def _audit_pdf_density_units(pdf, excerpts):
@@ -2496,13 +2555,21 @@ def _load_source_audit_entry(audit, generation, state, shared):
             raise ConferencePublicationError('来源审查未命中当批发布页的原表错误字节')
         inputs.append((page_file, page_bytes))
         proof['claimTexts'] = list(claims)
-        if rule in _AUDIT_PROSE_ANCHORS:
+        if rule == _AUDIT_RULE_3374_IMAGE:
+            proof['figureEvidence'], image_inputs = _audit_eccv3374_cropped_image(
+                generation, paper_id, page_body, pdf, excerpts)
+            inputs.extend(image_inputs)
+        elif rule in _AUDIT_PROSE_ANCHORS:
             proof['definitionEvidence'] = _audit_pdf_density_units(pdf, excerpts)
         else:
             proof['tableEvidence'] = _audit_pdf_tables(pdf, rule, excerpts)
     return _VerifiedSourceAudit({**proof, 'auditSha256': stable(proof)}, _SOURCE_AUDIT_AUTHORITY,
                                 [(filename, sha_bytes(raw), pdf_limits if filename == pdf_file else {})
                                  for filename, raw in inputs])
+
+
+def _source_audit_stage(rule):
+    return 'image' if rule == _AUDIT_RULE_3374_IMAGE else 'text'
 
 
 def saved_source_audit_failure(index, record, *, generation_sha256=None, protocol=None):
@@ -2519,7 +2586,8 @@ def saved_source_audit_failure(index, record, *, generation_sha256=None, protoco
                 or _AUDIT_PAPERS_BY_RULE.get(audit['rule']) != paper_id \
                 or audit.get('paperId') != paper_id or failure.get('paperId') != paper_id \
                 or audit.get('pagePath') != record['path'] or audit.get('pageSha256') != record['sourceSha256'] \
-                or audit.get('reviewerKind') != 'independent-pdf-source-audit' or failure.get('stage') != 'text' \
+                or audit.get('reviewerKind') != 'independent-pdf-source-audit' \
+                or failure.get('stage') != _source_audit_stage(audit['rule']) \
                 or (audit['rule'] != _AUDIT_RULE and (audit.get('contract') != _AUDIT_BATCH_CONTRACT
                     or not _audit_matches_registered_claims(audit['rule'], audit.get('claimTexts')))):
             raise ConferencePublicationError('独立会议来源审查失败凭证身份不一致')
@@ -2606,7 +2674,7 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 raise ConferencePublicationError('独立来源审查未命中同一页面的唯一原句')
             verified.assert_unchanged()
             findings = [{'severity': 'error', 'description': message} for message in _AUDIT_FINDINGS[rule]]
-            raise_content_review_failure(record, digest, protocol, 'text', findings,
+            raise_content_review_failure(record, digest, protocol, _source_audit_stage(rule), findings,
                 f'独立 PDF 来源审查拒稿: {relative}', sourceAudit=proof)
         previous_audit = saved_source_audit_failure(failures_by_page, record,
                                                      generation_sha256=generation_sha256, protocol=protocol)
