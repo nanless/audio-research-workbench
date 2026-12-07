@@ -2429,6 +2429,7 @@ def load_source_audit(filename, generation):
 
 def _load_source_audit_entry(audit, generation, state, shared):
     from git_file_bytes import read_regular_bytes
+    from markdown_hugo_gate import parse_frontmatter_content
 
     paper_id, rule = audit['paperId'], audit['rule']
     pages = [row for row in generation['files'] if row.get('kind') == 'paper' and row.get('paperId') == paper_id]
