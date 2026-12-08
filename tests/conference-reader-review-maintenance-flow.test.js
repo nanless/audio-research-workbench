@@ -269,6 +269,25 @@ test('synthetic real-adoption shape then new complete aggregate passes gate; cha
     const after=h.read(path.join(h.batchRoot,'adoption-after-state.json')).value;after.generation++;seal(after,'stateSha256');h.write(path.join(h.batchRoot,'adoption-after-state.json'),after);
     assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance({processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state}),/adoption baseline\/after CAS/);
 });
+test('parallel lane preserves the adopted-child guard and exact canonical batch snapshot',async t=>{
+    const h=setup(t);
+    await h.module.runReaderReviewMaintenanceBatch({manifestPath:h.manifestPath,directory:h.processDirectory,state:h.state(),shared:h.shared,options:{concurrency:1}},h.deps);
+    const state=h.state();state.status='complete';state.aggregate={syntheticOnly:true};state.completionReceiptSha256=sha('completed synthetic aggregate');seal(state,'stateSha256');
+    const stateFile=path.join(h.processDirectory,'state.json');h.write(stateFile,state);
+    const input={processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state};
+    const snapshot=h.module.snapshotPublicationMaintenanceRegistry(input),batchId=h.input.manifest.batchId;
+    assert.equal(snapshot.batches.length,1);
+    assert.equal(h.module.assertPublicationMaintenanceBatches(input,snapshot,[batchId]).batchIds[0],batchId);
+    for(const batchIds of [[],[batchId,batchId],[uid('outside the canonical registry')]]) {
+        assert.throws(()=>h.module.assertPublicationMaintenanceBatches(input,snapshot,batchIds),/subset invalid/);
+    }
+    const afterFile=path.join(h.batchRoot,'adoption-after-state.json'),after=h.read(afterFile).value;
+    after.generation++;seal(after,'stateSha256');h.write(afterFile,after);
+    // A correct outer snapshot is insufficient to bypass the existing deep guard.
+    assert.throws(()=>h.module.assertPublicationMaintenanceBatches(input,snapshot,[batchId]),/adoption baseline\/after CAS/);
+    fs.appendFileSync(path.join(h.batchRoot,'adoption.json'),' ');
+    assert.throws(()=>h.module.assertPublicationMaintenanceBatches(input,snapshot,[batchId]),/registry changed/);
+});
 test('synthetic independent continuation registers exact real partial-child set without changing complete process to partial',async t=>{
     const h=setup(t,{failTerminal:['synthetic-paper-0']});
     const args={manifestPath:h.manifestPath,directory:h.processDirectory,state:h.state(),shared:h.shared,options:{concurrency:1}};
@@ -515,8 +534,8 @@ test('historical fully adopted maintenance plus new complete aggregate does not 
 test('direct exported migration options cannot install a grant before exclusive maintenance admission',t=>{
     const h=setup(t),migration=migrationAdmissionHarness(h);
     for(const conflict of ['postprocessOnly','preserveFailedReaders','retryFailed','recoveryManifest','readerCorrections','sourceCorrections'])
-        assert.throws(()=>migration.run({readerReviewFeedback:h.manifestPath,[conflict]:conflict.endsWith('Manifest')?'/explicit-test-marker':true}),/exclusive normal feedback mode/);
-    assert.throws(()=>migration.run({readerReviewWindow:'/explicit-window-only'}),/exclusive normal feedback mode/);assert.deepEqual(migration.events,[]);
+        assert.throws(()=>migration.run({readerReviewFeedback:h.manifestPath,[conflict]:conflict.endsWith('Manifest')?'/explicit-test-marker':true}),/requires its exclusive mode/);
+    assert.throws(()=>migration.run({readerReviewWindow:'/explicit-window-only'}),/requires its exclusive mode/);assert.deepEqual(migration.events,[]);
 });
 
 

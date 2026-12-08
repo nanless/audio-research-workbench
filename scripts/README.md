@@ -17,6 +17,8 @@
 
 全仓库 JavaScript 模块图保持零循环依赖 SCC，由 `tests/architecture-scc-and-cycles.test.js` 持续守卫。
 
+会议发布时，`publish-conference.py` 将进程状态与完成凭证交给 `lib/conference-publication-author-replay-cli.js`。逐篇作者来源核验与已采纳的 Reader 修订批次核验并行执行，两项各最多使用四个只读工作线程。工作线程禁止访问网络和请求模型。两项核验全部通过后，入口重读进程状态、完成凭证和维护注册记录，确认核验期间没有变化。耗时记录写入标准错误，标准输出只含机器可读结果。
+
 ## 常用运维与可选 CLI
 
 | 命令 | 脚本 | 用途 |

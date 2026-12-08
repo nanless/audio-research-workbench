@@ -123,7 +123,7 @@ function loadPublicationExtractionSnapshot(sourceRoot, receiptName, receipt, ite
         || !/^[a-z0-9][a-z0-9._-]{0,164}\.(?:json|pdf|txt)$/.test(name))) fail('原2.3.0抽取文件名不安全');
     return require('./conference-source-upgrade').retainedLegacySnapshot(sourceRoot, names, receipt, item, { discovery });
 }
-function verifyPublicationAuthorSources({ runtimeRoot, state, completion }) {
+function preparePublicationAuthorSources({ runtimeRoot, state, completion }) {
     if (!path.isAbsolute(runtimeRoot || '')) fail('运行目录必须为绝对路径');
     const authority = state?.authority;
     const handle = discovery.loadDiscoveryHandle(
@@ -158,62 +158,69 @@ function verifyPublicationAuthorSources({ runtimeRoot, state, completion }) {
             receipts.set(record.receiptSha256, { name, record });
         }
     }
+    const completedById = new Map(completion.items.map(value => [value.paperId, value]));
     return items.map(([paperId, item]) => {
-        const completed = completion.items.find(value => value.paperId === paperId);
+        const completed = completedById.get(paperId);
         if (!same(completed, { paperId, analysisRunId: item.analysisRunId, sourceProof: item.sourceProof,
             analysisProof: item.analysisProof, pageProof: item.pageProof })) fail(`${paperId} 完成凭证与进程不一致`);
-        const replay = memberByIdentity.get(item.sourceIdentity);
-        if (!replay) fail(`${paperId} 不在已重放官方元数据集合中`);
-        if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) fail(`${paperId} 官方 PDF 不唯一`);
-        const candidate = replay.match.candidates[0];
-        const official = discovery.safeAbsoluteFile(path.join(catalog.candidateManifest.pdfRoot, candidate.path),
-            'publication official PDF', discovery.MAX_PDF_BYTES);
-        if (hash(official.bytes) !== candidate.sha256) fail(`${paperId} 官方 PDF 字节变化`);
+        const member = memberByIdentity.get(item.sourceIdentity);
+        if (!member) fail(`${paperId} 不在已重放官方元数据集合中`);
+        if (member.match.kind !== 'exact' || member.match.candidates.length !== 1) fail(`${paperId} 官方 PDF 不唯一`);
         const retained = receipts.get(item.sourceProof?.receiptSha256);
         if (!retained) fail(`${paperId} 封存来源凭证缺失`);
-        const sealed = loadPublicationExtractionSnapshot(sourceRoot, retained.name, retained.record, item);
-        const metadata = { ...replay.metadataRecord, conferenceId: replay.conference.id,
-            year: replay.conference.year, identity: replay.identity };
-        const metadataSha = hash(Buffer.from(`${JSON.stringify(canonical(metadata), null, 2)}\n`));
-        const discoveryBinding = sealed.metadata.discoveryBinding;
-        if (sealed.paperId !== paperId || sealed.sourceIdentity !== item.sourceIdentity
-            || sealed.metadata.sha256 !== metadataSha || sealed.pdf.sha256 !== candidate.sha256
-            || !same(discoveryBinding, { catalogSha256: replay.catalogSha256,
-                metadataSnapshotSha256: replay.metadataSnapshotSha256, metadataIndex: replay.metadataIndex,
-                metadataRecordSha256: replay.metadataRecordSha256 })
-            || ['requestSha256', 'receiptSha256', 'verificationSha256', 'textSha256', 'artifactsSha256', 'pdfSha256']
-                .some(key => sealed.verification[key] !== item.sourceProof?.[key])) fail(`${paperId} 官方与封存来源不一致`);
-        const loaded = adapter.loadConferenceAnalysis({ analysisRoot: path.join(runtimeRoot, 'conference-analysis-executions'),
-            executionId: item.analysisRunId });
-        const binding = loaded.source.sourceSnapshotBinding.sourceBinding;
-        if (loaded.run.status !== 'complete' || loaded.run.paperId !== paperId
-            || loaded.analysisFileSha256 !== item.analysisProof?.analysisSha256
-            || loaded.run.completionReceipt.receiptSha256 !== item.analysisProof?.completionReceiptSha256
-            || loaded.run.sourceSnapshotSha256 !== item.analysisProof?.sourceSnapshotSha256
-            || binding.metadataSha256 !== metadataSha || binding.pdfSha256 !== sealed.pdf.sha256
-            || binding.textSha256 !== sealed.text.sha256 || binding.artifactsFileSha256 !== sealed.artifacts.sha256
-            || hash(loaded.source.sourceDetails.text) !== sealed.text.sha256) fail(`${paperId} 分析来源快照不一致`);
-        const paper = loaded.analysis.papers[0];
-        const raw = metadata.authors || metadata.author || [];
-        const names = Array.isArray(raw)
-            ? raw.map(entry => {
-                if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-                    return typeof entry.name === 'string' ? entry.name.trim() : '';
-                }
-                return typeof entry === 'string' ? entry.trim() : '';
-            })
-            : typeof raw === 'string' ? raw.split(/\s*;\s*/).map(s => s.trim()).filter(Boolean) : [];
-        const officialMetadataAuthors = require('./reader-author-parser.js').extractOfficialConferenceMetadataAuthors(metadata, metadataSha);
-        if (!names.length || names.some(name => !name) || !same(paper.authors, names)
-            || !authors.canReuseReaderAuthorInputs(paper, loaded.source.sourceDetails, {
-                pdfBytes: official.bytes,
-                expectedPdfSha256: sealed.pdf.sha256,
-                officialMetadataAuthors,
-                expectedMetadataSha256: metadataSha
-            })) fail(`${paperId} 作者未从官方姓名全集与封存全文重放`);
-        return { paperId, analysisSha256: loaded.analysisFileSha256,
-            completionReceiptSha256: loaded.run.completionReceipt.receiptSha256,
-            sourceSnapshotSha256: loaded.run.sourceSnapshotSha256, authors: paper.apiReaderAuthors.authors };
+        return { runtimeRoot, sourceRoot, pdfRoot: catalog.candidateManifest.pdfRoot, paperId, item, replay: member, retained };
     });
 }
-module.exports = { verifyPublicationAuthorSources };
+function verifyPublicationAuthorSource({ runtimeRoot, sourceRoot, pdfRoot, paperId, item, replay, retained }) {
+    const candidate = replay.match.candidates[0];
+    const official = discovery.safeAbsoluteFile(path.join(pdfRoot, candidate.path),
+        'publication official PDF', discovery.MAX_PDF_BYTES);
+    if (hash(official.bytes) !== candidate.sha256) fail(`${paperId} 官方 PDF 字节变化`);
+    const sealed = loadPublicationExtractionSnapshot(sourceRoot, retained.name, retained.record, item);
+    const metadata = { ...replay.metadataRecord, conferenceId: replay.conference.id,
+        year: replay.conference.year, identity: replay.identity };
+    const metadataSha = hash(Buffer.from(`${JSON.stringify(canonical(metadata), null, 2)}\n`));
+    const discoveryBinding = sealed.metadata.discoveryBinding;
+    if (sealed.paperId !== paperId || sealed.sourceIdentity !== item.sourceIdentity
+        || sealed.metadata.sha256 !== metadataSha || sealed.pdf.sha256 !== candidate.sha256
+        || !same(discoveryBinding, { catalogSha256: replay.catalogSha256,
+            metadataSnapshotSha256: replay.metadataSnapshotSha256, metadataIndex: replay.metadataIndex,
+            metadataRecordSha256: replay.metadataRecordSha256 })
+        || ['requestSha256', 'receiptSha256', 'verificationSha256', 'textSha256', 'artifactsSha256', 'pdfSha256']
+            .some(key => sealed.verification[key] !== item.sourceProof?.[key])) fail(`${paperId} 官方与封存来源不一致`);
+    const loaded = adapter.loadConferenceAnalysis({ analysisRoot: path.join(runtimeRoot, 'conference-analysis-executions'),
+        executionId: item.analysisRunId });
+    const binding = loaded.source.sourceSnapshotBinding.sourceBinding;
+    if (loaded.run.status !== 'complete' || loaded.run.paperId !== paperId
+        || loaded.analysisFileSha256 !== item.analysisProof?.analysisSha256
+        || loaded.run.completionReceipt.receiptSha256 !== item.analysisProof?.completionReceiptSha256
+        || loaded.run.sourceSnapshotSha256 !== item.analysisProof?.sourceSnapshotSha256
+        || binding.metadataSha256 !== metadataSha || binding.pdfSha256 !== sealed.pdf.sha256
+        || binding.textSha256 !== sealed.text.sha256 || binding.artifactsFileSha256 !== sealed.artifacts.sha256
+        || hash(loaded.source.sourceDetails.text) !== sealed.text.sha256) fail(`${paperId} 分析来源快照不一致`);
+    const paper = loaded.analysis.papers[0];
+    const raw = metadata.authors || metadata.author || [];
+    const names = Array.isArray(raw)
+        ? raw.map(entry => {
+            if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+                return typeof entry.name === 'string' ? entry.name.trim() : '';
+            }
+            return typeof entry === 'string' ? entry.trim() : '';
+        })
+        : typeof raw === 'string' ? raw.split(/\s*;\s*/).map(s => s.trim()).filter(Boolean) : [];
+    const officialMetadataAuthors = require('./reader-author-parser.js').extractOfficialConferenceMetadataAuthors(metadata, metadataSha);
+    if (!names.length || names.some(name => !name) || !same(paper.authors, names)
+        || !authors.canReuseReaderAuthorInputs(paper, loaded.source.sourceDetails, {
+            pdfBytes: official.bytes,
+            expectedPdfSha256: sealed.pdf.sha256,
+            officialMetadataAuthors,
+            expectedMetadataSha256: metadataSha
+        })) fail(`${paperId} 作者未从官方姓名全集与封存全文重放`);
+    return { paperId, analysisSha256: loaded.analysisFileSha256,
+        completionReceiptSha256: loaded.run.completionReceipt.receiptSha256,
+        sourceSnapshotSha256: loaded.run.sourceSnapshotSha256, authors: paper.apiReaderAuthors.authors };
+}
+function verifyPublicationAuthorSources(input) {
+    return preparePublicationAuthorSources(input).map(verifyPublicationAuthorSource);
+}
+module.exports = { preparePublicationAuthorSources, verifyPublicationAuthorSources, verifyPublicationAuthorSource };

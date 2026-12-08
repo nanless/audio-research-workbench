@@ -1989,7 +1989,28 @@ require(${JSON.stringify(path.join(__dirname, '..', 'scripts/lib/conference-read
         fs.writeFileSync(path.join(aggregate, 'manifest.json'), JSON.stringify(manifest));
         fs.writeFileSync(path.join(aggregate, 'aggregate.md'), legacyBody.markdown);
     }
-    const formatCode = `import importlib.util,sys,json\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1])\nspec=importlib.util.spec_from_file_location('publisher_formats',Path(sys.argv[1])/'publish-conference.py')\np=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(p)${isolatedNoMaintenanceGuard}root=Path(sys.argv[3]);p.RUNTIME=root.parent;results={}\nfor folder in sorted(root.iterdir()):\n p.PAGE_ROOT=folder/'pages';p.PROCESS_ROOT=folder/'processes';p.AGGREGATE_ROOT=folder/'aggregates'\n try:\n  b=p.process_bundle('odyssey-2026',sys.argv[4]);results[folder.name]={'files':len(b['files']),'status':b['state']['status']}\n except p.ConferencePublicationError as error:\n  results[folder.name]={'error':str(error)}\nprint(json.dumps(results))`;
+    const formatCode = `import importlib.util,sys,json
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+spec=importlib.util.spec_from_file_location('publisher_formats',Path(sys.argv[1])/'publish-conference.py')
+p=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p)${isolatedNoMaintenanceGuard}root=Path(sys.argv[3]);p.RUNTIME=root.parent;results={}
+p.PROCESS_ROOT=p.RUNTIME/'conference-processes'
+canonical=p.PROCESS_ROOT/sys.argv[4]
+originals={name:(canonical/name).read_bytes() for name in ('state.json','completion-receipt.json')}
+try:
+ for folder in sorted(root.iterdir()):
+  p.PAGE_ROOT=folder/'pages';p.AGGREGATE_ROOT=folder/'aggregates'
+  for name in originals:
+   (canonical/name).write_bytes((folder/'processes'/sys.argv[4]/name).read_bytes())
+  try:
+   b=p.process_bundle('odyssey-2026',sys.argv[4]);results[folder.name]={'files':len(b['files']),'status':b['state']['status']}
+  except p.ConferencePublicationError as error:
+   results[folder.name]={'error':str(error)}
+finally:
+ for name,data in originals.items():
+  (canonical/name).write_bytes(data)
+print(json.dumps(results))`;
     const formats = JSON.parse(childProcess.execFileSync('bash', [path.join(__dirname, '..', 'scripts', 'python-runtime.sh'),
         '-c', formatCode, path.join(__dirname, '..', 'scripts'), f.files.conferencePageStagingDir,
         formatRoot, promoted.processId, noMaintenancePreload], { encoding: 'utf8' }));

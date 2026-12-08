@@ -17,6 +17,8 @@ This repository maintains three default LLM/API content workflows: daily digests
 
 The repository's JavaScript module graph enforces zero circular-dependency SCCs, guarded by `tests/architecture-scc-and-cycles.test.js`.
 
+For conference publication, `publish-conference.py` passes the process state and completion receipt to `lib/conference-publication-author-replay-cli.js`. Per-paper author-source verification and verification of adopted Reader maintenance batches run concurrently, with up to four read-only workers for each. Workers deny network access and model requests. Once both checks pass, the bridge rereads the state, completion receipt, and maintenance registry to confirm that they stayed unchanged. Standard error carries timing diagnostics. Standard output contains the machine-readable result.
+
 ## Operational & Optional CLIs
 
 | Command | Script | Purpose |

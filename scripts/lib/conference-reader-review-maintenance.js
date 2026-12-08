@@ -990,13 +990,13 @@ function validateStoredMaintenancePublicationView(batch,generation) {
         pins.push([item.proofPath,proof.sha256],[item.derivedSourcePath,item.sha256]);
     }
     const generationSha=sha(fs.readFileSync(generation.filename));
+    const assertUnchanged=coldEvidenceAssertion(()=>{
+        check(sha(fs.readFileSync(generation.filename))===generationSha,'stored maintenance generation changed');
+        self(generation.value.figurePublicationView,'viewSha256');
+        for(const [filename,expected] of pins)check(privateFileSha256(filename)===expected,'stored maintenance pin changed');
+    });
     return Object.freeze({rawFiles:structuredClone(view.rawFiles),rawImageFiles:structuredClone(view.rawImageFiles),
-        historicalImplementation:structuredClone(derivation.implementation||view.implementation||null),
-        assertUnchanged(){
-            check(sha(fs.readFileSync(generation.filename))===generationSha,'stored maintenance generation changed');
-            self(generation.value.figurePublicationView,'viewSha256');
-            for(const [filename,expected] of pins)check(privateFileSha256(filename)===expected,'stored maintenance pin changed');
-        }});
+        historicalImplementation:structuredClone(derivation.implementation||view.implementation||null),assertUnchanged});
 }
 function shouldUseStoredMaintenanceView(batch) {
     return fs.existsSync(batch.p.adoption)&&fs.existsSync(path.join(batch.p.root,'registration.json'));
@@ -1300,11 +1300,13 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     evidenceCache.set(cacheKey,batch);
     return batch;
 }
-function loadChild(batch,member) {
+function loadChild(batch,member,consume) {
     member=effectiveMember(batch,member);
     return withOrdinaryMaintenancePublicationColdRead({analysisRoot:batch.analysisRoot,executionId:member.executionId,
-        stagingRoot:require('../config').FILES.conferencePageStagingDir},()=>
-        adapter().loadConferenceReaderRevision({analysisRoot:batch.analysisRoot,executionId:member.executionId}));
+        stagingRoot:require('../config').FILES.conferencePageStagingDir},()=>{
+        const loaded=adapter().loadConferenceReaderRevision({analysisRoot:batch.analysisRoot,executionId:member.executionId});
+        return consume?requireSynchronousColdRead(consume(loaded)):loaded;
+    });
 }
 function registeredWindows(batch) {
     const root=path.join(batch.p.root,'windows');if(!fs.existsSync(root))return [];
@@ -2838,34 +2840,71 @@ async function runReaderReviewMaintenanceBatch({manifestPath,directory,state,sha
     };
     return lock(0);
 }
-function assertNoPendingReaderReviewMaintenance({processDirectory,analysisRoot,state}) {
+function publicationMaintenanceRegistry({processDirectory,analysisRoot,state}) {
     canonicalRoots(processDirectory,analysisRoot);
-    check(read(path.join(processDirectory,'state.json')).value.stateSha256===state.stateSha256,'publication FD state is stale');
+    const live=read(path.join(processDirectory,'state.json'));
+    check(live.value.stateSha256===state.stateSha256,'publication FD state is stale');
     const parent=path.join(processDirectory,'review-reader-maintenance'),declared=state.readerReviewMaintenanceObligations||[];
     check(Array.isArray(declared)&&declared.every(row=>UUID.test(row.batchId)&&SHA.test(row.manifestSha256)&&SHA.test(row.manifestFileSha256))
         &&new Set(declared.map(row=>row.batchId)).size===declared.length,'state maintenance obligation locators');
-    if(!fs.existsSync(parent)){check(declared.length===0,'state pending obligation directory missing');return true;}
-    check(fs.lstatSync(parent).isDirectory()&&!fs.lstatSync(parent).isSymbolicLink(),'maintenance registry directory');
-    const names=fs.readdirSync(parent);check(same(names.slice().sort(),declared.map(row=>row.batchId).sort()),'state/registry obligation set mismatch');
-    for(const batchId of names) {
-        check(UUID.test(batchId),'unexpected maintenance registry entry');
-        const p=paths(processDirectory,batchId),batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
-        check(same(obligation(batch),declared.find(row=>row.batchId===batchId)),'state/manifest obligation bytes mismatch');
-        check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
-        check(read(p.state).sha256!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
-        assertCurrentBatch(batch);check(state.status==='complete'&&read(p.state).value.stateSha256===state.stateSha256,'new complete process required');
-        const receipt=read(p.adoption).value;
-        for(const child of receipt.children) {
-            const loaded=loadChild(batch,batch.m.members.find(x=>x.paperId===child.paperId));
+    const registryPresent=fs.existsSync(parent);
+    let names=[];
+    if(!registryPresent)check(declared.length===0,'state pending obligation directory missing');
+    else {
+        check(fs.lstatSync(parent).isDirectory()&&!fs.lstatSync(parent).isSymbolicLink(),'maintenance registry directory');
+        names=fs.readdirSync(parent);
+        check(same(names.slice().sort(),declared.map(row=>row.batchId).sort()),'state/registry obligation set mismatch');
+    }
+    return {live,registryPresent,names,declared};
+}
+function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state},batchId,declared) {
+    check(UUID.test(batchId),'unexpected maintenance registry entry');
+    const p=paths(processDirectory,batchId),batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
+    check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
+    check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
+    check(read(p.state).sha256!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
+    assertCurrentBatch(batch);check(state.status==='complete'&&read(p.state).value.stateSha256===state.stateSha256,'new complete process required');
+    const receipt=read(p.adoption).value;
+    for(const child of receipt.children) {
+        loadChild(batch,batch.m.members.find(x=>x.paperId===child.paperId),loaded=>{
             assertReaderOutput(loaded,loaded.analysis.papers[0],loaded.parent.analysis.papers[0]);
             check(loaded.analysis.status==='complete'&&loaded.run.status==='complete','saved adopted Reader no longer complete');
             qualifyPublicationChild(loaded);
-        }
+        });
     }
+}
+function assertNoPendingReaderReviewMaintenance(input) {
+    const {names,declared}=publicationMaintenanceRegistry(input);
+    for(const batchId of names)assertPublicationMaintenanceBatch(input,batchId,declared.find(row=>row.batchId===batchId));
     return true;
 }
+// The canonical registry is independently read by every lane. Its raw state,
+// all manifest locators and the exact adopted receipts also fence the join.
+function snapshotPublicationMaintenanceRegistry(input) {
+    const {live,registryPresent,declared}=publicationMaintenanceRegistry(input);
+    check(same(live.value.readerReviewMaintenanceObligations||[],declared)
+        &&live.value.status===input.state.status,'publication FD state differs from canonical registry');
+    const batches=declared.slice().sort((a,b)=>a.batchId.localeCompare(b.batchId)).map(locator=>{
+        const {manifest,adoption}=paths(input.processDirectory,locator.batchId);
+        check(privateFileSha256(manifest)===locator.manifestFileSha256,'state/manifest obligation bytes mismatch');
+        const record=fs.existsSync(adoption)?read(adoption):null;
+        return {locator,adoptionFileSha256:record?.sha256??null,
+            children:Array.isArray(record?.value.children)?record.value.children.length:0};
+    });
+    return {stateFileSha256:live.sha256,registryPresent,batches};
+}
+function assertPublicationMaintenanceBatches(input,expectedRegistry,batchIds) {
+    const registry=snapshotPublicationMaintenanceRegistry(input);
+    check(same(registry,expectedRegistry),'publication maintenance registry changed');
+    const declared=new Map(registry.batches.map(({locator})=>[locator.batchId,locator]));
+    check(Array.isArray(batchIds)&&batchIds.length>0&&batchIds.every(id=>declared.has(id))
+        &&new Set(batchIds).size===batchIds.length,'publication maintenance worker batch subset invalid');
+    for(const batchId of batchIds)assertPublicationMaintenanceBatch(input,batchId,declared.get(batchId));
+    check(same(snapshotPublicationMaintenanceRegistry(input),registry),'publication maintenance registry changed');
+    return {batchIds};
+}
 module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
-    runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,readReaderMaintenanceSourceLineage,readScientificParentReplay,
+    runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};

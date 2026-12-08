@@ -625,10 +625,11 @@ def _validate_paper_tag_format(manifest):
             f'期望 64 位小写十六进制。')
 
 
-def verify_process_author_sources(state, completion):
+def verify_process_author_sources(state, completion, *, source_file_sha256):
     module = load_publish_to_blog()
-    payload = json.dumps({'runtimeRoot': str(RUNTIME), 'state': state, 'completion': completion},
-                         ensure_ascii=False).encode('utf-8')
+    inputs = {'runtimeRoot': str(RUNTIME), 'state': state, 'completion': completion,
+              'sourceFileSha256': source_file_sha256}
+    payload = json.dumps(inputs, ensure_ascii=False).encode('utf-8')
     if len(payload) > 64 * 1024 * 1024:
         raise ConferencePublicationError('会议作者来源核验输入超过上限')
     node = shutil.which('node')
@@ -650,8 +651,14 @@ def verify_process_author_sources(state, completion):
                    f'output_truncated={result.output_truncated}, '
                    f'stdout_utf8_bytes={len(result.stdout.encode())}, '
                    f'stderr_utf8_bytes={len(result.stderr.encode())}')
+    errors = []
+    for line in result.stderr.splitlines(keepends=True):
+        if line.startswith('[conference-author-replay] '):
+            print(line, end='', file=sys.stderr, flush=True)
+        else:
+            errors.append(line)
     if result.returncode != 0 or result.timed_out or result.output_truncated:
-        raise ConferencePublicationError('会议作者来源只读重放未完整完成（' + diagnostics + '）：' + str(result.stderr[-2000:]))
+        raise ConferencePublicationError('会议作者来源只读重放未完整完成（' + diagnostics + '）：' + ''.join(errors)[-2000:])
     try:
         proof = json.loads(result.stdout)
     except (ValueError, TypeError) as error:
@@ -770,7 +777,9 @@ def process_bundle(conference_id, process_id):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,80}', conference_id or ''):
         raise ConferencePublicationError('conferenceId 不安全')
     process_dir = PROCESS_ROOT / process_id
-    state = read_json(process_dir / 'state.json')
+    state_file = process_dir / 'state.json'
+    state_bytes = read_bytes(state_file)
+    state = parse_json_bytes(state_bytes, state_file)
     if state.get('processId') != process_id or state.get('status') != 'complete' \
             or state.get('authority', {}).get('conferenceId') != conference_id:
         raise ConferencePublicationError('会议 process 尚未以 complete 状态闭合')
@@ -778,7 +787,9 @@ def process_bundle(conference_id, process_id):
     if not isinstance(items, dict) or not items or any(item.get('status') != 'complete'
                                                        for item in items.values()):
         raise ConferencePublicationError('会议仍有未完成论文，拒绝发布')
-    completion = read_json(process_dir / 'completion-receipt.json')
+    completion_file = process_dir / 'completion-receipt.json'
+    completion_bytes = read_bytes(completion_file)
+    completion = parse_json_bytes(completion_bytes, completion_file)
     completion_body = dict(completion)
     declared = completion_body.pop('receiptSha256', None)
     if not SHA_RE.fullmatch(str(declared or '')) or stable(completion_body) != declared \
@@ -787,7 +798,8 @@ def process_bundle(conference_id, process_id):
             or state.get('completionReceiptSha256') != declared:
         raise ConferencePublicationError('completion receipt 与 process state 不闭合')
 
-    author_proofs = verify_process_author_sources(state, completion)
+    author_proofs = verify_process_author_sources(state, completion, source_file_sha256={
+        'state': sha_bytes(state_bytes), 'completion': sha_bytes(completion_bytes)})
 
     aggregate_proof = state.get('aggregate')
     if not isinstance(aggregate_proof, dict):
@@ -1393,6 +1405,7 @@ def _publication_figure_view_bundle(bundle, conference_id, process_id, *,
     if not node:
         raise ConferencePublicationError('出版图片冷重放需要 Node.js')
     module = load_publish_to_blog()
+    started = time.monotonic()
     with tempfile.TemporaryFile() as source_file:
         source_file.write(encoded); source_file.flush(); source_file.seek(0)
         result = module._run_bounded_subprocess(
@@ -1405,6 +1418,8 @@ def _publication_figure_view_bundle(bundle, conference_id, process_id, *,
             # of PDF figures; the 1,118-figure batch exceeds ten minutes.
             timeout_seconds=3600, max_output_bytes=16 * 1024 * 1024,
             pass_fds=(source_file.fileno(),))
+    print(f'[conference-figure-replay] elapsedMs={round((time.monotonic() - started) * 1000)}',
+          file=sys.stderr, flush=True)
     if result.returncode != 0 or result.timed_out or result.output_truncated:
         raise ConferencePublicationError('出版图片未通过真实 Node 来源冷重放：' + str(result.stderr[-2000:]))
     try:
@@ -1755,7 +1770,10 @@ def gate_fingerprint():
                     'reader_pdf_page_geometry.py', 'conference_publication_figure_view_replay.py',
                     'lib/conference-publication-figure-crop.js',
                     'lib/conference-publication-figure-crop-replay-cli.js',
-                    'lib/conference-publication-author-replay-cli.js', 'publish-to-blog.py',
+                    'lib/conference-publication-author-replay-cli.js',
+                    'lib/conference-publication-author-source.js',
+                    'lib/conference-publication-maintenance-pool.js', 'lib/publish-node-replay-worker.js',
+                    'publish-to-blog.py',
                     'lib/conference-reader-publication-evidence.js',
                     'lib/conference-retained-source-replay.js',
                     'lib/conference-reader-review-maintenance.js',

@@ -1,6 +1,7 @@
-import ast, pathlib, unittest, types, tempfile, json, os, shutil
+import ast, pathlib, unittest, types, tempfile, json, os, shutil, sys
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 CANDIDATE=ROOT/'scripts/publish-conference.py'
+SOURCE_FILE_SHA256={'state':'a'*64,'completion':'b'*64}
 class PublicationError(Exception): pass
 class BatchDeadlineTests(unittest.TestCase):
  def setUp(self):
@@ -10,11 +11,14 @@ class BatchDeadlineTests(unittest.TestCase):
    self.calls.append((command,kw)); fd=kw['pass_fds'][0]
    self.assertTrue(os.fstat(fd).st_size>0); self.assertEqual(len(kw['pass_fds']),1)
    with os.fdopen(os.dup(fd)) as captured:
-    self.assertEqual(json.load(captured),{'runtimeRoot':'/fixture/runtime','state':{'items':{'p':{}}},'completion':{'receipt':'fixture'}})
+    self.assertEqual(json.load(captured),{'runtimeRoot':'/fixture/runtime','state':{'items':{'p':{}}},
+                                        'completion':{'receipt':'fixture'},'sourceFileSha256':SOURCE_FILE_SHA256})
    return self.reply
-  self.scope={'json':json,'tempfile':tempfile,'shutil':types.SimpleNamespace(which=lambda s:'/fixture/node'),'ROOT':pathlib.Path('/fixture/root'),'RUNTIME':pathlib.Path('/fixture/runtime'),'os':os,'ConferencePublicationError':PublicationError,'load_publish_to_blog':lambda:types.SimpleNamespace(_run_bounded_subprocess=bounded)}
+  self.scope={'json':json,'tempfile':tempfile,'shutil':types.SimpleNamespace(which=lambda s:'/fixture/node'),'ROOT':pathlib.Path('/fixture/root'),'RUNTIME':pathlib.Path('/fixture/runtime'),'os':os,'sys':sys,'ConferencePublicationError':PublicationError,'load_publish_to_blog':lambda:types.SimpleNamespace(_run_bounded_subprocess=bounded)}
   exec(compile(ast.Module(body=[node],type_ignores=[]),str(CANDIDATE),'exec'),self.scope)
- def run_batch(self):return self.scope['verify_process_author_sources']({'items':{'p':{}}},{'receipt':'fixture'})
+ def run_batch(self):
+  return self.scope['verify_process_author_sources'](
+   {'items':{'p':{}}},{'receipt':'fixture'},source_file_sha256=SOURCE_FILE_SHA256)
  def test_complete_batch_one_native_node_fixed_deadline_and_output_cap(self):
   self.assertEqual(self.run_batch(),{'p':{'paperId':'p'}}); self.assertEqual(len(self.calls),1)
   command,kw=self.calls[0]

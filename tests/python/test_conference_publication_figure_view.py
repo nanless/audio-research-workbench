@@ -361,9 +361,12 @@ class PublicationFigureViewTests(unittest.TestCase):
         with patch.object(pub,'blog_repo',return_value=self.root),patch.object(pub,'image_repo',return_value=self.root), \
              patch.object(pub,'publication_dir',return_value=self.root),patch.object(pub,'shared_blog_repository_lock',side_effect=lambda *a,**k:nullcontext()), \
              patch.object(pub,'validate_generation',return_value=(g,{},{})),patch.object(pub,'require_content_review_runtime'), \
+             patch.object(pub,'content_review_protocol',return_value='1'*64), \
+             patch.object(pub,'target_bytes',side_effect=lambda repo,record:Path(record['sourcePath']).read_bytes()), \
              patch.object(pub,'review_pages',return_value={'status':'passed'}) as pages,patch.object(pub,'run_hugo',return_value={}), \
              patch.object(pub,'rewrite_unpublished_receipt') as seal,patch.object(pub,'commit_delta') as commit:
-            with self.assertRaises(pub.ConferencePublicationError):pub.review(CONFERENCE,PROCESS)
+            with self.assertRaisesRegex(pub.ConferencePublicationError,'出版图片仍有未解决问题'):
+                pub.review(CONFERENCE,PROCESS)
             pages.assert_called_once();seal.assert_not_called()
             with self.assertRaises(pub.ConferencePublicationError):pub.push(CONFERENCE,PROCESS)
             commit.assert_not_called()

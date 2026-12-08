@@ -3,6 +3,7 @@
 // no authenticated source, PDF derivation, Reader completion or publication pass.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 const LIB = path.join(ROOT, 'scripts/lib');
@@ -10,6 +11,21 @@ function runBoundary(t, kind, payload, mode = 0o600) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'publication-cli-json-boundary-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     const input = path.join(directory, 'input.json'), preload = path.join(directory, 'synthetic-api.cjs');
+    if (kind === 'author' && mode === 0o600) {
+        const runtimeRoot = fs.realpathSync(directory);
+        const processId = '88888888-8888-4888-8888-888888888888';
+        const processDirectory = path.join(runtimeRoot, 'conference-processes', processId);
+        fs.mkdirSync(processDirectory, { recursive: true });
+        const state = { processId }, completion = {};
+        const digest = (name, value) => {
+            const bytes = JSON.stringify(value);
+            fs.writeFileSync(path.join(processDirectory, name), bytes, { mode: 0o600 });
+            return createHash('sha256').update(bytes).digest('hex');
+        };
+        payload = { runtimeRoot, state, completion, sourceFileSha256: {
+            state: digest('state.json', state), completion: digest('completion-receipt.json', completion)
+        } };
+    }
     fs.writeFileSync(input, JSON.stringify(payload), { mode });
     // Intercept only the three named scientific/maintenance interfaces. The
     // actual CLI entry, private FD validation and deep/log-setup stay real.
@@ -38,7 +54,8 @@ Module._load = function(request, parent, isMain) {
         replayPublicationFigureCrops: async () => syntheticResult('replay')
     };
     if (resolved === targets.author) return {
-        verifyPublicationAuthorSources: () => [syntheticResult('author')]
+        preparePublicationAuthorSources: () => [{paperId:'synthetic'}],
+        verifyPublicationAuthorSource: ({paperId}) => ({...syntheticResult('author'),paperId})
     };
     if (resolved === targets.maintenance) return {
         assertNoPendingReaderReviewMaintenance: () => true
@@ -71,10 +88,10 @@ for (const [operation, payload] of [['derive', {}], ['replay', { expectedDerivat
     });
 }
 test('synthetic private author CLI: real deep logger cannot prefix JSON', t => {
-    const result = runBoundary(t, 'author', {runtimeRoot:'/synthetic-not-a-source',state:{processId:'synthetic'},completion:{}});
+    const result = runBoundary(t, 'author', {});
     assert.equal(result.status, 0, result.stderr);
     const expected = {verified:true,papers:[{synthetic:true,scientificQualification:false,
-        operation:'author',realDeepLoggerInitialized:true}]};
+        operation:'author',realDeepLoggerInitialized:true,paperId:'synthetic'}]};
     assert.deepEqual(JSON.parse(result.stdout), expected);
     assert.equal(result.stdout, JSON.stringify(expected));
 });

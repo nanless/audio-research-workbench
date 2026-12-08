@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**496** 个运行时文件（顶层 Node 93 · 顶层 Python 106 · `lib/` 内部库 297）。
+总计：**497** 个运行时文件（顶层 Node 93 · 顶层 Python 106 · `lib/` 内部库 298）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -214,7 +214,7 @@
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 
-## 内部支撑库（`scripts/lib/`）（297）
+## 内部支撑库（`scripts/lib/`）（298）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -259,6 +259,7 @@
 | `lib/conference-publication-author-source.js` | 发布只读回放已有来源；不建立新来源、重抽 PDF 或加载模型配置。 |
 | `lib/conference-publication-figure-crop-replay-cli.js` | Normal-publisher private FD bridge, never a model / network entry. |
 | `lib/conference-publication-figure-crop.js` | Publication display derivations only. No Reader or process writes, |
+| `lib/conference-publication-maintenance-pool.js` | 有界并行重放已采纳的会议 Reader 维护批次，按真实注册集合核对全部结果。 |
 | `lib/conference-queue.js` | 队列安排各会议的执行顺序，并保存进度；来源证据和操作锁由 process、publisher 管理。 |
 | `lib/conference-reader-active-candidate-replay.js` | Node 内部共享支撑模块 |
 | `lib/conference-reader-operator-apply.js` | Local Reader corrections use the normal parser and full qualification. They |
