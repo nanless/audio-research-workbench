@@ -1650,10 +1650,56 @@ function hasSourceMeasuredLossComparison(sentences) {
     });
 }
 
+const CODER_ROLE = /\b(?:coders?|raters?|annotators?|evaluators?)\b|编码(?:员|者)|标注(?:员|者)|评定(?:员|者)|评分(?:员|者)/iu;
+const CODER_RESULT_CONTEXT = /\b(?:inter[- ]?(?:coder|rater|annotator)[- ]+(?:agreement|reliability)|percent(?:age)?[- ]+agreement|cohen(?:['’]s)?\s+(?:kappa\b|κ)|agree(?:d|s)?\s+(?:with|on))\b|编码(?:员|者)间一致性|标注(?:员|者)间一致性|一致率|(?:Cohen|科恩)(?:的)?\s*(?:kappa\b|κ)/iu;
+const CODER_NON_RESULT = /\b(?:if|suppose|assuming|hypothetical|example|illustrat(?:ive|ion)|would|could|planned|desired|expected|anticipated|previous|prior|earlier|according to|reported by|not (?:observed|measured|reported)|(?:(?:promised|target|threshold|reference)\s+(?:values?|rates?|kappa)))\b|\bet al\.(?:\s|$)|假设|示例|阈值|预计|预期|计划|引用|引述|转述|先前研究|既有研究|其他研究|未实测|未报告/iu;
+const CODER_OWN_OBSERVATION = /\b(?:this|our|the present)\s+(?:study|evaluation|experiment|analysis|sample)\b|\b(?:we\s+(?:observed|measured|obtained|found|report)|table\s+\d+\s+(?:reports|shows|summarizes)|the system['’]s codes?\s+agree(?:d|s)?|(?:the|both|two)\s+(?:two\s+)?(?:human\s+)?(?:coders?|raters?|annotators?)\s+agree(?:d|s)?\s+(?:with|on))\b|(?:本(?:研究|文|次评测)|实测|表\s*\d+\s*(?:报告|给出|显示))/iu;
+const CODER_KAPPA = String.raw`(?:(?:\bCohen(?:['’]s)?\s+|科恩(?:的)?\s*)?(?:\bkappa\b|(?<![\w])κ(?![\w])))`;
+const CODER_KAPPA_VALUE = String.raw`${CODER_KAPPA}\s*(?:=|:|：|为|是|of|was|were)?\s*([+−-]?(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+))(?![A-Za-z0-9_]|\.\d|\s*%)`;
+const CODER_PERCENT_VALUE = /(?:percent(?:age)?[- ]+agreement|(?:编码|标注|评定|评分)?一致率|\bagree(?:d|s)?\s+(?:with|on))[^\d%。;；:：]{0,36}(\d{1,3}(?:\.\d+)?)\s*%/giu;
+
+function coderAgreementMeasurements(sentence) {
+    const text = String(sentence || '').normalize('NFKC');
+    const result = { kappa: [], percent: [] };
+    if (!CODER_ROLE.test(text) || CODER_NON_RESULT.test(text)) return result;
+    const kappa = [...text.matchAll(new RegExp(CODER_KAPPA_VALUE, 'giu'))];
+    if (!CODER_RESULT_CONTEXT.test(text) && !kappa.length) return result;
+    result.kappa = kappa.map(match => Number(match[1].replace('−', '-')));
+    result.percent = [...text.matchAll(CODER_PERCENT_VALUE)].map(match => Number(match[1]));
+    const coReportedPercent = new RegExp(String.raw`(\d{1,3}(?:\.\d+)?)\s*%(?:\s+of\s+(?:judgments|ratings|codes))?\s*\(\s*${CODER_KAPPA_VALUE}`, 'giu');
+    result.percent.push(...[...text.matchAll(coReportedPercent)].map(match => Number(match[1])));
+    result.percent = [...new Set(result.percent.filter(value => value <= 100))];
+    result.kappa = [...new Set(result.kappa)];
+    return result;
+}
+
+function observedCoderAgreement(sourceText) {
+    const result = { kappa: new Set(), percent: new Set() };
+    if (!CODER_ROLE.test(String(sourceText || ''))) return result;
+    const sentences = String(sourceText || '').split(/\n\s*\n|[。！？!?]|\.(?=\s+[A-Z][A-Za-z])/u);
+    for (const sentence of sentences) {
+        const surface = sentence.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+        if (surface.length > 720 || !CODER_OWN_OBSERVATION.test(surface)) continue;
+        const measures = coderAgreementMeasurements(surface);
+        for (const key of Object.keys(result)) {
+            for (const value of measures[key]) result[key].add(value);
+        }
+    }
+    return result;
+}
+
+function hasBoundCoderAgreement(sentence, sourceMeasures) {
+    const result = coderAgreementMeasurements(sentence);
+    const keys = Object.keys(result);
+    return keys.some(key => result[key].length >= 2) && (!sourceMeasures
+        || keys.every(key => result[key].every(value => sourceMeasures[key].has(value))));
+}
+
 function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null) {
     if (!sourceText) return null;
     if (sourceHasMeasuredMetricTable(sourceText) || sourceCorpusCurationResult(sourceText)
         || sourceHasObservedOutcomeComparison(sourceText)) return true;
+    if (Object.values(observedCoderAgreement(sourceText)).some(values => values.size > 0)) return true;
     const values = Array.isArray(sentences) ? sentences : String(sourceText).trim()
         .split(/[。！？!?\n]|\.(?=\s+[A-Z][A-Za-z]|$)/)
         .map(sentence => sentence.trim()).filter(Boolean);
@@ -1742,6 +1788,8 @@ function stripDuplicatedLineFootnoteMarkers(text) {
 
 function coreSummaryQuantitativeResultState(text, sourceText = null, definedAcronyms = []) {
     const correctionRates = sourceBoundCorrectionRateObservations(text, sourceText);
+    const sourceCoderMeasures = CODER_ROLE.test(String(text || '')) && sourceText
+        ? observedCoderAgreement(sourceText) : null;
     const rawSentences = String(text || '').split(/[。！？!?\n]/);
     const candidates = rawSentences.map((rawSentence, sentenceIndex) => {
         const sentence = stripCoreSummaryNonResultNumerals(rawSentence.trim());
@@ -1777,6 +1825,7 @@ function coreSummaryQuantitativeResultState(text, sourceText = null, definedAcro
                 && CORE_SUMMARY_VERTEX_GESTURE_METRIC_PATTERN.test(sentence)
             || hasCoreSummaryStatisticalResult(metricText) || bayesianGroupResult || plannerSelection || correctionRates[sentenceIndex]?.metric
             || hasSourceBoundHitCountMetric(sentence, sourceText)
+            || hasBoundCoderAgreement(sentence, sourceCoderMeasures)
         ));
         const numericSentenceSurface = definedAcronyms.length
             ? stripDefinedMetricAcronymNumbers(sentence, definedAcronyms)
@@ -2339,6 +2388,10 @@ function validateCoreSummarySemanticContract(analysis, options = {}) {
     }
     if (softwareFunctionalResult && contentBody.includes(CORE_SUMMARY_RESULT_UNAVAILABLE)) {
         issues.push('原文已有可核的软件完整性与重复性验证结果，不能笼统声明没有关键定量结果；它不等于模型性能、移植性或感知质量');
+    }
+    if (sourceText && contentBody.includes(CORE_SUMMARY_RESULT_UNAVAILABLE)
+        && Object.values(observedCoderAgreement(sourceText)).some(values => values.size > 0)) {
+        issues.push('原文已有可核对的编码者一致性测量，不能声明没有关键定量结果');
     }
     if (corpusCurationResult && contentBody.includes(CORE_SUMMARY_RESULT_UNAVAILABLE)) {
         issues.push('原文已有可核的语料清洗质量结果，不能笼统声明没有关键定量结果；它们不等于模型性能实验');

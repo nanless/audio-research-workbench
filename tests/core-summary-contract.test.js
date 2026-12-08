@@ -79,6 +79,38 @@ test('统计公式、先验、超参数、孤立区间和文献数值不冒充�
 });
 
 
+test('实际编码者一致性不再被误判为缺少定量结果', () => {
+    const source = 'Table 4 reports intercoder reliability across the nine fields, treating the system as a third coder: '
+        + 'the two human coders agree with each other on\n88.0% of judgments (κ=0.790), the system with coder 1 on 80.4%\n'
+        + '(κ=0.679) and with coder 2 on 76.9% (κ=0.609).';
+    const validAnalysis = require('./valid-analysis-fixture').validAnalysisText();
+    const original = '在公开测试集的相同协议下，词错误率从 12.4% 降至 9.8%，指标方向和比较对象都能由原文结果核对。';
+    const result = '在 50 段录像的九字段评测中，系统与编码员 1 的总体一致率为 80.4%，与编码员 2 的总体一致率为 76.9%，'
+        + '两组均低于两名人工编码员之间的总体一致率 88.0%，对应的 Cohen κ 为 0.679、0.609，人工之间的 Cohen κ 为 0.790。';
+    const rejected = validAnalysis.replace(original, '原文未提供可核对的关键定量结果。');
+    assert.equal(classifySourceQuantitativeEvidence(source), true);
+    assert.match(validateCoreSummarySemanticContract(rejected, { sourceText: source }), /已有可核对的编码者一致性测量/u);
+    assert.equal(validateCoreSummarySemanticContract(validAnalysis.replace(original, result), { sourceText: source }), null);
+    assert.match(validateCoreSummarySemanticContract(validAnalysis.replace(original, result.replace('80.4%', '81.4%')),
+        { sourceText: source }), /指标名称/u);
+    assert.equal(classifySourceQuantitativeEvidence(
+        "In our evaluation two raters achieved Cohen’s kappa of 0.7."), true);
+    assert.equal(classifySourceQuantitativeEvidence(
+        'In our evaluation two raters showed percent agreement of 77%.'), true);
+    for (const otherSource of [
+        'Our study explains intercoder reliability and percent agreement, and two raters review 50 samples.',
+        'If our raters agreed on 80.4%, the hypothetical Cohen κ would be 0.679.',
+        'Two coders use a kappa threshold of 0.61 for determining substantial agreement.',
+        'Our study discusses the previous studies where coders reached percent agreement 80.4% (κ=0.679).',
+        "This study cites Taylor et al. who observed that two coders agree on 80.4% (κ=0.679).",
+        'Other researchers report percent agreement of 80.4% and Cohen κ of 0.679 for two coders.',
+        'Our study employs two coders and defines κ(i)=0.609 for sampling, with no reported intercoder measurements.'
+    ]) {
+        assert.equal(classifySourceQuantitativeEvidence(otherSource), false, otherSource);
+    }
+});
+
+
 test('统计摘要仍须同时写清设置、比较对象和方向', () => {
     const { validAnalysisText } = require('./valid-analysis-fixture.js');
     const oldResult = '在公开测试集的相同协议下，词错误率从 12.4% 降至 9.8%，指标方向和比较对象都能由原文结果核对。';

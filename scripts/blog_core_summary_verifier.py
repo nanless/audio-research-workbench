@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -885,6 +886,51 @@ def _validate_core_summary_source_grounded_claims(summary, source_text):
     return None
 
 
+_CODER_ROLE = re.compile(r"\b(?:coders?|raters?|annotators?|evaluators?)\b|编码(?:员|者)|标注(?:员|者)|评定(?:员|者)|评分(?:员|者)", re.IGNORECASE | re.ASCII)
+_CODER_RESULT_CONTEXT = re.compile(r"""\b(?:inter[- ]?(?:coder|rater|annotator)[- ]+(?:agreement|reliability)|percent(?:age)?[- ]+agreement|cohen(?:['’]s)?\s+(?:kappa\b|κ)|agree(?:d|s)?\s+(?:with|on))\b|编码(?:员|者)间一致性|标注(?:员|者)间一致性|一致率|(?:Cohen|科恩)(?:的)?\s*(?:kappa\b|κ)""", re.IGNORECASE | re.ASCII)
+_CODER_NON_RESULT = re.compile(r"\b(?:if|suppose|assuming|hypothetical|example|illustrat(?:ive|ion)|would|could|planned|desired|expected|anticipated|previous|prior|earlier|according to|reported by|not (?:observed|measured|reported)|(?:(?:promised|target|threshold|reference)\s+(?:values?|rates?|kappa)))\b|\bet al\.(?:\s|$)|假设|示例|阈值|预计|预期|计划|引用|引述|转述|先前研究|既有研究|其他研究|未实测|未报告", re.IGNORECASE | re.ASCII)
+_CODER_OWN_OBSERVATION = re.compile(r"""\b(?:this|our|the present)\s+(?:study|evaluation|experiment|analysis|sample)\b|\b(?:we\s+(?:observed|measured|obtained|found|report)|table\s+\d+\s+(?:reports|shows|summarizes)|the system['’]s codes?\s+agree(?:d|s)?|(?:the|both|two)\s+(?:two\s+)?(?:human\s+)?(?:coders?|raters?|annotators?)\s+agree(?:d|s)?\s+(?:with|on))\b|(?:本(?:研究|文|次评测)|实测|表\s*\d+\s*(?:报告|给出|显示))""", re.IGNORECASE | re.ASCII)
+_CODER_KAPPA = r"""(?:(?:\bCohen(?:['’]s)?\s+|科恩(?:的)?\s*)?(?:\bkappa\b|(?<![\w])κ(?![\w])))"""
+_CODER_KAPPA_VALUE = rf"{_CODER_KAPPA}\s*(?:=|:|：|为|是|of|was|were)?\s*([+−-]?(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+))(?![A-Za-z0-9_]|\.\d|\s*%)"
+_CODER_PERCENT_VALUE = re.compile(r"(?:percent(?:age)?[- ]+agreement|(?:编码|标注|评定|评分)?一致率|\bagree(?:d|s)?\s+(?:with|on))[^\d%。;；:：]{0,36}(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE | re.ASCII)
+
+
+def _coder_agreement_measurements(sentence):
+    text = unicodedata.normalize("NFKC", str(sentence or ""))
+    result = {"kappa": set(), "percent": set()}
+    if not _CODER_ROLE.search(text) or _CODER_NON_RESULT.search(text):
+        return result
+    kappas = re.findall(_CODER_KAPPA_VALUE, text, re.IGNORECASE | re.ASCII)
+    if not _CODER_RESULT_CONTEXT.search(text) and not kappas:
+        return result
+    result["kappa"] = {float(value.replace("−", "-")) for value in kappas}
+    percentages = _CODER_PERCENT_VALUE.findall(text)
+    co_reported = rf"(\d{{1,3}}(?:\.\d+)?)\s*%(?:\s+of\s+(?:judgments|ratings|codes))?\s*\(\s*{_CODER_KAPPA_VALUE}"
+    percentages.extend(match[0] for match in re.findall(co_reported, text, re.IGNORECASE | re.ASCII))
+    result["percent"] = {float(value) for value in percentages if float(value) <= 100}
+    return result
+
+
+def _observed_coder_agreement(source_text):
+    result = {"kappa": set(), "percent": set()}
+    if not _CODER_ROLE.search(str(source_text or "")):
+        return result
+    for sentence in re.split(r"\n\s*\n|[。！？!?]|\.(?=\s+[A-Z][A-Za-z])", str(source_text or "")):
+        surface = " ".join(unicodedata.normalize("NFKC", sentence).split())
+        if len(surface) > 720 or not _CODER_OWN_OBSERVATION.search(surface):
+            continue
+        for key, values in _coder_agreement_measurements(surface).items():
+            result[key].update(values)
+    return result
+
+
+def _has_bound_coder_agreement(sentence, source_measures):
+    result = _coder_agreement_measurements(sentence)
+    return any(len(values) >= 2 for values in result.values()) and (
+        source_measures is None or all(values <= source_measures[key] for key, values in result.items())
+    )
+
+
 def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, source_text=None):
     raw_summary = str(summary or '')
     use_executive = (
@@ -893,6 +939,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
     )
     summary = _core_summary_sentence_view(raw_summary)
     content_body = _core_summary_sentence_view(_strip_executive_abstract_bold_lead_ins(raw_summary)) if use_executive else summary
+    source_coder_measures = _observed_coder_agreement(source_text) if source_text else None
     count = len(re.findall(r'[\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]', summary))
     sentences = len(re.findall(r'[。！？!?]', summary))
     min_chars, max_chars = (700, 1400) if use_executive else (320, 600)
@@ -1154,6 +1201,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             or (source_defined_dnsmos and _has_affirmative_dnsmos_statement(sentence, dnsmos_metric, preceding, following))
             or _has_statistical_result(metric_sentence)
             or _has_source_bound_hit_count_metric(result_sentence)
+            or _has_bound_coder_agreement(result_sentence, source_coder_measures)
         ))
         return bool(
             has_metric and has_direction and numbers
@@ -1300,6 +1348,11 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
     corpus_result = _complete_corpus_curation_summary(content_body)
     if corpus_result and '原文未提供可核对的关键定量结果' in content_body:
         issues.append('摘要已报告语料清洗质量结果，不能笼统声明没有关键定量结果')
+    if source_coder_measures and any(source_coder_measures.values()):
+        if not has_complete_result:
+            issues.append('已有编码者一致性测量，但摘要没有写清比较对象、评测设置、指标、数值与方向')
+        if '原文未提供可核对的关键定量结果' in content_body:
+            issues.append('原文已有可核对的编码者一致性测量，不能声明没有关键定量结果')
     if not has_complete_result and not corpus_result and not _has_scoped_symbolic_demonstration(content_body) and '原文未提供可核对的关键定量结果' not in content_body:
         issues.append('缺少完整关键定量结果或明确不可得声明')
     if use_executive and source_text:
