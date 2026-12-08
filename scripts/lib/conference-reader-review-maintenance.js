@@ -2189,10 +2189,10 @@ function rejectedReaderRetryInput(loaded) {
     if (member?.feedbackMode !== 'corrective-assertion-v1' || loaded.analysis.status !== 'partial'
         || loaded.revision.mode !== 'reader-only') return null;
     // Grant loaders have already authenticated the fixed predecessor chain.
-    // A later window can fail before the output check while carrying the same
-    // rejected signed surface. Find the actual older output failure, rather
-    // than treating the follow-up seed failure as output evidence.
-    let previous = loaded.recoveryWindow?.failed || loaded;
+    // A rejected output may have been saved in the current window. If a
+    // later window stopped before checking the output, look for the actual
+    // rejection in its predecessors. A seed failure alone does not qualify.
+    let previous = loaded;
     while (previous && !(previous.analysis.readerRevisionProgress?.failures || []).some(failure =>
         (failure.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
             && failure.message === 'Text maintenance: rejected original claim survived')

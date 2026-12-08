@@ -329,7 +329,16 @@ test('源绑定 Reader 重试从签名父稿派生输入并保留实际失败正
         failures: [{code: 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY',
             message: 'Text maintenance: original parent Reader seed input or protected surface changed'}]}}};
     assert.deepEqual(rejectedReaderRetryInput({...scoped, recoveryWindow: {failed: latest}}), retry);
-    assert.equal(rejectedReaderRetryInput({...scoped, recoveryWindow: {failed: {...latest, recoveryWindow: null}}}), null);
+    const predecessorWithNoRejectedOutput = {...latest, recoveryWindow: null};
+    const sameWindow = {...loaded,
+        analysis: {...loaded.analysis, readerRevisionProgress: {attempts: 1,
+            failures: [{code: 'CONFERENCE_READER_REVIEW_CLAIM_REMAINS'}]}},
+        recoveryWindow: {failed: predecessorWithNoRejectedOutput}};
+    const originalWindow = structuredClone(sameWindow);
+    assert.deepEqual(rejectedReaderRetryInput(sameWindow), retry);
+    assert.deepEqual(sameWindow, originalWindow);
+    assert.equal(rejectedReaderRetryInput({...scoped,
+        recoveryWindow: {failed: predecessorWithNoRejectedOutput}}), null);
     assert.throws(() => rejectedReaderRetryInput({...loaded,
         analysis: {...loaded.analysis, papers: [{...child, analysis: '改写受保护事实'}]}}),
     /actual prior response and protected parent/);
