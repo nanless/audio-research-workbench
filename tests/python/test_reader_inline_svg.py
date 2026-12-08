@@ -152,6 +152,84 @@ class ReaderInlineSvgDependencyTest(unittest.TestCase):
                 renderer.validate_svg(bad)
             self.assertNotIsInstance(raised.exception, renderer.UnsupportedSvgDependency)
 
+    def test_multiscripts_admits_static_mathml_inside_foreign_object(self):
+        scripts = ('<mmultiscripts><munderover><mo movablelimits="false">∑</mo>'
+                   '<mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mn>2</mn></munderover>'
+                   '<mprescripts/><mi>A</mi><mrow/></mmultiscripts>')
+        for math_root in ('<math>', '<math xmlns="http://www.w3.org/1998/Math/MathML">'):
+            with self.subTest(math_root=math_root):
+                raw = svg(math_root + '<mstyle>' + scripts + '</mstyle></math>')
+                self.assertEqual(renderer.validate_svg(raw).encode(), raw)
+        right_scripts = '<mmultiscripts><mi>x</mi><mn>1</mn><mn>2</mn></mmultiscripts>'
+        raw = svg('<math>' + right_scripts + '</math>')
+        self.assertEqual(renderer.validate_svg(raw).encode(), raw)
+
+    def test_multiscripts_rejects_wrong_context_layout_and_active_content(self):
+        prefix = '<mmultiscripts><mi>x</mi>'
+        scripts = prefix + '<mprescripts/><mi>A</mi><mrow/></mmultiscripts>'
+        for body in (
+            scripts,
+            '<math><mrow><mprescripts/></mrow></math>',
+            '<math><mprescripts/></math>',
+            '<math><mmultiscripts xmlns="urn:wrong"><mi>x</mi><mi>i</mi><mi>a</mi></mmultiscripts></math>',
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            + scripts.replace('<mprescripts/>', '<mprescripts xmlns=""/>') + '</math>',
+            '<math>' + scripts.replace('<mi>A</mi>', '<mi xmlns="urn:wrong">A</mi>') + '</math>',
+            '<math>' + scripts.replace('<mprescripts/>', '<mprescripts class="false"/>') + '</math>',
+            '<math>' + scripts.replace('<mmultiscripts>', '<mmultiscripts onclick="attack()">') + '</math>',
+            '<math>' + scripts.replace('<mprescripts/>', '<mprescripts><mi>Q</mi></mprescripts>') + '</math>',
+            '<math>' + scripts.replace('<mprescripts/>', '<mprescripts>Q</mprescripts>') + '</math>',
+            '<math>' + scripts.replace('<mprescripts/>', '<mprescripts/><mprescripts/>') + '</math>',
+            '<math>' + scripts.replace('<mrow/>', '') + '</math>',
+            '<math>' + scripts.replace('<mi>x</mi>', '<mi>x</mi><mi>q</mi>') + '</math>',
+            '<math>' + scripts.replace('<mi>A</mi>', '<script>text</script>') + '</math>',
+            '<math>' + scripts.replace('<mi>A</mi>', '<mi href="https://example.invalid/">A</mi>') + '</math>',
+            '<math>' + scripts.replace('<mi>A</mi>', '<mi style="color:url(https://example.invalid/a)">A</mi>') + '</math>',
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError) as raised:
+                renderer.validate_svg(svg(body))
+            self.assertNotIsInstance(raised.exception, renderer.UnsupportedSvgDependency)
+
+    def test_colspan_accepts_only_the_verified_latexml_table_shape(self):
+        table = ('<table class="ltx_tabular"><tbody><tr class="ltx_tr">'
+                 '<td class="ltx_td" colspan="2">Control</td>'
+                 '</tr></tbody></table>')
+        for body in (table, table.replace('<table ', '<table xmlns="http://www.w3.org/1999/xhtml" ')):
+            with self.subTest(body=body):
+                raw = svg(body)
+                self.assertEqual(renderer.validate_svg(raw).encode(), raw)
+        self.assertEqual(renderer.render_svg(svg(table))[:8], b'\x89PNG\r\n\x1a\n')
+        for body in (
+            table.replace('class="ltx_tabular"', 'class="general_table"'),
+            table.replace('class="ltx_tr"', 'class="general_row"'),
+            table.replace('class="ltx_td"', 'class="general_cell"'),
+            table.replace('<tbody>', '').replace('</tbody>', ''),
+            table.replace('<td ', '<td xmlns="urn:foreign" '),
+            table.replace('<tr ', '<tr xmlns="http://www.w3.org/1999/xhtml" ').replace('<td ', '<td xmlns="" '),
+            table.replace('colspan="2"', 'rowspan="2"'),
+            table.replace('colspan="2"', 'colspan="0"'),
+            table.replace('colspan="2"', 'colspan="1000"'),
+            table.replace('colspan="2"', 'colspan="2px"'),
+            table.replace('colspan="2"', 'COLSPAN="2"'),
+            table.replace('colspan="2"', 'colspan="2" onclick="attack()"'),
+            table.replace('colspan="2"', 'colspan="2" style="color:url(https://example.invalid/red)"'),
+            table.replace('Control', '<a href="https://example.invalid/">Control</a>'),
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError) as raised:
+                renderer.validate_svg(svg(body))
+            self.assertNotIsInstance(raised.exception, renderer.UnsupportedSvgDependency)
+
+        unsealed_table_layout = (
+            '<svg id="figure" width="160" height="80" viewBox="0 0 160 80">'
+            '<foreignObject width="160" height="80" '
+            'style="--ltx-fo-width:12em;--ltx-fo-height:4em;--ltx-fo-depth:0em;font-size:10pt">'
+            '<span class="ltx_foreignobject_container"><span class="ltx_foreignobject_content">'
+            + table + '</span></span></foreignObject></svg>'
+        ).encode()
+        with self.assertRaises(renderer.UnsupportedSvgDependency) as raised:
+            renderer.validate_svg(unsealed_table_layout)
+        self.assertEqual(raised.exception.reason, 'external_latexml_layout_css')
+
     def test_rowspan_and_colspan_scoped_to_math_mtd_and_latexml_eqn_cell(self):
         for good in (
             svg('<span class="ltx_equation ltx_eqn_table"><span class="ltx_eqn_row">'
