@@ -313,7 +313,7 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                 need(sha(pdf_bytes) == files['source.pdf'], '显式页 PDF 字节在读取后变化')
                 with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
                     match = _explicit_page_match(document, figure['caption'], page_number,
-                                                 figure.get('label') or '')
+                                                 figure.get('label') or '', target=target)
                     if spec.get('bbox') is not None:
                         if paper_id in {'2612.05429', '2612.05554'}:
                             region = {'bbox': [float(value) for value in spec['bbox']]}

@@ -40,7 +40,26 @@ EDGE_GATE_CONTRACT = 'publication-figure-edge-crop-v1'
 EXPLICIT_PAGE_CONTRACT = 'reader-explicit-pdf-page-asset-v1'
 LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
 LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
-EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429'})
+EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429', '2612.08199'})
+# The HTML omits a prior PDF figure. Bind the only authorized cross-number
+# display to the original analysis input, caption, URL and unmodified source.
+_AVANT_CROSS_NUMBER_TARGET = {
+    'paperId': '2612.08199',
+    'figureOrdinal': 3,
+    'printedFigureNumber': 3,
+    'sourceUrl': 'https://arxiv.org/html/2612.08199v1/baseline.png',
+    'sourceDomSha256': '82945d81592312a2d583aeed0df5e3a45953ba9487d021a66de32d9612f5cfc4',
+    'mediaType': 'image/png',
+    'originalReaderPixelSha256': '371114b790e6160c38592348ea19a85eb0d269782a1d0a3cde0e81402d8b193c',
+    'captionSha256': 'f198998d4eed9b324a3304826aa745a1289bb2a3353fa3b8bea154adc6bd33df',
+    'explicitPdfPage': 5,
+    'sourceFiles': {
+        'source.txt': 'c597004ddb1027002e55ac67157b6f1a2943d084dadfad6836751230216ed182',
+        'source.pdf': 'ce231c64aa523d53281d39f0ab43d26ff63624c6d82bc0c88006307e71a98cd3',
+        'source-runtime.json': '6af5850fded4187d30bcfd227209fb27ce8b2a74dbbc3f76209c5b7295177a85',
+        'source-manifest.json': 'bfcdaff10e51511fd76fc56158b7bc5013ea229d722bde3476c39239a2ebf6b7',
+    },
+}
 
 # 与发布图片审查的确定性边缘门禁保持同一组阈值。两边必须一起修改，否则派生
 # 证明会声称一个审查并不使用的诊断。
@@ -375,7 +394,43 @@ def _page_caption_blocks(page):
     return blocks, captions
 
 
-def _explicit_page_match(document, sealed_caption, page_number, label):
+def _is_avant_cross_number_target(target):
+    if target.get('paperId') != _AVANT_CROSS_NUMBER_TARGET['paperId']:
+        return False
+    need(all(target.get(key) == value for key, value in _AVANT_CROSS_NUMBER_TARGET.items())
+         and not set(target).intersection({'figureRegionBBox', 'figureRegionContract',
+                                          'pdfCropOverride', 'assetBindingRewrite'}),
+         'avant_cross_number_target_identity_changed')
+    return True
+
+
+def _match_avant_cross_number_caption(document, sealed_caption, page_number, label):
+    body, displayed, projection, html_number = _caption_body_text(sealed_caption)
+    need(label in {'3', 'Figure 3:'} and html_number == '3' and page_number == 5,
+         'avant_cross_number_caption_or_page_changed')
+    candidates = []
+    for page in document:
+        for block in page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT):
+            text = _pdf_caption_text(block[4])
+            printed = re.fullmatch(r'Figure\s+([1-9][0-9]*)\s*[:.]?\s+(.+)', text)
+            if printed and printed.group(2) == body:
+                candidates.append((page.number + 1, printed.group(1), block))
+    need(len(candidates) == 1 and candidates[0][:2] == (5, '4'),
+         'avant_cross_number_full_caption_not_unique')
+    block = candidates[0][2]
+    page = document[page_number - 1]
+    page_text = ' '.join(_pdf_caption_text(item[4])
+                         for item in page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT))
+    return {
+        'page': page_number, 'captionBlock': block, 'rawCaption': block[4],
+        'pdfPrintedFigureNumber': 4, 'htmlPrintedFigureNumber': 3,
+        'pageFigureNumbers': ['4'], 'pageTextSha256': sha(page_text.encode()),
+        'captionPrefixSha256': sha(body[:80].encode()), 'captionPrefixMatched': False,
+        'displayedCaption': displayed, 'projection': projection, 'wholeBlock': True,
+    }
+
+
+def _explicit_page_match(document, sealed_caption, page_number, label, *, target=None):
     """Bind one explicitly named page to the current HTML caption prefix.
 
     The page number alone is not evidence. The page must contain the exact
@@ -383,6 +438,8 @@ def _explicit_page_match(document, sealed_caption, page_number, label):
     recorded, not required to equal the HTML number (the two inventories differ
     in the two authorized papers).
     """
+    if target is not None and _is_avant_cross_number_target(target):
+        return _match_avant_cross_number_caption(document, sealed_caption, page_number, label)
     need(type(page_number) is int and 1 <= page_number <= len(document),
          'explicit_page_number_out_of_range')
     body, displayed, projection, html_number = _caption_body_text(sealed_caption)
@@ -699,7 +756,7 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
     with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
         need(not document.needs_pass and 1 <= len(document) <= 2048,
              'explicit_page_pdf_not_supported')
-        match = _explicit_page_match(document, sealed, page_number, label)
+        match = _explicit_page_match(document, sealed, page_number, label, target=target)
         page = document[page_number - 1]
         media = list(page.mediabox)
         need(page.rotation == 0 and list(page.cropbox) == media and list(page.rect) == media
@@ -708,7 +765,9 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
              and media[2] * media[3] * (DPI / 72) ** 2 <= 16_000_000,
              'explicit_page_media_box_not_supported')
         bbox = target.get('figureRegionBBox')
-        if paper_id in {'2612.05429', '2612.05554'} and bbox is not None:
+        if _is_avant_cross_number_target(target):
+            region = None  # Whole page by contract. No separate crop rectangle is authorized.
+        elif paper_id in {'2612.05429', '2612.05554'} and bbox is not None:
             region = {'bbox': [float(v) for v in bbox]}
         else:
             region = detect_figure_region(document, page_number, sealed, match=match)
