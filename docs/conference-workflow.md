@@ -576,6 +576,8 @@ pending 由实际 state 定位器与私有目录共同核验；目录丢失不�
 
 完整页明确标示目标图及实际来源，审查只把其余内容当同页背景，不据此判错图。
 
+原页的作者文字或印刷图注可能与目标图相矛盾。解读已明确交代两者各自说了什么、图面能支持什么和观察局限，且未采信冲突说法时，审查仍记录这一来源差异。解读误读、未交代关键矛盾、错图、缺图和不可读仍会阻断发布。
+
 固定裁切规则不能覆盖的项须保持实际阻断，不接受自由矩形、猜补或删原图。
 
 ```bash
@@ -1259,16 +1261,16 @@ npm run conference:filter:run -- --apply --catalog neurips-2026.json --report ne
 # 4. 统一分析、评分、Reader 与页面暂存（也可用 conference:queue 配合 PD_CONFERENCE_QUEUE_CONCURRENCY 编排多会）
 npm run conference:process -- --apply --catalog neurips-2026.json --report neurips-2026-report.json --filter FILTER_UUID --concurrency 3
 
-# 5. 生成、三层审查、预演推送、正式推送与线上验收
+# 5. 生成、三层审查、正式推送与线上验收
 npm run conference:publish:generate -- --conference-id neurips-2026 --process-id PROCESS_UUID
 npm run conference:publish:review -- --conference-id neurips-2026 --process-id PROCESS_UUID
-npm run conference:publish:push -- --conference-id neurips-2026 --process-id PROCESS_UUID --dry-run
 npm run conference:publish:push -- --conference-id neurips-2026 --process-id PROCESS_UUID
 npm run conference:publish:verify -- --conference-id neurips-2026 --process-id PROCESS_UUID
 ```
 
 - `review` 阶段自动复用 `passed_image_registry`，避免重审未变页面的已通过图片。
-- `push` 阶段支持 `--dry-run`（仅校验索引与差异，不创建提交或推送）；正式推送完成后默认按 `PD_PAGES_DEPLOY_POLL_SECONDS`（默认 `10` 秒）与 `PD_PAGES_DEPLOY_TIMEOUT_SECONDS`（默认 `600` 秒）自动等待 GitHub Pages 部署完成（如需立即返回可传 `--no-wait-deploy`）。
+- 正式 `push` 在提交前核对来源、审查凭证、索引与精确差异。排查问题时可加 `--dry-run` 单独检查，这一步不会创建提交或推送。
+- 正式推送默认每隔 10 秒查询 GitHub Pages 部署状态，最多等待 600 秒。对应设置为 `PD_PAGES_DEPLOY_POLL_SECONDS` 和 `PD_PAGES_DEPLOY_TIMEOUT_SECONDS`。传 `--no-wait-deploy` 可以先返回，再完成部署和网页验收。
 
 ### 第 4 步：可选批后相对分校准与运行记分卡
 

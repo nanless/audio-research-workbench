@@ -23,7 +23,7 @@ ns={'os':os,'re':re,'Path':Path,'stat':stat,'hashlib':hashlib,'base64':base64,'j
     'PublishDataValidationError':Rejected,'REVIEW_IMAGE_MAX_BYTES':8*1024*1024,'REVIEW_IMAGE_MAX_EDGE':4096,
     'REVIEW_IMAGE_MAX_PIXELS':16*1024*1024,'REVIEW_IMAGE_MIME_TYPES':{'image/png'},
     '_IMAGE_REPO_SUFFIX_MIME':{'.png':'image/png'}}
-names={'_publication_figure_review_context_note','_open_review_image_under_directory','_load_review_image_from_local_repo',
+names={'_publication_figure_review_context_note','_publication_figure_note_for_url','_open_review_image_under_directory','_load_review_image_from_local_repo',
        '_load_review_image','_prepare_raster_for_review','_validate_image_signature','parse_markdown_images',
        '_review_image_context_regions','multimodal_review_images'}
 for node in tree.body:
@@ -53,6 +53,17 @@ class PublicationFigureReviewContextTests(unittest.TestCase):
         for phrase in ['只以已标明目标 Figure 的图元','不默认归属目标','即使同页另一图支持','真实科学冲突仍须作为 error','不自动通过']:
             self.assertIn(phrase,note)
         self.assertIn('Arabic subset results.',note)
+
+    def test_complete_original_page_distinguishes_attributed_source_conflict_from_reader_error(self):
+        for c in (context(), {
+                **context(), 'sourceNote': '原论文 PDF 第 2 页，本文讨论 Figure 3（完整原页；图注未完整抽取，以原页为准）',
+                'reviewTarget': {**context()['reviewTarget'], 'displayMode': 'source-pdf-attested-source-page-only-v1',
+                                 'completeTargetCaption': None, 'captionExtractionStatus': 'partial'}}):
+            note, _ = ns['_publication_figure_review_context_note'](URL, {URL: c})
+            self.assertIn('已明确归属相互矛盾的原文与图面', note)
+            self.assertIn('仅将原始来源自身的不一致记录为 info', note)
+            self.assertIn('局部解读仍采信冲突说法、遗漏必要区分', note)
+            self.assertIn('目标图本身缺失、残缺或不可读，仍须报 error', note)
 
     def test_attested_page_only_reports_missing_caption_without_scientific_exemption(self):
         for status in ['unavailable','partial']:
@@ -109,7 +120,7 @@ class PublicationFigureReviewContextTests(unittest.TestCase):
         requests=[];pins=[]
         def load(url,**kw):pins.append(kw);return {'media_type':'image/png','data':'fixture-only-not-a-real-model-input'}
         def fake_call(prompt,**kwargs):requests.append((prompt,kwargs));return '{"passed":true,"issues":[]}'
-        hooks={'plain_title_for_publish':lambda x:x,'_review_source_figure_semantics_note':lambda p:'',
+        hooks={'plain_title_for_publish':lambda x:x,'_review_source_figure_semantics_note':lambda p,**kwargs:'',
             '_load_review_image':load,'_digest_cover_review_expectation':lambda u:'',
             'call_llm_api':fake_call,'get_blog_review_max_tokens':lambda:4000,'parse_review_json':json.loads,
             'validate_review_payload':lambda value,**k:(value['passed'],value['issues']),
@@ -121,7 +132,7 @@ class PublicationFigureReviewContextTests(unittest.TestCase):
         self.assertIn('完整原页',requests[0][0]);self.assertIn('True complete target caption.',requests[0][0]);self.assertIn('完整解释。',requests[0][0])
     def test_bound_source_error_escapes_instead_of_becoming_content_or_fallback(self):
         def load(*a,**k):raise Rejected('real asset drift')
-        hooks={'plain_title_for_publish':lambda x:x,'_review_source_figure_semantics_note':lambda p:'',
+        hooks={'plain_title_for_publish':lambda x:x,'_review_source_figure_semantics_note':lambda p,**kwargs:'',
                '_load_review_image':load,'_linked_image_source_url':lambda *a:(_ for _ in ()).throw(AssertionError('outer fallback'))}
         with patch.dict(ns,hooks),patch.dict(os.environ,{'PAPER_ANALYZER_MODEL':'unit-test-only-no-api'}):
             with self.assertRaisesRegex(Rejected,'real asset drift'):
