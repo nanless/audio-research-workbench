@@ -1665,12 +1665,65 @@ function numberedCodeDatasetReleaseCandidates(sourceText) {
         {type:'dataset', url:dataset, sourceToken:notes[4], line}];
 }
 
+// LaTeXML flattens the publisher's three-column Availability table to one line per cell.
+function authorAvailabilityTableMatch(source, token, quoteOnly = false) {
+    if (!token || !/^https:\/\//.test(token) || !classifyRepositoryHostFacets(token)) return null;
+    const heading = /^Availability[ \t]*\r?\n/gm;
+    const matches = [];
+    for (const match of source.matchAll(heading)) {
+        const start = match.index;
+        if (quoteOnly ? start !== 0 : hasBlockingAttributionOrQuoteContext(source, start, start)) continue;
+        const tail = source.slice(start + match[0].length, start + 1800);
+        const lead = /^All released ([A-Za-z][A-Za-z0-9._-]{1,59}) (weights|models|checkpoints), ([^\n:]{4,350}) are publicly (?:accessible|available)(?: as of [A-Z][a-z]+ \d{1,2}, \d{4})?:\r?\nArtifact\r?\nLicense\r?\nPublic URL and scope\r?\n/.exec(tail);
+        if (!lead || hasNotReleasedContext(lead[0]) || THIRD_PARTY_RESOURCE.test(lead[0])) continue;
+        const project = lead[1];
+        if (!/\binference code\b/i.test(lead[3]) || !/\bdetector weights\b/i.test(lead[3])
+            || !/\baudit\b/i.test(lead[3])) continue;
+        if (!quoteOnly) {
+            const header = source.slice(0, Math.min(start, 2500));
+            if (/^References[ \t]*\r?$/m.test(source.slice(0, start))
+                || findTokenWithUrlBoundary(header, token) < 0) continue;
+            const workName = project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            if (!new RegExp(`^${workName}[ \\t]*$`, 'm').test(header)
+                || !new RegExp(`(?:^|\\n)${workName} is an? [^\\n]{0,260}\\b(?:released|open[- ]sourced)\\b`, 'm').test(header)) continue;
+        }
+        const rows = /^([^\n\r]{1,100})\r?\n([A-Za-z0-9.+-]{2,30})\r?\n(https:\/\/[^\s(]+)(?:[ \t]+\([^\n\r]{1,240}\))?(?=\r?\n|$)\r?\n?/;
+        const entries = [];
+        let cursor = lead[0].length;
+        for (let index = 0; index < 8; index++) {
+            const row = rows.exec(tail.slice(cursor));
+            if (!row) break;
+            const [, name, license, url] = row;
+            if (hasNotReleasedContext(name) || THIRD_PARTY_RESOURCE.test(name) || EXTERNAL_OWNERSHIP_RE.test(name)) break;
+            const hostFacet = classifyRepositoryHostFacets(url)?.[0];
+            let facet = null;
+            if (/^(?:Apache-2\.0|MIT|BSD-[23]-Clause|CC-BY-4\.0)$/i.test(license)) {
+                if (hostFacet === 'model' && (name.toLowerCase().startsWith(`${project.toLowerCase()} weights`)
+                    || /\b(?:contamination|synthetic[- ]speech) detector\b/i.test(name))) facet = 'model';
+                if (hostFacet === 'code' && name.toLowerCase() === `${project.toLowerCase()} inference stack`) facet = 'code';
+                if (hostFacet === 'dataset' && /\b(?:audit|dataset)\b/i.test(name)) facet = 'dataset';
+            }
+            entries.push({ url, facet });
+            cursor += row[0].length;
+        }
+        const tokenRows = entries.filter(entry => entry.url === token);
+        if (tokenRows.length !== 1 || !tokenRows[0].facet
+            || !['model', 'code', 'dataset'].every(facet => entries.some(entry => entry.facet === facet))) continue;
+        const end = start + match[0].length + cursor;
+        if (!quoteOnly && (hasFollowingResourceRetraction(source, end, [tokenRows[0].facet])
+            || /^(?:\s*\n)?(?:The (?:above|listed) (?:links|resources)|These (?:links|resources|repositories))[^\n]{0,180}\b(?:third[- ]party|unreleased|unavailable|not (?:ours|public|released))\b/im.test(source.slice(end, end + 350)))) continue;
+        matches.push({ quote: source.slice(start, end).trimEnd(), facets: [tokenRows[0].facet] });
+    }
+    return matches.length === 1 ? matches[0] : null;
+}
+
 function paperSourceResourceQuote(sourceText, sourceToken) {
     const source = String(sourceText || '');
     const token = String(sourceToken || '');
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
     if (start < 0) return '';
-    return numberedCodeDatasetReleaseCandidates(source).find(candidate => candidate.sourceToken === token)?.line
+    return authorAvailabilityTableMatch(source, token)?.quote
+        || numberedCodeDatasetReleaseCandidates(source).find(candidate => candidate.sourceToken === token)?.line
         || authorProvidedCodeRepositoryQuote(source, token, start)
         || presentedLibraryRepositoryQuote(source, token, start)
         || standaloneReleaseBlockMatch(source, token, start)?.quote
@@ -1693,7 +1746,8 @@ function resourceClassificationIsCurrent(resource, sourceText) {
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
     if (start < 0) return true;
     if (resource.type === 'third_party') {
-        return !numberedCodeDatasetReleaseCandidates(source).some(candidate => candidate.sourceToken === token)
+        return !authorAvailabilityTableMatch(source, token)
+            && !numberedCodeDatasetReleaseCandidates(source).some(candidate => candidate.sourceToken === token)
             && !authorAudioExamplesContext(source, token, start)
             && !authorProvidedCodeRepositoryQuote(source, token, start)
             && !presentedLibraryRepositoryQuote(source, token, start)
@@ -1708,6 +1762,8 @@ function paperSourceResourceFacets(sourceText, sourceToken) {
     const source = String(sourceText || '');
     const token = String(sourceToken || '');
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
+    const availability = authorAvailabilityTableMatch(source, token);
+    if (availability) return availability.facets;
     const numbered = numberedCodeDatasetReleaseCandidates(source).find(candidate => candidate.sourceToken === token);
     if (numbered) return [numbered.type];
     if (start >= 0 && authorAudioExamplesContext(source, token, start)) return ['demo'];
@@ -1849,14 +1905,19 @@ function paperSourceQuoteBindsOriginalUrlBinding(resource) {
         && normalizePaperSourceRepositoryToken(token) === originalUrl;
 }
 
-function paperSourceQuoteBindsOriginalUrl(resource) {
+function paperSourceQuoteBindsOriginalUrl(resource, sourceText) {
     if (resource && Object.hasOwn(resource, 'authenticatedPdfFootnoteEvidence')) {
         return require('./reader-authenticated-pdf-footnote-evidence').assertEvidence(resource);
     }
-    return paperSourceQuoteBindsOriginalUrlBinding(resource)
-        && (!resource?.type || resource.type === 'third_party'
-            || paperSourceResourceFacets(resource.sourceQuote,
-                resource.sourceUrlToken || resource.originalUrl).includes(resource.type));
+    if (!paperSourceQuoteBindsOriginalUrlBinding(resource)) return false;
+    if (!resource.type || resource.type === 'third_party') return true;
+    const token = resource.sourceUrlToken || resource.originalUrl;
+    const availability = authorAvailabilityTableMatch(resource.sourceQuote, token, true);
+    if (availability?.facets.includes(resource.type)) {
+        const current = sourceText === undefined ? availability : authorAvailabilityTableMatch(sourceText, token);
+        return current?.quote === availability.quote && current.facets.includes(resource.type);
+    }
+    return paperSourceResourceFacets(resource.sourceQuote, token).includes(resource.type);
 }
 
 function legacyConferenceResourceIdentity(paper) {

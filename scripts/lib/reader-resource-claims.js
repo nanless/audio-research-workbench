@@ -100,7 +100,7 @@ function replayVerifiedReaderResourceIdentity(identity, sourceText, options = {}
                     ))
                 || (resource.origin === 'paper_source' && (!(options.legacySourceBinding === true
                     ? require('./reader-resource-binding').paperSourceQuoteBindsOriginalUrlBinding(resource)
-                    : paperSourceQuoteBindsOriginalUrl(resource))
+                    : paperSourceQuoteBindsOriginalUrl(resource, sourceText))
                     || !String(sourceText || '').replace(/\s+/g, ' ').includes(
                         String(resource.sourceQuote || '').replace(/\s+/g, ' ').trim())))
                 || !(available || unavailable || temporary)

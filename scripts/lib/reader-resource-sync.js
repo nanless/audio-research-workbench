@@ -55,7 +55,7 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
         || !Array.isArray(resources.resources) || resources.resources.some(resource => (
             resource.sourceQuoteSha256 !== sha(resource.sourceQuote)
             || (resource.origin === 'paper_source'
-                ? !sourceText.includes(resource.sourceQuote) || !paperSourceQuoteBindsOriginalUrl(resource)
+                ? !sourceText.includes(resource.sourceQuote) || !paperSourceQuoteBindsOriginalUrl(resource, sourceText)
                 : resource.origin !== 'validated_demo'
                     || !manifest.stages.demoLinkScan?.discoveredLinks?.includes(resource.originalUrl))
         ))
