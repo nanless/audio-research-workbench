@@ -934,6 +934,20 @@ function readVerifiedCompletion(paper, planning=false, returnVerifiedRevisionPoi
             ||!isDeepStrictEqual(saved.freshRewriteProvenance,prov)
             ||revision.previousArticleSha256!==saved.articleSha256
             ||revision.previousPlanSha256!==saved.planSha256)fail('revision completion history differs','run');
+        // 已签名的事实修正保留普通序号稿作原始阶段，冷核须验证该稿及完整旧记录。
+        const origin = stage?.originApiStage;
+        const firstCorrection = stage?.operatorHistory?.[0];
+        const isSignedFact = require('./daily-reader-signed-correction-format').isFact;
+        if (origin?.ordinalCompletionProof && stage.executionKind === 'operator'
+            && require('./reader-content-mode').is(stage, 'operator-revision')
+            && (isSignedFact(firstCorrection) || isSignedFact(stage.operatorProvenance))
+            && (!isSignedFact(firstCorrection) || revision.reason !== 'stage-invalidated'
+                || !isDeepStrictEqual(revision.completionProof, origin.ordinalCompletionProof)
+                || origin.articleSha256 !== saved.articleSha256 || origin.planSha256 !== saved.planSha256
+                || firstCorrection.parentArticleSha256 !== saved.articleSha256
+                || firstCorrection.parentPlanSha256 !== saved.planSha256
+                || !isDeepStrictEqual(revision.previousOrdinalPatchCompilations, origin.ordinalPatchCompilations)))
+            fail('signed fact revision ordinal origin differs', 'run');
         const readerFeedback=require('./reader-content-mode').is(stage, 'signed-revision')
             &&stage?.factReview?.contract===require('./daily-fact-review').CONTRACT;
         if(revision.reason==='stage-invalidated'||readerFeedback){

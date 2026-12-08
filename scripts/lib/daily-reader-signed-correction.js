@@ -74,8 +74,13 @@ function isCurrentBatchRoot(value) {
         && /^[a-f0-9]{64}$/.test(value.operatorProvenanceSha256 || '');
 }
 const CURRENT_ROOT_INTERRUPTION = '日更签名Reader人工修正拒绝：当前原批次父稿或来源改变';
+const SIGNED_ORDINAL_RETRY_CAS = '日更签名Reader人工修正拒绝：完整父稿、正文、计划、来源或事实包CAS不一致';
 function signedParentView(record, paper, plan, feedback) {
-    if (!isCurrentBatchRoot(record.legacyBatchRoot)) return paper;
+    const currentRoot = isCurrentBatchRoot(record.legacyBatchRoot);
+    const ordinalRetry = format.isFact(record) && record.legacyBatchRoot === undefined
+        && record.parentPaper?.analysisManifest?.stages?.apiReaderArticle?.ordinalCompletionProof
+        && paper.latestAnalysisAttemptError === SIGNED_ORDINAL_RETRY_CAS;
+    if (!currentRoot && !ordinalRetry) return paper;
     const declared = record.parentPaper;
     if (!declared || daily.stableHash(declared) !== record.parentPaperSha256)
         fail('当前批次原父快照摘要不同');
@@ -83,7 +88,7 @@ function signedParentView(record, paper, plan, feedback) {
     const pending = require('./pending-fact-feedback').read(paper, plan);
     if (!pending || !isDeepStrictEqual(pending.proof, facts.proofFor(feedback))
         || Object.hasOwn(declared, 'analysisFactReviewObligation')
-        || paper.latestAnalysisAttemptError !== CURRENT_ROOT_INTERRUPTION
+        || (currentRoot && paper.latestAnalysisAttemptError !== CURRENT_ROOT_INTERRUPTION)
         || paper.latestAnalysisAttemptRetryable !== false
         || typeof paper.latestAnalysisAttemptAt !== 'string' || !Number.isFinite(Date.parse(paper.latestAnalysisAttemptAt))
         || ['Code', 'Category', 'Status', 'Scope'].some(key => paper['latestAnalysisAttemptError' + key] !== null))
@@ -361,9 +366,29 @@ function normalProducerOptions(proof, checked) {
         || !producer || !/^\s*allowDeterministicUnsupportedClaimPruning: true,\s*$/m.test(producer[1])) fail('可信Git normal producer没有声明的真实解析选项');
     return { prune: true };
 }
+function preservesSignedOrdinalCompletion(before, after) {
+    const prior = before.analysisManifest?.stages?.apiReaderArticle;
+    const current = after.analysisManifest?.stages?.apiReaderArticle;
+    const history = after.readerRevisionHistory;
+    return Boolean(prior?.ordinalCompletionProof && format.isFact(current?.operatorProvenance)
+        && current.executionKind === 'operator'
+        && isDeepStrictEqual(current.originApiStage, prior.originApiStage || prior)
+        && prior.ordinalPatchContract === before.analysisManifest.contracts.readerTargetOrdinalPatch
+        && history?.contract === 'daily-reader-revision-history-v1' && history.reason === 'stage-invalidated'
+        && Object.keys(history).sort().join(',') === 'completionProof,contract,previousArticleSha256,previousOrdinalPatchCompilations,previousPlanSha256,reason,recordedAt'
+        && typeof history.recordedAt === 'string' && Number.isFinite(Date.parse(history.recordedAt))
+        && isDeepStrictEqual(history.completionProof, prior.ordinalCompletionProof)
+        && history.previousArticleSha256 === prior.articleSha256
+        && history.previousPlanSha256 === prior.planSha256
+        && isDeepStrictEqual(history.previousOrdinalPatchCompilations, prior.ordinalPatchCompilations || [])
+        && ['ordinalCompletionProof', 'ordinalPatchContract', 'ordinalPatchSchemaFingerprint',
+            'ordinalPatchCompilations'].every(key => current[key] === undefined)
+        && after.analysisManifest.contracts.readerTargetOrdinalPatch === undefined);
+}
 function assertPreservedUpstream(before, after, historical = false) {
+    const preservesOrdinal = preservesSignedOrdinalCompletion(before, after);
     const allowed = new Set(['apiReaderArticle', 'apiReaderArticleSha256', 'apiReaderPlan',
-        'apiReaderPlanSha256', 'apiReaderFigures', 'analysisManifest']);
+        'apiReaderPlanSha256', 'apiReaderFigures', 'analysisManifest', ...(preservesOrdinal ? ['readerRevisionHistory'] : [])]);
     for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
         if (allowed.has(key) || isDeepStrictEqual(before[key], after[key])) continue;
         // Old stored parsed projections may predate a strictly verified catalog append.
@@ -374,6 +399,7 @@ function assertPreservedUpstream(before, after, historical = false) {
     }
     const a = structuredClone(before.analysisManifest), b = structuredClone(after.analysisManifest);
     delete a.stages.apiReaderArticle; delete b.stages.apiReaderArticle;
+    if (preservesOrdinal) delete a.contracts.readerTargetOrdinalPatch;
     if (!isDeepStrictEqual(a, b)) fail('改变Reader之外的阶段或原事实证明');
 }
 function assertProducerTableScope(original, patched, parsed, paper, record, source, projection) {
@@ -690,8 +716,8 @@ async function finalize(handle, paper, persist) {
     unchanged(active.manifest); unchanged(item.snapshot); item.checked.assertUnchanged();
     const { record, feedback, checked } = item, plan = active.plan;
     const parentView = signedParentView(record, paper, plan, feedback);
-    const currentRoot = isCurrentBatchRoot(record.legacyBatchRoot);
-    const liveBefore = currentRoot ? daily.stableHash(paper) : null;
+    const recoveredParent = parentView !== paper;
+    const liveBefore = recoveredParent ? daily.stableHash(paper) : null;
     assertParent(record, parentView, plan, feedback);
     const fresh = require('./fresh-analysis-context'), direct = require('./direct-rewrite-analysis-context');
     const source = direct.getDirectRewriteSource(paper), context = direct.getDirectRewriteAnalysisContext();
@@ -702,11 +728,11 @@ async function finalize(handle, paper, persist) {
         const parent = require('./saved-fact-feedback').readSavedFeedback(parentView, plan);
         const bound = facts.validateFeedback(feedback, plan, parentView);
         const execute = () => facts.withReaderFactReview(bound, parentView, async () => {
-            if (currentRoot && daily.stableHash(paper) !== liveBefore) fail('锁内正式父稿已改变');
-            const registered = currentRoot && persist
+            if (recoveredParent && daily.stableHash(paper) !== liveBefore) fail('锁内正式父稿已改变');
+            const registered = recoveredParent && persist
                 ? daily.stableHash({ ...paper, analysisFactReviewObligation: bound.proof }) : liveBefore;
             if (persist) require('./pending-fact-feedback').register(paper, plan, feedback);
-            if (currentRoot && daily.stableHash(paper) !== registered) fail('锁内事实登记改变了正式父稿');
+            if (recoveredParent && daily.stableHash(paper) !== registered) fail('锁内事实登记改变了正式父稿');
             const stage = original.analysisManifest.stages.apiReaderArticle;
             const ref = candidateRef(record), legacy = legacyRootReplays.get(parsed);
             const provenance = { ...format.header(record), executionKind: 'operator', newReaderApiRequests: 0,
@@ -720,9 +746,17 @@ async function finalize(handle, paper, persist) {
                 afterDraftSha256: repair.hashDraft(record.draft), retainedAttempts: checked.envelope.payload.attempts,
                 retainedFullAttempts: checked.envelope.payload.fullAttempts, retainedNoProgress: checked.envelope.payload.noProgress,
                 feedbackSha256: bound.proof.feedbackSha256 };
-            const target = structuredClone(currentRoot ? original : paper);
-            if (persist && currentRoot)
+            const target = structuredClone(recoveredParent ? original : paper);
+            if (persist && recoveredParent)
                 target.analysisFactReviewObligation = structuredClone(paper.analysisFactReviewObligation);
+            const executionStage = { ...stage };
+            // The prior ordinary ordinal proof cannot certify the edited Reader.
+            // Verify it under the existing lock, then retain its exact history.
+            if (format.isFact(record) && stage.ordinalCompletionProof) {
+                require('../deep-analyzer').prepareReaderOrdinalFeedbackSupersession(target);
+                for (const key of ['ordinalCompletionProof', 'ordinalPatchContract',
+                    'ordinalPatchSchemaFingerprint', 'ordinalPatchCompilations']) delete executionStage[key];
+            }
             const result = await direct.withDirectRewriteAnalysisSource({ ...context,
                 materializeReaderFigures: figures => reuseFigures(figures, original, checked.envelope),
                 downloadPrimaryImage: () => fail('人工修正禁止下载新像素') }, () => require('../deep-analyzer').finalizeApiReaderRefresh(target, source,
@@ -730,17 +764,20 @@ async function finalize(handle, paper, persist) {
                     modelImagePreflightEvidenceSha256: stage.modelImagePreflightEvidenceSha256,
                     providerImageExclusions: structuredClone(checked.envelope.payload.providerImageExclusions || []) },
                 { readerAuthors: original.apiReaderAuthors, readerResources: original.apiReaderResources,
-                    execution: { ...stage, executionKind: 'operator', ...require('./reader-content-mode').fields('operator-revision'),
+                    execution: { ...executionStage, executionKind: 'operator', ...require('./reader-content-mode').fields('operator-revision'),
                         model: 'operator-local', protocol: 'local_operator', newReaderApiRequests: 0,
                         fingerprint: daily.stableHash(provenance), operatorProvenance: provenance,
                         ...(legacy ? { originBatchOperatorStage: legacy.rootStage, legacyBatchRoot: record.legacyBatchRoot }
                             : { originApiStage: stage.originApiStage || stage }),
                         operatorHistory: [...(stage.operatorHistory || []), provenance],
                         reviewFeedbackSha256: sha(facts.reviewFeedback('apiReaderArticle', paper.arxivId)) } }));
+            const preservesOrdinal = preservesSignedOrdinalCompletion(original, result);
             for (const key of Object.keys(original)) if (!key.startsWith('apiReader') && key !== 'analysisManifest'
-                && key !== 'analysisFactReviewObligation' && !isDeepStrictEqual(result[key], original[key])) fail(`改变上游字段${key}`);
+                && key !== 'analysisFactReviewObligation' && !(preservesOrdinal && key === 'readerRevisionHistory')
+                && !isDeepStrictEqual(result[key], original[key])) fail(`改变上游字段${key}`);
             const beforeManifest = structuredClone(original.analysisManifest), afterManifest = structuredClone(result.analysisManifest);
             delete beforeManifest.stages.apiReaderArticle; delete afterManifest.stages.apiReaderArticle;
+            if (preservesOrdinal) delete beforeManifest.contracts.readerTargetOrdinalPatch;
             if (!isDeepStrictEqual(beforeManifest, afterManifest)) fail('改变Reader阶段之外的分析清单');
             if (!isDeepStrictEqual(result.apiReaderAuthors, original.apiReaderAuthors)
                 || !isDeepStrictEqual(result.apiReaderResources, original.apiReaderResources)) fail('改变原作者或资源身份');
@@ -784,7 +821,7 @@ async function finalize(handle, paper, persist) {
             const complete = () => require('./completed-bound-fact-feedback').hasCompletedBoundFactFeedbackStages(
                 completionView, feedback, plan);
             if (!(persist ? complete() : previewCompletions.run(bound, complete))) fail('当前来源绑定的事实反馈尚未完成');
-            if (currentRoot && daily.stableHash(paper) !== registered) fail('锁内正式父稿已改变');
+            if (recoveredParent && daily.stableHash(paper) !== registered) fail('锁内正式父稿已改变');
             unchanged(active.manifest); unchanged(item.snapshot); checked.assertUnchanged(); return result;
         });
         if (!parent) return execute();
