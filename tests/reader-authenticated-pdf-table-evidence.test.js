@@ -331,3 +331,108 @@ test('正常Reader已收到付费响应后来源漂移保存原返回稿与次�
     assert.equal(envelope.payload.rawDraft, JSON.stringify(draft));
     assert.ok(envelope.payload.draft);
 });
+
+
+test('封存 OMNIBENCH 原表逐行核对错位换行、两列百分比及完整引用', () => {
+    const pdfText = [
+        "Split",
+        "N Baseline (%) CD (%)",
+        "Overall",
+        "Overall",
+        "1142",
+        "38.4",
+        "37.4",
+        "By audio type",
+        "Speech",
+        "771",
+        "41.1",
+        "40.1",
+        "Sound event",
+        "265",
+        "35.1",
+        "33.6",
+        "Music",
+        "106",
+        "27.4",
+        "27.4",
+        "By task type",
+        "Action and Activity",
+        "251",
+        "37.5",
+        "33.5",
+        "Plot Inference",
+        "237",
+        "31.2",
+        "35.0",
+        "Story Description",
+        "230",
+        "33.9",
+        "36.5",
+        "Object Identification",
+        "and Description",
+        "211",
+        "49.3",
+        "45.0",
+        "Contextual and",
+        "Environmental",
+        "Questions",
+        "141",
+        "51.8",
+        "45.4",
+        "Identity and Relationship",
+        "32",
+        "21.9",
+        "31.2",
+        "Text and Symbols",
+        "25",
+        "20.0",
+        "12.0",
+        "Count and Quantity",
+        "15",
+        "26.7",
+        "26.7",
+        "Table 11: OMNIBENCH multiple-choice accuracy (%)",
+        "for Gemma 4 under baseline decoding and contrastive",
+        "decoding (CD). Invalid parses (N/A) are counted as",
+        "incorrect.",
+    ].join('\n');
+    const sourceText = pdfText.replace('Object Identification\nand Description\n211\n49.3\n45.0',
+        'Object Identification\n211\n49.3\n45.0\nand Description');
+    const source = { paperId: 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.91',
+        pdfSha256: '9120fbd02b717ad571d7aa19f29fb8052d0b935665c003bda5cde0d6db997376', sourceText };
+    const sourceQuote = sourceText.split('\nfor Gemma 4')[0];
+    const data = [
+        ["Overall", "1142", "38.4", "37.4"],
+        ["Speech", "771", "41.1", "40.1"],
+        ["Sound event", "265", "35.1", "33.6"],
+        ["Music", "106", "27.4", "27.4"],
+        ["Action and Activity", "251", "37.5", "33.5"],
+        ["Plot Inference", "237", "31.2", "35.0"],
+        ["Story Description", "230", "33.9", "36.5"],
+        ["Object Identification and Description", "211", "49.3", "45.0"],
+        ["Contextual and Environmental Questions", "141", "51.8", "45.4"],
+        ["Identity and Relationship", "32", "21.9", "31.2"],
+        ["Text and Symbols", "25", "20.0", "12.0"],
+        ["Count and Quantity", "15", "26.7", "26.7"],
+    ];
+    const header = ['Split', 'N', 'Baseline (%)', 'CD (%)'];
+    const withGroups = [data[0], ['By audio type', '', '', ''], ...data.slice(1, 4),
+        ['By task type', '', '', ''], ...data.slice(4)];
+    const verify = (rows, headings = header, quotes = [sourceQuote], document = doc(pdfText), anchor = source) =>
+        api.matchOmnibenchWrappedTable({ header: headings, rows }, quotes, document, anchor);
+    const proof = verify(data);
+    assert.deepEqual(proof.columns.map(c => [c.metric, c.unit]), [['Baseline', '%'], ['CD', '%']]);
+    assert.equal(verify(withGroups).rows.length, 12);
+    assert.deepEqual(verify(withGroups).rows.slice(7, 9).map(r => r.rowLabel),
+        ['Object Identification and Description', 'Contextual and Environmental Questions']);
+    const swapped = structuredClone(data);
+    [swapped[0][2], swapped[0][3]] = [swapped[0][3], swapped[0][2]];
+    assert.equal(verify(swapped), null);
+    assert.equal(verify([...data].reverse()), null);
+    assert.equal(verify(data.slice(0, -1)), null);
+    assert.equal(verify(data, ['Split', 'N', 'Baseline (ms)', 'CD (%)']), null);
+    assert.equal(verify(data, header, [sourceQuote.split('\nTable 11:')[0]]), null);
+    assert.equal(verify(data, header, [sourceQuote], doc(pdfText + '\n' + pdfText)), null);
+    assert.equal(verify(data, header, [sourceQuote], doc(pdfText.replace('45.0', '45.1'))), null);
+    assert.equal(verify(data, header, [sourceQuote], doc(pdfText), { ...source, pdfSha256: '0'.repeat(64) }), null);
+});

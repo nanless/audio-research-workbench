@@ -242,6 +242,68 @@ function matchLiteralTable(table, quotes, document, sourceText, reasons = []) {
     return candidates.length === 1 ? candidates[0] : null;
 }
 
+// In Table 11, layout-based extraction places a continuation of the
+// row label after its numbers. The sealed PDF groups that label before the
+// numbers. Bind both literal layouts to the same full table and replay each
+// rendered row, including the two explicit percent headings.
+function matchOmnibenchWrappedTable(table, quotes, document, source) {
+    if (source?.paperId !== 'conference:emnlp:2026:conference-paper-id:2026.findings-emnlp.91'
+        || source.pdfSha256 !== '9120fbd02b717ad571d7aa19f29fb8052d0b935665c003bda5cde0d6db997376'
+        || !require('./reader-sealed-pdf-quote-evidence').isQuote(document) || !document.available
+        || typeof document.rawFullText !== 'string' || typeof source.sourceText !== 'string'
+        || !Array.isArray(table?.header) || !isDeepStrictEqual(table.header.map(text), ['Split', 'N', 'Baseline (%)', 'CD (%)'])
+        || !Array.isArray(table.rows)) return null;
+    const tableBlock = value => [...value.matchAll(/^Split\nN Baseline \(%\) CD \(%\)\nOverall\n[\s\S]+?\nincorrect\./gm)];
+    const sourceBlocks = tableBlock(source.sourceText);
+    const pdfBlocks = tableBlock(document.rawFullText);
+    if (sourceBlocks.length !== 1 || pdfBlocks.length !== 1) return null;
+    const [[original]] = sourceBlocks;
+    const [[pdfBlock]] = pdfBlocks;
+    const throughCaption = original.slice(0, original.indexOf('\nfor Gemma 4'));
+    const quote = pdfBlock.replace(/\s+/gu, ' ').trim();
+    if (!throughCaption || sha(original) !== '97131fde23736290fb85e404bd6639687cb382153624325c1cec332d6efb11ae'
+        || sha(quote) !== '38f1bfa55f571d2eae0fba9301492cc107ddf539112fbc48504b5233796db90b'
+        || document.normalizedFullText.split(quote).length !== 2
+        || !exactQuotes(quotes, source.sourceText).some(value => value.includes(throughCaption))) return null;
+
+    const data = pdfBlock.slice(0, pdfBlock.indexOf('\nTable 11:')).split('\n').slice(3);
+    const sourceRows = [];
+    const groups = new Map();
+    for (let index = 0; index < data.length;) {
+        if (['By audio type', 'By task type'].includes(data[index])) {
+            if (groups.has(data[index])) return null;
+            groups.set(data[index++], sourceRows.length);
+            continue;
+        }
+        const label = [];
+        while (index < data.length && numeric(data[index]) === null) label.push(data[index++]);
+        const cells = data.slice(index, index + 3);
+        if (!label.length || cells.length !== 3 || cells.some(cell => numeric(cell) === null)) return null;
+        sourceRows.push({ label: label.join(' '), cells });
+        index += 3;
+    }
+    const columns = [{ column: 2, sourceColumn: 1, metric: 'Baseline', unit: '%' },
+        { column: 3, sourceColumn: 2, metric: 'CD', unit: '%' }];
+    const rows = [], seenGroups = new Set();
+    let sourceIndex = 0;
+    for (const [index, row] of table.rows.entries()) {
+        if (!Array.isArray(row) || row.length !== 4) return null;
+        const label = text(row[0]);
+        if (groups.has(label)) {
+            if (seenGroups.has(label) || groups.get(label) !== sourceIndex || row.slice(1).some(text)) return null;
+            seenGroups.add(label);
+            continue;
+        }
+        const originalRow = sourceRows[sourceIndex];
+        if (!originalRow || label !== originalRow.label
+            || row.slice(1).some((value, column) => numeric(value) !== numeric(originalRow.cells[column]))) return null;
+        rows.push({ row: index + 1, sourceRow: ++sourceIndex, rowLabel: originalRow.label,
+            values: columns.map(column => ({ column: column.column, sourceColumn: column.sourceColumn + 1,
+                value: row[column.column], sourceValue: originalRow.cells[column.sourceColumn], unit: column.unit })) });
+    }
+    return sourceIndex === sourceRows.length ? { quote, columns, rows } : null;
+}
+
 function pdfQuotes(source, quotes) {
     require('../env-loader').requireExternalRuntime('reader-authenticated-pdf-table-evidence');
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'authenticated-pdf-table-')); let fd;
@@ -331,7 +393,8 @@ function derive(table, quotes) {
     const requiresGeometry = requiresVggsoundAblationProof(table);
     const match = (!requiresGeometry
         && matchLiteralTable(table, quotes, active.document, active.source.sourceText, reasons))
-        || sourceBoundary(() => hierarchicalTable(active.source, table, quotes, active.document));
+        || sourceBoundary(() => hierarchicalTable(active.source, table, quotes, active.document))
+        || matchOmnibenchWrappedTable(table, quotes, active.document, active.source);
     if (match?.hierarchicalPdfTableEvidence) reasons.length = 0;
     active.reasons ||= new Map(); active.reasons.set(key, [...new Set(reasons)].slice(0,3));
     if (!match || (requiresGeometry && match.hierarchicalPdfTableEvidence?.grid?.profile !== VGGSOUND_ABLATION_PROFILE)) {
@@ -393,4 +456,4 @@ function withSavedPaper(paper, callback) {
     return callback();
 }
 module.exports = { CONTRACT, withVerifiedSource, withoutVerifiedSource, derive, coverage, diagnostics, isSourceFailure,
-    assertEvidence, withSavedPaper, matchLiteralTable, requiresVggsoundAblationProof };
+    assertEvidence, withSavedPaper, matchLiteralTable, matchOmnibenchWrappedTable, requiresVggsoundAblationProof };
