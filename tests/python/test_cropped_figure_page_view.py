@@ -791,6 +791,40 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
                     self.assertRaises(publish.PublishDataValidationError):
                 publish._publication_figure_page_view_input()
 
+    def test_manifest_binds_appended_emg_pdf_crop_to_its_original_index(self):
+        target = {
+            **self.target,
+            'paperId': '2612.07782',
+            'figureOrdinal': 13,
+            'printedFigureNumber': 1,
+            'sourceUrl': 'https://arxiv.org/pdf/2612.07782.pdf#pd-pdf-figure-1-76aec473b389e8f4',
+            'sourceDomSha256': 'de57a2f252ed9660b32f270190c1acf6f4d419e31717b8549ae1a770dd72a60c',
+            'sourceFiles': {**self.target['sourceFiles'], 'source.pdf':
+                            '168b2d729c6930bfc7d4154faa0a826bd33e880fce595db3035a32cd93307297'},
+            'pdfCropContract': 'reader-pdf-figure-crop-v1',
+            'pdfCropSourceSha256': '76aec473b389e8f41a962aaabe2b9cf80d638d1bbc1642e26a24811d14eed53f',
+        }
+        changes = (
+            {'paperId': '2612.07783', 'sourceUrl': target['sourceUrl'].replace('07782', '07783')},
+            {'figureOrdinal': 14},
+            {'printedFigureNumber': 2},
+            {'sourceUrl': target['sourceUrl'].replace('figure-1-', 'figure-2-')},
+            {'sourceDomSha256': '0' * 64},
+            {'pdfCropSourceSha256': target['pdfCropSourceSha256'][:16] + '0' * 48},
+            {'sourceFiles': {**target['sourceFiles'], 'source.pdf': '0' * 64}},
+        )
+        with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                patch.dict(os.environ, self.env):
+            self.manifest_file.write_text(json.dumps({**self.manifest_value, 'targets': [target]}))
+            parsed = publish._publication_figure_page_view_input()
+            self.assertEqual(parsed['value']['targets'], [target])
+            for change in changes:
+                value = {**self.manifest_value, 'targets': [{**target, **change}]}
+                self.manifest_file.write_text(json.dumps(value))
+                with self.subTest(change=list(change)), \
+                        self.assertRaises(publish.PublishDataValidationError):
+                    publish._publication_figure_page_view_input()
+
     def test_target_requires_current_reader_identity_and_exact_figure(self):
         with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
                 patch.dict(os.environ, self.env):

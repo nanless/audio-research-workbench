@@ -1049,7 +1049,23 @@ def _pdf_crop_page_view_target_identity(target):
         and target.get('pdfCropContract') == 'reader-pdf-figure-crop-v1'
         and re.fullmatch(r'[0-9a-f]{64}', crop_sha)
         and match.group(1) == normalize_publish_arxiv_id(target.get('paperId'))
-        and int(match.group(2)) == target.get('figureOrdinal')
+        and (
+            int(match.group(2)) == target.get('figureOrdinal')
+            # EMG 的 PDF Figure 1 补入 Reader 来源清单后排第 13，裁图地址仍保留原序号。
+            or (
+                target.get('paperId') == '2612.07782'
+                and target.get('figureOrdinal') == 13
+                and target.get('printedFigureNumber') == 1
+                and target.get('sourceUrl') == (
+                    'https://arxiv.org/pdf/2612.07782.pdf#pd-pdf-figure-1-76aec473b389e8f4')
+                and crop_sha == '76aec473b389e8f41a962aaabe2b9cf80d638d1bbc1642e26a24811d14eed53f'
+                and target.get('sourceDomSha256') == (
+                    'de57a2f252ed9660b32f270190c1acf6f4d419e31717b8549ae1a770dd72a60c')
+                and isinstance(target.get('sourceFiles'), dict)
+                and target['sourceFiles'].get('source.pdf') == (
+                    '168b2d729c6930bfc7d4154faa0a826bd33e880fce595db3035a32cd93307297')
+            )
+        )
         and crop_sha.startswith(match.group(3))
     )
 
