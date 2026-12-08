@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from blog_repository_lock import shared_blog_repository_lock
+from blog_repository_lock import assert_blog_lock_held, shared_blog_repository_lock
 from blog_entry_loader import load_publish_to_blog
 from conference_publication_figure_view import (matches_relocated_repo_path,
                                                 relocate_path_within_root)
@@ -129,12 +129,12 @@ def records_match_relocated(saved_records, live_records):
 @contextmanager
 def shared_publication_repository_locks(repo, images, *, blog_owner, image_owner):
     """按固定顺序 (repo, images) 加锁，两路径指向同一仓库时避免自死锁。"""
-    with shared_blog_repository_lock(repo, owner=blog_owner):
+    with shared_blog_repository_lock(repo, owner=blog_owner) as blog_lock:
         if Path(images).resolve() == Path(repo).resolve():
-            yield
+            yield (blog_lock,)
         else:
-            with shared_blog_repository_lock(images, owner=image_owner):
-                yield
+            with shared_blog_repository_lock(images, owner=image_owner) as image_lock:
+                yield (blog_lock, image_lock)
 
 
 def record_header(value, name, tag_field='contract'):
@@ -2917,70 +2917,81 @@ def review(conference_id, process_id, *, source_audit_manifest=None):
             result = publication_state(conference_id, process_id)
             print(json.dumps(result, ensure_ascii=False))
             return result
-        generation, _, _ = validate_generation(
-            conference_id, process_id, repo, images, allow_committed=True)
-        audit = load_source_audit(source_audit_manifest, generation) if source_audit_manifest else None
-        require_content_review_runtime(repo)
-        # 先运行免费的本地 Markdown 门禁并把阻断页落盘为正式失败记录（便于定向重分析），
-        # 再跑本地 Hugo 渲染门禁与付费语义/多模态审查。整个 review 对博客和图片仓库均只读。
-        from markdown_hugo_gate import parse_frontmatter_content, validate_markdown_format_gate
-        module = load_publish_to_blog()
-        protocol = content_review_protocol(module)
-        md_results = []
-        md_failures = []
-        for record in publication_page_files(generation):
-            relative = safe_relative(record['path'], 'review 页面')
-            raw = target_bytes(repo, record)
-            digest = sha_bytes(raw)
-            if digest != record['sourceSha256']:
-                raise ConferencePublicationError(f'review 页面 SHA 漂移: {relative}')
-            content = raw.decode('utf-8')
-            frontmatter, body = parse_frontmatter_content(relative, content)
-            issues = validate_markdown_format_gate(relative, frontmatter, body)
-            if issues:
-                try:
-                    raise_content_review_failure(
-                        record, digest, protocol, 'markdown', issues,
-                        f'Markdown gate 失败: {relative}: {issues}')
-                except ConferenceContentReviewFailure as rejected:
-                    md_failures.append(rejected.result)
-                    md_results.append(rejected.result)
-            else:
-                md_results.append({'path': relative, 'sha256': digest, 'passed': True})
-        if md_failures:
-            batch_body = {**current_header('conference-page-content-review-batch-failure'),
-                          'status': 'blocked', 'protocol': protocol, 'pages': md_results}
-            batch_digest = stable(batch_body)
-            write_exact(PUBLICATION_ROOT / 'page-review-batch-failures' / f'{batch_digest}.json',
-                        json_bytes({**batch_body, 'batchSha256': batch_digest}))
-            raise ConferencePublicationError('；'.join(item['message'] for item in md_failures)
-                + f'；Markdown 门禁阻断 {len(md_failures)} 页，失败原因记录: {batch_digest}')
-        hugo = run_hugo(repo, generation)
-        from conference_publication_figure_view import review_contexts_from_generation
-        content_review = review_pages(repo, publication_page_files(generation),
-            figure_review_contexts=review_contexts_from_generation(generation),
-            generation_sha256=generation.get('generationSha256'),
-            **({'source_audit': audit} if audit else {}))
-        if content_review.get('status') != 'passed':
-            raise ConferencePublicationError('会议页面语义 review 未通过')
-        validate_generation(conference_id, process_id, repo, images, allow_committed=True)
-        require_publication_figure_view_ready(generation)
-        legacy_generation = not external_image_generation(generation)
-        body = {**current_header('conference-blog-mechanical-review' if legacy_generation else 'conference-blog-review'),
-                'conferenceId': conference_id, 'processId': process_id,
-                'generationSha256': generation['generationSha256'],
-                'baseHead': generation['baseHead'], 'remoteMainBefore': generation['remoteMainBefore'],
-                'files': generation['files'], 'imageFiles': generation['imageFiles'],
-                'imageBaseHead': generation['imageBaseHead'],
-                'imageRemoteMainBefore': generation['imageRemoteMainBefore'],
-                'hugo': hugo, **({'contentReview': content_review} if not legacy_generation else {})}
-        receipt = {**body, 'reviewSha256': stable(body)}
-        rewrite_unpublished_receipt(
-            publication_dir(conference_id, process_id) / 'review.json',
-            json_bytes(receipt), 'review receipt',
-            lambda previous: previous.get('conferenceId') == conference_id
-            and previous.get('processId') == process_id)
+        _, receipt = _review_generation_locked(conference_id, process_id, repo, images,
+                                               source_audit_manifest=source_audit_manifest)
         print(json.dumps({'status': 'reviewed', 'reviewSha256': receipt['reviewSha256']}))
+
+
+def _review_generation_locked(conference_id, process_id, repo, images, *,
+                              source_audit_manifest=None, allow_committed=True):
+    generation, blog_snapshot, image_snapshot = validate_generation(
+        conference_id, process_id, repo, images, allow_committed=allow_committed)
+    audit = load_source_audit(source_audit_manifest, generation) if source_audit_manifest else None
+    require_content_review_runtime(repo)
+    # 先运行免费的本地 Markdown 门禁并把阻断页落盘为正式失败记录（便于定向重分析），
+    # 再跑本地 Hugo 渲染门禁与付费语义/多模态审查。整个 review 对博客和图片仓库均只读。
+    from markdown_hugo_gate import parse_frontmatter_content, validate_markdown_format_gate
+    module = load_publish_to_blog()
+    protocol = content_review_protocol(module)
+    md_results = []
+    md_failures = []
+    for record in publication_page_files(generation):
+        relative = safe_relative(record['path'], 'review 页面')
+        raw = target_bytes(repo, record)
+        digest = sha_bytes(raw)
+        if digest != record['sourceSha256']:
+            raise ConferencePublicationError(f'review 页面 SHA 漂移: {relative}')
+        content = raw.decode('utf-8')
+        frontmatter, body = parse_frontmatter_content(relative, content)
+        issues = validate_markdown_format_gate(relative, frontmatter, body)
+        if issues:
+            try:
+                raise_content_review_failure(
+                    record, digest, protocol, 'markdown', issues,
+                    f'Markdown gate 失败: {relative}: {issues}')
+            except ConferenceContentReviewFailure as rejected:
+                md_failures.append(rejected.result)
+                md_results.append(rejected.result)
+        else:
+            md_results.append({'path': relative, 'sha256': digest, 'passed': True})
+    if md_failures:
+        batch_body = {**current_header('conference-page-content-review-batch-failure'),
+                      'status': 'blocked', 'protocol': protocol, 'pages': md_results}
+        batch_digest = stable(batch_body)
+        write_exact(PUBLICATION_ROOT / 'page-review-batch-failures' / f'{batch_digest}.json',
+                    json_bytes({**batch_body, 'batchSha256': batch_digest}))
+        raise ConferencePublicationError('；'.join(item['message'] for item in md_failures)
+            + f'；Markdown 门禁阻断 {len(md_failures)} 页，失败原因记录: {batch_digest}')
+    hugo = run_hugo(repo, generation)
+    from conference_publication_figure_view import review_contexts_from_generation
+    content_review = review_pages(repo, publication_page_files(generation),
+        figure_review_contexts=review_contexts_from_generation(generation),
+        generation_sha256=generation.get('generationSha256'),
+        **({'source_audit': audit} if audit else {}))
+    if content_review.get('status') != 'passed':
+        raise ConferencePublicationError('会议页面语义 review 未通过')
+    final_generation, final_blog_snapshot, final_image_snapshot = validate_generation(
+        conference_id, process_id, repo, images, allow_committed=allow_committed)
+    if (final_generation, final_blog_snapshot, final_image_snapshot) != (
+            generation, blog_snapshot, image_snapshot):
+        raise ConferencePublicationError('会议 generation 或发布仓库快照在审查期间改变，请重新 review')
+    require_publication_figure_view_ready(generation)
+    legacy_generation = not external_image_generation(generation)
+    body = {**current_header('conference-blog-mechanical-review' if legacy_generation else 'conference-blog-review'),
+            'conferenceId': conference_id, 'processId': process_id,
+            'generationSha256': generation['generationSha256'],
+            'baseHead': generation['baseHead'], 'remoteMainBefore': generation['remoteMainBefore'],
+            'files': generation['files'], 'imageFiles': generation['imageFiles'],
+            'imageBaseHead': generation['imageBaseHead'],
+            'imageRemoteMainBefore': generation['imageRemoteMainBefore'],
+            'hugo': hugo, **({'contentReview': content_review} if not legacy_generation else {})}
+    receipt = {**body, 'reviewSha256': stable(body)}
+    rewrite_unpublished_receipt(
+        publication_dir(conference_id, process_id) / 'review.json',
+        json_bytes(receipt), 'review receipt',
+        lambda previous: previous.get('conferenceId') == conference_id
+        and previous.get('processId') == process_id)
+    return final_generation, receipt
 
 
 def validate_review(generation, receipt, *, current=True):
@@ -3693,9 +3704,15 @@ def wait_for_pages_deploy(repo, commit_oid, *, timeout_seconds=None, poll_interv
         time.sleep(min(poll_interval_seconds, remaining))
 
 
-def push(conference_id, process_id, *, dry_run=False, wait_deploy=True):
+def push(conference_id, process_id, *, dry_run=False, wait_deploy=True,
+         review_first=False, source_audit_manifest=None):
+    if review_first and dry_run:
+        raise ConferencePublicationError('--review-first 不能与 --dry-run 同用')
+    if source_audit_manifest and not review_first:
+        raise ConferencePublicationError('推送的独立来源审查清单须配合 --review-first')
     repo, images = blog_repo(), image_repo()
-    if (publication_dir(conference_id, process_id) / 'publish.json').exists():
+    published_file = publication_dir(conference_id, process_id) / 'publish.json'
+    if published_file.exists():
         # 再次运行 push 时只读取已发布状态；只有显式 verify 才重新发起线上 GET。
         return status(conference_id, process_id)
     push_receipt_file = push_commit_receipt_path(conference_id, process_id)
@@ -3729,10 +3746,23 @@ def push(conference_id, process_id, *, dry_run=False, wait_deploy=True):
     with shared_publication_repository_locks(
             repo, images,
             blog_owner=f'conference-push:{conference_id}',
-            image_owner=f'conference-images:{conference_id}'):
-        generation, _, _ = validate_generation(conference_id, process_id, repo, images)
+            image_owner=f'conference-images:{conference_id}') as locks:
+        closing_review = None
+        if review_first:
+            if published_file.exists() or push_receipt_file.exists():
+                raise ConferencePublicationError('等待共享锁时会议已推送，请按现有发布凭证续做核验')
+            generation, closing_review = _review_generation_locked(
+                conference_id, process_id, repo, images,
+                source_audit_manifest=source_audit_manifest, allow_committed=False)
+            # 审查的末次核验已使用推送门禁。持同一锁继续，重读封存的审查凭证。
+            for lock_path in locks:
+                assert_blog_lock_held(lock_path, require_active=True)
+        else:
+            generation, _, _ = validate_generation(conference_id, process_id, repo, images)
         require_publication_figure_view_ready(generation)
         receipt = load_review(conference_id, process_id)
+        if closing_review is not None and receipt != closing_review:
+            raise ConferencePublicationError('本轮会议 review 凭证在推送前改变')
         validate_review(generation, receipt)
         if dry_run:
             verify_index(repo, generation['baseHead'], generation['files'])
@@ -3816,6 +3846,7 @@ def main():
     parser.add_argument('--figure-crop-base-sha')
     parser.add_argument('--source-audit-manifest')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--review-first', action='store_true')
     parser.add_argument('--no-wait-deploy', action='store_true')
     args = parser.parse_args()
     try:
@@ -3824,16 +3855,17 @@ def main():
             raise ConferencePublicationError('conferenceId 不安全')
         if args.action != 'generate' and (args.figure_crop_manifest or args.figure_crop_base_sha):
             raise ConferencePublicationError('出版裁切清单只允许 generate；review/push 从 generation 冷重放')
-        if args.action != 'review' and args.source_audit_manifest:
-            raise ConferencePublicationError('独立来源审查清单只允许 review')
-        if args.action != 'push' and (args.dry_run or args.no_wait_deploy):
-            raise ConferencePublicationError('--dry-run 与 --no-wait-deploy 仅支持 push 动作')
+        if args.action != 'review' and not (args.action == 'push' and args.review_first) and args.source_audit_manifest:
+            raise ConferencePublicationError('独立来源审查清单需要 review 或 push --review-first')
+        if args.action != 'push' and (args.dry_run or args.review_first or args.no_wait_deploy):
+            raise ConferencePublicationError('--dry-run、--review-first 与 --no-wait-deploy 仅支持 push 动作')
         if args.action == 'generate':
             result = generate(args.conference_id, args.process_id,
                 figure_crop_manifest=args.figure_crop_manifest, figure_crop_base_sha=args.figure_crop_base_sha)
         elif args.action == 'push':
             result = push(args.conference_id, args.process_id,
-                          dry_run=args.dry_run, wait_deploy=not args.no_wait_deploy)
+                          dry_run=args.dry_run, wait_deploy=not args.no_wait_deploy,
+                          review_first=args.review_first, source_audit_manifest=args.source_audit_manifest)
         elif args.action == 'review':
             result = review(args.conference_id, args.process_id, source_audit_manifest=args.source_audit_manifest)
         else:

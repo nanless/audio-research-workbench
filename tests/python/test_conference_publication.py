@@ -359,6 +359,55 @@ class GitPublicationTest(unittest.TestCase):
         path.write_bytes(original)
         publisher.validate_generation(self.cid, self.pid, self.blog, self.images)
 
+    def test_review_does_not_sign_a_replaced_generation(self):
+        self.prepare_flow()
+        publisher.generate(self.cid, self.pid)
+        directory = publisher.publication_dir(self.cid, self.pid)
+        receipt = directory / 'generation.json'
+
+        def replace_generation(*args, **kwargs):
+            changed = publisher.read_json(receipt)
+            changed['implementationSha256'] = 'b' * 64
+            changed.pop('generationSha256')
+            changed['generationSha256'] = publisher.stable(changed)
+            receipt.write_bytes(publisher.json_bytes(changed))
+            return self.content_review
+
+        with mock.patch.object(publisher, 'run_hugo', return_value=self.gate), \
+                mock.patch.object(publisher, 'review_pages', side_effect=replace_generation):
+            with self.assertRaisesRegex(publisher.ConferencePublicationError, '在审查期间改变'):
+                publisher.review(self.cid, self.pid)
+        publisher.validate_generation(self.cid, self.pid, self.blog, self.images, allow_committed=True)
+        self.assertFalse((directory / 'review.json').exists())
+
+    def test_push_with_review_first_uses_the_closing_source_replay(self):
+        self.prepare_flow()
+        publisher.generate(self.cid, self.pid)
+        with mock.patch.object(publisher, 'run_hugo', return_value=self.gate), \
+                mock.patch.object(publisher, 'verify_publication_urls', return_value=self.acceptance), \
+                mock.patch.object(publisher, 'validate_generation', wraps=publisher.validate_generation) as replay, \
+                contextlib.redirect_stdout(io.StringIO()) as result:
+            publisher.push(self.cid, self.pid, review_first=True)
+        self.assertEqual([call.kwargs['allow_committed'] for call in replay.call_args_list], [False, False])
+        self.assertEqual(json.loads(result.getvalue())['status'], 'complete')
+        state = publisher.status(self.cid, self.pid)
+        self.assertTrue(state['complete'])
+        self.assertEqual(publisher.remote_snapshot(self.blog)['remoteMain'], state['publicationCommit'])
+        self.assertEqual(publisher.remote_snapshot(self.images)['remoteMain'], state['imagePublicationCommit'])
+
+    def test_push_with_review_first_stops_before_git_on_review_failure(self):
+        self.prepare_flow()
+        publisher.generate(self.cid, self.pid)
+        with mock.patch.object(publisher, 'run_hugo', return_value=self.gate), \
+                mock.patch.object(publisher, 'review_pages', return_value={'status': 'blocked'}), \
+                mock.patch.object(publisher, 'commit_delta') as commit:
+            with self.assertRaisesRegex(publisher.ConferencePublicationError, '语义 review 未通过'):
+                publisher.push(self.cid, self.pid, review_first=True)
+            with self.assertRaisesRegex(publisher.ConferencePublicationError, '不能与 --dry-run 同用'):
+                publisher.push(self.cid, self.pid, review_first=True, dry_run=True)
+        commit.assert_not_called()
+        self.assertFalse((publisher.publication_dir(self.cid, self.pid) / 'review.json').exists())
+
     def test_generate_repeated_never_pushes_then_failed_urls_remain_pending(self):
         self.prepare_flow()
         image_base = publisher.remote_snapshot(self.images)['head']
