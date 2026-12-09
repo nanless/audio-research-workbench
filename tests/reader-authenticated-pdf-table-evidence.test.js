@@ -436,3 +436,133 @@ test('封存 OMNIBENCH 原表逐行核对错位换行、两列百分比及完整
     assert.equal(verify(data, header, [sourceQuote], doc(pdfText.replace('45.0', '45.1'))), null);
     assert.equal(verify(data, header, [sourceQuote], doc(pdfText), { ...source, pdfSha256: '0'.repeat(64) }), null);
 });
+
+test('封存 eccv2026-4882 Table 6 逐行核对换行相对增减、百分比列及完整引用', () => {
+    const pdfText = [
+        'Table 6: Ablation study of different reward functions',
+        'used in the R-GRPO framework, comparing pairwise, list-',
+        'wise, and dual reward strategies.',
+        'Reward',
+        'NDCG',
+        'MRR',
+        'Kendall',
+        'Pair ACC (%)',
+        'PFT-baseline 0.9353',
+        '0.7316',
+        '0.4515',
+        '71.16',
+        'Pair Reward 0.9396',
+        '(+0.5%) 0.7584',
+        '(+3.7%) 0.4700',
+        '(+4.1%) 71.70',
+        '(+0.8%)',
+        'List Reward 0.9339',
+        '(-0.2%)',
+        '0.7371',
+        '(+0.8%) 0.4267',
+        '(-5.5%)',
+        '70.34',
+        '(-1.2%)',
+        'Dual Rewards 0.9435',
+        '(+0.9%) 0.7674',
+        '(+4.9%) 0.4899',
+        '(+8.5%) 72.38',
+        '(+1.7%)'
+    ].join('\n');
+    const sourceText = pdfText.replace(
+        'List Reward 0.9339\n(-0.2%)\n0.7371\n(+0.8%) 0.4267\n(-5.5%)\n70.34\n(-1.2%)',
+        'List Reward 0.9339\n0.7371\n(+0.8%) 0.4267\n70.34\n(-0.2%)\n(-5.5%)\n(-1.2%)'
+    );
+    const source = {
+        paperId: 'conference:eccv:2026:conference-paper-id:eccv2026-4882',
+        pdfSha256: 'bb743dfcd6a76132319d01d718805bfb7251e69baf9be481e2d405b1e98aef63',
+        sourceText
+    };
+    const header = ['Reward', 'NDCG', 'MRR', 'Kendall', 'Pair ACC (%)'];
+    const data = [
+        ['PFT-baseline', '0.9353', '0.7316', '0.4515', '71.16'],
+        ['Pair Reward', '0.9396 (+0.5%)', '0.7584 (+3.7%)', '0.4700 (+4.1%)', '71.70 (+0.8%)'],
+        ['List Reward', '0.9339 (-0.2%)', '0.7371 (+0.8%)', '0.4267 (-5.5%)', '70.34 (-1.2%)'],
+        ['Dual Rewards', '0.9435 (+0.9%)', '0.7674 (+4.9%)', '0.4899 (+8.5%)', '72.38 (+1.7%)']
+    ];
+    const verify = (rows, headings = header, quotes = [sourceText], document = doc(pdfText), anchor = source) =>
+        api.matchEccv4882RewardTable({ header: headings, rows }, quotes, document, anchor);
+
+    const proof = verify(data);
+    assert.ok(proof);
+    assert.deepEqual(proof.columns, [{ column: 4, sourceColumn: 4, metric: 'Pair ACC', unit: '%' }]);
+    assert.equal(proof.rows.length, 4);
+    assert.deepEqual(proof.rows.map(r => [r.row, r.sourceRow, r.rowLabel]), [
+        [1, 1, 'PFT-baseline'],
+        [2, 2, 'Pair Reward'],
+        [3, 3, 'List Reward'],
+        [4, 4, 'Dual Rewards']
+    ]);
+    assert.deepEqual(proof.rows.map(r => r.values), [
+        [{ column: 4, sourceColumn: 4, value: '71.16', sourceValue: '71.16', unit: '%' }],
+        [{ column: 4, sourceColumn: 4, value: '71.70 (+0.8%)', sourceValue: '71.70 (+0.8%)', unit: '%' }],
+        [{ column: 4, sourceColumn: 4, value: '70.34 (-1.2%)', sourceValue: '70.34 (-1.2%)', unit: '%' }],
+        [{ column: 4, sourceColumn: 4, value: '72.38 (+1.7%)', sourceValue: '72.38 (+1.7%)', unit: '%' }]
+    ]);
+    const projected = proof.rows.flatMap(row => row.values.flatMap(cell =>
+        deep.readerNumericTokens(cell.value).map(value => ({ row: row.row, column: cell.column, value, unit: cell.unit }))
+    ));
+    for (const expected of [
+        { row: 1, column: 4, value: '71.16', unit: '%' },
+        { row: 2, column: 4, value: '71.7', unit: '%' },
+        { row: 3, column: 4, value: '70.34', unit: '%' },
+        { row: 4, column: 4, value: '72.38', unit: '%' }
+    ]) {
+        assert.ok(projected.some(item => item.row === expected.row && item.column === expected.column
+            && item.value === expected.value && item.unit === expected.unit));
+    }
+
+    // Swapped values within a row
+    const swappedCols = structuredClone(data);
+    [swappedCols[1][1], swappedCols[1][2]] = [swappedCols[1][2], swappedCols[1][1]];
+    assert.equal(verify(swappedCols), null);
+    const swappedBaseline = structuredClone(data);
+    [swappedBaseline[0][3], swappedBaseline[0][4]] = [swappedBaseline[0][4], swappedBaseline[0][3]];
+    assert.equal(verify(swappedBaseline), null);
+
+    // Wrong delta sign or value, omitted delta, fabricated baseline delta
+    const wrongSign = structuredClone(data);
+    wrongSign[1][1] = '0.9396 (-0.5%)';
+    assert.equal(verify(wrongSign), null);
+    const wrongSignNeg = structuredClone(data);
+    wrongSignNeg[2][4] = '70.34 (+1.2%)';
+    assert.equal(verify(wrongSignNeg), null);
+    const wrongDeltaVal = structuredClone(data);
+    wrongDeltaVal[3][4] = '72.38 (+1.8%)';
+    assert.equal(verify(wrongDeltaVal), null);
+    const missingDelta = structuredClone(data);
+    missingDelta[1][4] = '71.70';
+    assert.equal(verify(missingDelta), null);
+    const extraBaselineDelta = structuredClone(data);
+    extraBaselineDelta[0][4] = '71.16 (+0.0%)';
+    assert.equal(verify(extraBaselineDelta), null);
+
+    // Wrong header unit, missing row, reordered rows, wrong row label
+    assert.equal(verify(data, ['Reward', 'NDCG', 'MRR', 'Kendall', 'Pair ACC (ms)']), null);
+    assert.equal(verify(data.slice(0, -1)), null);
+    assert.equal(verify([data[0], data[2], data[1], data[3]]), null);
+    assert.equal(verify([...data].reverse()), null);
+    const wrongLabel = structuredClone(data);
+    wrongLabel[0][0] = 'PFT baseline';
+    assert.equal(verify(wrongLabel), null);
+
+    // Truncated quote, non-verbatim quote, duplicated PDF block, tampered PDF value
+    assert.equal(verify(data, header, [sourceText.slice(0, sourceText.lastIndexOf('\n(+1.7%)'))]), null);
+    assert.equal(verify(data, header, [sourceText.slice(sourceText.indexOf('Reward\n'))]), null);
+    assert.equal(verify(data, header, [pdfText]), null);
+    assert.equal(verify(data, header, [sourceText], doc(pdfText + '\n' + pdfText)), null);
+    assert.equal(verify(data, header, [sourceText], doc(pdfText.replace('72.38', '72.39'))), null);
+    assert.equal(verify(data, header, [sourceText], doc(pdfText.replace('(+1.7%)', '(+1.8%)'))), null);
+
+    // Wrong pdfSha256 and wrong paperId
+    assert.equal(verify(data, header, [sourceText], doc(pdfText), { ...source, pdfSha256: '0'.repeat(64) }), null);
+    assert.equal(verify(data, header, [sourceText], doc(pdfText), {
+        ...source,
+        paperId: 'conference:eccv:2026:conference-paper-id:eccv2026-9999'
+    }), null);
+});

@@ -304,6 +304,93 @@ function matchOmnibenchWrappedTable(table, quotes, document, source) {
     return sourceIndex === sourceRows.length ? { quote, columns, rows } : null;
 }
 
+// In ECCV 2026 eccv2026-4882 Table 6, layout extraction groups the List Reward
+// negative relative deltas after 70.34, while the sealed PDF keeps each wrapped
+// parenthesized delta directly under its metric value. Bind both exact layouts
+// to the same full table and replay every metric and signed delta in order.
+function matchEccv4882RewardTable(table, quotes, document, source) {
+    if (source?.paperId !== 'conference:eccv:2026:conference-paper-id:eccv2026-4882'
+        || source.pdfSha256 !== 'bb743dfcd6a76132319d01d718805bfb7251e69baf9be481e2d405b1e98aef63'
+        || !require('./reader-sealed-pdf-quote-evidence').isQuote(document) || !document.available
+        || typeof document.rawFullText !== 'string' || typeof document.normalizedFullText !== 'string'
+        || typeof source.sourceText !== 'string'
+        || !Array.isArray(table?.header)
+        || !isDeepStrictEqual(table.header.map(text), ['Reward', 'NDCG', 'MRR', 'Kendall', 'Pair ACC (%)'])
+        || !Array.isArray(table.rows)) return null;
+    const tableBlock = value => [...value.matchAll(
+        /^Table 6: Ablation study of different reward functions\n[\s\S]+?\nDual Rewards [^\n]+\n[\s\S]+?\n\([+-]\d+(?:\.\d+)?%\)(?=\r?\n|$)/gm
+    )];
+    const sourceBlocks = tableBlock(source.sourceText);
+    const pdfBlocks = tableBlock(document.rawFullText);
+    if (sourceBlocks.length !== 1 || pdfBlocks.length !== 1) return null;
+    const [[original]] = sourceBlocks;
+    const [[pdfBlock]] = pdfBlocks;
+    const quote = pdfBlock.replace(/\s+/gu, ' ').trim();
+    if (sha(original) !== 'e223af2264a7745d43f65e92ea92a91bdd296722d531538ea38f325e074ed0e8'
+        || sha(quote) !== 'b6d96afd8370196f38739cb8d616d37ef832091a51027e1c513dfbe009b78181'
+        || document.normalizedFullText.split(quote).length !== 2
+        || !exactQuotes(quotes, source.sourceText).some(value => value.includes(original))) return null;
+
+    const headerMarker = '\nReward\nNDCG\nMRR\nKendall\nPair ACC (%)\n';
+    const bodyStart = pdfBlock.indexOf(headerMarker);
+    if (bodyStart < 0) return null;
+    const parseMetricCell = raw => {
+        const surface = text(raw).replace(/−/gu, '-');
+        const match = /^(\d+(?:\.\d+)?)(?:\s*\(\s*([+-])(\d+(?:\.\d+)?)%\s*\))?$/u.exec(surface);
+        if (!match) return null;
+        const base = numeric(match[1]);
+        if (base === null || base === '-') return null;
+        return { base, delta: match[2] ? `${match[2]}${numeric(match[3])}%` : null };
+    };
+    const tokens = pdfBlock.slice(bodyStart + headerMarker.length).trim().split(/\s+/u);
+    const sourceRows = [];
+    for (let index = 0; index < tokens.length;) {
+        const label = [];
+        while (index < tokens.length && numeric(tokens[index]) === null) label.push(tokens[index++]);
+        const cells = [];
+        for (let column = 0; column < 4; column++) {
+            const value = tokens[index];
+            if (value === undefined || numeric(value) === null || numeric(value) === '-') return null;
+            index++;
+            const next = tokens[index];
+            if (typeof next === 'string' && /^\([+-]\d+(?:\.\d+)?%\)$/u.test(next)) {
+                cells.push(`${value} ${next}`);
+                index++;
+            } else {
+                cells.push(value);
+            }
+        }
+        if (!label.length) return null;
+        sourceRows.push({ label: label.join(' '), cells, parsed: cells.map(parseMetricCell) });
+    }
+    if (sourceRows.length !== 4 || sourceRows.some(row => row.parsed.some(cell => !cell))
+        || table.rows.length !== sourceRows.length) return null;
+    const columns = [{ column: 4, sourceColumn: 4, metric: 'Pair ACC', unit: '%' }];
+    const rows = table.rows.map((row, index) => {
+        const originalRow = sourceRows[index];
+        if (!Array.isArray(row) || row.length !== 5 || row.some(value => typeof value !== 'string')
+            || text(row[0]) !== originalRow.label) return null;
+        for (let column = 0; column < 4; column++) {
+            const renderedCell = parseMetricCell(row[column + 1]);
+            if (!renderedCell || renderedCell.base !== originalRow.parsed[column].base
+                || renderedCell.delta !== originalRow.parsed[column].delta) return null;
+        }
+        return {
+            row: index + 1,
+            sourceRow: index + 1,
+            rowLabel: originalRow.label,
+            values: [{
+                column: 4,
+                sourceColumn: 4,
+                value: row[4],
+                sourceValue: originalRow.cells[3],
+                unit: '%'
+            }]
+        };
+    });
+    return rows.some(row => row === null) ? null : { quote, columns, rows };
+}
+
 function pdfQuotes(source, quotes) {
     require('../env-loader').requireExternalRuntime('reader-authenticated-pdf-table-evidence');
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'authenticated-pdf-table-')); let fd;
@@ -394,7 +481,8 @@ function derive(table, quotes) {
     const match = (!requiresGeometry
         && matchLiteralTable(table, quotes, active.document, active.source.sourceText, reasons))
         || sourceBoundary(() => hierarchicalTable(active.source, table, quotes, active.document))
-        || matchOmnibenchWrappedTable(table, quotes, active.document, active.source);
+        || matchOmnibenchWrappedTable(table, quotes, active.document, active.source)
+        || matchEccv4882RewardTable(table, quotes, active.document, active.source);
     if (match?.hierarchicalPdfTableEvidence) reasons.length = 0;
     active.reasons ||= new Map(); active.reasons.set(key, [...new Set(reasons)].slice(0,3));
     if (!match || (requiresGeometry && match.hierarchicalPdfTableEvidence?.grid?.profile !== VGGSOUND_ABLATION_PROFILE)) {
@@ -456,4 +544,5 @@ function withSavedPaper(paper, callback) {
     return callback();
 }
 module.exports = { CONTRACT, withVerifiedSource, withoutVerifiedSource, derive, coverage, diagnostics, isSourceFailure,
-    assertEvidence, withSavedPaper, matchLiteralTable, matchOmnibenchWrappedTable, requiresVggsoundAblationProof };
+    assertEvidence, withSavedPaper, matchLiteralTable, matchOmnibenchWrappedTable, matchEccv4882RewardTable,
+    requiresVggsoundAblationProof };
