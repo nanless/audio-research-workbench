@@ -561,9 +561,7 @@ function migrateAndRun(options, runtime = {}) {
                     receiptSha256: processApi.stableHash(receiptBody) }, null, 2)}\n`));
         }
         processApi.assertState(state, { authority: context.authority, paperIds: expectedPaperIds });
-        const migrationDeps = oldImplementation === currentImplementation && !retained
-            ? { ...deps }
-            : { ...deps, prepareShared: async () => shared };
+        const migrationDeps = { ...deps, prepareShared: async () => shared };
         // Return only a real opaque registration. The process scheduler checks
         // its member/last release again before preserving the original window.
         migrationDeps.resolveExistingRecoveryGrant = item => {

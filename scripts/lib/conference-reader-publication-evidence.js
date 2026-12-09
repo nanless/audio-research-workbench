@@ -13,6 +13,11 @@ const canonicalReaderPdfSources = new WeakMap();
 const canonicalReaderPdfSourceBytePins = new WeakMap();
 // Separate, lazy read-only provenance. The base PDF accessor is unchanged.
 const canonicalReaderPdfRawArtifacts = new WeakMap();
+const verifiedAttestedArtifactsCache = new WeakMap();
+const sourceReferenceCache = new Map();
+const MAX_SOURCE_REFERENCE_CACHE = 64;
+const coldSourceChainCache = new Map();
+const MAX_COLD_SOURCE_CHAIN_CACHE = 16;
 const root = path.resolve(__dirname, '../..');
 const program = path.join(root, 'scripts/reader_sealed_pdf_quote_evidence.py');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -24,11 +29,33 @@ const occurrences = (text, needle) => { const result = []; let index = -1;
 const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
 
 function sourceReference(directory, wanted, prefix, deps) {
+    const cacheKey = `${path.resolve(directory)}\0${prefix}\0${wanted}`;
+    const cachedEntry = sourceReferenceCache.get(cacheKey);
+    if (cachedEntry && cachedEntry.readRegularJson === deps?.ledger?.readRegularJson
+        && typeof deps?.discovery?.safeAbsoluteFile === 'function') {
+        try {
+            const safeMax = deps.discovery.MAX_PDF_BYTES;
+            const bytes = deps.discovery.safeAbsoluteFile(path.join(directory, cachedEntry.name), '会议原发现文件', safeMax).bytes;
+            if (sha(bytes) === wanted) {
+                sourceReferenceCache.delete(cacheKey);
+                sourceReferenceCache.set(cacheKey, cachedEntry);
+                return cachedEntry.name;
+            }
+        } catch (_) { /* fall through to canonical scan */ }
+        sourceReferenceCache.delete(cacheKey);
+    }
     const candidates = fs.readdirSync(directory).filter(name => name.startsWith(prefix)
         && /^[a-z0-9][a-z0-9._-]{0,159}\.json$/u.test(name)).sort();
     for (const name of candidates) {
         const loaded = deps.ledger.readRegularJson(path.join(directory, name));
-        if (loaded.sha256 === wanted) return name;
+        if (loaded.sha256 === wanted) {
+            sourceReferenceCache.delete(cacheKey);
+            sourceReferenceCache.set(cacheKey, { name, readRegularJson: deps.ledger.readRegularJson });
+            while (sourceReferenceCache.size > MAX_SOURCE_REFERENCE_CACHE) {
+                sourceReferenceCache.delete(sourceReferenceCache.keys().next().value);
+            }
+            return name;
+        }
     }
     throw new Error('会议出版证据缺少原发现文件的精确 SHA 引用。');
 }
@@ -293,11 +320,11 @@ function replayDescriptor(paper, descriptor) {
 function verifyColdSourceChain(loaded, descriptor, deps, pinnedFiles = []) {
     const api = require('./conference-process'), retained = require('./conference-retained-source-replay');
     const equal = (a, b, label) => { if (!isDeepStrictEqual(a, b)) throw new Error(`会议出版冷核${label}不一致。`); };
-    const read = (directory, name, expected, label) => {
+    const read = (directory, name, expected, label, targetPins = pinnedFiles) => {
         if (!/^[a-z0-9][a-z0-9._-]{0,159}\.json$/u.test(name || '')) throw new Error(`会议出版冷核${label}文件名无效。`);
         deps.staging.safeDirectory(directory);
         const result = deps.ledger.readRegularJson(deps.staging.safeDirectJson(directory, name));
-        pinnedFiles.push({ filename: path.join(directory, name), sha256: result.sha256 });
+        targetPins.push({ filename: path.join(directory, name), sha256: result.sha256 });
         if (expected) equal(result.sha256, expected, label + '文件SHA');
         return result;
     };
@@ -305,85 +332,230 @@ function verifyColdSourceChain(loaded, descriptor, deps, pinnedFiles = []) {
     equal(descriptor.planReceiptSha256, binding.planReceiptSha256, '原计划引用');
     if (loaded.run.status !== 'complete' || loaded.analysis.status !== 'complete') throw new Error('会议出版冷核仅接受原完整分析。');
     const prefix = `${snapshot.conference.id}-${binding.selectionReceiptSha256.slice(0, 16)}-`;
-    const matches = fs.readdirSync(deps.files.conferenceRunsDir).filter(name => name.startsWith(prefix)
-        && name.endsWith('-run.plan-receipt.json')).map(name => ({ name,
-            ...read(deps.files.conferenceRunsDir, name, null, '计划凭证') }))
-        .filter(item => item.sha256 === binding.planReceiptFileSha256);
-    if (matches.length !== 1) throw new Error('会议出版冷核缺少唯一的原计划凭证。');
-    const found = matches[0], receipt = deps.plan.normalizeSecureReceipt(found.value);
-    equal(receipt.receiptSha256, binding.planReceiptSha256, '原计划SHA');
-    equal(receipt.filter.filterId, descriptor.filterId, '原筛选身份');
-    equal(found.name, receipt.run.name.replace(/\.json$/u, '.plan-receipt.json'), '运行文件名');
-    const runFile = read(deps.files.conferenceRunsDir, receipt.run.name, receipt.run.sha256, '原运行');
-    equal(runFile.sha256, binding.runFileSha256, '已分析原运行SHA');
-    const stem = receipt.run.name.slice(0, -'-run.json'.length);
-    if (!new RegExp(`^${escape(prefix)}[a-f0-9]{12}$`, 'u').test(stem)
-        || !descriptor.sourceGeneration.startsWith('generation-' + stem.slice(prefix.length))) throw new Error('会议出版冷核来源命名空间不一致。');
-    const ledgerFile = read(deps.files.conferenceSourceLedgerDir, receipt.ledger.name, receipt.ledger.sha256, '来源台账');
-    const ledgerHandle = deps.ledger.loadLedgerHandle(path.join(deps.files.conferenceSourceLedgerDir, receipt.ledger.name));
-    const ledger = deps.ledger.ledgerHandleReadOnlyView(ledgerHandle).ledger;
-    equal(ledgerFile.sha256, snapshot.sourceBinding.ledgerSha256, '原来源台账SHA');
-    equal(ledger.memberSetSha256, receipt.ledger.memberSetSha256, '台账集合');
-    const run = require('./conference-run').assertConferenceRunFromVerifiedLedger(runFile.value, ledgerHandle);
-    equal(run.members, receipt.members, '运行论文集合'); equal(run.shards, receipt.shards, '运行分片');
-    equal(run.identitySha256, receipt.run.identitySha256, '运行身份'); equal(run.stateSha256, receipt.run.stateSha256, '运行状态');
-    equal(run.identitySha256, snapshot.runIdentitySha256, '来源运行身份');
-    for (const key of ['filterPolicySha256', 'selectionReceiptSha256', 'selectedMemberSetSha256']) {
-        equal(run[key], receipt.filter[key], '运行筛选' + key); equal(binding[key], receipt.filter[key], '来源筛选' + key);
-    }
-    const originalPlanFile = path.join(deps.files.conferenceSourceLedgerDir, receipt.planName);
-    pinnedFiles.push({ filename: originalPlanFile, sha256: deps.ledger.readRegularJson(originalPlanFile).sha256 });
-    retained.withOriginalPlanFile(originalPlanFile, receipt, deps, filename => {
-        const plan = deps.plan.normalizePlan(deps.ledger.readRegularJson(filename).value);
-        equal(plan.version, receipt.version, '计划版本'); equal(plan.ledgerName, receipt.ledger.name, '计划台账');
-        equal(deps.plan.tagMetadataForPlan(plan), deps.plan.tagMetadataForReceipt(receipt), '原词表声明');
-        deps.plan.readProofTagCatalogFile(deps.plan.tagMetadataForReceipt(receipt), deps.files.tagCatalogFile);
-        equal(plan.selectionPolicy.identities, receipt.members, '计划论文集合'); equal(plan.shards, receipt.shards, '计划分片');
+    const cacheKey = JSON.stringify({
+        conferenceId: snapshot.conference.id,
+        planReceiptFileSha256: binding.planReceiptFileSha256,
+        planReceiptSha256: binding.planReceiptSha256,
+        runFileSha256: binding.runFileSha256,
+        ledgerSha256: snapshot.sourceBinding.ledgerSha256,
+        runIdentitySha256: snapshot.runIdentitySha256,
+        filterId: descriptor.filterId,
+        filterPolicySha256: binding.filterPolicySha256,
+        selectionReceiptSha256: binding.selectionReceiptSha256,
+        selectedMemberSetSha256: binding.selectedMemberSetSha256,
+        importReceiptSha256: binding.importReceiptSha256,
+        sourceGeneration: descriptor.sourceGeneration,
+        catalogName: descriptor.catalogName,
+        reportName: descriptor.reportName,
+        runsDir: deps.files.conferenceRunsDir,
+        ledgerDir: deps.files.conferenceSourceLedgerDir,
+        stagingDir: deps.files.conferenceStagingDir,
+        filtersDir: deps.files.conferenceFiltersDir,
+        catalogDir: deps.files.conferenceDiscoveryCatalogDir,
+        reportDir: deps.files.conferenceDiscoveryReportDir,
+        sourceCacheDir: deps.files.conferenceSourceCacheDir,
+        tagCatalogFile: deps.files.tagCatalogFile
     });
-    const importedFile = read(deps.files.conferenceSourceLedgerDir, stem + '-ledger.import-receipt.json', receipt.import.receiptFileSha256, '导入凭证');
-    const imported = deps.importer.normalizeImportReceipt(importedFile.value);
-    equal(imported.receiptSha256, receipt.import.receiptSha256, '导入SHA'); equal(imported.receiptSha256, binding.importReceiptSha256, '来源导入SHA');
-    equal(imported.ledger, receipt.ledger, '导入台账');
-    const stagedFile = read(deps.files.conferenceStagingDir, stem + '-staging-receipt.json', receipt.staging.receiptFileSha256, '暂存凭证');
-    const staged = deps.staging.normalizeReceipt(stagedFile.value);
-    equal(staged.receiptSha256, receipt.staging.receiptSha256, '暂存SHA');
-    equal(stagedFile.sha256, imported.stagingReceiptFileSha256, '导入暂存文件SHA'); equal(staged.receiptSha256, imported.stagingReceiptSha256, '导入暂存SHA');
-    const expectedFilter = Object.fromEntries(Object.keys(receipt.filter).map(key => [key, staged.selection[key]]));
-    equal(expectedFilter, receipt.filter, '暂存筛选绑定'); equal(staged.selection.conferenceId, snapshot.conference.id, '暂存会议');
-    for (const key of ['filterPolicySha256', 'selectionReceiptSha256', 'selectedMemberSetSha256']) equal(imported[key], receipt.filter[key], '导入筛选' + key);
-    const manifestFile = read(deps.files.conferenceStagingDir, staged.importManifest.name, receipt.staging.importManifestFileSha256, '导入清单');
-    equal(manifestFile.sha256, staged.importManifest.sha256, '暂存导入清单SHA'); equal(manifestFile.sha256, imported.importManifestFileSha256, '原导入清单SHA');
-    const manifest = deps.importer.validateManifest(manifestFile.value);
-    equal(api.stableHash(manifest), imported.importManifestSha256, '规范导入清单SHA'); equal(imported.importManifestSha256, receipt.import.importManifestSha256, '计划导入清单SHA');
-    equal(manifest.memberSetSha256, ledger.memberSetSha256, '导入成员集合'); equal(manifest.conference, snapshot.conference, '来源会议');
-    const filterDirectory = deps.filter.filterDirectory(deps.files.conferenceFiltersDir, receipt.filter.filterId);
-    const state = read(filterDirectory, 'state.json', null, '筛选状态').value;
-    equal(state.filterId, receipt.filter.filterId, '筛选状态身份'); equal(deps.filter.stateDigest(state), receipt.filter.stateSha256, '原筛选状态SHA');
-    equal(state.stateSha256, receipt.filter.stateSha256, '保存筛选状态SHA'); equal(state.input.inputSha256, receipt.filter.inputSha256, '筛选输入SHA');
-    equal(state.input.catalogSha256, receipt.filter.catalogSha256, '筛选目录SHA'); equal(state.input.filterPolicySha256, receipt.filter.filterPolicySha256, '筛选策略SHA');
-    equal(state.input.conferenceId, snapshot.conference.id, '筛选会议');
-    equal(deps.filter.completionFor(state.decisions), state.completion, '完整筛选结果');
-    if (state.completion.status !== 'complete') throw new Error('会议出版冷核筛选尚未完成。');
-    const selection = read(filterDirectory, 'selection-receipt.json', null, '筛选完成凭证').value;
-    equal(deps.filter.selectionReceiptFromCheckedState(state), selection, '筛选完成原状态与全部决策');
-    equal(selection.selectionReceiptSha256, receipt.filter.selectionReceiptSha256, '筛选完成SHA');
-    equal(selection.selectedMemberSetSha256, receipt.filter.selectedMemberSetSha256, '入选集合SHA');
-    equal(selection.included.map(item => item.paperId).sort(), receipt.members.map(item => item.paperId).sort(), '完整入选集合');
-    const bound = staged.members.find(item => item.paperId === loaded.run.paperId);
-    const selected = selection.included.filter(item => item.paperId === loaded.run.paperId);
+    let conferenceProof = null;
+    const cachedConference = coldSourceChainCache.get(cacheKey);
+    const depsMethodsMatch = cachedConference
+        && cachedConference.modules.ledger === deps.ledger && cachedConference.modules.plan === deps.plan
+        && cachedConference.modules.importer === deps.importer && cachedConference.modules.staging === deps.staging
+        && cachedConference.modules.filter === deps.filter && cachedConference.modules.discovery === deps.discovery
+        && cachedConference.methods.readRegularJson === deps.ledger.readRegularJson
+        && cachedConference.methods.loadLedgerHandle === deps.ledger.loadLedgerHandle
+        && cachedConference.methods.safeAbsoluteFile === deps.discovery.safeAbsoluteFile
+        && cachedConference.methods.safeDirectory === deps.staging.safeDirectory
+        && cachedConference.methods.safeDirectJson === deps.staging.safeDirectJson
+        && cachedConference.methods.stateDigest === deps.filter.stateDigest
+        && cachedConference.methods.completionFor === deps.filter.completionFor
+        && cachedConference.methods.selectionReceiptFromCheckedState === deps.filter.selectionReceiptFromCheckedState
+        && cachedConference.methods.normalizeSecureReceipt === deps.plan.normalizeSecureReceipt
+        && cachedConference.methods.readProofTagCatalogFile === deps.plan.readProofTagCatalogFile
+        && cachedConference.methods.normalizeImportReceipt === deps.importer.normalizeImportReceipt
+        && cachedConference.methods.validateManifest === deps.importer.validateManifest
+        && cachedConference.methods.normalizeReceipt === deps.staging.normalizeReceipt;
+    if (depsMethodsMatch && isDeepStrictEqual(cachedConference.conference, snapshot.conference)) {
+        try {
+            const currentReceiptNames = fs.readdirSync(deps.files.conferenceRunsDir)
+                .filter(name => name.startsWith(prefix) && name.endsWith('-run.plan-receipt.json')).sort();
+            if (isDeepStrictEqual(currentReceiptNames, cachedConference.planReceiptNames)) {
+                for (const dir of cachedConference.checkedDirectories) deps.staging.safeDirectory(dir);
+                let allPinsMatch = true;
+                for (const pin of cachedConference.conferencePinnedFiles) {
+                    const bytes = deps.discovery.safeAbsoluteFile(pin.filename, '会议出版冷核原凭证', deps.discovery.MAX_PDF_BYTES).bytes;
+                    if (sha(bytes) !== pin.sha256) { allPinsMatch = false; break; }
+                }
+                if (allPinsMatch) {
+                    coldSourceChainCache.delete(cacheKey);
+                    coldSourceChainCache.set(cacheKey, cachedConference);
+                    for (const pin of cachedConference.pinnedFilesForCaller) pinnedFiles.push({ ...pin });
+                    conferenceProof = cachedConference;
+                }
+            }
+        } catch (_) { /* fall through to canonical slow path */ }
+        if (!conferenceProof) coldSourceChainCache.delete(cacheKey);
+    }
+    if (!conferenceProof) {
+        const conferencePinsForCaller = [];
+        const extraConferencePins = [];
+        const planReceiptNames = fs.readdirSync(deps.files.conferenceRunsDir)
+            .filter(name => name.startsWith(prefix) && name.endsWith('-run.plan-receipt.json')).sort();
+        const matches = planReceiptNames.map(name => ({ name,
+                ...read(deps.files.conferenceRunsDir, name, null, '计划凭证', conferencePinsForCaller) }))
+            .filter(item => item.sha256 === binding.planReceiptFileSha256);
+        if (matches.length !== 1) throw new Error('会议出版冷核缺少唯一的原计划凭证。');
+        const found = matches[0], receipt = deps.plan.normalizeSecureReceipt(found.value);
+        equal(receipt.receiptSha256, binding.planReceiptSha256, '原计划SHA');
+        equal(receipt.filter.filterId, descriptor.filterId, '原筛选身份');
+        equal(found.name, receipt.run.name.replace(/\.json$/u, '.plan-receipt.json'), '运行文件名');
+        const runFile = read(deps.files.conferenceRunsDir, receipt.run.name, receipt.run.sha256, '原运行', conferencePinsForCaller);
+        equal(runFile.sha256, binding.runFileSha256, '已分析原运行SHA');
+        const stem = receipt.run.name.slice(0, -'-run.json'.length);
+        if (!new RegExp(`^${escape(prefix)}[a-f0-9]{12}$`, 'u').test(stem)
+            || !descriptor.sourceGeneration.startsWith('generation-' + stem.slice(prefix.length))) throw new Error('会议出版冷核来源命名空间不一致。');
+        const ledgerFile = read(deps.files.conferenceSourceLedgerDir, receipt.ledger.name, receipt.ledger.sha256, '来源台账', conferencePinsForCaller);
+        const ledgerHandle = deps.ledger.loadLedgerHandle(path.join(deps.files.conferenceSourceLedgerDir, receipt.ledger.name));
+        const ledger = deps.ledger.ledgerHandleReadOnlyView(ledgerHandle).ledger;
+        equal(ledgerFile.sha256, snapshot.sourceBinding.ledgerSha256, '原来源台账SHA');
+        equal(ledger.memberSetSha256, receipt.ledger.memberSetSha256, '台账集合');
+        const run = require('./conference-run').assertConferenceRunFromVerifiedLedger(runFile.value, ledgerHandle);
+        equal(run.members, receipt.members, '运行论文集合'); equal(run.shards, receipt.shards, '运行分片');
+        equal(run.identitySha256, receipt.run.identitySha256, '运行身份'); equal(run.stateSha256, receipt.run.stateSha256, '运行状态');
+        equal(run.identitySha256, snapshot.runIdentitySha256, '来源运行身份');
+        for (const key of ['filterPolicySha256', 'selectionReceiptSha256', 'selectedMemberSetSha256']) {
+            equal(run[key], receipt.filter[key], '运行筛选' + key); equal(binding[key], receipt.filter[key], '来源筛选' + key);
+        }
+        const originalPlanFile = path.join(deps.files.conferenceSourceLedgerDir, receipt.planName);
+        conferencePinsForCaller.push({ filename: originalPlanFile, sha256: deps.ledger.readRegularJson(originalPlanFile).sha256 });
+        retained.withOriginalPlanFile(originalPlanFile, receipt, deps, filename => {
+            const plan = deps.plan.normalizePlan(deps.ledger.readRegularJson(filename).value);
+            equal(plan.version, receipt.version, '计划版本'); equal(plan.ledgerName, receipt.ledger.name, '计划台账');
+            const tagMeta = deps.plan.tagMetadataForReceipt(receipt);
+            equal(deps.plan.tagMetadataForPlan(plan), tagMeta, '原词表声明');
+            deps.plan.readProofTagCatalogFile(tagMeta, deps.files.tagCatalogFile);
+            const currentTagCatalogSha = sha(deps.discovery.safeAbsoluteFile(deps.files.tagCatalogFile, '原词表文件', deps.discovery.MAX_PDF_BYTES).bytes);
+            extraConferencePins.push({ filename: deps.files.tagCatalogFile, sha256: currentTagCatalogSha });
+            if (tagMeta.sha256 !== currentTagCatalogSha) {
+                const historyCatalogFile = path.join(path.dirname(deps.files.tagCatalogFile), 'tag-catalog-history', `${tagMeta.sha256}.json`);
+                extraConferencePins.push({ filename: historyCatalogFile, sha256: tagMeta.sha256 });
+            }
+            equal(plan.selectionPolicy.identities, receipt.members, '计划论文集合'); equal(plan.shards, receipt.shards, '计划分片');
+        });
+        const importedFile = read(deps.files.conferenceSourceLedgerDir, stem + '-ledger.import-receipt.json', receipt.import.receiptFileSha256, '导入凭证', conferencePinsForCaller);
+        const imported = deps.importer.normalizeImportReceipt(importedFile.value);
+        equal(imported.receiptSha256, receipt.import.receiptSha256, '导入SHA'); equal(imported.receiptSha256, binding.importReceiptSha256, '来源导入SHA');
+        equal(imported.ledger, receipt.ledger, '导入台账');
+        const stagedFile = read(deps.files.conferenceStagingDir, stem + '-staging-receipt.json', receipt.staging.receiptFileSha256, '暂存凭证', conferencePinsForCaller);
+        const staged = deps.staging.normalizeReceipt(stagedFile.value);
+        equal(staged.receiptSha256, receipt.staging.receiptSha256, '暂存SHA');
+        equal(stagedFile.sha256, imported.stagingReceiptFileSha256, '导入暂存文件SHA'); equal(staged.receiptSha256, imported.stagingReceiptSha256, '导入暂存SHA');
+        const expectedFilter = Object.fromEntries(Object.keys(receipt.filter).map(key => [key, staged.selection[key]]));
+        equal(expectedFilter, receipt.filter, '暂存筛选绑定'); equal(staged.selection.conferenceId, snapshot.conference.id, '暂存会议');
+        for (const key of ['filterPolicySha256', 'selectionReceiptSha256', 'selectedMemberSetSha256']) equal(imported[key], receipt.filter[key], '导入筛选' + key);
+        const manifestFile = read(deps.files.conferenceStagingDir, staged.importManifest.name, receipt.staging.importManifestFileSha256, '导入清单', conferencePinsForCaller);
+        equal(manifestFile.sha256, staged.importManifest.sha256, '暂存导入清单SHA'); equal(manifestFile.sha256, imported.importManifestFileSha256, '原导入清单SHA');
+        const manifest = deps.importer.validateManifest(manifestFile.value);
+        equal(api.stableHash(manifest), imported.importManifestSha256, '规范导入清单SHA'); equal(imported.importManifestSha256, receipt.import.importManifestSha256, '计划导入清单SHA');
+        equal(manifest.memberSetSha256, ledger.memberSetSha256, '导入成员集合'); equal(manifest.conference, snapshot.conference, '来源会议');
+        const filterDirectory = deps.filter.filterDirectory(deps.files.conferenceFiltersDir, receipt.filter.filterId);
+        const state = read(filterDirectory, 'state.json', null, '筛选状态', conferencePinsForCaller).value;
+        equal(state.filterId, receipt.filter.filterId, '筛选状态身份'); equal(deps.filter.stateDigest(state), receipt.filter.stateSha256, '原筛选状态SHA');
+        equal(state.stateSha256, receipt.filter.stateSha256, '保存筛选状态SHA'); equal(state.input.inputSha256, receipt.filter.inputSha256, '筛选输入SHA');
+        equal(state.input.catalogSha256, receipt.filter.catalogSha256, '筛选目录SHA'); equal(state.input.filterPolicySha256, receipt.filter.filterPolicySha256, '筛选策略SHA');
+        equal(state.input.conferenceId, snapshot.conference.id, '筛选会议');
+        equal(deps.filter.completionFor(state.decisions), state.completion, '完整筛选结果');
+        if (state.completion.status !== 'complete') throw new Error('会议出版冷核筛选尚未完成。');
+        const selection = read(filterDirectory, 'selection-receipt.json', null, '筛选完成凭证', conferencePinsForCaller).value;
+        equal(deps.filter.selectionReceiptFromCheckedState(state), selection, '筛选完成原状态与全部决策');
+        equal(selection.selectionReceiptSha256, receipt.filter.selectionReceiptSha256, '筛选完成SHA');
+        equal(selection.selectedMemberSetSha256, receipt.filter.selectedMemberSetSha256, '入选集合SHA');
+        equal(selection.included.map(item => item.paperId).sort(), receipt.members.map(item => item.paperId).sort(), '完整入选集合');
+        read(deps.files.conferenceDiscoveryCatalogDir, descriptor.catalogName, staged.discovery.catalogSha256, '原发现目录', conferencePinsForCaller);
+        read(deps.files.conferenceDiscoveryReportDir, descriptor.reportName, staged.discovery.reportSha256, '原发现报告', conferencePinsForCaller);
+        equal(staged.discovery.catalogSha256, receipt.filter.catalogSha256, '原发现筛选目录');
+        const stagedMembersByPaperId = new Map();
+        for (const item of staged.members) {
+            if (!stagedMembersByPaperId.has(item.paperId)) stagedMembersByPaperId.set(item.paperId, freeze(structuredClone(item)));
+        }
+        const selectedByPaperId = new Map();
+        for (const item of selection.included) {
+            const list = selectedByPaperId.get(item.paperId) || [];
+            list.push(freeze(structuredClone(item)));
+            selectedByPaperId.set(item.paperId, list);
+        }
+        const lastAttemptByPaperId = new Map();
+        for (const item of state.attempts) {
+            lastAttemptByPaperId.set(item.paperId, freeze(structuredClone(item)));
+        }
+        const ledgerMembersByIdentity = new Map();
+        for (const item of ledger.members) {
+            const key = deps.ledger.identityKey(item.identity);
+            const list = ledgerMembersByIdentity.get(key) || [];
+            list.push(freeze(structuredClone(item)));
+            ledgerMembersByIdentity.set(key, list);
+        }
+        const uniquePinsMap = new Map();
+        for (const pin of [...conferencePinsForCaller, ...extraConferencePins]) {
+            const resolved = path.resolve(pin.filename);
+            if (!uniquePinsMap.has(resolved)) uniquePinsMap.set(resolved, Object.freeze({ filename: resolved, sha256: pin.sha256 }));
+        }
+        const checkedDirectories = Object.freeze([...new Set([
+            deps.files.conferenceRunsDir,
+            deps.files.conferenceSourceLedgerDir,
+            deps.files.conferenceStagingDir,
+            filterDirectory,
+            deps.files.conferenceDiscoveryCatalogDir,
+            deps.files.conferenceDiscoveryReportDir
+        ])]);
+        conferenceProof = Object.freeze({
+            modules: Object.freeze({ ledger: deps.ledger, plan: deps.plan, importer: deps.importer,
+                staging: deps.staging, filter: deps.filter, discovery: deps.discovery }),
+            methods: Object.freeze({
+                readRegularJson: deps.ledger.readRegularJson,
+                loadLedgerHandle: deps.ledger.loadLedgerHandle,
+                safeAbsoluteFile: deps.discovery.safeAbsoluteFile,
+                safeDirectory: deps.staging.safeDirectory,
+                safeDirectJson: deps.staging.safeDirectJson,
+                stateDigest: deps.filter.stateDigest,
+                completionFor: deps.filter.completionFor,
+                selectionReceiptFromCheckedState: deps.filter.selectionReceiptFromCheckedState,
+                normalizeSecureReceipt: deps.plan.normalizeSecureReceipt,
+                readProofTagCatalogFile: deps.plan.readProofTagCatalogFile,
+                normalizeImportReceipt: deps.importer.normalizeImportReceipt,
+                validateManifest: deps.importer.validateManifest,
+                normalizeReceipt: deps.staging.normalizeReceipt
+            }),
+            conference: freeze(structuredClone(snapshot.conference)),
+            planReceiptNames: Object.freeze(planReceiptNames),
+            checkedDirectories,
+            pinnedFilesForCaller: Object.freeze(conferencePinsForCaller.map(pin => Object.freeze({ ...pin }))),
+            conferencePinnedFiles: Object.freeze([...uniquePinsMap.values()]),
+            filterDirectory,
+            stagedMembersByPaperId,
+            selectedByPaperId,
+            lastAttemptByPaperId,
+            ledgerMembersByIdentity
+        });
+        for (const pin of conferenceProof.pinnedFilesForCaller) pinnedFiles.push({ ...pin });
+        coldSourceChainCache.delete(cacheKey);
+        coldSourceChainCache.set(cacheKey, conferenceProof);
+        while (coldSourceChainCache.size > MAX_COLD_SOURCE_CHAIN_CACHE) {
+            coldSourceChainCache.delete(coldSourceChainCache.keys().next().value);
+        }
+    }
+    const bound = conferenceProof.stagedMembersByPaperId.get(loaded.run.paperId);
+    const selected = conferenceProof.selectedByPaperId.get(loaded.run.paperId) || [];
     if (!bound || selected.length !== 1) throw new Error('会议出版冷核缺少本篇入选与暂存记录。');
     equal(selected[0], { paperId: bound.paperId, sourceSha256: bound.sourceSha256, decisionArtifactSha256: bound.decisionArtifactSha256 }, '本篇入选证据');
-    const attempt = state.attempts.filter(item => item.paperId === loaded.run.paperId).at(-1);
-    const artifact = read(path.join(filterDirectory, 'decisions'), attempt?.decisionArtifactName, attempt?.decisionArtifactFileSha256, '原筛选决策');
+    const attempt = conferenceProof.lastAttemptByPaperId.get(loaded.run.paperId);
+    const artifact = read(path.join(conferenceProof.filterDirectory, 'decisions'), attempt?.decisionArtifactName, attempt?.decisionArtifactFileSha256, '原筛选决策');
     equal(artifact.value.artifactSha256, selected[0].decisionArtifactSha256, '原决策SHA');
     const normalizedArtifact = deps.filter.normalizeDecisionArtifact(artifact.value);
     equal(normalizedArtifact.artifactSha256, attempt.decisionArtifactSha256, '规范原决策SHA');
-    read(deps.files.conferenceDiscoveryCatalogDir, descriptor.catalogName, staged.discovery.catalogSha256, '原发现目录');
-    read(deps.files.conferenceDiscoveryReportDir, descriptor.reportName, staged.discovery.reportSha256, '原发现报告');
-    equal(staged.discovery.catalogSha256, receipt.filter.catalogSha256, '原发现筛选目录');
     const sourceRoot = path.join(deps.files.conferenceSourceCacheDir, descriptor.sourceGeneration);
     deps.staging.safeDirectory(sourceRoot);
-    const member = ledger.members.filter(item => deps.ledger.identityKey(item.identity) === bound.sourceIdentity);
+    const member = conferenceProof.ledgerMembersByIdentity.get(bound.sourceIdentity) || [];
     if (member.length !== 1 || member[0].status.state !== 'verified') throw new Error('会议出版冷核本篇来源台账未验证。');
     const cached = {};
     for (const [kind, expected] of [['metadata', bound.metadataSha256], ['pdf', bound.pdfSha256], ['text', bound.textSha256], ['artifacts', bound.artifactsSha256]]) {
@@ -490,14 +662,27 @@ function replayCanonicalReaderPdfSource(paper, sourceIdentity) {
 
 function projectAttestedRawFigure(rawScope, source, ordinal, normalInventory) {
     if (!Number.isInteger(ordinal) || ordinal < 1) throw new Error('认证 PDF 原图序号无效');
-    if (sha(rawScope.raw) !== rawScope.artifactsFileSha256) throw new Error('认证 PDF 原始结构文件 SHA 改变');
-    const artifact = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawScope.raw));
-    const payload = structuredClone(artifact); delete payload.payloadSha256;
+    const rawSha = sha(rawScope.raw);
+    if (rawSha !== rawScope.artifactsFileSha256) throw new Error('认证 PDF 原始结构文件 SHA 改变');
     const stable = value => { const order = item => Array.isArray(item) ? item.map(order) : item && typeof item === 'object'
         ? Object.fromEntries(Object.keys(item).sort().map(key => [key, order(item[key])])) : item; return sha(JSON.stringify(order(value))); };
-    if (artifact.payloadSha256 !== rawScope.artifactsPayloadSha256 || sha(JSON.stringify(payload)) !== rawScope.artifactsPayloadSha256)
-        throw new Error('认证 PDF 原始结构 payload SHA 不闭合');
-    const found = (artifact.figures || []).filter(figure => figure.ordinal === ordinal);
+    let verified = verifiedAttestedArtifactsCache.get(rawScope);
+    if (!verified || verified.artifactsFileSha256 !== rawSha
+        || verified.artifactsPayloadSha256 !== rawScope.artifactsPayloadSha256) {
+        const artifact = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawScope.raw));
+        const payload = structuredClone(artifact); delete payload.payloadSha256;
+        if (artifact.payloadSha256 !== rawScope.artifactsPayloadSha256 || sha(JSON.stringify(payload)) !== rawScope.artifactsPayloadSha256)
+            throw new Error('认证 PDF 原始结构 payload SHA 不闭合');
+        const figuresByOrdinal = new Map();
+        for (const figure of artifact.figures || []) {
+            const list = figuresByOrdinal.get(figure.ordinal) || [];
+            list.push(figure);
+            figuresByOrdinal.set(figure.ordinal, list);
+        }
+        verified = Object.freeze({ artifactsFileSha256: rawSha, artifactsPayloadSha256: rawScope.artifactsPayloadSha256, figuresByOrdinal });
+        verifiedAttestedArtifactsCache.set(rawScope, verified);
+    }
+    const found = verified.figuresByOrdinal.get(ordinal) || [];
     if (found.length !== 1) throw new Error('认证 PDF 原始图序号与有效来源不一致');
     const raw = found[0];
     const ref = /^pdf:figure:([1-9][0-9]*):page:([1-9][0-9]*)$/u.exec(raw.sourceRef || '');

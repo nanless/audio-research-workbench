@@ -798,6 +798,15 @@ function parseEmnlpCatalogHtml(htmlInput, provider = EXTENDED_PROVIDERS['emnlp-2
     const byId = new Map();
     for (const htmlText of htmlList) {
         const $ = cheerio.load(String(htmlText || ''));
+        const abstractCardBodyById = new Map();
+        $('[id^="abstract-"]').each((_, el) => {
+            const id = $(el).attr('id');
+            if (!id) return;
+            const bodyText = $(el).find('.card-body').text();
+            if (!bodyText) return;
+            const prev = abstractCardBodyById.get(id);
+            abstractCardBodyById.set(id, prev ? prev + bodyText : bodyText);
+        });
         $('p.d-sm-flex, div.d-sm-flex').each((_, el) => {
             const $p = $(el);
             if ($p.find('.d-sm-flex').length > 0) return;
@@ -835,7 +844,7 @@ function parseEmnlpCatalogHtml(htmlInput, provider = EXTENDED_PROVIDERS['emnlp-2
             const doi = `10.18653/v1/${paperId}`;
             const abstractId = `abstract-${paperId.replace(/\./g, '--')}`;
             const abstract = cleanText(
-                $(`#${abstractId} .card-body`).text()
+                abstractCardBodyById.get(abstractId)
                 || $p.next('div.abstract-collapse').find('.card-body').text()
                 || $p.next('div.abstract-collapse').text()
             );
@@ -865,6 +874,14 @@ function parseEmnlpCatalogHtml(htmlInput, provider = EXTENDED_PROVIDERS['emnlp-2
 function parseDcaseProceedingsHtml(htmlText, provider = EXTENDED_PROVIDERS['dcase-2026']) {
     const $ = cheerio.load(String(htmlText || ''));
     const byId = new Map();
+    const elementsById = new Map();
+    $('[id]').each((_, el) => {
+        const elemId = $(el).attr('id');
+        if (!elemId) return;
+        const list = elementsById.get(elemId);
+        if (list) list.push(el);
+        else elementsById.set(elemId, [el]);
+    });
     $('a[href]').each((_, el) => {
         const $a = $(el);
         const href = cleanText($a.attr('href'));
@@ -902,13 +919,16 @@ function parseDcaseProceedingsHtml(htmlText, provider = EXTENDED_PROVIDERS['dcas
             || $collapseTrigger.attr('data-bs-target')
         );
         if (collapseSelector && /^#[A-Za-z0-9_-]+$/.test(collapseSelector)) {
-            const $target = $(collapseSelector);
-            abstract = cleanText(
-                $target.find('p.text-justify').text()
-                || $target.find('.panel-body p').text()
-                || $target.find('.panel-body').text()
-                || $target.text()
-            );
+            const matchedEls = elementsById.get(collapseSelector.slice(1));
+            if (matchedEls) {
+                const $target = $(matchedEls);
+                abstract = cleanText(
+                    $target.find('p.text-justify').text()
+                    || $target.find('.panel-body p').text()
+                    || $target.find('.panel-body').text()
+                    || $target.text()
+                );
+            }
         }
         if (!abstract) {
             abstract = cleanText(
@@ -2070,7 +2090,7 @@ function replayCatalog(providerId, outputRoot) {
     };
 }
 
-function replayPdfReceipt(replayed, paper) {
+function replayPdfReceiptWithDigest(replayed, paper) {
     const pdfPath = resolveSafePdfPath(replayed.paths, paper);
     const receiptPath = path.join(replayed.paths.receipts, `${paper.id}.json`);
     if (!fs.existsSync(pdfPath) || !fs.existsSync(receiptPath)) {
@@ -2123,7 +2143,11 @@ function replayPdfReceipt(replayed, paper) {
     if (!receiptLoaded.bytes.equals(prettyBytes(receipt))) {
         fail(`论文 ${paper.id} PDF receipt 不是规范 JSON 字节`);
     }
-    return receipt;
+    return { receipt, receiptFileSha256: receiptLoaded.sha256 };
+}
+
+function replayPdfReceipt(replayed, paper) {
+    return replayPdfReceiptWithDigest(replayed, paper).receipt;
 }
 
 async function downloadPapers(
@@ -2335,6 +2359,7 @@ function verifyAcquisition({ providerId, outputRoot }) {
     const expectedReceipts = new Set();
     let verified = 0;
     const missing = [];
+    const pdfReceiptSet = [];
     for (const paper of replayed.metadata.papers.filter(p => p.pdfUrl !== null && p.pdfFile !== null)) {
         const pdfPath = resolveSafePdfPath(replayed.paths, paper);
         const receiptPath = path.join(replayed.paths.receipts, `${paper.id}.json`);
@@ -2349,7 +2374,12 @@ function verifyAcquisition({ providerId, outputRoot }) {
         if (!hasPdf || !hasReceipt) {
             fail(`${paper.id} 的 PDF 与 receipt 只存在一半`);
         }
-        replayPdfReceipt(replayed, paper);
+        const replayedReceipt = replayPdfReceiptWithDigest(replayed, paper);
+        pdfReceiptSet.push({
+            paperId: paper.id,
+            receiptSha256: replayedReceipt.receipt.receiptSha256,
+            receiptFileSha256: replayedReceipt.receiptFileSha256
+        });
         verified += 1;
     }
     for (const [dir, expected, label] of [
@@ -2363,7 +2393,7 @@ function verifyAcquisition({ providerId, outputRoot }) {
             }
         }
     }
-    return {
+    const result = {
         command: 'verify',
         providerId,
         outputRoot,
@@ -2376,6 +2406,11 @@ function verifyAcquisition({ providerId, outputRoot }) {
         missingCount: missing.length,
         complete: missing.length === 0
     };
+    Object.defineProperties(result, {
+        replayed: { value: replayed, enumerable: false, configurable: false, writable: false },
+        pdfReceiptSet: { value: missing.length === 0 ? pdfReceiptSet : null, enumerable: false, configurable: false, writable: false }
+    });
+    return result;
 }
 
 module.exports = {

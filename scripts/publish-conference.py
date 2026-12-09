@@ -1767,6 +1767,7 @@ def gate_fingerprint():
                     'publish_common.py', 'analysis_sections.py', 'tag_stage_record.py',
                     'tag_presentation.py', 'tag_catalog_publication.py', 'tag_catalog.py',
                     'conference_publication_figure_view.py', 'conference_publication_figure_crop.py',
+                    'conference_publication_figure_crop_batch.py',
                     'reader_pdf_page_geometry.py', 'conference_publication_figure_view_replay.py',
                     'lib/conference-publication-figure-crop.js',
                     'lib/conference-publication-figure-crop-replay-cli.js',
@@ -2940,10 +2941,110 @@ def review(conference_id, process_id, *, source_audit_manifest=None):
         print(json.dumps({'status': 'reviewed', 'reviewSha256': receipt['reviewSha256']}))
 
 
+def _snapshot_review_source_pins(conference_id, process_id, generation):
+    """Capture physical SHA-256 pins for the closing review fence.
+
+    Returns None if canonical process/runtime files are absent (e.g. unit tests
+    with mocked process_bundle) or unreadable, ensuring the caller either
+    rejects mid-review drift or falls back to full validate_generation().
+    """
+    gen_file = publication_dir(conference_id, process_id) / 'generation.json'
+    process_dir = PROCESS_ROOT / process_id
+    state_file = process_dir / 'state.json'
+    completion_file = process_dir / 'completion-receipt.json'
+    if not (gen_file.exists() and state_file.exists() and completion_file.exists()):
+        return None
+    try:
+        gen_sha = sha_bytes(read_bytes(gen_file))
+        state_bytes = read_bytes(state_file)
+        state_sha = sha_bytes(state_bytes)
+        completion_sha = sha_bytes(read_bytes(completion_file))
+        state_obj = parse_json_bytes(state_bytes, state_file)
+        maint_dir = process_dir / 'review-reader-maintenance'
+        maint_entries = []
+        if maint_dir.exists():
+            if maint_dir.is_symlink() or not maint_dir.is_dir():
+                return None
+            for entry in sorted(maint_dir.iterdir(), key=lambda item: item.name):
+                if entry.is_symlink() or not entry.is_dir():
+                    return None
+                batch_files = {}
+                for name in ('manifest.json', 'adoption.json', 'adoption-after-state.json',
+                             'registration.json', 'registered-state.json', 'baseline-state.json',
+                             'generation.json', 'review-batch.json'):
+                    candidate = entry / name
+                    if candidate.exists():
+                        batch_files[name] = sha_bytes(read_bytes(candidate))
+                windows_dir = entry / 'windows'
+                window_entries = []
+                if windows_dir.exists():
+                    if windows_dir.is_symlink() or not windows_dir.is_dir():
+                        return None
+                    for win in sorted(windows_dir.iterdir(), key=lambda item: item.name):
+                        if win.is_symlink() or not win.is_dir():
+                            return None
+                        win_files = {}
+                        for wname in ('manifest.json', 'registration.json', 'baseline-progress.json'):
+                            wfile = win / wname
+                            if wfile.exists():
+                                win_files[wname] = sha_bytes(read_bytes(wfile))
+                        window_entries.append((win.name, win_files))
+                maint_entries.append((entry.name, batch_files, window_entries))
+        source_paths = set()
+        for record in list(generation.get('files') or []) + list(generation.get('imageFiles') or []):
+            recorded = record.get('sourcePath') if isinstance(record, dict) else None
+            if recorded:
+                resolved = resolve_runtime_source_path(recorded)
+                source_paths.add((str(resolved), sha_bytes(read_bytes(resolved))))
+        view = generation.get('figurePublicationView')
+        if isinstance(view, dict):
+            if view.get('manifestPath'):
+                mpath = resolve_runtime_source_path(view['manifestPath'])
+                source_paths.add((str(mpath), sha_bytes(read_bytes(mpath))))
+            for record in list(view.get('rawFiles') or []) + list(view.get('rawImageFiles') or []):
+                recorded = record.get('sourcePath') if isinstance(record, dict) else None
+                if recorded:
+                    resolved = resolve_runtime_source_path(recorded)
+                    source_paths.add((str(resolved), sha_bytes(read_bytes(resolved))))
+            node = view.get('nodeDerivation')
+            if isinstance(node, dict):
+                for item in node.get('derivations') or []:
+                    if not isinstance(item, dict):
+                        continue
+                    for field in ('proofPath', 'derivedSourcePath'):
+                        recorded = item.get(field)
+                        if recorded:
+                            resolved = resolve_runtime_source_path(recorded)
+                            source_paths.add((str(resolved), sha_bytes(read_bytes(resolved))))
+        exec_root = RUNTIME / 'conference-analysis-executions'
+        items = state_obj.get('items') if isinstance(state_obj, dict) else None
+        if isinstance(items, dict):
+            for paper_id in sorted(items):
+                item = items[paper_id]
+                run_id = item.get('analysisRunId') if isinstance(item, dict) else None
+                if isinstance(run_id, str) and run_id:
+                    for fname in ('analysis.json', 'run.json', 'source.json'):
+                        fpath = exec_root / run_id / fname
+                        if not fpath.exists():
+                            return None
+                        source_paths.add((str(fpath), sha_bytes(read_bytes(fpath))))
+        return {
+            'generation.json': gen_sha,
+            'state.json': state_sha,
+            'completion-receipt.json': completion_sha,
+            'gateFingerprint': gate_fingerprint(),
+            'maintenance': maint_entries,
+            'sources': sorted(source_paths),
+        }
+    except (ConferencePublicationError, OSError):
+        return None
+
+
 def _review_generation_locked(conference_id, process_id, repo, images, *,
                               source_audit_manifest=None, allow_committed=True):
     generation, blog_snapshot, image_snapshot = validate_generation(
         conference_id, process_id, repo, images, allow_committed=allow_committed)
+    entry_source_pins = _snapshot_review_source_pins(conference_id, process_id, generation)
     audit = load_source_audit(source_audit_manifest, generation) if source_audit_manifest else None
     require_content_review_runtime(repo)
     # 先运行免费的本地 Markdown 门禁并把阻断页落盘为正式失败记录（便于定向重分析），
@@ -2988,8 +3089,20 @@ def _review_generation_locked(conference_id, process_id, repo, images, *,
         **({'source_audit': audit} if audit else {}))
     if content_review.get('status') != 'passed':
         raise ConferencePublicationError('会议页面语义 review 未通过')
-    final_generation, final_blog_snapshot, final_image_snapshot = validate_generation(
-        conference_id, process_id, repo, images, allow_committed=allow_committed)
+    exit_source_pins = (
+        _snapshot_review_source_pins(conference_id, process_id, generation)
+        if entry_source_pins is not None else None
+    )
+    if entry_source_pins is not None and exit_source_pins == entry_source_pins:
+        final_generation, final_blog_snapshot, final_image_snapshot = validate_generation(
+            conference_id, process_id, repo, images,
+            allow_committed=allow_committed, verify_author_sources=False)
+    else:
+        if entry_source_pins is not None:
+            raise ConferencePublicationError(
+                '会议 generation、process 状态、维护记录或来源快照在审查期间改变，请重新 review')
+        final_generation, final_blog_snapshot, final_image_snapshot = validate_generation(
+            conference_id, process_id, repo, images, allow_committed=allow_committed)
     if (final_generation, final_blog_snapshot, final_image_snapshot) != (
             generation, blog_snapshot, image_snapshot):
         raise ConferencePublicationError('会议 generation 或发布仓库快照在审查期间改变，请重新 review')

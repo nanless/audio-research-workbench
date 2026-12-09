@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**497** 个运行时文件（顶层 Node 93 · 顶层 Python 106 · `lib/` 内部库 298）。
+总计：**498** 个运行时文件（顶层 Node 93 · 顶层 Python 107 · `lib/` 内部库 298）。
 
 ## 顶层 Node 入口与共享模块（93）
 
@@ -103,7 +103,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（106）
+## 顶层 Python 入口与共享模块（107）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -125,6 +125,7 @@
 | `conference_extractor.py` | 对暂存的会议 PDF 做本地确定性抽取。 |
 | `conference_layout_extractor.py` | 会议 PDF 增强型确定性本地布局抽取器。 |
 | `conference_pdf_table_header_display.py` | Rebuild a collapsed metric header for display from one sealed conference PDF. |
+| `conference_publication_figure_crop_batch.py` | Bounded parallel batch runner for deterministic publication figure crops. |
 | `conference_publication_figure_crop.py` | Deterministic publication pixels; never Reader/model-input authority. |
 | `conference_publication_figure_view_replay.py` | Pure read-only view transform; output is NEVER source/review/publication authority. |
 | `conference_publication_figure_view.py` | Immutable publication-only figure views. |

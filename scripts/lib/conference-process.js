@@ -687,6 +687,11 @@ function implementationSha256(options = {}) {
             : readFileSync(path.join(root, name)))}\0`
     )).join(''));
 }
+function replayDiscoveryIndex(discoveryApi, discoveryHandle) {
+    if (typeof discoveryApi?.replayDiscoveryMembers !== 'function') return null;
+    return new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle).map(item => [item.sourceIdentity, item]));
+}
+
 function loadAuthority(options, deps) {
     const files = deps.files; const catalogFile = path.join(files.conferenceDiscoveryCatalogDir, options.catalogName);
     const reportFile = path.join(files.conferenceDiscoveryReportDir, options.reportName);
@@ -713,8 +718,10 @@ function loadAuthority(options, deps) {
         );
     }
     if (!selection.included.length) throw new Error('conference:process 要求筛选结果包含入选论文。');
+    const replayedByIdentity = replayDiscoveryIndex(deps.discovery, discoveryHandle);
     for (const member of selection.included) {
-        const replay = deps.discovery.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+        const replay = replayedByIdentity?.get(member.sourceIdentity)
+            || deps.discovery.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
         if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) {
             throw new Error(`论文 ${member.paperId} 未能精确匹配唯一一份官方 PDF。`);
         }
@@ -754,8 +761,9 @@ function sourceCacheRoot(context) {
     }
     return path.join(base, `generation-${implementation}`);
 }
-function sealOneSource(context, member, deps, createdAt, { replayExisting = true } = {}) {
-    const { discovery, discoveryHandle, files } = context; const replay = deps.discovery.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+function sealOneSource(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
+    const { discovery, discoveryHandle, files } = context;
+    const replay = suppliedReplay || deps.discovery.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
     let names = sourceNames(member.paperId, context.authority.implementationSha256); const root = files.conferenceStagingSourceDir; fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const extraction = deps.extraction || require('./conference-extraction-receipt.js');
     const record = { ...replay.metadataRecord, conferenceId: replay.conference.id, year: replay.conference.year,
@@ -848,8 +856,11 @@ function sealOneSource(context, member, deps, createdAt, { replayExisting = true
 }
 function prepareShared(context, deps, createdAt) {
     const files = context.files;
-    const sealed = context.members.map(member => sealOneSource(context, member, deps, createdAt,
-        { replayExisting: false }));
+    const replayedByIdentity = replayDiscoveryIndex(deps.discovery, context.discoveryHandle);
+    const sealed = context.members.map(member => sealOneSource(context, member, deps, createdAt, {
+        replayExisting: false,
+        replay: replayedByIdentity?.get(member.sourceIdentity) || null
+    }));
     // 来源升级会另建一套不可变的暂存/导入/计划命名空间。
     // 已有的来源包和分析执行在这里绝不重写。
     const generationContext = sealed.some(item => item.upgradedFrom) ? { ...context, authority: {

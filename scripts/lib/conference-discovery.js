@@ -739,7 +739,7 @@ function replayDiscoveryMember(handle, sourceIdentity) {
     };
 }
 
-function validateAcquisitionReceiptBinding(binding, conference, metadataSnapshot, pdfRoot) {
+function validateAcquisitionReceiptBindingInternal(binding, conference, metadataSnapshot, pdfRoot, precomputed = null) {
     exact(binding, ['catalogReceiptFile', 'catalogReceiptFileSha256', 'catalogReceiptSha256',
         'metadataFile', 'metadataSha256', 'paperSetSha256', 'pdfReceiptSetSha256', 'providerId', 'root'],
     'candidate manifest acquisitionReceipt');
@@ -755,43 +755,53 @@ function validateAcquisitionReceiptBinding(binding, conference, metadataSnapshot
     assertSha(binding.paperSetSha256, 'acquisitionReceipt.paperSetSha256');
     assertSha(binding.pdfReceiptSetSha256, 'acquisitionReceipt.pdfReceiptSetSha256');
     const acq = resolveOfficialAcquisition(binding.providerId);
-    const replayed = acq.replayCatalog(binding.providerId, binding.root);
-    const verified = acq.verifyAcquisition({ providerId: binding.providerId, outputRoot: binding.root });
+    const verified = precomputed ? precomputed.verified : acq.verifyAcquisition({ providerId: binding.providerId, outputRoot: binding.root });
+    const replayed = precomputed ? precomputed.replayed : (verified.replayed || acq.replayCatalog(binding.providerId, binding.root));
     if (!verified.complete || replayed.metadataSha256 !== binding.metadataSha256
         || replayed.receipt.receiptSha256 !== binding.catalogReceiptSha256
         || acq.sha256(fs.readFileSync(binding.catalogReceiptFile)) !== binding.catalogReceiptFileSha256
         || acq.stableHash(replayed.metadata.papers) !== binding.paperSetSha256) {
         throw fail('候选 manifest 的获取 receipt 无法重放官方 bundle');
     }
-    const pdfReceiptSet = replayed.metadata.papers.filter(paper => paper.pdfUrl !== null).map(paper => {
-        const receipt = acq.replayPdfReceipt(replayed, paper);
-        return { paperId: paper.id, receiptSha256: receipt.receiptSha256,
-            receiptFileSha256: acq.sha256(fs.readFileSync(path.join(replayed.paths.receipts, `${paper.id}.json`))) };
-    });
+    const pdfReceiptSet = precomputed
+        ? precomputed.pdfReceiptSet
+        : (Array.isArray(verified.pdfReceiptSet)
+            ? verified.pdfReceiptSet
+            : replayed.metadata.papers.filter(paper => paper.pdfUrl !== null).map(paper => {
+                const receipt = acq.replayPdfReceipt(replayed, paper);
+                return { paperId: paper.id, receiptSha256: receipt.receiptSha256,
+                    receiptFileSha256: acq.sha256(fs.readFileSync(path.join(replayed.paths.receipts, `${paper.id}.json`))) };
+            }));
     if (acq.stableHash(pdfReceiptSet) !== binding.pdfReceiptSetSha256) {
         throw fail('候选 manifest 的 PDF receipt 集合已变化');
     }
     return binding;
 }
 
+function validateAcquisitionReceiptBinding(binding, conference, metadataSnapshot, pdfRoot) {
+    return validateAcquisitionReceiptBindingInternal(binding, conference, metadataSnapshot, pdfRoot);
+}
+
 function officialAcquisitionBindingFromRoot(conference, metadataSnapshot, root) {
     const acq = resolveOfficialAcquisition(conference.id);
-    const replayed = acq.replayCatalog(conference.id, root);
     const verified = acq.verifyAcquisition({ providerId: conference.id, outputRoot: root });
+    const replayed = verified.replayed || acq.replayCatalog(conference.id, root);
     if (!verified.complete) throw fail(`官方获取不完整：${verified.missing.join(', ')}`);
     const receiptFile = path.join(root, 'catalog.receipt.json');
-    const pdfReceiptSet = replayed.metadata.papers.filter(paper => paper.pdfUrl !== null).map(paper => {
-        const receipt = acq.replayPdfReceipt(replayed, paper);
-        return { paperId: paper.id, receiptSha256: receipt.receiptSha256,
-            receiptFileSha256: acq.sha256(fs.readFileSync(path.join(replayed.paths.receipts, `${paper.id}.json`))) };
-    });
+    const pdfReceiptSet = Array.isArray(verified.pdfReceiptSet)
+        ? verified.pdfReceiptSet
+        : replayed.metadata.papers.filter(paper => paper.pdfUrl !== null).map(paper => {
+            const receipt = acq.replayPdfReceipt(replayed, paper);
+            return { paperId: paper.id, receiptSha256: receipt.receiptSha256,
+                receiptFileSha256: acq.sha256(fs.readFileSync(path.join(replayed.paths.receipts, `${paper.id}.json`))) };
+        });
     const binding = { providerId: conference.id, root, metadataFile: metadataSnapshot.file,
         metadataSha256: metadataSnapshot.sha256, catalogReceiptFile: receiptFile,
         catalogReceiptSha256: replayed.receipt.receiptSha256,
         catalogReceiptFileSha256: acq.sha256(fs.readFileSync(receiptFile)),
         paperSetSha256: acq.stableHash(replayed.metadata.papers),
         pdfReceiptSetSha256: acq.stableHash(pdfReceiptSet) };
-    validateAcquisitionReceiptBinding(binding, conference, metadataSnapshot, root);
+    validateAcquisitionReceiptBindingInternal(binding, conference, metadataSnapshot, root, { verified, replayed, pdfReceiptSet });
     return binding;
 }
 

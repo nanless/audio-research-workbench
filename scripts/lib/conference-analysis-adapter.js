@@ -516,10 +516,10 @@ function loadConferenceAnalysis({ analysisRoot, executionId } = {}) {
     const sourceRecord = readJsonRecord(path.join(directory, 'source.json'));
     const analysisRecord = readJsonRecord(path.join(directory, 'analysis.json'));
     const run = runRecord.value; const source = sourceRecord.value; const analysis = analysisRecord.value;
-    const runBody = clone(run); delete runBody.runSha256;
-    const sourceBody = clone(source); delete sourceBody.recordSha256;
+    const runBody = { ...run }; delete runBody.runSha256;
+    const sourceBody = { ...source }; delete sourceBody.recordSha256;
     const analysisFileSha256 = analysisRecord.sha256;
-    const intentBody = clone(intent); delete intentBody.intentSha256;
+    const intentBody = { ...intent }; delete intentBody.intentSha256;
     const intentHeader = storedHeader(intent, 'conference-analysis-prepare-intent');
     const formats = sourceFormatsForIntent(intent);
     exactKeys(intent, [...Object.keys(intentHeader), 'executionId', 'paperId', 'sourceSnapshotSha256',
@@ -1324,7 +1324,11 @@ function loadGrantedConferenceRecoveryRecord({ analysisRoot, executionId }, load
     const grants = require('./conference-recovery-grant');
     const grantHandle = grants.reopenRecoveryGrantForWindow({ analysisRoot, windowRecord: record.value });
     const authority = grants.readRecoveryGrantMember(grantHandle, body.paperId);
-    const failed = loadConferenceReaderRevision({ analysisRoot, executionId: body.failedExecutionId });
+    const verifiedFailed = require('./conference-reader-review-maintenance').readVerifiedMaintenanceFailedRevision(authority);
+    const failed = verifiedFailed && verifiedFailed.run.executionId === body.failedExecutionId
+        && path.resolve(path.dirname(verifiedFailed.directory)) === path.resolve(analysisRoot)
+        ? verifiedFailed
+        : loadConferenceReaderRevision({ analysisRoot, executionId: body.failedExecutionId });
     assertGrantedMember(authority, failed);
     if (stableHash(body.continuation || null) !== stableHash(authority.continuation || null)) {
         throw recoveryWindowError('追加窗口没有保留同一前许可及原材料树');

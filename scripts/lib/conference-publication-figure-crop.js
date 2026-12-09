@@ -13,7 +13,11 @@ const MANIFEST = codec.contract('conference-publication-figure-crop-manifest');
 const COMPLETE_PAGE_ROUTE = 'source-complete-page';
 const PUBLICATION_VIEW_ROUTES = Object.freeze(['crop', 'source-page-view', COMPLETE_PAGE_ROUTE]);
 const ORIGINAL_PAGE_PROGRAM = 'conference_publication_original_page.py';
+const BATCH_CROP_PROGRAM = 'conference_publication_figure_crop_batch.py';
 const SHA = /^[a-f0-9]{64}$/, UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const failureSummaryByFileSha = new Map();
+const MAX_FAILURE_SUMMARY_CACHE = 8192;
+const verifiedCompatGitBlobs = new Set();
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const canonical = value => Array.isArray(value) ? value.map(canonical)
     : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
@@ -74,6 +78,50 @@ function regular(filename, limit = 64 * 1024 * 1024) {
         const bytes = fs.readFileSync(fd); need(bytes.length === stat.size, '读取期间文件大小改变');
         return { bytes, sha256: hash(bytes) };
     } finally { fs.closeSync(fd); }
+}
+function assertNoSymlinkDirectory(directory) {
+    need(path.isAbsolute(directory), '目录必须使用绝对路径');
+    const pieces = directory.split(path.sep).filter(Boolean); let cursor = path.parse(directory).root;
+    for (const piece of pieces) {
+        cursor = path.join(cursor, piece); const info = fs.lstatSync(cursor);
+        need(!info.isSymbolicLink() && info.isDirectory(), '目录不安全');
+    }
+}
+function regularDirectChild(directory, name, limit = 64 * 1024 * 1024) {
+    const filename = path.join(directory, name);
+    const info = fs.lstatSync(filename);
+    need(!info.isSymbolicLink() && info.isFile() && info.nlink === 1, '文件类型或链接数不合法');
+    const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+        const stat = fs.fstatSync(fd);
+        need(stat.isFile() && stat.nlink === 1 && stat.size >= 1 && stat.size <= limit, '文件类型、链接数或大小不合法');
+        const bytes = fs.readFileSync(fd); need(bytes.length === stat.size, '读取期间文件大小改变');
+        return { bytes, sha256: hash(bytes) };
+    } finally { fs.closeSync(fd); }
+}
+function readFailureSummary(directory, name) {
+    const file = regularDirectChild(directory, name);
+    const cached = failureSummaryByFileSha.get(file.sha256);
+    if (cached) return cached;
+    const record = JSON.parse(file.bytes.toString('utf8'));
+    const relevant = record && record.stage === 'image' && record.failureKind === 'content' && record.completed === true;
+    let selfHashOk = false, headerOk = false;
+    if (relevant) {
+        headerOk = codec.hasValidHeader(record, 'conference-page-content-review-failure');
+        const copy = { ...record }; const declared = copy.failureSha256; delete copy.failureSha256;
+        selfHashOk = SHA.test(declared || '') && stable(copy) === declared;
+    }
+    const summary = Object.freeze({
+        path: record?.path, sha256: record?.sha256, protocol: record?.protocol,
+        stage: record?.stage, failureKind: record?.failureKind, completed: record?.completed,
+        passed: record?.passed, paperId: record?.paperId, failureSha256: record?.failureSha256,
+        selfHashOk, headerOk
+    });
+    if (failureSummaryByFileSha.size >= MAX_FAILURE_SUMMARY_CACHE) {
+        failureSummaryByFileSha.delete(failureSummaryByFileSha.keys().next().value);
+    }
+    failureSummaryByFileSha.set(file.sha256, summary);
+    return summary;
 }
 function readJson(filename, limit) {
     const result = regular(filename, limit); return { ...result, value: JSON.parse(result.bytes.toString('utf8')) };
@@ -150,10 +198,61 @@ function actualState(runtimeRoot, processId, conferenceId) {
 
 // An archived publication view is replayed under its actual saved completion,
 // never under today's analysis records. The child still validates its live state.
-function viewOwnerCompletion(runtimeRoot, generation) {
+function viewOwnerCompletion(runtimeRoot, generation, completionCache = null) {
     const { processId, conferenceId, completionReceiptSha256 } = generation;
     const directory = path.join(runtimeRoot, 'conference-processes', processId);
-    const candidates = fs.readdirSync(directory).filter(name => /^completion-receipt(?:-[a-f0-9]{16}(?:-\d+)?)?\.json$/.test(name));
+    const candidates = fs.readdirSync(directory).filter(name => /^completion-receipt(?:-[a-f0-9]{16}(?:-\d+)?)?\.json$/.test(name)).sort();
+    if (completionCache) {
+        const cachedDir = completionCache.get(directory);
+        if (cachedDir && equal(cachedDir.candidates, candidates)) {
+            const entry = cachedDir.byReceiptSha.get(completionReceiptSha256);
+            if (entry) {
+                let allUnchanged = true;
+                for (const filename of entry.filenames) {
+                    if (regular(filename).sha256 !== entry.fileSha256) { allUnchanged = false; break; }
+                }
+                if (allUnchanged) return entry.owner;
+            }
+            completionCache.delete(directory);
+        }
+        const byReceiptSha = new Map();
+        for (const name of candidates) {
+            const filename = path.join(directory, name);
+            const record = readJson(filename);
+            need(name === 'completion-receipt.json'
+                || name.startsWith('completion-receipt-' + stable(record.value).slice(0, 16)),
+                '归档完成凭证文件名与原内容不闭合');
+            const rsha = record.value.receiptSha256;
+            const list = byReceiptSha.get(rsha) || [];
+            list.push({ ...record, filename });
+            byReceiptSha.set(rsha, list);
+        }
+        const indexed = new Map();
+        for (const [rsha, receipts] of byReceiptSha.entries()) {
+            if (receipts.length > 0 && receipts.every(record => record.sha256 === receipts[0].sha256)) {
+                const completion = receipts[0], value = completion.value;
+                try {
+                    selfHash(value, 'receiptSha256');
+                    if (codec.hasValidHeader(value, 'conference-process-completion-receipt')
+                        && value.processId === processId && value.authority?.conferenceId === conferenceId
+                        && Array.isArray(value.items) && value.items.length > 0) {
+                        const items = value.items.map(item => [item.paperId, { ...item, status: 'complete' }])
+                            .sort(([a], [b]) => a.localeCompare(b));
+                        if (new Set(items.map(([id]) => id)).size === items.length) {
+                            indexed.set(rsha, {
+                                filenames: receipts.map(r => r.filename),
+                                fileSha256: completion.sha256,
+                                owner: { state: { value: { items: Object.fromEntries(items) } }, completion, items }
+                            });
+                        }
+                    }
+                } catch (_) { /* invalid receipts fail when specifically requested below */ }
+            }
+        }
+        completionCache.set(directory, { candidates, byReceiptSha: indexed });
+        const hit = indexed.get(completionReceiptSha256);
+        if (hit) return hit.owner;
+    }
     const receipts = candidates.map(name => {
         const filename = path.join(directory, name);
         const record = readJson(filename);
@@ -174,9 +273,9 @@ function viewOwnerCompletion(runtimeRoot, generation) {
     return { state: { value: { items: Object.fromEntries(items) } }, completion, items };
 }
 
-function assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner) {
+function assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner, completionCache = null) {
     if (historicalOwner) {
-        need(viewOwnerCompletion(runtimeRoot, historicalOwner.value).completion.sha256 === current.completion.sha256,
+        need(viewOwnerCompletion(runtimeRoot, historicalOwner.value, completionCache).completion.sha256 === current.completion.sha256,
             '原完整出版状态在累计重放期间改变');
         return;
     }
@@ -233,6 +332,28 @@ function validatePublicationViewRoute(route, runtimeRoot) {
         'crop来源分类实证SHA不闭合');
     return { filename: resolvedEvidence, sha256: route.evidenceSha256 };
 }
+function verifyGeometryProofResult(returned, pixels, source, figure, figureNumber, attestedSourceRef, completePage, geometryImplSha256) {
+    const proof = returned.proof;
+    const proofCanonical = Buffer.from(returned.proofCanonicalBytesBase64, 'base64');
+    const proofBody = { ...proof }; delete proofBody.proofSha256;
+    need(SHA.test(proof.proofSha256 || '') && hash(proofCanonical) === proof.proofSha256
+        && equal(JSON.parse(proofCanonical.toString('utf8')), proofBody), 'Python原生规范proof字节不闭合');
+    need(proof.contract === 'conference-publication-pdf-figure-crop-v1' && proof.purpose === 'publication-display-only'
+        && proof.readerInputPixelsChanged === false && proof.originalPdfSha256 === source.pdfSha256
+        && proof.figureNumber === figureNumber && proof.originalReaderCaptionSha256 === hash(figure.caption)
+        && proof.assetSha256 === hash(pixels) && proof.assetBytes === pixels.length && pixels.length <= 8 * 1024 * 1024
+        && proof.renderer.implementationSha256 === geometryImplSha256,
+        '几何程序返回身份或像素不闭合');
+    if (completePage) need(proof.geometry.fullPage === true && proof.geometry.pageContentModified === false,
+        '明确原页路线须返回未经裁切的原页');
+    if (proof.geometry.limitedSourcePageOnly === true) {
+        need(attestedSourceRef?.eligible === true && equal(proof.geometry.sourceRefAttestation, attestedSourceRef)
+            && proof.geometry.page === attestedSourceRef.page && proof.geometry.fullPage === true
+            && proof.geometry.completeCaptionVerified === false && proof.geometry.completeTargetCaption === null
+            && ['unavailable', 'partial'].includes(proof.geometry.captionExtractionStatus), '有限原页显示缺少真实原图页范围或冒称完整图注');
+    }
+    return { pixels, proof, figureNumber };
+}
 function runGeometry(source, paper, figure, attestedSourceRef, completePage = false) {
     const number = /^Figure\s+([1-9][0-9]*)\s*[:.]?$/i.exec(figure.label || '');
     need(number, '原作者Figure编号不明确');
@@ -254,26 +375,64 @@ function runGeometry(source, paper, figure, attestedSourceRef, completePage = fa
             throw Object.assign(new Error(returned.reason), { code: 'CROP_UNSUPPORTED_GEOMETRY', scope: 'paper' });
         }
         const pixels = Buffer.from(returned.generatedBytesBase64, 'base64');
-        const proof = returned.proof;
-        const proofCanonical = Buffer.from(returned.proofCanonicalBytesBase64, 'base64');
-        const proofBody = { ...proof }; delete proofBody.proofSha256;
-        need(SHA.test(proof.proofSha256 || '') && hash(proofCanonical) === proof.proofSha256
-            && equal(JSON.parse(proofCanonical.toString('utf8')), proofBody), 'Python原生规范proof字节不闭合');
-        need(proof.contract === 'conference-publication-pdf-figure-crop-v1' && proof.purpose === 'publication-display-only'
-            && proof.readerInputPixelsChanged === false && proof.originalPdfSha256 === source.pdfSha256
-            && proof.figureNumber === Number(number[1]) && proof.originalReaderCaptionSha256 === hash(figure.caption)
-            && proof.assetSha256 === hash(pixels) && proof.assetBytes === pixels.length && pixels.length <= 8 * 1024 * 1024
-            && proof.renderer.implementationSha256 === hash(regular(path.join(root, 'scripts/conference_publication_figure_crop.py')).bytes),
-            '几何程序返回身份或像素不闭合');
-        if (completePage) need(proof.geometry.fullPage === true && proof.geometry.pageContentModified === false,
-            '明确原页路线须返回未经裁切的原页');
-        if (proof.geometry.limitedSourcePageOnly === true) {
-            need(attestedSourceRef?.eligible === true && equal(proof.geometry.sourceRefAttestation, attestedSourceRef)
-                && proof.geometry.page === attestedSourceRef.page && proof.geometry.fullPage === true
-                && proof.geometry.completeCaptionVerified === false && proof.geometry.completeTargetCaption === null
-                && ['unavailable', 'partial'].includes(proof.geometry.captionExtractionStatus), '有限原页显示缺少真实原图页范围或冒称完整图注');
-        }
-        source.assertUnchanged(); return { pixels, proof, figureNumber: Number(number[1]) };
+        const geometryImplSha = hash(regular(path.join(root, 'scripts/conference_publication_figure_crop.py')).bytes);
+        const verified = verifyGeometryProofResult(returned, pixels, source, figure, Number(number[1]), attestedSourceRef, completePage, geometryImplSha);
+        source.assertUnchanged();
+        return verified;
+    } finally { if (fd !== undefined) fs.closeSync(fd); fs.rmSync(temporary, { recursive: true, force: true }); }
+}
+const defaultRunGeometry = runGeometry;
+function runGeometryBatch(preparedTasks, geometryImplSha256) {
+    const os = require('node:os'), child = require('node:child_process');
+    const temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-publication-crop-batch-')); let fd;
+    try {
+        fs.chmodSync(temporary, 0o700);
+        const writtenPdfs = new Map();
+        const tasks = preparedTasks.map((entry, index) => {
+            const pdfSha = entry.source.pdfSha256;
+            let pdfFile = writtenPdfs.get(pdfSha);
+            if (!pdfFile) {
+                pdfFile = `pdf-${pdfSha}.pdf`;
+                fs.writeFileSync(path.join(temporary, pdfFile), entry.source.pdf, { mode: 0o600, flag: 'wx' });
+                writtenPdfs.set(pdfSha, pdfFile);
+            }
+            const task = {
+                index,
+                completePage: Boolean(entry.completePage),
+                pdfFile,
+                pdfSha256: pdfSha,
+                figureNumber: entry.figureNumber,
+                fullCaption: entry.figure.caption,
+                title: entry.paper.title,
+                authors: entry.paper.authors
+            };
+            if (entry.attested?.eligible === true) task.attestedSourceRef = entry.attested;
+            return task;
+        });
+        const inputFilename = path.join(temporary, 'batch-input.json');
+        fs.writeFileSync(inputFilename, JSON.stringify({
+            workDir: temporary,
+            maxWorkers: Math.min(6, Math.max(1, tasks.length)),
+            tasks
+        }), { mode: 0o600, flag: 'wx' });
+        fd = fs.openSync(inputFilename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const raw = child.execFileSync('bash', [path.join(root, 'scripts/python-runtime.sh'),
+            path.join(root, 'scripts', BATCH_CROP_PROGRAM), '3'], {
+            cwd: root, timeout: 600000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe', fd] });
+        const parsed = JSON.parse(raw.toString('utf8'));
+        need(Array.isArray(parsed?.results) && parsed.results.length === preparedTasks.length, '批量几何程序返回集合不完整');
+        return preparedTasks.map((entry, index) => {
+            const returned = parsed.results[index];
+            need(returned && returned.index === index, '批量几何程序返回顺序不一致');
+            if (returned.eligible === false && returned.reasonCode === 'unsupported_complete_figure_geometry') {
+                return { error: Object.assign(new Error(returned.reason), { code: 'CROP_UNSUPPORTED_GEOMETRY', scope: 'paper' }) };
+            }
+            need(returned.eligible === true && returned.pngFile === `out-${index}.png`, '批量几何程序返回资产路径非法');
+            const pixels = regular(path.join(temporary, returned.pngFile), 8 * 1024 * 1024).bytes;
+            const derived = verifyGeometryProofResult(returned, pixels, entry.source, entry.figure,
+                entry.figureNumber, entry.attested, entry.completePage, geometryImplSha256);
+            return { derived };
+        });
     } finally { if (fd !== undefined) fs.closeSync(fd); fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
@@ -320,6 +479,9 @@ const BEFORE_CUMULATIVE_VIEW_COMMIT = 'fba3c35eeb035f0631fc015daea84e17d1edb948'
 const BEFORE_CUMULATIVE_VIEW_MODULE_SHA = 'aaf36de8aa7c0d0768549d5f6a84ba3ec9f6c943ae4b9574746d3dea96a3e239';
 const BEFORE_COMPLETE_PAGE_COMMIT = 'b63fbb8704f7ba576684b63f03c44f99372d975f';
 const BEFORE_COMPLETE_PAGE_MODULE_SHA = '0746f60299402faf38202ae22cd39e2ee5a2a0ce0e8a035b3e7a71bf15f02c58';
+const BEFORE_REPLAY_PERF_COMMIT = '0c5bbc3973f7805503ef6ab936b6683b79cc97e8';
+const BEFORE_REPLAY_PERF_MODULE_SHA = 'f2725f65dfa551408941161b7bc3e5209c3ecfbd9e34768355bd35f234a314f8';
+const BEFORE_REPLAY_PERF_CANONICAL_PDF_REPLAY_SHA = '9536fdaef5c23fceec732cef8800453406de7ccf12c166208852b2c203f80ca5';
 const LEGACY_SOURCE_IMPLEMENTATION = Object.freeze({
     moduleSha256: '561b6f6539ca3c5e0b56098cfb90439e88c0174f176caf6888aa1250e4a88673',
     cliSha256: 'e4842546e5b4778e627f3e1aea0270e67548be36b00a7ac12c8e5ae2eb46c7f9',
@@ -342,16 +504,35 @@ function verifyLegacySourceImplementation(original, implementationFiles) {
     }
 }
 
+function verifyCompatGitBlob(commit, relativePath, expectedSha256, message) {
+    const key = `${commit}:${relativePath}:${expectedSha256}`;
+    if (verifiedCompatGitBlobs.has(key)) return;
+    const bytes = require('node:child_process').execFileSync('git', ['show', `${commit}:${relativePath}`],
+        { cwd: root, maxBuffer: 2 * 1024 * 1024, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+    need(hash(bytes) === expectedSha256, message);
+    verifiedCompatGitBlobs.add(key);
+}
 function compatibleReplayImplementation(saved, live, cumulative) {
-    const commits = new Map([[BEFORE_COMPLETE_PAGE_MODULE_SHA, BEFORE_COMPLETE_PAGE_COMMIT]]);
-    if (!cumulative) commits.set(BEFORE_CUMULATIVE_VIEW_MODULE_SHA, BEFORE_CUMULATIVE_VIEW_COMMIT);
+    const entries = new Map([
+        [BEFORE_REPLAY_PERF_MODULE_SHA, { commit: BEFORE_REPLAY_PERF_COMMIT, canonicalPdfReplaySha256: BEFORE_REPLAY_PERF_CANONICAL_PDF_REPLAY_SHA }],
+        [BEFORE_COMPLETE_PAGE_MODULE_SHA, { commit: BEFORE_COMPLETE_PAGE_COMMIT, canonicalPdfReplaySha256: BEFORE_REPLAY_PERF_CANONICAL_PDF_REPLAY_SHA }]
+    ]);
+    if (!cumulative) {
+        entries.set(BEFORE_CUMULATIVE_VIEW_MODULE_SHA, { commit: BEFORE_CUMULATIVE_VIEW_COMMIT, canonicalPdfReplaySha256: BEFORE_REPLAY_PERF_CANONICAL_PDF_REPLAY_SHA });
+    }
     const moduleSha256 = saved?.moduleSha256;
-    const commit = commits.get(moduleSha256);
-    if (!commit || !equal(saved, { ...live, moduleSha256 })) return live;
-    const bytes = require('node:child_process').execFileSync('git', ['show',
-        commit + ':scripts/lib/conference-publication-figure-crop.js'],
-    { cwd: root, maxBuffer: 2 * 1024 * 1024, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
-    need(hash(bytes) === moduleSha256, '原图片派生实现的 Git 证据不闭合');
+    const entry = entries.get(moduleSha256);
+    if (!entry) return live;
+    const canonicalPdfReplaySha256 = saved?.canonicalPdfReplaySha256;
+    if (canonicalPdfReplaySha256 !== live.canonicalPdfReplaySha256
+        && canonicalPdfReplaySha256 !== entry.canonicalPdfReplaySha256) return live;
+    if (!equal(saved, { ...live, moduleSha256, canonicalPdfReplaySha256 })) return live;
+    verifyCompatGitBlob(entry.commit, 'scripts/lib/conference-publication-figure-crop.js',
+        moduleSha256, '原图片派生实现的 Git 证据不闭合');
+    if (canonicalPdfReplaySha256 !== live.canonicalPdfReplaySha256) {
+        verifyCompatGitBlob(entry.commit, 'scripts/lib/conference-reader-publication-evidence.js',
+            canonicalPdfReplaySha256, '原规范 PDF 来源回放实现的 Git 证据不闭合');
+    }
     return saved;
 }
 
@@ -370,7 +551,50 @@ function inheritanceDecision(proof, figure, pdfSha256) {
         && pdfSha256 === proof.originalPdfSha256 ? 'retain' : 'needs-current-review';
 }
 
-function inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins) {
+function loadCachedAnalysis(adapter, analysisRoot, executionId, loadedCache, pins) {
+    if (loadedCache) {
+        const cached = loadedCache.get(executionId);
+        if (cached) {
+            try {
+                if (regular(cached.intentFile).sha256 === cached.intentSha256
+                    && regular(cached.runFile).sha256 === cached.runSha256
+                    && regular(cached.sourceFile).sha256 === cached.sourceSha256
+                    && regular(cached.analysisFile).sha256 === cached.analysisSha256) {
+                    return cached.loaded;
+                }
+            } catch (_) { /* fall through to canonical load */ }
+            loadedCache.delete(executionId);
+        }
+    }
+    const loaded = adapter.loadConferenceAnalysis({ analysisRoot, executionId });
+    if (loadedCache && typeof loaded?.directory === 'string') {
+        const intentFile = path.join(loaded.directory, 'intent.json');
+        const runFile = path.join(loaded.directory, 'run.json');
+        const sourceFile = path.join(loaded.directory, 'source.json');
+        const analysisFile = path.join(loaded.directory, 'analysis.json');
+        if (fs.existsSync(intentFile) && fs.existsSync(runFile) && fs.existsSync(sourceFile) && fs.existsSync(analysisFile)) {
+            const intentSha256 = regular(intentFile).sha256;
+            const runSha256 = regular(runFile).sha256;
+            const sourceSha256 = regular(sourceFile).sha256;
+            const analysisSha256 = regular(analysisFile).sha256;
+            if (runSha256 === loaded.runFileSha256 && sourceSha256 === loaded.sourceFileSha256
+                && analysisSha256 === loaded.analysisFileSha256) {
+                if (pins) {
+                    pins.push(
+                        { filename: intentFile, sha256: intentSha256 },
+                        { filename: runFile, sha256: runSha256 },
+                        { filename: sourceFile, sha256: sourceSha256 },
+                        { filename: analysisFile, sha256: analysisSha256 }
+                    );
+                }
+                loadedCache.set(executionId, { loaded, intentFile, runFile, sourceFile, analysisFile,
+                    intentSha256, runSha256, sourceSha256, analysisSha256 });
+            }
+        }
+    }
+    return loaded;
+}
+function inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins, loadedCache = null) {
     const results = [], unsettled = [], retired = [];
     const staging = path.join(runtimeRoot, 'conference-page-staging');
     const adapter = require('./conference-analysis-adapter');
@@ -390,7 +614,7 @@ function inheritPublicationViews(parent, current, runtimeRoot, publication, stag
             && proof.value.paperId === item.paperId && proof.value.figureOrdinal === item.figureOrdinal,
             '旧视图凭证与已重放图像不一致');
         pins.push({ filename: proofPath, sha256: proof.sha256 });
-        const loaded = adapter.loadConferenceAnalysis({ analysisRoot, executionId: after.analysisRunId });
+        const loaded = loadCachedAnalysis(adapter, analysisRoot, after.analysisRunId, loadedCache, pins);
         need(loaded.run.status === 'complete' && loaded.analysis.status === 'complete'
             && loaded.run.paperId === item.paperId
             && loaded.analysisFileSha256 === after.analysisProof.analysisSha256
@@ -533,7 +757,18 @@ function replayMissingCacheWriteAllowed({ replay, history, baseView, repair, exi
         && proofShaMatches === true && pixelShaMatches === true
         && (Boolean(history) || baseView === true);
 }
-function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false, historicalOwner = null) {
+function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false, historicalOwner = null, sharedContext = null) {
+    const isNested = sharedContext !== null;
+    const ctx = sharedContext || {
+        sourceCache: new Map(),
+        sourceHandles: new Map(),
+        stageIndexes: new Map(),
+        completionCache: new Map(),
+        loadedCache: new Map(),
+        failureChecks: [],
+        ownerChecks: [],
+        allPins: []
+    };
     input = structuredClone(input); // Cache closures never depend on caller mutations.
     const hasNarrowTarget = input && (input.targetPaperId !== undefined || input.targetFigureOrdinal !== undefined);
     if (hasNarrowTarget) {
@@ -574,11 +809,11 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     need(maintenanceHandle === undefined || replay === true, '历史来源能力只能只读重放');
     const history = maintenanceHandle === undefined ? null : maintenancePublicationHistory(input, maintenanceHandle);
     const repairMissingHistoricalProof = replay && Boolean(history)
-        && process.env.ECCV_REPAIR_MISSING_HISTORICAL_PROOF === '1';
+        && typeof process !== 'undefined' && process.env?.ECCV_REPAIR_MISSING_HISTORICAL_PROOF === '1';
     const repairMissingBaseViewCache = replay && !history && Boolean(input.expectedDerivation)
-        && process.env.ECCV_REPAIR_MISSING_BASE_VIEW_CACHE === '1';
+        && typeof process !== 'undefined' && process.env?.ECCV_REPAIR_MISSING_BASE_VIEW_CACHE === '1';
     need(historicalOwner === null || (replay && !history), '只有累计祖先的真实凭证可以替代当前状态用于只读回放');
-    const current = history || (historicalOwner ? viewOwnerCompletion(runtimeRoot, historicalOwner.value)
+    const current = history || (historicalOwner ? viewOwnerCompletion(runtimeRoot, historicalOwner.value, ctx.completionCache)
         : actualState(runtimeRoot, processId, conferenceId));
     need(SHA.test(selection.reviewProtocolSha256 || ''), '缺少原完整审查协议');
     const previousView = base.value.figurePublicationView;
@@ -591,10 +826,10 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         '累计出版视图缺少真实原生 raw 或固定范围');
         selfHash(previousView, 'viewSha256');
         parentBatch = cumulativeReviewBatch(runtimeRoot, base.value, selection.reviewProtocolSha256, selection.reviewBatchSha256);
-        const owner = viewOwnerCompletion(runtimeRoot, base.value);
+        const owner = viewOwnerCompletion(runtimeRoot, base.value, ctx.completionCache);
         const replayed = operation({ runtimeRoot, conferenceId, processId,
             manifestPath: previousView.manifestPath, expectedGenerationSha256: previousView.baseGenerationSha256,
-            expectedDerivation: previousView.nodeDerivation }, true, undefined, false, base);
+            expectedDerivation: previousView.nodeDerivation }, true, undefined, false, base, ctx);
         parent = { owner, ...replayed };
     } else need(!Object.hasOwn(selection, 'reviewBatchSha256'), '批次 SHA 仅用于累计父视图');
     const basePageRecords = new Map(base.value.files.filter(record => record.kind === 'paper')
@@ -605,18 +840,18 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             .filter(row => basePageRecords.has(row.path) && row.passed === false && row.stage === 'image'
                 && row.failureKind === 'content' && row.completed === true && row.protocol === selection.reviewProtocolSha256)
             .map(row => row.failureSha256).sort();
+        assertNoSymlinkDirectory(failureDirectory);
         const result = [];
         for (const name of fs.readdirSync(failureDirectory)) {
             if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-            const record = readJson(path.join(failureDirectory, name)).value;
-            const page = basePageRecords.get(record.path);
-            if (!page || page.sourceSha256 !== record.sha256 || record.protocol !== selection.reviewProtocolSha256
-                || record.stage !== 'image' || record.failureKind !== 'content' || record.completed !== true) continue;
-            selfHash(record, 'failureSha256');
-            need(codec.hasValidHeader(record, 'conference-page-content-review-failure')
-                && record.passed === false && record.paperId === page.paperId && name === record.failureSha256 + '.json',
-                '原全批图片拒稿身份不合法');
-            result.push(record.failureSha256);
+            const summary = readFailureSummary(failureDirectory, name);
+            const page = basePageRecords.get(summary.path);
+            if (!page || page.sourceSha256 !== summary.sha256 || summary.protocol !== selection.reviewProtocolSha256
+                || summary.stage !== 'image' || summary.failureKind !== 'content' || summary.completed !== true) continue;
+            need(summary.selfHashOk, 'failureSha256 不合法');
+            need(summary.headerOk && summary.passed === false && summary.paperId === page.paperId
+                && name === summary.failureSha256 + '.json', '原全批图片拒稿身份不合法');
+            result.push(summary.failureSha256);
         }
         return result.sort();
     };
@@ -769,7 +1004,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     }
 
     const outRoot = path.join(publication, 'figure-crop-derivations', manifest.sha256);
-    const results = [], blocked = [], seen = new Set(), destinations = new Map(), stageIndexes = new Map(), sourceCache = new Map(), sourceHandles = new Map();
+    const results = [], blocked = [], seen = new Set(), destinations = new Map();
+    const { stageIndexes, sourceCache, sourceHandles } = ctx;
     const pins = [{ filename: resolvedManifestPath, sha256: manifest.sha256 }, { filename: base.filename, sha256: base.sha256 }, ...routeEvidencePins,
         ...implementationFiles.map(([key, filename]) => ({ filename, sha256: liveImplementation[key] }))];
     if (historicalOwner) pins.push({ filename: historicalOwner.filename, sha256: historicalOwner.sha256 },
@@ -777,9 +1013,10 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     if (parent) pins.push({ filename: parent.owner.completion.filename, sha256: parent.owner.completion.sha256 },
         { filename: parentBatch.filename, sha256: parentBatch.sha256 });
     if (revalidation) pins.push(currentStatePin, { filename: issuanceStateSnapshotPath, sha256: receiptState.sha256 });
-    const inherited = parent ? inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins)
+    const inherited = parent ? inheritPublicationViews(parent, current, runtimeRoot, publication, stageIndexes, pins, ctx.loadedCache)
         : { results: [], unsettled: [], retired: [] };
     const inheritedByKey = new Map(inherited.results.map(item => [item.paperId + ':' + item.figureOrdinal, item]));
+    const preparedTasks = [];
     for (const member of selection.members) {
         if (narrowTarget && (member.paperId !== narrowTarget.paperId
             || member.figureOrdinal !== narrowTarget.figureOrdinal)) continue;
@@ -867,7 +1104,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         const stagedPixels = regular(path.join(path.dirname(stage.filename), 'assets', sourceAsset));
         need(stagedPixels.sha256 === member.imageSha256 && stagedPixels.bytes.length === member.imageSize, '当前暂存像素实物不符');
         pins.push({ filename: path.join(path.dirname(stage.filename), 'assets', sourceAsset), sha256: stagedPixels.sha256 });
-        const loaded = adapter.loadConferenceAnalysis({ analysisRoot: path.join(runtimeRoot, 'conference-analysis-executions'), executionId: item.analysisRunId });
+        const loaded = loadCachedAnalysis(adapter, path.join(runtimeRoot, 'conference-analysis-executions'), item.analysisRunId, ctx.loadedCache, pins);
         const paper = loaded.analysis.papers[0];
         need(loaded.run.status === 'complete' && loaded.analysis.status === 'complete'
             && loaded.run.paperId === member.paperId && loaded.analysisFileSha256 === member.analysisSha256
@@ -897,7 +1134,6 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             sourceCache.set(sourceKey, source); sourceHandles.set(sourceKey, handle);
         } else {
             need(equal(source.sourceIdentity, sourceIdentity), '同操作PDF来源能力身份改变');
-            source.assertUnchanged();
         }
         const attested = pdfApi.readVerifiedPublicationReaderPdfAttestedFigureRef(sourceHandles.get(sourceKey), { ordinal: figure.ordinal });
         need(attested && (attested.eligible === false && attested.reason === 'original_attested_figure_page_ref_unavailable'
@@ -905,15 +1141,40 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
                 && attested.ordinal === figure.ordinal && attested.sourceDomSha256 === figure.sourceDomSha256
                 && attested.originalCaptionSha256 === hash(originalSource[0].caption) && attested.readerCaptionSha256 === hash(figure.caption) && attested.pdfSha256 === source.pdfSha256
                 && figure.label === `Figure ${attested.figureNumber}`), '原图原始页码证明未绑定本次真实来源能力');
-        let derived;
-        try { derived = runGeometry(source, paper, figure, attested, completePage); }
-        catch (error) {
-            if (error.code !== 'CROP_UNSUPPORTED_GEOMETRY') throw error;
-            source.assertUnchanged();
+        const number = /^Figure\s+([1-9][0-9]*)\s*[:.]?$/i.exec(figure.label || '');
+        need(number, '原作者Figure编号不明确');
+        preparedTasks.push({
+            member, completePage, failure, oldPage, stagePage, paper, figure,
+            sourceIdentity, sourceKey, source, attested, figureNumber: Number(number[1])
+        });
+    }
+    const useBatchRunner = runGeometry === defaultRunGeometry && preparedTasks.length > 1;
+    let taskOutcomes;
+    if (useBatchRunner) {
+        const batchProgramPath = path.join(root, 'scripts', BATCH_CROP_PROGRAM);
+        pins.push({ filename: batchProgramPath, sha256: regular(batchProgramPath).sha256 });
+        taskOutcomes = runGeometryBatch(preparedTasks, liveImplementation.geometrySha256);
+        const levelHandles = [...new Set(preparedTasks.map(entry => sourceHandles.get(entry.sourceKey)))];
+        if (levelHandles.length) pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged(levelHandles);
+    } else {
+        taskOutcomes = preparedTasks.map(entry => {
+            try { return { derived: runGeometry(entry.source, entry.paper, entry.figure, entry.attested, entry.completePage) }; }
+            catch (error) {
+                if (error.code !== 'CROP_UNSUPPORTED_GEOMETRY') throw error;
+                return { error };
+            }
+        });
+    }
+    for (let idx = 0; idx < preparedTasks.length; idx++) {
+        const { member, failure, oldPage, stagePage, figure, sourceIdentity, source } = preparedTasks[idx];
+        const taskResult = taskOutcomes[idx];
+        if (taskResult.error) {
+            const error = taskResult.error;
+            if (!useBatchRunner) source.assertUnchanged();
             const failed = { ...blockedHeaderForOutcome(outcomeHeader), purpose: 'publication-display-only',
                 manifestFileSha256: manifest.sha256, baseGenerationSha256: selection.baseGenerationSha256, implementation,
                 ...member, reasonCode: error.code, reason: error.message,
-                geometryImplementationSha256: regular(path.join(root, 'scripts/conference_publication_figure_crop.py')).sha256 };
+                geometryImplementationSha256: liveImplementation.geometrySha256 };
             const receipt = { ...failed, blockedSha256: stable(failed) };
             const blockedReceiptPath = path.join(outRoot, 'blocked-' + receipt.blockedSha256 + '.json');
             if (replay) need(regular(blockedReceiptPath).bytes.equals(jsonBytes(receipt)), '未支持项的原真实阻断记录漂移');
@@ -924,6 +1185,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
                 blockedReceiptPath, blockedReceiptSha256: receipt.blockedSha256 });
             continue;
         }
+        const derived = taskResult.derived;
         const directoryIdentity = { paperId: member.paperId, figureOrdinal: figure.ordinal,
             figureNumber: derived.figureNumber, originalSourceDomSha256: figure.sourceDomSha256,
             publicationPixelSha256: hash(derived.pixels) };
@@ -996,7 +1258,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         } else { writeImmutable(derivedSourcePath, derived.pixels); writeImmutable(proofPath, jsonBytes(proof)); }
         pins.push({ filename: derivedSourcePath, sha256: hash(derived.pixels) },
             { filename: proofPath, sha256: hash(jsonBytes(proof)) });
-        source.assertUnchanged();
+        if (!useBatchRunner) source.assertUnchanged();
         pins.push({ filename: failure.filename || path.join(runtimeRoot, 'conference-publications', 'page-review-failures', member.reviewFailureSha256 + '.json'), sha256: failure.sha256 });
         results.push({ paperId: member.paperId, figureOrdinal: figure.ordinal, figureNumber: derived.figureNumber,
             originalImagePath: member.imagePath, originalUrl, newImagePath, newUrl, derivedSourcePath,
@@ -1007,20 +1269,35 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
                 ...(derived.proof.geometry.limitedSourcePageOnly ? {captionExtractionStatus: derived.proof.geometry.captionExtractionStatus} : {}) },
             proofPath, proofSha256: proof.proofSha256 });
     }
-    const assertUnchanged = () => {
-        if (parent) parent.assertUnchanged();
-        pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged([...sourceHandles.values()]);
+    ctx.allPins.push(...pins);
+    ctx.failureChecks.push(() => {
         need(equal(failureSet(), originalFailureSet), '图片拒稿集合在操作中改变');
-        for (const pin of pins) need(regular(pin.filename).sha256 === pin.sha256, '派生过程中原字节漂移');
+    });
+    ctx.ownerChecks.push(() => {
         if (history) {
             history.scope.assertUnchanged();
             const checked = maintenancePublicationHistory(input, maintenanceHandle);
             need(checked.state.sha256 === current.state.sha256, '历史维护基线在操作中改变');
         } else {
-            assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner);
+            assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, current, historicalOwner, ctx.completionCache);
         }
+    });
+    const assertUnchanged = () => {
+        pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged([...ctx.sourceHandles.values()]);
+        for (const checkFailure of ctx.failureChecks) checkFailure();
+        const uniquePins = new Map();
+        for (const pin of ctx.allPins) {
+            const resolved = path.resolve(pin.filename);
+            const existing = uniquePins.get(resolved);
+            if (existing !== undefined) need(existing === pin.sha256, '派生过程中原字节漂移');
+            else uniquePins.set(resolved, pin.sha256);
+        }
+        for (const [filename, expectedSha] of uniquePins.entries()) {
+            need(regular(filename).sha256 === expectedSha, '派生过程中原字节漂移');
+        }
+        for (const checkOwner of ctx.ownerChecks) checkOwner();
     };
-    assertUnchanged();
+    if (!isNested) assertUnchanged();
     for (const { item, proof, after } of inherited.unsettled) {
         if (results.some(result => result.paperId === item.paperId && result.figureOrdinal === item.figureOrdinal)) continue;
         deferredRoutes.push({ failureSha256: proof.reviewFailureSha256, paperId: item.paperId, originalPagePath: proof.pagePath,
@@ -1066,7 +1343,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             '当前来源重验期间真实state变化');
         if (registerSourceRevalidation) writeImmutable(receiptFile, jsonBytes(receipt));
         else need(regular(receiptFile).bytes.equals(jsonBytes(receipt)), '当前来源重验receipt不能正常重放');
-        pins.push({ filename: receiptFile, sha256: hash(jsonBytes(receipt)) });
+        ctx.allPins.push({ filename: receiptFile, sha256: hash(jsonBytes(receipt)) });
         assertUnchanged();
         return Object.freeze({ referencedOriginalOutcome: freezeData(structuredClone(input.expectedDerivation)),
             currentOutcome: freezeData(structuredClone(outcome)), currentRevalidationReceipt: freezeData(receipt),

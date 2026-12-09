@@ -139,7 +139,20 @@ function discoveryIdentityMap(discovery) {
     }));
 }
 
-function assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction, member, admitted, extractionSnapshot }) {
+function bulkDiscoveryReplayLookup(discoveryHandle) {
+    let replayedByIdentity = null;
+    return member => {
+        if (!replayedByIdentity && typeof discoveryApi.replayDiscoveryMembers === 'function') {
+            let members;
+            try { members = discoveryApi.replayDiscoveryMembers(discoveryHandle); }
+            catch (error) { fail(`discovery metadata record cannot be replayed for ${member.paperId}: ${error.message}`); }
+            replayedByIdentity = new Map(members.map(item => [item.sourceIdentity, item]));
+        }
+        return replayedByIdentity?.get(member.sourceIdentity) || null;
+    };
+}
+
+function assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction, member, admitted, extractionSnapshot, replay: suppliedReplay = null }) {
     if (extractionSnapshot.paperId !== member.paperId || extractionSnapshot.sourceIdentity !== member.sourceIdentity
         || extractionSnapshot.conference.id !== extraction.conference.id
         || extractionSnapshot.conference.year !== extraction.conference.year
@@ -150,9 +163,11 @@ function assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction
     if (discovered.match.kind !== 'exact' || discovered.match.candidates.length !== 1) {
         fail(`included discovery member requires an independent resolution receipt before staging: ${member.paperId}`);
     }
-    let replay;
-    try { replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity); }
-    catch (error) { fail(`discovery metadata record cannot be replayed for ${member.paperId}: ${error.message}`); }
+    let replay = suppliedReplay;
+    if (!replay) {
+        try { replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity); }
+        catch (error) { fail(`discovery metadata record cannot be replayed for ${member.paperId}: ${error.message}`); }
+    }
     const expectedBinding = { catalogSha256: discovery.catalogSha256,
         metadataSnapshotSha256: replay.metadataSnapshotSha256, metadataIndex: replay.metadataIndex,
         metadataRecordSha256: replay.metadataRecordSha256 };
@@ -192,6 +207,7 @@ function bindInputs({ selectionHandle, discoveryHandle, extractionManifest, extr
     }
     if (!selection.included.length) fail('a selection with no included papers cannot produce an import manifest');
     const identities = discoveryIdentityMap(discovery);
+    const catalogByPaperId = new Map(catalog.members.map(member => [member.paperId, member]));
     const selected = new Map();
     for (const item of selection.included) {
         const discovered = identities.get(item.paperId);
@@ -200,7 +216,7 @@ function bindInputs({ selectionHandle, discoveryHandle, extractionManifest, extr
                 discovery.candidateManifest.conference, discovered.identity)) {
             fail(`included paperId is not the canonical discovery identity: ${item.paperId}`);
         }
-        const catalogMember = catalog.members.find(member => member.paperId === item.paperId);
+        const catalogMember = catalogByPaperId.get(item.paperId);
         if (!catalogMember || catalogMember.sourceSha256 !== item.sourceSha256) {
             fail(`included source SHA does not match discovery catalog: ${item.paperId}`);
         }
@@ -212,6 +228,7 @@ function bindInputs({ selectionHandle, discoveryHandle, extractionManifest, extr
     if (extraction.members.length !== selected.size) fail('reviewed extraction must exactly cover the included selection');
     const importMembers = [];
     const memberBindings = [];
+    const lookupReplay = bulkDiscoveryReplayLookup(discoveryHandle);
     for (const member of extraction.members) {
         const admitted = selected.get(member.paperId);
         if (!admitted) fail(`reviewed extraction contains an excluded or extra paper: ${member.paperId}`);
@@ -226,7 +243,8 @@ function bindInputs({ selectionHandle, discoveryHandle, extractionManifest, extr
                 { replay });
             extractionSnapshot = extractionReceiptApi.extractionHandleSnapshot(extractionHandle);
         } catch (error) { fail(`extraction receipt cannot be authenticated for ${member.paperId}: ${error.message}`); }
-        assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction, member, admitted, extractionSnapshot });
+        assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction, member, admitted, extractionSnapshot,
+            replay: lookupReplay(member) });
         const candidate = { identity: admitted.identity, metadata: extractionSnapshot.metadata,
             pdf: extractionSnapshot.pdf, text: extractionSnapshot.text, artifacts: extractionSnapshot.artifacts };
         importMembers.push(candidate);
@@ -363,6 +381,7 @@ function replayStagingSources({ importManifest, receipt, selection, discovery, d
     const bindings = new Map(receipt.members.map(item => [item.sourceIdentity, item]));
     const extraction = { conference: { id: selection.conferenceId,
         year: discovery.candidateManifest.conference.year } };
+    const lookupReplay = bulkDiscoveryReplayLookup(discoveryHandle);
     for (const member of importManifest.members) {
         const sourceIdentity = ledgerApi.identityKey(member.identity);
         const admitted = selected.get(sourceIdentity); const bound = bindings.get(sourceIdentity);
@@ -373,8 +392,9 @@ function replayStagingSources({ importManifest, receipt, selection, discovery, d
                 extractionReceiptApi.loadExtractionHandle(extractionSourceRoot, bound.extractionReceiptName)
             );
         } catch (error) { fail(`extraction replay failed for ${bound.paperId}: ${error.message}`); }
+        const memberRef = { paperId: bound.paperId, sourceIdentity };
         assertExactDiscoveryExtraction({ discoveryHandle, discovery, extraction,
-            member: { paperId: bound.paperId, sourceIdentity }, admitted, extractionSnapshot });
+            member: memberRef, admitted, extractionSnapshot, replay: lookupReplay(memberRef) });
         const expected = {
             extractionReceiptFileSha256: extractionSnapshot.receipt.fileSha256,
             extractionReceiptSha256: extractionSnapshot.receipt.receiptSha256,

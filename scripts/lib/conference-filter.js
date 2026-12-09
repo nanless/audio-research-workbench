@@ -624,11 +624,11 @@ function byteRecord(value, label) {
 }
 
 function decisionArtifactDigest(value) {
-    const copy = clone(value); delete copy.artifactSha256;
-    return stableHash(copy);
+    const { artifactSha256: _ignored, ...rest } = value;
+    return stableHash(rest);
 }
 
-function normalizeDecisionArtifact(value) {
+function normalizeDecisionArtifact(value, { cloneOutput = true } = {}) {
     const header = recordHeaderFor(value, 'conference-filter-decision');
     exact(value, [...Object.keys(header), 'filterId', 'operationId', 'expectedStateSha256', 'paperId',
         'sourceSha256', 'actor', 'model', 'endpointProtocol', 'endpointIdentitySha256',
@@ -667,7 +667,7 @@ function normalizeDecisionArtifact(value) {
     }
     assertSha(value.artifactSha256, 'decision artifactSha256');
     if (value.artifactSha256 !== decisionArtifactDigest(value)) fail('decision artifact 的 SHA 已变化');
-    return clone(value);
+    return cloneOutput ? clone(value) : value;
 }
 
 function buildDecisionArtifact({ state, paperId, operationId = crypto.randomUUID(), actor, model = null,
@@ -732,33 +732,57 @@ function stateDigest(state) {
         attempts: state.attempts.map(({ nextStateSha256: _next, ...attempt }) => attempt) });
 }
 
+const STATE_DIGEST_BLOCK_SIZE = 256;
+const STATE_DIGEST_OPEN_BRACE = Buffer.from('{', 'utf8');
+const STATE_DIGEST_CLOSE_BRACE = Buffer.from('}', 'utf8');
+const STATE_DIGEST_ATTEMPTS_PREFIX = Buffer.from('{"attempts":[', 'utf8');
+const STATE_DIGEST_COMMA = Buffer.from(',', 'utf8');
+const STATE_DIGEST_MID_COMPLETION = Buffer.from('],"completion":', 'utf8');
+
 // 生成的规范 JSON 与 stateDigest() 哈希的对象逐字节一致，同时保留只追加的尝试
-// SHA 前缀。这样每走一步 CAS 都不用重建并递归排序完整的尝试历史。
+// SHA 前缀与按块预编码 UTF-8 的 decision 缓冲。这样每走一步 CAS 都不用重建
+// 并递归排序完整的尝试历史，也避免 O(N²) 的大字符串拼接与重复 UTF-8 编码。
 class StateDigestChain {
     constructor(state) {
         this.filterIdJson = stableJson(state.filterId);
         this.createdAtJson = stableJson(state.createdAt);
         this.inputJson = stableJson(state.input);
+        this.midBeforeDecisionsOpenBuf = Buffer.from(`,"createdAt":${this.createdAtJson},"decisions":{`, 'utf8');
+        this.closeDecisionsTailBuf = Buffer.from(`},"filterId":${this.filterIdJson},"input":${this.inputJson}}`, 'utf8');
         // stableJson() 按 ECMAScript 默认的 UTF-16 键顺序排列。持久化的 decision
         // 对象有意用 localeCompare 排序，方便人阅读；对大小写和标点混用的 ID
         // （例如 CVPR 的 DRiffusion 与 Demo2Tutorial）两者并不等价。所以这里的
         // 摘要条目必须另外按规范顺序排一遍。
         this.paperIds = Object.keys(state.decisions).sort();
         this.decisionIndex = new Map(this.paperIds.map((paperId, index) => [paperId, index]));
-        this.decisionEntries = this.paperIds.map(paperId => this.decisionEntry(paperId, state.decisions[paperId]));
+        this.decisionEntryBuffers = this.paperIds.map((paperId, index) => this.decisionEntryBuffer(paperId, state.decisions[paperId], index));
+        this.blockCount = Math.ceil(this.paperIds.length / STATE_DIGEST_BLOCK_SIZE);
+        this.blocks = new Array(this.blockCount);
+        this.blockDirty = new Uint8Array(this.blockCount);
+        this.blockDirty.fill(1);
+        this.decisionPrefixHashes = new Array(this.blockCount + 1);
+        const initialDecisionHash = crypto.createHash('sha256');
+        initialDecisionHash.update(STATE_DIGEST_OPEN_BRACE);
+        this.decisionPrefixHashes[0] = initialDecisionHash;
+        this.validDecisionPrefix = 0;
         this.counts = { included: 0, excluded: 0, pending: 0, failed: 0 };
         for (const decision of Object.values(state.decisions)) this.counts[decision.status] += 1;
         this.attemptPrefix = crypto.createHash('sha256');
-        this.attemptPrefix.update('{"attempts":[', 'utf8');
+        this.attemptPrefix.update(STATE_DIGEST_ATTEMPTS_PREFIX);
         this.attemptCount = 0;
         for (const attempt of state.attempts) this.appendAttempt(attempt);
     }
 
     decisionEntry(paperId, decision) { return `${stableJson(paperId)}:${stableJson(decision)}`; }
 
+    decisionEntryBuffer(paperId, decision, index) {
+        const entry = this.decisionEntry(paperId, decision);
+        return Buffer.from(index === 0 ? entry : `,${entry}`, 'utf8');
+    }
+
     appendAttempt(attempt) {
         const { nextStateSha256: _next, ...withoutNext } = attempt;
-        if (this.attemptCount) this.attemptPrefix.update(',', 'utf8');
+        if (this.attemptCount) this.attemptPrefix.update(STATE_DIGEST_COMMA);
         this.attemptPrefix.update(stableJson(withoutNext), 'utf8');
         this.attemptCount += 1;
     }
@@ -768,17 +792,37 @@ class StateDigestChain {
         if (index === undefined) fail('state 摘要链引用了非候选论文');
         if (this.counts[previousStatus] < 1) fail('state 摘要链的 status 计数下溢');
         this.counts[previousStatus] -= 1; this.counts[decision.status] += 1;
-        this.decisionEntries[index] = this.decisionEntry(paperId, decision);
+        this.decisionEntryBuffers[index] = this.decisionEntryBuffer(paperId, decision, index);
+        const blockIndex = Math.floor(index / STATE_DIGEST_BLOCK_SIZE);
+        this.blockDirty[blockIndex] = 1;
+        if (blockIndex < this.validDecisionPrefix) this.validDecisionPrefix = blockIndex;
     }
 
     materialize() {
-        const decisionsJson = `{${this.decisionEntries.join(',')}}`;
+        for (let b = 0; b < this.blockCount; b += 1) {
+            if (!this.blockDirty[b]) continue;
+            const start = b * STATE_DIGEST_BLOCK_SIZE;
+            const end = Math.min(start + STATE_DIGEST_BLOCK_SIZE, this.decisionEntryBuffers.length);
+            this.blocks[b] = Buffer.concat(this.decisionEntryBuffers.slice(start, end));
+            this.blockDirty[b] = 0;
+        }
+        const decisionHash = this.decisionPrefixHashes[this.validDecisionPrefix].copy();
+        for (let b = this.validDecisionPrefix; b < this.blockCount; b += 1) {
+            decisionHash.update(this.blocks[b]);
+            this.decisionPrefixHashes[b + 1] = decisionHash.copy();
+        }
+        this.validDecisionPrefix = this.blockCount;
+        decisionHash.update(STATE_DIGEST_CLOSE_BRACE);
         const status = this.counts.pending === 0 && this.counts.failed === 0 ? 'complete' : 'pending';
         const completion = { total: this.paperIds.length, ...this.counts, status,
-            decisionSetSha256: sha256(decisionsJson) };
+            decisionSetSha256: decisionHash.digest('hex') };
         const completionJson = stableJson(completion);
         const hash = this.attemptPrefix.copy();
-        hash.update(`],"completion":${completionJson},"createdAt":${this.createdAtJson},"decisions":${decisionsJson},"filterId":${this.filterIdJson},"input":${this.inputJson}}`, 'utf8');
+        hash.update(STATE_DIGEST_MID_COMPLETION);
+        hash.update(completionJson, 'utf8');
+        hash.update(this.midBeforeDecisionsOpenBuf);
+        for (let b = 0; b < this.blockCount; b += 1) hash.update(this.blocks[b]);
+        hash.update(this.closeDecisionsTailBuf);
         return { completion, stateSha256: hash.digest('hex') };
     }
 }
@@ -822,10 +866,10 @@ function assertFilterState(value) {
         fail('decisions 与 catalog 的候选或来源集合不匹配');
     }
     if (!Array.isArray(value.attempts)) fail('attempts 必须是数组');
-    const initial = Object.fromEntries(paperIds.map(paperId => [paperId, initialDecision(decisions[paperId].sourceSha256)]));
-    const replayed = clone(initial); const attempts = []; const operations = new Set();
+    const replayed = Object.fromEntries(paperIds.map(paperId => [paperId, initialDecision(decisions[paperId].sourceSha256)]));
+    const attempts = []; const operations = new Set();
     const base = { ...header, filterId: value.filterId, createdAt: value.createdAt,
-        input: clone(value.input), decisions: clone(initial), completion: completionFor(initial), attempts: [] };
+        input: value.input, decisions: replayed, completion: completionFor(replayed), attempts: [] };
     const digestChain = new StateDigestChain(base);
     let previousDigest = digestChain.materialize().stateSha256; let previousTime = value.createdAt;
     for (const [index, rawAttempt] of value.attempts.entries()) {
@@ -856,7 +900,7 @@ function assertFilterState(value) {
         if (rawAttempt.priorStateSha256 !== previousDigest) fail('attempt 的 compare-and-swap 历史不连续');
         const previousStatus = replayed[rawAttempt.paperId].status;
         replayed[rawAttempt.paperId] = { sourceSha256: replayed[rawAttempt.paperId].sourceSha256, ...patch.result };
-        attempts.push({ ...clone(rawAttempt), patch }); operations.add(rawAttempt.operationId);
+        attempts.push({ ...rawAttempt, usage: { ...rawAttempt.usage }, patch }); operations.add(rawAttempt.operationId);
         digestChain.updateDecision(rawAttempt.paperId, previousStatus, replayed[rawAttempt.paperId]);
         digestChain.appendAttempt(rawAttempt);
         const nextDigest = digestChain.materialize().stateSha256;
@@ -904,15 +948,17 @@ function filterDirectory(root, filterId, { create = false } = {}) {
     if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(target) !== target) fail('filter directory is unsafe');
     return target;
 }
-function safeDirectJson(directory, name, { mustExist = true } = {}) {
-    const root = safeDirectory(directory);
+function safeDirectJsonInVerifiedDir(verifiedRoot, name, { mustExist = true } = {}) {
     if (typeof name !== 'string' || !SAFE_JSON_NAME.test(name)) fail('unsafe direct JSON filename');
-    const target = path.resolve(root, name); if (path.dirname(target) !== root) fail('JSON 文件超出受控目录');
+    const target = path.resolve(verifiedRoot, name); if (path.dirname(target) !== verifiedRoot) fail('JSON 文件超出受控目录');
     if (mustExist) {
         const stat = fs.lstatSync(target);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('controlled JSON file is unsafe');
     }
     return target;
+}
+function safeDirectJson(directory, name, { mustExist = true } = {}) {
+    return safeDirectJsonInVerifiedDir(safeDirectory(directory), name, { mustExist });
 }
 function readJson(filename, label) {
     try { return ledgerApi.readRegularJson(filename); } catch (error) { fail(`${label}: ${error.message}`); }
@@ -1218,13 +1264,17 @@ function applyKeywordPrefilter({ filterRoot, filterId, discoveryHandle, evidence
         return checked;
     } finally { releaseLock(lock); }
 }
-function readFilter({ filterRoot, filterId } = {}) {
+function readFilterInternal({ filterRoot, filterId } = {}) {
     const directory = filterDirectory(filterRoot, filterId);
-    const state = assertFilterState(readJson(safeDirectJson(directory, 'state.json'), 'filter state').value);
+    const state = assertFilterState(readJson(safeDirectJsonInVerifiedDir(directory, 'state.json'), 'filter state').value);
+    let decisionsDir = null;
+    let intentsDir = null;
+    let responsesDir = null;
     for (const [index, attempt] of state.attempts.entries()) {
-        const filename = safeDirectJson(path.join(directory, 'decisions'), attempt.decisionArtifactName);
+        if (!decisionsDir) decisionsDir = safeDirectory(path.join(directory, 'decisions'));
+        const filename = safeDirectJsonInVerifiedDir(decisionsDir, attempt.decisionArtifactName);
         const loaded = readJson(filename, `decision artifact for attempt ${index}`);
-        const artifact = normalizeDecisionArtifact(loaded.value);
+        const artifact = normalizeDecisionArtifact(loaded.value, { cloneOutput: false });
         if (loaded.sha256 !== attempt.decisionArtifactFileSha256
             || artifact.artifactSha256 !== attempt.decisionArtifactSha256
             || artifact.filterId !== filterId || artifact.operationId !== attempt.operationId
@@ -1237,11 +1287,13 @@ function readFilter({ filterRoot, filterId } = {}) {
             fail(`attempt[${index}] decision artifact replay drifted`);
         }
         if (artifact.actor.type === 'llm') {
-            const intentFile = safeDirectJson(path.join(directory, 'llm-intents'), `llm-${artifact.operationId}.json`);
-            const intent = normalizeLlmIntent(readJson(intentFile, `LLM intent for attempt ${index}`).value);
-            const receiptFile = safeDirectJson(path.join(directory, 'llm-responses'), `llm-${artifact.operationId}.json`);
-            const receipt = normalizeTransportReceipt(readJson(receiptFile, `transport receipt for attempt ${index}`).value);
-            assertRequestFormatForState(state, envelopeFromRecord(intent.envelope));
+            if (!intentsDir) intentsDir = safeDirectory(path.join(directory, 'llm-intents'));
+            const intentFile = safeDirectJsonInVerifiedDir(intentsDir, `llm-${artifact.operationId}.json`);
+            const { intent, envelope } = normalizeLlmIntentInternal(readJson(intentFile, `LLM intent for attempt ${index}`).value, { cloneOutput: false });
+            if (!responsesDir) responsesDir = safeDirectory(path.join(directory, 'llm-responses'));
+            const receiptFile = safeDirectJsonInVerifiedDir(responsesDir, `llm-${artifact.operationId}.json`);
+            const receipt = normalizeTransportReceipt(readJson(receiptFile, `transport receipt for attempt ${index}`).value, { cloneOutput: false });
+            assertRequestFormatForState(state, envelope);
             if (intent.intentSha256 !== receipt.intentSha256 || intent.operationId !== artifact.operationId
                 || intent.request.sha256 !== artifact.request.sha256
                 || intent.requestEnvelopeSha256 !== artifact.requestEnvelopeSha256
@@ -1258,7 +1310,10 @@ function readFilter({ filterRoot, filterId } = {}) {
             }
         }
     }
-    return state;
+    return { directory, state };
+}
+function readFilter({ filterRoot, filterId } = {}) {
+    return readFilterInternal({ filterRoot, filterId }).state;
 }
 function writeDecisionArtifact({ filterRoot, filterId, decisionName, artifact } = {}) {
     const directory = filterDirectory(filterRoot, filterId);
@@ -1307,6 +1362,14 @@ function selectionReceiptFor(state) {
     return selectionReceiptFromCheckedState(assertFilterState(state));
 }
 
+function normalizeSelectionReceiptFromCheckedState(value, checked) {
+    exact(value, [...Object.keys(recordHeaderFor(value, 'conference-filter-selection-receipt')), 'filterId', 'inputSha256', 'stateSha256', 'filterPolicySha256',
+        'selectedMemberSetSha256', 'completionSha256', 'included', 'selectionReceiptSha256'], 'selection receipt');
+    const expected = selectionReceiptFromCheckedState(checked);
+    if (stableHash(value) !== stableHash(expected)) fail('selection receipt 已变化或含被排除的身份');
+    return expected;
+}
+
 function normalizeSelectionReceipt(value, state) {
     exact(value, [...Object.keys(recordHeaderFor(value, 'conference-filter-selection-receipt')), 'filterId', 'inputSha256', 'stateSha256', 'filterPolicySha256',
         'selectedMemberSetSha256', 'completionSha256', 'included', 'selectionReceiptSha256'], 'selection receipt');
@@ -1315,11 +1378,14 @@ function normalizeSelectionReceipt(value, state) {
     return expected;
 }
 
-function readSelectionReceipt({ filterRoot, filterId } = {}) {
-    const directory = filterDirectory(filterRoot, filterId);
-    const state = readFilter({ filterRoot, filterId });
+function readSelectionReceiptFromCheckedState(directory, checked) {
     const loaded = readJson(safeDirectJson(directory, 'selection-receipt.json'), 'selection receipt');
-    return normalizeSelectionReceipt(loaded.value, state);
+    return normalizeSelectionReceiptFromCheckedState(loaded.value, checked);
+}
+
+function readSelectionReceipt({ filterRoot, filterId } = {}) {
+    const { directory, state } = readFilterInternal({ filterRoot, filterId });
+    return readSelectionReceiptFromCheckedState(directory, state);
 }
 
 function ensureSelectionReceipt(directory, state) {
@@ -1330,7 +1396,7 @@ function ensureSelectionReceipt(directory, state) {
     try { writeExclusive(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`); }
     catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        normalizeSelectionReceipt(readJson(receiptFile, 'selection receipt').value, checked);
+        normalizeSelectionReceiptFromCheckedState(readJson(receiptFile, 'selection receipt').value, checked);
     }
     return receipt;
 }
@@ -1346,7 +1412,7 @@ function ensureSelectionReceiptFromCheckedState(directory, checked) {
     try { writeExclusive(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`); }
     catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        const loaded = normalizeSelectionReceipt(readJson(receiptFile, 'selection receipt').value, checked);
+        const loaded = normalizeSelectionReceiptFromCheckedState(readJson(receiptFile, 'selection receipt').value, checked);
         if (stableHash(loaded) !== stableHash(receipt)) fail('selection receipt 在锁定的运行器完成期间已变化');
     }
     return receipt;
@@ -1355,7 +1421,7 @@ function ensureSelectionReceiptFromCheckedState(directory, checked) {
 function loadSelectionHandle(filterRoot, filterId, discoveryHandle) {
     const discovery = trustedDiscovery(discoveryHandle);
     const catalog = catalogFromDiscoveryHandle(discoveryHandle);
-    const state = readFilter({ filterRoot, filterId });
+    const { directory, state } = readFilterInternal({ filterRoot, filterId });
     const expectedCandidates = stableHash(catalog.members);
     if (state.input.discoveryContract !== catalog.contract
         || state.input.conferenceId !== catalog.conferenceId
@@ -1363,7 +1429,7 @@ function loadSelectionHandle(filterRoot, filterId, discoveryHandle) {
         || state.input.candidateSetSha256 !== expectedCandidates) {
         fail('selection state 与已认证的 discovery 快照不匹配');
     }
-    const receipt = readSelectionReceipt({ filterRoot, filterId });
+    const receipt = readSelectionReceiptFromCheckedState(directory, state);
     if (receipt.stateSha256 !== state.stateSha256) fail('加载 receipt 时 selection state 已变化');
     const identities = new Map(discovery.candidateManifest.members.map(member => {
         const sourceIdentity = ledgerApi.identityKey(member.identity);
@@ -1873,13 +1939,13 @@ function assertRequestBinding(request, { state, paperId, discoveryHandle, eviden
     return parsed;
 }
 
-function intentDigest(value) { const copy = clone(value); delete copy.intentSha256; return stableHash(copy); }
+function intentDigest(value) { const { intentSha256: _ignored, ...rest } = value; return stableHash(rest); }
 function envelopeFromRecord(record) {
     const checked = normalizeByteRecord(record, 'LLM intent source envelope');
     return normalizeRequestEnvelope(parseStrictJson(Buffer.from(checked.data, 'base64').toString('utf8'),
         'LLM intent source envelope'));
 }
-function normalizeLlmIntent(value) {
+function normalizeLlmIntentInternal(value, { cloneOutput = true } = {}) {
     exact(value, [...Object.keys(recordHeaderFor(value, 'conference-filter-llm-intent')), 'filterId', 'operationId', 'expectedStateSha256', 'paperId',
         'sourceSha256', 'actorId', 'endpointIdentitySha256', 'inputSha256', 'requestEnvelopeSha256',
         'envelope', 'usageContextSha256', 'attemptNumber', 'request', 'createdAt', 'intentSha256'], 'LLM intent');
@@ -1905,11 +1971,14 @@ function normalizeLlmIntent(value) {
         fail('LLM intent 请求不是其 envelope 绑定的单用户日更筛选提示');
     }
     timestamp(value.createdAt, 'LLM intent createdAt');
-    return clone(value);
+    return { intent: cloneOutput ? clone(value) : value, envelope };
+}
+function normalizeLlmIntent(value) {
+    return normalizeLlmIntentInternal(value).intent;
 }
 
-function transportReceiptDigest(value) { const copy = clone(value); delete copy.transportReceiptSha256; return stableHash(copy); }
-function normalizeTransportReceipt(value) {
+function transportReceiptDigest(value) { const { transportReceiptSha256: _ignored, ...rest } = value; return stableHash(rest); }
+function normalizeTransportReceipt(value, { cloneOutput = true } = {}) {
     exact(value, [...Object.keys(recordHeaderFor(value, 'conference-filter-llm-transport-receipt')), 'filterId', 'operationId', 'intentSha256', 'endpointIdentitySha256',
         'usageContextSha256', 'usageLedgerBindings', 'outcome', 'statusCode', 'response', 'usage', 'errorCode', 'createdAt',
         'transportReceiptSha256'], 'LLM transport receipt');
@@ -1947,7 +2016,7 @@ function normalizeTransportReceipt(value) {
     if (assertSha(value.transportReceiptSha256, 'LLM transport receipt self-SHA') !== transportReceiptDigest(value)) {
         fail('LLM transport receipt 的自校验 SHA 已变化');
     }
-    return { ...clone(value), usageLedgerBindings, response, usage };
+    return { ...(cloneOutput ? clone(value) : value), usageLedgerBindings, response, usage };
 }
 
 function strictTransportBody(raw) {

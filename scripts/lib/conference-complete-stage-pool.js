@@ -348,8 +348,7 @@ function assertAggregateStageBatchUnchanged(handle) {
     const adapter = require('./conference-analysis-adapter'), batch = aggregateBatch(handle);
     assertAggregateSnapshot(batch);
     for (const item of batch.items) {
-        verifyStageResult(batch.results.get(item.paperId), item, batch.init, batch.files);
-        const loaded = assertStageCanonical(batch.results.get(item.paperId), item, batch.files);
+        const { loaded } = readVerifiedStageResult(batch.results.get(item.paperId), item, batch.init, batch.files);
         const original = batch.input.retainedSources?.get(item.analysisRunId);
         // Source-only recheck, not a second Reader qualification. Keep real
         // parent-isolate plan authority and exact PDF/source SHA through save.

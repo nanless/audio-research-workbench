@@ -529,31 +529,122 @@ function render(packet) {
     });
     return pageApi.strictJson(output, 'conference renderer output');
 }
+const PROJECT_ROOT = path.join(__dirname, '..', '..');
+const IMPLEMENTATION_ENTRY_FILES = Object.freeze([
+    'scripts/conference-page-render.py', 'scripts/paper_reader_presentation.py',
+    'scripts/publish-to-blog.py', 'scripts/lib/conference-postprocess.js'
+]);
+const DIRECT_PROJECTION_SOURCES = Object.freeze([
+    ['nodeSourceSha256', __filename, 4 * 1024 * 1024, 'conference projection source'],
+    ['rendererSourceSha256', path.join(__dirname, '..', 'conference-page-render.py'), 4 * 1024 * 1024, 'conference renderer source'],
+    ['publisherSourceSha256', path.join(__dirname, '..', 'publish-to-blog.py'), 8 * 1024 * 1024, 'conference publisher source'],
+    ['publisherCommonSourceSha256', path.join(__dirname, '..', 'publish_common.py'), 8 * 1024 * 1024, 'conference shared publisher source'],
+    ['analysisSectionsSourceSha256', path.join(__dirname, '..', 'analysis_sections.py'), 2 * 1024 * 1024, 'conference analysis headings source'],
+    ['tagStageRecordSourceSha256', path.join(__dirname, 'tag-stage-record.js'), 2 * 1024 * 1024, 'conference tag stage reader source'],
+    ['pythonTagStageRecordSourceSha256', path.join(__dirname, '..', 'tag_stage_record.py'), 2 * 1024 * 1024, 'conference Python tag stage reader source'],
+    ['loaderSourceSha256', path.join(__dirname, '..', 'blog_entry_loader.py'), 2 * 1024 * 1024, 'conference renderer loader source'],
+    ['parserSourceSha256', path.join(__dirname, '..', 'utils.js'), 8 * 1024 * 1024, 'conference parser source'],
+    ['pythonParserSourceSha256', path.join(__dirname, '..', 'utils.py'), 8 * 1024 * 1024, 'conference Python parser source'],
+    ['analysisSectionTitlesSourceSha256', path.join(__dirname, 'analysis-section-titles.js'), 2 * 1024 * 1024, 'conference analysis headings parser source'],
+    ['tagCatalogSourceSha256', path.join(__dirname, 'tag-catalog.js'), 4 * 1024 * 1024, 'conference tag catalog source'],
+    ['identitySourceSha256', path.join(__dirname, 'paper-identity.js'), 4 * 1024 * 1024, 'conference identity source']
+]);
+let cachedImplementationFingerprint = null;
+
+function readProtocolCatalogEntries(base) {
+    const directory = path.join(base, 'config/protocols');
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(directory) !== directory) {
+        return null;
+    }
+    return fs.readdirSync(directory)
+        .filter(name => /^[a-z][a-z0-9-]*\.json$/.test(name) && !name.startsWith('clients-'))
+        .sort();
+}
+
+function sameStringArray(left, right) {
+    return Array.isArray(left) && Array.isArray(right)
+        && left.length === right.length
+        && left.every((value, index) => value === right[index]);
+}
+
 function implementationFingerprint() {
-    const sources = { nodeSourceSha256: pageApi.readRegular(__filename, 4 * 1024 * 1024, 'conference projection source').fileSha256,
-        rendererSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'conference-page-render.py'), 4 * 1024 * 1024, 'conference renderer source').fileSha256,
-        publisherSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'publish-to-blog.py'), 8 * 1024 * 1024, 'conference publisher source').fileSha256,
-        publisherCommonSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'publish_common.py'), 8 * 1024 * 1024, 'conference shared publisher source').fileSha256,
-        analysisSectionsSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'analysis_sections.py'), 2 * 1024 * 1024, 'conference analysis headings source').fileSha256,
-        tagStageRecordSourceSha256: pageApi.readRegular(path.join(__dirname, 'tag-stage-record.js'), 2 * 1024 * 1024, 'conference tag stage reader source').fileSha256,
-        pythonTagStageRecordSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'tag_stage_record.py'), 2 * 1024 * 1024, 'conference Python tag stage reader source').fileSha256,
-        loaderSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'blog_entry_loader.py'), 2 * 1024 * 1024, 'conference renderer loader source').fileSha256,
-        parserSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'utils.js'), 8 * 1024 * 1024, 'conference parser source').fileSha256,
-        pythonParserSourceSha256: pageApi.readRegular(path.join(__dirname, '..', 'utils.py'), 8 * 1024 * 1024, 'conference Python parser source').fileSha256,
-        analysisSectionTitlesSourceSha256: pageApi.readRegular(path.join(__dirname, 'analysis-section-titles.js'), 2 * 1024 * 1024, 'conference analysis headings parser source').fileSha256,
-        tagCatalogSourceSha256: pageApi.readRegular(path.join(__dirname, 'tag-catalog.js'), 4 * 1024 * 1024, 'conference tag catalog source').fileSha256,
-        identitySourceSha256: pageApi.readRegular(path.join(__dirname, 'paper-identity.js'), 4 * 1024 * 1024, 'conference identity source').fileSha256 };
+    const readDirectSources = () => {
+        const sources = {};
+        const directByPath = new Map();
+        for (const [field, filePath, maxBytes, label] of DIRECT_PROJECTION_SOURCES) {
+            const fileSha256 = pageApi.readRegular(filePath, maxBytes, label).fileSha256;
+            sources[field] = fileSha256;
+            directByPath.set(path.resolve(filePath), fileSha256);
+        }
+        return { sources, directByPath };
+    };
+    const readDependencySha = (relativePath, directByPath) => {
+        const absolute = path.join(PROJECT_ROOT, relativePath);
+        const existing = directByPath.get(path.resolve(absolute));
+        if (existing !== undefined) return existing;
+        const maxBytes = relativePath.startsWith('config/protocols/') ? 4 * 1024 * 1024 : 16 * 1024 * 1024;
+        return pageApi.readRegular(absolute, maxBytes, 'conference projection dependency').fileSha256;
+    };
+    if (cachedImplementationFingerprint) {
+        try {
+            const base = fs.realpathSync(PROJECT_ROOT);
+            const protocolEntries = readProtocolCatalogEntries(base);
+            if (base === cachedImplementationFingerprint.base
+                && sameStringArray(protocolEntries, cachedImplementationFingerprint.protocolEntries)) {
+                const { sources, directByPath } = readDirectSources();
+                let allMatched = true;
+                for (const [field] of DIRECT_PROJECTION_SOURCES) {
+                    if (sources[field] !== cachedImplementationFingerprint.sources[field]) {
+                        allMatched = false;
+                        break;
+                    }
+                }
+                if (allMatched) {
+                    for (const [relativePath, expectedSha] of cachedImplementationFingerprint.dependencyHashes) {
+                        if (readDependencySha(relativePath, directByPath) !== expectedSha) {
+                            allMatched = false;
+                            break;
+                        }
+                    }
+                }
+                if (allMatched) {
+                    return structuredClone(cachedImplementationFingerprint.result);
+                }
+            }
+        } catch {
+            // Fall back to full closure collection on any filesystem/read error.
+        }
+    }
+    const { sources, directByPath } = readDirectSources();
     const implementationFiles = require('./workflow-implementation-files.js').collectWorkflowImplementationFiles({
-        root: path.join(__dirname, '..', '..'), entryFiles: [
-            'scripts/conference-page-render.py', 'scripts/paper_reader_presentation.py',
-            'scripts/publish-to-blog.py', 'scripts/lib/conference-postprocess.js'
-        ] });
-    const implementationDependencies = implementationFiles.map(relativePath => ({ relativePath,
-        fileSha256: pageApi.readRegular(path.join(__dirname, '..', '..', relativePath),
-            16 * 1024 * 1024, 'conference projection dependency').fileSha256 }));
+        root: PROJECT_ROOT, entryFiles: IMPLEMENTATION_ENTRY_FILES
+    });
+    const dependencyHashes = new Map();
+    const implementationDependencies = implementationFiles.map(relativePath => {
+        const fileSha256 = readDependencySha(relativePath, directByPath);
+        dependencyHashes.set(relativePath, fileSha256);
+        return { relativePath, fileSha256 };
+    });
     const body = { ...currentHeader('conference-page-projection'), ...sources,
         implementationDependenciesSha256: stableHash(implementationDependencies) };
-    return { ...body, implementationSha256: stableHash(body) };
+    const result = { ...body, implementationSha256: stableHash(body) };
+    try {
+        const base = fs.realpathSync(PROJECT_ROOT);
+        const protocolEntries = readProtocolCatalogEntries(base);
+        if (protocolEntries) {
+            cachedImplementationFingerprint = {
+                base,
+                protocolEntries,
+                sources: { ...sources },
+                dependencyHashes,
+                result: structuredClone(result)
+            };
+        }
+    } catch {
+        cachedImplementationFingerprint = null;
+    }
+    return result;
 }
 function fingerprint(dependencies) {
     const value = (dependencies.implementationFingerprint || implementationFingerprint)(); const body = structuredClone(value); delete body.implementationSha256;

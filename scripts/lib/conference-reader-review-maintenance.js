@@ -27,6 +27,7 @@ const sourceLineageBatches = new Map();
 const MAX_SOURCE_LINEAGE_BATCHES = 8;
 const verifiedCanonicalReviewEvidence = new WeakMap();
 const immutableBatchAssertions = new WeakMap();
+const verifiedRecoveryFailedRevisions = new WeakMap();
 let registeringSourceRevalidation = null;
 function isRegisteringSourceRevalidation(manifestPath,processDirectory,analysisRoot) {
     return registeringSourceRevalidation&&registeringSourceRevalidation.manifestPath===path.resolve(manifestPath)
@@ -44,6 +45,7 @@ function check(value,message) { if(!value) fail(message); }
 // evidence assertions. Its first use and its final fence both run the original
 // full checks. It never certifies a Reader or survives an await/save boundary.
 let maintenanceColdReadScope = null;
+let activePublicationBatchScope = null;
 function requireSynchronousColdRead(value) {
     check(!value || typeof value.then !== 'function','cold read transaction must be synchronous');
     return value;
@@ -85,8 +87,9 @@ function withMaintenanceSynchronousColdRead(callback,namespace=null) {
 }
 // A fallback inside another member's fence must retain its original full checks.
 function withoutMaintenanceColdRead(operation) {
-    const previousScope=maintenanceColdReadScope;maintenanceColdReadScope=null;
-    try{return operation();}finally{maintenanceColdReadScope=previousScope;}
+    const previousScope=maintenanceColdReadScope,previousBatchScope=activePublicationBatchScope;
+    maintenanceColdReadScope=null;activePublicationBatchScope=null;
+    try{return operation();}finally{maintenanceColdReadScope=previousScope;activePublicationBatchScope=previousBatchScope;}
 }
 function privateFile(filename,requirePrivateMode=true) {
     const absolute=path.resolve(filename);let cursor=path.parse(absolute).root;
@@ -821,8 +824,29 @@ function replayParentSource(parent) {
     // Existing cold source adapter independently replays official metadata,
     // extraction, source plan and actual PDF. Constructing this expected shape
     // alone confers no permission: the existing reader-source verifier checks it.
-    return require('./conference-reader-publication-evidence')
-        .replayCanonicalReaderPdfSource(parent.analysis.papers[0],sourceIdentity(parent));
+    const pdfApi=require('./conference-reader-publication-evidence');
+    const scope=maintenanceColdReadScope;
+    if(!scope||typeof pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged!=='function') {
+        return pdfApi.replayCanonicalReaderPdfSource(parent.analysis.papers[0],sourceIdentity(parent));
+    }
+    const paper=parent.analysis.papers[0];
+    const key=[parent.run.executionId,parent.analysisFileSha256,parent.runFileSha256,parent.sourceFileSha256,
+        sha(String(paper?.apiReaderArticle||'')),String(paper?.apiReaderPlanSha256||'')].join(':');
+    if(!scope.parentPdfHandles) {
+        scope.parentPdfHandles=new Map();
+        let firstPass=true;
+        scope.assertParentPdfHandles=coldEvidenceAssertion(()=>{
+            if(firstPass){firstPass=false;return;}
+            const handles=[...scope.parentPdfHandles.values()];
+            if(handles.length)pdfApi.assertVerifiedPublicationReaderPdfSourcesUnchanged(handles);
+        });
+        scope.assertParentPdfHandles();
+    }
+    const existing=scope.parentPdfHandles.get(key);
+    if(existing){scope.assertParentPdfHandles();return existing;}
+    const handle=pdfApi.replayCanonicalReaderPdfSource(paper,sourceIdentity(parent));
+    scope.parentPdfHandles.set(key,handle);
+    return handle;
 }
 function readerSurface(parent,member={}) {
     if(member.parentReaderSurfaceContract==='conference-reader-final-parent-surface-v1') {
@@ -838,10 +862,20 @@ function readerSurface(parent,member={}) {
     return require('./reader-signed-draft-surface').reconstructReaderDraftSurface({
         paper:parent.analysis.papers[0],paperId:parent.run.paperId}).draft;
 }
-function verifiedParentSeed(parent,feedback) {
-    const paper=parent.analysis.papers[0],pdf=replayParentSource(parent);
-    const existing=fs.existsSync(path.join(parent.directory,'reader-revision.json'))
-        ?adapter().loadConferenceReaderRevision({analysisRoot:path.dirname(parent.directory),executionId:parent.run.executionId}):parent;
+function verifiedParentSeed(parent,feedback,verifiedPdf=null) {
+    const paper=parent.analysis.papers[0],pdf=verifiedPdf||replayParentSource(parent);
+    const revisionPath=path.join(parent.directory,'reader-revision.json');
+    let existing=parent;
+    if(fs.existsSync(revisionPath)) {
+        const revisionRecord=read(revisionPath);
+        if(codec.hasValidHeader(revisionRecord.value,'conference-reader-recovery-window')) {
+            existing=adapter().loadConferenceReaderRevision({analysisRoot:path.dirname(parent.directory),executionId:parent.run.executionId});
+        } else {
+            check(codec.hasValidHeader(revisionRecord.value,'conference-reader-source-revision'),'parent reader revision format');
+            self(revisionRecord.value,'revisionSha256');
+            check(revisionRecord.value.executionId===parent.run.executionId&&revisionRecord.value.paperId===parent.run.paperId,'parent reader revision identity');
+        }
+    }
     const create=()=>{
         const engine=require('../analysis-engine'),deep=require('../deep-analyzer');
         const normal=()=>deep.prepareApiReaderRevisionSeed(paper,parent.source.sourceDetails.text,feedback);
@@ -1136,7 +1170,7 @@ function replayMaintenancePublicationView(batch,generation) {
             ...(history.currentOutcome?history.currentOutcome.derivations.map(item=>item.proofPath).map(relocateMaterial):[]),
             ...(history.currentRevalidationReceiptPath?[relocateMaterial(history.currentRevalidationReceiptPath)]:[]),
             ...(history.issuanceStateSnapshotPath?[relocateMaterial(history.issuanceStateSnapshotPath)]:[])])]);
-        assertUnchanged();return Object.freeze({rawFiles:structuredClone(rawFiles),materialPaths,assertUnchanged,
+        assertUnchanged();return Object.freeze({rawFiles:structuredClone(rawFiles),materialPaths,assertUnchanged,replayStateSha256:initialState,
             ...(history.currentRevalidationReceipt?{currentRevalidationReceipt:history.currentRevalidationReceipt,
                 currentRevalidationReceiptPath:history.currentRevalidationReceiptPath}:{} )});
     } catch(error) {publicationHistoryHandles.delete(historyHandle);throw error;}
@@ -1206,11 +1240,19 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     canonicalRoots(processDirectory,analysisRoot);
     const initial=read(manifestPath),m=initial.value,p=paths(processDirectory,m.batchId);
     check(path.resolve(manifestPath)===p.manifest&&m.processId===path.basename(processDirectory),'private manifest location');
-    const cacheKey=p.manifest+':'+initial.sha256+':'+read(p.state).sha256;
-    const cached=evidenceCache.get(cacheKey);
-    if(cached&&!isRegisteringSourceRevalidation(manifestPath,processDirectory,analysisRoot)){assertCanonicalReviewEvidence(cached);assertCurrentBatch(cached);cached.publicationViewEvidence?.assertUnchanged();return cached;}
     check(m.window?.maxAttempts===3&&m.window?.maxRounds===3,'fixed initial normal window required');
-    const baseline=read(path.join(p.root,'baseline-state.json'));
+    const baselinePath=path.join(p.root,'baseline-state.json'),baselineSha256=privateFileSha256(baselinePath);
+    const cacheKey=p.manifest+':'+initial.sha256+':'+String(m.manifestSha256||'')+':'+baselineSha256;
+    const cached=evidenceCache.get(cacheKey);
+    const replayStatePin=cached?.publicationViewEvidence?.replayStateSha256;
+    if(cached&&!isRegisteringSourceRevalidation(manifestPath,processDirectory,analysisRoot)
+        &&(!replayStatePin||privateFileSha256(p.state)===replayStatePin)){
+        assertCanonicalReviewEvidence(cached);assertCurrentBatch(cached);cached.publicationViewEvidence?.assertUnchanged();
+        evidenceCache.delete(cacheKey);evidenceCache.set(cacheKey,cached);
+        return cached;
+    }
+    const baseline=read(baselinePath);
+    check(baseline.sha256===baselineSha256,'baseline state changed during load');
     const generation=read(path.join(p.root,'generation.json'));
     const review=read(path.join(p.root,'review-batch.json'));
     const parents={},surfaces={},failures={},imageClassifications={},markdownClassifications={},aggregateClassifications={},nativeReviewClassifications={},passCaches={};
@@ -1309,7 +1351,26 @@ function loadChild(batch,member,consume) {
     });
 }
 function registeredWindows(batch) {
-    const root=path.join(batch.p.root,'windows');if(!fs.existsSync(root))return [];
+    const scope=maintenanceColdReadScope;
+    if(!scope)return readRegisteredWindows(batch);
+    if(!scope.registeredWindows)scope.registeredWindows=new Map();
+    const existing=scope.registeredWindows.get(batch);
+    if(existing){existing.assert();return existing.chain;}
+    const chain=readRegisteredWindows(batch);
+    const expected=chain.map(row=>({windowId:row.value.windowId,fileSha256:row.fileSha256}));
+    let firstPass=true;
+    const assert=coldEvidenceAssertion(()=>{
+        if(firstPass){firstPass=false;return;}
+        const current=readRegisteredWindows(batch);
+        check(same(current.map(row=>({windowId:row.value.windowId,fileSha256:row.fileSha256})),expected),
+            'registered continuation windows changed');
+    });
+    assert();
+    scope.registeredWindows.set(batch,{chain,assert});
+    return chain;
+}
+function readRegisteredWindows(batch) {
+    const root=path.join(batch.p.root,'windows');if(!fs.existsSync(root))return Object.freeze([]);
     const result=[];
     for(const id of fs.readdirSync(root)) {
         check(UUID.test(id),'unexpected continuation directory');const dir=path.join(root,id);
@@ -1328,7 +1389,7 @@ function registeredWindows(batch) {
             const tree=require('./conference-recovery-grant').recoveryWindowMaterials(batch.analysisRoot,member.failedExecutionId);
             check(tree.materialsSha256===member.materialsSha256&&tree.ledgerFileSha256===member.ledgerFileSha256,'previous complete request/material/fee tree changed');
         }
-        result.push({value:w.value,fileSha256:w.sha256,directory:dir});
+        result.push(Object.freeze({value:freezeMetadata(w.value),fileSha256:w.sha256,directory:dir}));
     }
     const chain=[];let previous=null;
     while(chain.length<result.length) {
@@ -1337,7 +1398,7 @@ function registeredWindows(batch) {
         const row=next[0];check(row.value.previousWindowSha256===(chain.at(-1)?.value.manifestSha256||null),'continuation prior SHA');
         chain.push(row);previous=row.value.windowId;
     }
-    check(chain.length<=16,'continuation depth');return chain;
+    check(chain.length<=16,'continuation depth');return Object.freeze(chain);
 }
 function assertWindowDeclaration(batch,w) {
     self(w,'manifestSha256');
@@ -1352,8 +1413,8 @@ function assertWindowDeclaration(batch,w) {
         &&['failedAnalysisFileSha256','failedRunFileSha256','failedSourceFileSha256','failedRevisionFileSha256','materialsSha256'].every(key=>SHA.test(row[key]))
         &&(row.ledgerFileSha256===null||SHA.test(row.ledgerFileSha256)),'continuation original CAS fields');
 }
-function effectiveMember(batch,member,selectedWindow=undefined) {
-    const windows=registeredWindows(batch);
+function effectiveMember(batch,member,selectedWindow=undefined,preloadedWindows=null) {
+    const windows=preloadedWindows||registeredWindows(batch);
     const found=selectedWindow===null?null:selectedWindow===undefined
         ? windows.findLast(row=>row.value.members.some(m=>m.paperId===member.paperId))
         : windows.find(row=>row.value.windowId===selectedWindow);
@@ -1415,6 +1476,9 @@ function resolveRegisteredMaintenanceWindow(grantId,grantSha256,{analysisRoot}) 
 }
 function readMaintenanceRecoveryGrantMember(handle,paperId) {
     const stored=windowHandles.get(handle);if(!stored)return null;const {batch,window}=stored;
+    if(!stored.verifiedMembers)stored.verifiedMembers=new Map();
+    const cached=stored.verifiedMembers.get(paperId);
+    if(cached){cached.authority.assertUnchanged();return cached.authority;}
     const row=window.value.members.find(row=>row.paperId===paperId),base=batch.m.members.find(row=>row.paperId===paperId);
     check(row&&base,'paper absent from registered continuation');
     const failed=adapter().loadConferenceReaderRevision({analysisRoot:batch.analysisRoot,executionId:row.failedExecutionId});
@@ -1423,8 +1487,8 @@ function readMaintenanceRecoveryGrantMember(handle,paperId) {
     }
     const assertUnchanged=()=>{assertCurrentBatch(batch);const checked=registeredWindows(batch).find(x=>x.value.windowId===window.value.windowId);
         check(checked?.fileSha256===window.fileSha256,'continuation declaration changed');
-        for(const pinned of files)check(read(pinned.path).sha256===pinned.sha256,'continuation parent/child CAS changed');};
-    assertUnchanged();return Object.freeze({grantId:window.value.windowId,grantSha256:window.value.manifestSha256,
+        for(const pinned of files)check(privateFileSha256(pinned.path)===pinned.sha256,'continuation parent/child CAS changed');};
+    assertUnchanged();const authority=Object.freeze({grantId:window.value.windowId,grantSha256:window.value.manifestSha256,
         windowFormat:require('./conference-recovery-grant').windowFormatForRecord(window.value,'conference-reader-review-maintenance-window'),
         processId:batch.m.processId,analysisRoot:batch.analysisRoot,limits:window.value.limits,
         member:{paperId,parentExecutionId:base.parentExecutionId,childExecutionId:row.failedExecutionId,
@@ -1436,6 +1500,15 @@ function readMaintenanceRecoveryGrantMember(handle,paperId) {
         sourceSha256:base.sourceSha256,sourceSnapshotSha256:base.sourceSnapshotSha256,expectedExecutionId:row.expectedExecutionId,
         ...(failed.recoveryWindow?{continuation:{grantId:failed.revision.grantId,grantSha256:failed.revision.grantSha256,
             materialsSha256:row.materialsSha256,ledgerFileSha256:row.ledgerFileSha256}}:{}),files,assertUnchanged});
+    verifiedRecoveryFailedRevisions.set(authority,failed);
+    stored.verifiedMembers.set(paperId,{authority,failed});
+    return authority;
+}
+function readVerifiedMaintenanceFailedRevision(authority) {
+    const failed=authority&&verifiedRecoveryFailedRevisions.get(authority);
+    if(!failed)return null;
+    authority.assertUnchanged();
+    return failed;
 }
 // A later normal maintenance batch may continue an older batch's adopted
 // paper through a registered recovery window. The window child is a real
@@ -1464,49 +1537,103 @@ function assertRegisteredWindowRevision(batch,revision) {
         &&member.failedSourceFileSha256===revision.failedSourceFileSha256
         &&member.failedRevisionFileSha256===revision.failedRevisionFileSha256,
         'window revision member identity');
-    const failed=read(path.join(batch.analysisRoot,revision.failedExecutionId,'reader-revision.json'));
+    const failedFile=path.join(batch.analysisRoot,revision.failedExecutionId,'reader-revision.json');
+    const failed=read(failedFile);
     check(failed.sha256===member.failedRevisionFileSha256
         &&failed.value.parentExecutionId===revision.parentExecutionId,
         'window revision failed-child parent');
-    const registration=read(path.join(directory,'registration.json')).value;
+    const registrationFile=path.join(directory,'registration.json');
+    const registrationRecord=read(registrationFile),registration=registrationRecord.value;
     check(isMaintenanceFormat(registration,'window-registration')
         &&registration.windowId===w.windowId&&registration.manifestSha256===w.manifestSha256
         &&registration.manifestFileSha256===record.sha256,'window revision registration');
+    return [{file:path.join(directory,'manifest.json'),sha256:record.sha256},
+        {file:failedFile,sha256:failed.sha256},{file:registrationFile,sha256:registrationRecord.sha256}];
 }
 function isCurrentOrVerifiedDescendant(batch,item,adopted) {
     const direct=item?.analysisRunId===adopted.executionId;
     const identity=stable({executionId:adopted.executionId,analysis:adopted.analysisFileSha256,
         run:adopted.runFileSha256,source:adopted.sourceFileSha256});
     const verified=verifiedAdoptedChildIdentities.get(batch);
+    const hasPinGuard=typeof privateFileSha256==='function';
+    const hasColdGuard=typeof coldEvidenceAssertion==='function';
+    const inColdScope=typeof maintenanceColdReadScope!=='undefined'&&Boolean(maintenanceColdReadScope);
     if(direct&&verified?.has(identity)) {
         check(UUID.test(adopted.executionId)&&item.analysisProof?.analysisSha256===adopted.analysisFileSha256,
             'current pointer analysis CAS');
+        const entry=verified.get(identity);
+        if(inColdScope&&entry?.assertDirect){entry.assertDirect();return true;}
         const directory=path.join(batch.analysisRoot,adopted.executionId);
         return privateFileSha256(path.join(directory,'analysis.json'))===adopted.analysisFileSha256
             &&privateFileSha256(path.join(directory,'run.json'))===adopted.runFileSha256
             &&privateFileSha256(path.join(directory,'source.json'))===adopted.sourceFileSha256;
     }
+    const indirectKey=!direct&&hasPinGuard?stable({
+        paperId:item?.paperId??null,currentExecutionId:item?.analysisRunId??null,
+        currentAnalysisSha256:item?.analysisProof?.analysisSha256??null,
+        reviewReanalysisAdoption:item?.reviewReanalysisAdoption??null,
+        adoptedExecutionId:adopted.executionId,adoptedAnalysisSha256:adopted.analysisFileSha256,
+        adoptedRunSha256:adopted.runFileSha256,adoptedSourceSha256:adopted.sourceFileSha256
+    }):null;
+    const cachedIndirect=indirectKey?verified?.get(indirectKey):null;
+    if(cachedIndirect?.assertChain) {
+        check(UUID.test(item?.analysisRunId||'')&&UUID.test(adopted.executionId||''),'current pointer analysis CAS');
+        cachedIndirect.assertChain();
+        return true;
+    }
     let current=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,executionId:item.analysisRunId});
     check(current.analysisFileSha256===item.analysisProof.analysisSha256,'current pointer analysis CAS');
     let currentReviewReanalysis=item?.reviewReanalysisAdoption||null;
+    const chainPins=[],absentRevisionFiles=[];
     for(let depth=0;depth<16;depth++) {
+        if(!direct&&hasPinGuard) {
+            chainPins.push(
+                {file:path.join(current.directory,'analysis.json'),sha256:current.analysisFileSha256},
+                {file:path.join(current.directory,'run.json'),sha256:current.runFileSha256},
+                {file:path.join(current.directory,'source.json'),sha256:current.sourceFileSha256}
+            );
+        }
         if(current.run.executionId===adopted.executionId) {
             const matches=current.analysisFileSha256===adopted.analysisFileSha256
                 &&current.runFileSha256===adopted.runFileSha256&&current.sourceFileSha256===adopted.sourceFileSha256;
-            if(direct&&matches) {
-                const identities=verified||new Set();identities.add(identity);
+            if(matches) {
+                const identities=verified||new Map();
+                if(direct) {
+                    const directory=path.join(batch.analysisRoot,adopted.executionId);
+                    const assertDirect=hasPinGuard&&hasColdGuard?coldEvidenceAssertion(()=>{
+                        check(privateFileSha256(path.join(directory,'analysis.json'))===adopted.analysisFileSha256
+                            &&privateFileSha256(path.join(directory,'run.json'))===adopted.runFileSha256
+                            &&privateFileSha256(path.join(directory,'source.json'))===adopted.sourceFileSha256,
+                            'adopted child bytes changed');
+                    }):null;
+                    identities.set(identity,{direct:true,assertDirect});
+                    if(inColdScope&&assertDirect)assertDirect();
+                } else if(indirectKey&&hasPinGuard&&hasColdGuard) {
+                    const uniquePins=new Map();
+                    for(const pin of chainPins){const resolved=path.resolve(pin.file);if(!uniquePins.has(resolved))uniquePins.set(resolved,{file:resolved,sha256:pin.sha256});}
+                    const frozenPins=Object.freeze([...uniquePins.values()].map(pin=>Object.freeze(pin)));
+                    const frozenAbsent=Object.freeze([...new Set(absentRevisionFiles.map(f=>path.resolve(f)))]);
+                    const assertChain=coldEvidenceAssertion(()=>{
+                        for(const file of frozenAbsent)check(!fs.existsSync(file),'indirect descendant revision presence changed');
+                        for(const pin of frozenPins)check(privateFileSha256(pin.file)===pin.sha256,'indirect descendant chain bytes changed');
+                    });
+                    identities.set(indirectKey,{direct:false,pins:frozenPins,absentFiles:frozenAbsent,assertChain});
+                    if(inColdScope)assertChain();
+                }
                 verifiedAdoptedChildIdentities.set(batch,identities);
             }
             return matches;
         }
         const file=path.join(current.directory,'reader-revision.json');
         if(!fs.existsSync(file)) {
+            if(!direct&&hasPinGuard)absentRevisionFiles.push(file);
             const rr=currentReviewReanalysis;
             if(!rr||rr.newExecutionId!==current.run.executionId)return false;
             check(UUID.test(rr.previousExecutionId||'')&&SHA.test(rr.previousAnalysisFileSha256||'')
                 &&SHA.test(rr.receiptSha256||'')&&typeof rr.receiptFile==='string'
                 &&rr.receiptFile.length>0&&path.basename(rr.receiptFile)===rr.receiptFile,'review reanalysis adoption locator');
-            const receipt=read(path.join(batch.processDirectory,rr.receiptFile)).value;
+            const receiptPath=path.join(batch.processDirectory,rr.receiptFile);
+            const receiptRecord=read(receiptPath),receipt=receiptRecord.value;
             self(receipt,'receiptSha256');
             check(receipt.contract==='conference-review-reanalysis-adoption-v1'
                 &&receipt.processId===batch.m.processId&&receipt.paperId===item.paperId
@@ -1515,6 +1642,7 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
                 &&receipt.previousExecutionId===rr.previousExecutionId
                 &&receipt.previousAnalysisFileSha256===rr.previousAnalysisFileSha256
                 &&receipt.proof?.analysisProof?.analysisSha256===current.analysisFileSha256,'review reanalysis adoption receipt');
+            if(!direct&&hasPinGuard)chainPins.push({file:receiptPath,sha256:receiptRecord.sha256});
             const prev=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,executionId:rr.previousExecutionId});
             check(prev.run.status==='complete'&&prev.analysis.status==='complete'
                 &&prev.analysisFileSha256===rr.previousAnalysisFileSha256
@@ -1525,13 +1653,17 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
         }
         // Raw immutable ordinary-chain verification avoids a recursive call
         // through a later maintenance batch's own cold admission gate.
-        const revision=read(file).value;self(revision,'revisionSha256');
+        const revisionRecord=read(file),revision=revisionRecord.value;self(revision,'revisionSha256');
         const sourceRevision=codec.hasValidHeader(revision,'conference-reader-source-revision');
         const windowRevision=codec.hasValidHeader(revision,'conference-reader-recovery-window');
         check((sourceRevision||windowRevision)
             &&revision.executionId===current.run.executionId&&revision.paperId===item.paperId
             &&revision.sourceSnapshotSha256===current.run.sourceSnapshotSha256,'ordinary descendant revision');
-        if(windowRevision)assertRegisteredWindowRevision(batch,revision);
+        if(!direct&&hasPinGuard)chainPins.push({file,sha256:revisionRecord.sha256});
+        if(windowRevision){
+            const windowPins=assertRegisteredWindowRevision(batch,revision);
+            if(!direct&&hasPinGuard&&Array.isArray(windowPins))chainPins.push(...windowPins);
+        }
         const parent=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,executionId:revision.parentExecutionId});
         check(parent.run.status==='complete'&&parent.analysis.status==='complete'
             &&parent.analysisFileSha256===revision.parentAnalysisFileSha256&&parent.runFileSha256===revision.parentRunFileSha256
@@ -1574,9 +1706,11 @@ function assertDynamicBatchState(batch) {
         &&r.registeredStateFileSha256===registeredState(batch).sha256
         &&r.afterStateSha256===after.value.stateSha256,'adoption baseline/after CAS');
     check(same(r.children.map(x=>x.paperId).sort(),batch.m.members.map(x=>x.paperId).sort()),'adoption exact member set');
+    const windows=registeredWindows(batch);
+    const membersByPaperId=new Map(batch.m.members.map(x=>[x.paperId,x]));
     for(const child of r.children) {
-        const member=batch.m.members.find(x=>x.paperId===child.paperId);
-        check(child.executionId===effectiveMember(batch,member).executionId,'adoption cannot select another child');
+        const member=membersByPaperId.get(child.paperId);
+        check(child.executionId===effectiveMember(batch,member,undefined,windows).executionId,'adoption cannot select another child');
         const afterItem=after.value.items[child.paperId];
         check(afterItem.analysisRunId===child.executionId&&afterItem.analysisProof.analysisSha256===child.analysisFileSha256
             &&afterItem.pageProof.manifestSha256===child.pageManifestSha256,'adoption exact state item');
@@ -1998,11 +2132,11 @@ function replayRevisionFeedback(loaded) {
         &&loaded.parent.sourceFileSha256===member.parentCAS.sourceFileSha256,'cold original parent bytes changed');
     const unissuedScoringRecovery=loaded.revision.mode==='scoring-and-reader'
         ?readScoringAdmission(batch,original,loaded.parent,loaded).binding:null;
-    replayParentSource(loaded.parent);
+    const parentPdf=replayParentSource(loaded.parent);
     check(SHA.test(loaded.revision.readerReviewSeedFileSha256),'immutable parent Reader seed SHA');
     const seed=read(path.join(loaded.directory,'review-reader-seed.json'));
     check(seed.sha256===loaded.revision.readerReviewSeedFileSha256
-        &&withScientificParentReplay(loaded,batch,member,()=>same(seed.value,verifiedParentSeed(loaded.parent,member.reviewFeedback.trim()))),'original-scope signed parent Reader seed changed');
+        &&withScientificParentReplay(loaded,batch,member,()=>same(seed.value,verifiedParentSeed(loaded.parent,member.reviewFeedback.trim(),parentPdf))),'original-scope signed parent Reader seed changed');
     const parentSeedHandle=Object.freeze({});
     parentReaderSeedHandles.set(parentSeedHandle,{parent:structuredClone(loaded.parent),
         executionId:loaded.run.executionId,executionDir:loaded.directory,
@@ -2365,6 +2499,13 @@ function withOrdinaryMaintenancePublicationColdRead({analysisRoot,executionId,st
     const declared=read(revisionPath).value;
     if(!codec.hasValidHeader(declared, 'conference-reader-source-revision')||!declared.readerReviewMaintenance
         ||declared.mode!=='reader-only')return withoutMaintenanceColdRead(operation);
+    const scopeNamespace=activePublicationBatchScope
+        &&activePublicationBatchScope.analysisRoot===path.resolve(analysisRoot)
+        &&activePublicationBatchScope.processId===declared.readerReviewMaintenance.processId
+        &&activePublicationBatchScope.batchId===declared.readerReviewMaintenance.batchId
+        &&maintenanceColdReadScope
+        ?maintenanceColdReadScope.namespace
+        :path.resolve(analysisRoot)+'\0'+executionId;
     return require('./analysis-stop-control').withModelRequestsForbidden(()=>
         withMaintenanceSynchronousColdRead(()=>{
             const child=adapter().loadConferenceReaderRevisionIdentity({analysisRoot,executionId});
@@ -2386,7 +2527,7 @@ function withOrdinaryMaintenancePublicationColdRead({analysisRoot,executionId,st
             // The existing normal operation still invokes its full loader,
             // Reader/source qualification, renderer and actual stage-byte checks.
             return operation();
-        },path.resolve(analysisRoot)+'\0'+executionId));
+        },scopeNamespace));
 }
 function observeAndStageSavedMember(batch,member,shared,deps) {
     return require('./analysis-stop-control').withModelRequestsForbidden(()=>{
@@ -2859,19 +3000,28 @@ function publicationMaintenanceRegistry({processDirectory,analysisRoot,state}) {
 }
 function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state},batchId,declared) {
     check(UUID.test(batchId),'unexpected maintenance registry entry');
-    const p=paths(processDirectory,batchId),batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
-    check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
-    check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
-    check(read(p.state).sha256!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
-    assertCurrentBatch(batch);check(state.status==='complete'&&read(p.state).value.stateSha256===state.stateSha256,'new complete process required');
-    const receipt=read(p.adoption).value;
-    for(const child of receipt.children) {
-        loadChild(batch,batch.m.members.find(x=>x.paperId===child.paperId),loaded=>{
-            assertReaderOutput(loaded,loaded.analysis.papers[0],loaded.parent.analysis.papers[0]);
-            check(loaded.analysis.status==='complete'&&loaded.run.status==='complete','saved adopted Reader no longer complete');
-            qualifyPublicationChild(loaded);
-        });
-    }
+    const batchNamespace='publication-maintenance-batch:'+path.resolve(processDirectory)+'\0'+batchId;
+    return require('./analysis-stop-control').withModelRequestsForbidden(()=>
+        withMaintenanceSynchronousColdRead(()=>{
+            const p=paths(processDirectory,batchId),batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
+            check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
+            check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
+            check(privateFileSha256(p.state)!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
+            const liveState=assertCurrentBatch(batch);check(state.status==='complete'&&liveState.value.stateSha256===state.stateSha256,'new complete process required');
+            const receipt=validatedMetadataRecord(batch,'adoption',p.adoption,value=>self(value,'receiptSha256')).value;
+            const membersByPaperId=new Map(batch.m.members.map(x=>[x.paperId,x]));
+            const previousBatchScope=activePublicationBatchScope;
+            activePublicationBatchScope=Object.freeze({analysisRoot:path.resolve(analysisRoot),processId:path.basename(processDirectory),batchId});
+            try {
+                for(const child of receipt.children) {
+                    loadChild(batch,membersByPaperId.get(child.paperId),loaded=>{
+                        assertReaderOutput(loaded,loaded.analysis.papers[0],loaded.parent.analysis.papers[0]);
+                        check(loaded.analysis.status==='complete'&&loaded.run.status==='complete','saved adopted Reader no longer complete');
+                        qualifyPublicationChild(loaded);
+                    });
+                }
+            } finally {activePublicationBatchScope=previousBatchScope;}
+        },batchNamespace));
 }
 function assertNoPendingReaderReviewMaintenance(input) {
     const {names,declared}=publicationMaintenanceRegistry(input);
@@ -2905,6 +3055,6 @@ function assertPublicationMaintenanceBatches(input,expectedRegistry,batchIds) {
 }
 module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
-    resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
+    resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};
