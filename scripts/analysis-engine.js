@@ -2141,8 +2141,15 @@ async function analyzeBatchInternal(papers, options = {}) {
         onPaperResultLocked = null,
         onPaperCheckpointLocked = null,
         checkpointFilePath = null,
+        checkpointCoalesceMs = 0,
         paperLockOptions = null
     } = options;
+    const resolvedCheckpointCoalesceMs = Number.isFinite(checkpointCoalesceMs) && checkpointCoalesceMs > 0
+        ? Math.floor(checkpointCoalesceMs)
+        : 0;
+    const checkpointCoalescer = (!onPaperCheckpointLocked && checkpointFilePath && resolvedCheckpointCoalesceMs > 0)
+        ? createAnalysisCheckpointCoalescer(checkpointFilePath, { coalesceWindowMs: resolvedCheckpointCoalesceMs })
+        : null;
     const maxRounds = options.maxRounds ?? (Object.hasOwn(options, 'maxRetries')
         ? maxRetries + 1 : ANALYSIS_CONFIG.batchMaxRounds);
     if (!Number.isSafeInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) {
@@ -2236,6 +2243,8 @@ async function analyzeBatchInternal(papers, options = {}) {
                         if (returned && typeof returned.then === 'function') {
                             throw new Error('onPaperCheckpointLocked 必须同步完成，确保中断前已保存阶段记录。');
                         }
+                    } else if (checkpointCoalescer) {
+                        checkpointCoalescer.enqueue(checkpoint);
                     } else if (checkpointFilePath) {
                         persistAnalysisCheckpoint(checkpointFilePath, checkpoint);
                     }
@@ -2257,6 +2266,13 @@ async function analyzeBatchInternal(papers, options = {}) {
                     retryable: failure.latestAnalysisAttemptRetryable
                 });
                 require('./lib/analysis-stop-control').requestAnalysisStop(runStopError.code || 'service_failure');
+            }
+            if (checkpointCoalescer) {
+                if (result.success && onPaperResultLocked) {
+                    checkpointCoalescer.dropPaper(paperForAnalysis);
+                } else {
+                    checkpointCoalescer.flush();
+                }
             }
             if (onPaperResultLocked) {
                 await onPaperResultLocked(paperForAnalysis, result);
@@ -2402,6 +2418,7 @@ async function analyzeBatchInternal(papers, options = {}) {
             },
             onRoundDone: async context => {
                 await finalizer;
+                if (checkpointCoalescer) checkpointCoalescer.flush();
                 if (fatalError) throw fatalError;
                 stats.roundsCompleted = context.round;
                 if (context.stopped || stopControl.isAnalysisStopRequested()) stats.stopped = true;
@@ -2413,9 +2430,16 @@ async function analyzeBatchInternal(papers, options = {}) {
         });
         if (!papers.length && onSave) await onSave([], { ...stats, savedAt: getBeijingISOString() });
     } catch (error) {
+        if (checkpointCoalescer) {
+            try { checkpointCoalescer.flush({ ignoreError: true }); } catch (_) {}
+        }
         stats.stopped = true;
         Object.assign(error, { results: snapshotResults(), stats });
         throw error;
+    } finally {
+        if (checkpointCoalescer) {
+            try { checkpointCoalescer.dispose({ ignoreError: true }); } catch (_) {}
+        }
     }
     stats.roundsCompleted = roundResult.rounds.length;
     return { results: snapshotResults(), stats, rounds: roundResult.rounds,
@@ -2423,8 +2447,8 @@ async function analyzeBatchInternal(papers, options = {}) {
         unstartedIds: roundResult.unstartedIds };
 }
 
-function persistAnalysisCheckpoint(filePath, paper) {
-    const checkpoint = {
+function buildAnalysisCheckpointRecord(paper) {
+    return {
         ...paper,
         analysis: null,
         parsed: null,
@@ -2432,6 +2456,13 @@ function persistAnalysisCheckpoint(filePath, paper) {
             ? '深度分析仍在进行，已保存阶段记录。'
             : (paper.error || '深度分析未完成')
     };
+}
+
+function persistAnalysisCheckpointsBatch(filePath, papers) {
+    const list = (Array.isArray(papers) ? papers : []).filter(Boolean);
+    if (list.length === 0) return null;
+    const checkpoints = list.map(buildAnalysisCheckpointRecord);
+    const singlePaperId = checkpoints.length === 1 ? normalizedId(checkpoints[0]) : null;
     return updateJsonFileLocked(filePath, current => {
         const payload = {
             ...(!Array.isArray(current) && current ? current : {}),
@@ -2443,13 +2474,123 @@ function persistAnalysisCheckpoint(filePath, paper) {
             },
             papers: mergePapersById(
                 Array.isArray(current) ? current : (current?.papers || []),
-                [checkpoint],
+                checkpoints,
                 { preserveSuccessfulAnalysis: true }
             )
         };
         delete payload.deepAnalysisCompletedAt;
         return payload;
-    }, { checkpointTimingReason: 'analysis_checkpoint', checkpointPaperId: normalizedId(paper) });
+    }, {
+        checkpointTimingReason: checkpoints.length === 1 ? 'analysis_checkpoint' : 'analysis_checkpoint_batch',
+        ...(singlePaperId ? { checkpointPaperId: singlePaperId } : {})
+    });
+}
+
+function persistAnalysisCheckpoint(filePath, paper) {
+    return persistAnalysisCheckpointsBatch(filePath, [paper]);
+}
+
+function createAnalysisCheckpointCoalescer(filePath, options = {}) {
+    const coalesceWindowMs = Number.isFinite(options.coalesceWindowMs) && options.coalesceWindowMs >= 0
+        ? Math.floor(options.coalesceWindowMs)
+        : 0;
+    const persistBatch = typeof options.persistBatch === 'function'
+        ? options.persistBatch
+        : persistAnalysisCheckpointsBatch;
+    const nowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
+    const dirtyById = new Map();
+    let lastFlushAt = 0;
+    let timer = null;
+    let failedError = null;
+    let flushCount = 0;
+    let exitHookRegistered = false;
+
+    const clearTimer = () => {
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+        }
+    };
+
+    const flush = ({ ignoreError = false } = {}) => {
+        clearTimer();
+        if (failedError) {
+            if (!ignoreError) throw failedError;
+            return false;
+        }
+        if (dirtyById.size === 0) return false;
+        const batch = Array.from(dirtyById.values());
+        dirtyById.clear();
+        try {
+            persistBatch(filePath, batch);
+            lastFlushAt = nowFn();
+            flushCount += 1;
+            return true;
+        } catch (error) {
+            failedError = error;
+            if (!ignoreError) throw error;
+            return false;
+        }
+    };
+
+    const onProcessExit = () => {
+        flush({ ignoreError: true });
+    };
+
+    const ensureExitHook = () => {
+        if (!exitHookRegistered && typeof process?.once === 'function') {
+            exitHookRegistered = true;
+            process.once('exit', onProcessExit);
+        }
+    };
+
+    const enqueue = (paper) => {
+        if (failedError) throw failedError;
+        const key = normalizedId(paper) || `__idx_${dirtyById.size}`;
+        dirtyById.set(key, structuredClone(paper));
+        ensureExitHook();
+        const now = nowFn();
+        if (coalesceWindowMs <= 0 || lastFlushAt === 0 || (now - lastFlushAt) >= coalesceWindowMs) {
+            flush();
+            return;
+        }
+        if (!timer) {
+            const waitMs = Math.max(1, coalesceWindowMs - (now - lastFlushAt));
+            timer = setTimeout(() => {
+                timer = null;
+                try { flush({ ignoreError: true }); } catch (_) {}
+            }, waitMs);
+            timer.unref?.();
+        }
+    };
+
+    const dropPaper = (paperOrId) => {
+        const key = normalizedId(paperOrId);
+        if (key) dirtyById.delete(key);
+        if (dirtyById.size === 0) clearTimer();
+    };
+
+    const dispose = ({ ignoreError = false } = {}) => {
+        try {
+            flush({ ignoreError });
+        } finally {
+            clearTimer();
+            if (exitHookRegistered && typeof process?.off === 'function') {
+                process.off('exit', onProcessExit);
+                exitHookRegistered = false;
+            }
+        }
+    };
+
+    return {
+        enqueue,
+        dropPaper,
+        flush,
+        dispose,
+        getPendingCount: () => dirtyById.size,
+        getFlushCount: () => flushCount,
+        getFailedError: () => failedError
+    };
 }
 
 // ═══════════════════════════════════════════════════════
@@ -2630,6 +2771,8 @@ module.exports = {
     getPaperAnalysisLockPath,
     updateJsonFileLocked,
     persistAnalysisCheckpoint,
+    persistAnalysisCheckpointsBatch,
+    createAnalysisCheckpointCoalescer,
     isSuccessfulAnalysisRecord,
     isSuccessfulAnalysisRecordForReadOnlyConferencePublication,
     getIncompleteAnalysisContentReason,

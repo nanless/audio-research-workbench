@@ -241,11 +241,25 @@ function findReaderCrossSectionMetricReuse(article, sections = []) {
     return findings.sort((left, right) => right.sectionCount - left.sectionCount).slice(0, 3);
 }
 
+const SEVERE_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD = 0.45;
+const LEGACY_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD = 0.55;
+const INTRA_SECTION_NEAR_DUPLICATE_THRESHOLD = 0.62;
+
 // 每个真实的 Reader 分节都要保持独立，包括 component 这类重复出现的类型。
 // 仅数字相近永远不算重复发现。
 function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
     const format = require('./reader-record-format');
     const checkIntraSection = format.isStructuredEditorial(options?.editorialProfile);
+    // 仅对现行 structured-pipeline 新稿显式开启跨小节严重近重复（Jaccard >= 0.45）阻断；
+    // 历史契约（cohesive-functional-v4、structured-pipeline-v5、legacy-integrated、compact）及冷重放默认路径
+    // 一律沿用原 0.55 非阻断 warning，确保既有封存稿 100% 零回归。
+    const blockSevereCrossSection = options?.blockSevereCrossSection === true
+        && (options?.editorialProfile === undefined
+            || options?.editorialProfile === ''
+            || options?.editorialProfile === format.STRUCTURED_EDITORIAL);
+    const crossSectionMinSim = blockSevereCrossSection
+        ? SEVERE_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD
+        : LEGACY_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD;
     const headings = [...String(article || '').matchAll(/^###\s+([^\n]+)\n/gm)];
     const paragraphs = [];
     for (let index = 0; index < headings.length; index++) {
@@ -255,14 +269,14 @@ function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
         const sectionId = `sections[${index}]`;
         for (const [paragraphIndex, block] of body.split(/\n\s*\n/).entries()) {
             const text = block.trim();
-            if (!text || /^(?:\||#|>|[-*+]\s|\d+[.)、]\s|\[\[|!\[|\$\$|\\\[|```|~~~)/.test(text)) continue;
+            if (!text || /^(?:\||#|>|[-*+]\s|\d+[.)、]\s|\[\[|!\[|\[!\[|\$\$|\\\[|```|~~~)/.test(text)) continue;
             const normalized = text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
             // 60 字起判、3-gram：4-gram + 0.86 只能抓到近乎逐字抄写，
             // 「换词不换意」的重复完全漏掉，而后者才是读者真正的重复感来源。
             if (normalized.length < 60) continue;
             const grams = new Set(Array.from({ length: Math.max(0, normalized.length - 2) },
                 (_, offset) => normalized.slice(offset, offset + 3)));
-            paragraphs.push({ sectionId, kind: sections[index]?.kind || '', heading: heading[1].trim(),
+            paragraphs.push({ sectionId, sectionIndex: index, kind: sections[index]?.kind || '', heading: heading[1].trim(),
                 paragraphIndex, normalized, grams });
         }
     }
@@ -276,15 +290,23 @@ function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
             const shared = [...a.grams].filter(gram => b.grams.has(gram)).length;
             const similarity = shared / (a.grams.size + b.grams.size - shared || 1);
             const lengthRatio = Math.min(a.normalized.length, b.normalized.length) / Math.max(a.normalized.length, b.normalized.length);
-            const minSim = sameSection ? 0.62 : 0.55;
+            const minSim = sameSection ? INTRA_SECTION_NEAR_DUPLICATE_THRESHOLD : crossSectionMinSim;
             const minRatio = sameSection ? 0.65 : 0.6;
             if (similarity < minSim || lengthRatio < minRatio) continue;
+            const isBlockingCrossSection = !sameSection && blockSevereCrossSection;
             findings.push({
                 code: sameSection ? 'reader_intra_section_near_duplicate' : 'reader_cross_section_near_duplicate',
-                severity: 'warning',
+                severity: isBlockingCrossSection ? 'error' : 'warning',
+                ...(isBlockingCrossSection ? {
+                    blocking: true,
+                    sectionIndex: b.sectionIndex,
+                    path: `/sections/${b.sectionIndex}/body`
+                } : {}),
                 message: sameSection
                     ? '同一 Reader 小节内的两段正文高度相似；请合并重复论证并保留新增机制、条件或实验细节。'
-                    : '不同 Reader 小节的长段落高度相似；检查后续段是否增加了新机制、比较条件或解释。',
+                    : isBlockingCrossSection
+                        ? '不同 Reader 小节的长段落严重近重复（Jaccard >= 0.45）；请删除重复铺陈，仅在后续小节保留新增机制、比较条件或实验发现。'
+                        : '不同 Reader 小节的长段落高度相似；检查后续段是否增加了新机制、比较条件或解释。',
                 similarity: Number(similarity.toFixed(3)),
                 left: { section: a.sectionId, kind: a.kind, heading: a.heading, paragraphIndex: a.paragraphIndex },
                 right: { section: b.sectionId, kind: b.kind, heading: b.heading, paragraphIndex: b.paragraphIndex }
@@ -300,6 +322,9 @@ function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
 }
 
 module.exports = { READER_MECHANICAL_CONTRACT, READER_SECTION_QUALITY_CONTRACT, READER_LIMITS, LEGACY_READER_LIMITS,
+    SEVERE_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD,
+    LEGACY_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD,
+    INTRA_SECTION_NEAR_DUPLICATE_THRESHOLD,
     stripSourceReferencesTail,
     effectiveSourceTextChars,
     limitsForDraftFormat,

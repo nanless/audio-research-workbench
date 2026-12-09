@@ -2001,6 +2001,28 @@ function getEffectiveFilterBatchSize(configuredBatchSize, model = FILTER_CONFIG.
     return configuredBatchSize;
 }
 
+function resolveFilterConcurrency(options = {}, effectiveBatchSize = 5) {
+    if (options.concurrency !== undefined) {
+        const val = Number(options.concurrency);
+        if (!Number.isInteger(val) || val < 1) {
+            throw new RangeError(`filter concurrency 必须是正整数（收到 ${options.concurrency}）`);
+        }
+        return val;
+    }
+    const envRaw = process.env.PD_FILTER_CONCURRENCY;
+    if (envRaw !== undefined && String(envRaw).trim() !== '') {
+        const trimmed = String(envRaw).trim();
+        const val = Number(trimmed);
+        if (/^\d+$/.test(trimmed) && Number.isSafeInteger(val) && val >= 1) {
+            return val;
+        }
+    }
+    if (Number.isInteger(FILTER_CFG?.concurrency) && FILTER_CFG.concurrency >= 1) {
+        return FILTER_CFG.concurrency;
+    }
+    return Math.max(1, Number.isInteger(effectiveBatchSize) ? effectiveBatchSize : 5);
+}
+
 /**
  * 筛选论文（用大模型判断是否语音/音频相关）
  */
@@ -2008,7 +2030,6 @@ async function filterPapersWithLLM(papers, options = {}) {
     const {
         batchSize = 5,
         scopeConcurrency = FILTER_CFG.scopeConcurrency ?? 6,
-        delayBetweenBatches = 2000,
         useKeywordPreFilter = FILTER_CFG.keywordPrefilterEnabled,
         initialDecisions = null,
         onBatchComplete = null,
@@ -2023,8 +2044,13 @@ async function filterPapersWithLLM(papers, options = {}) {
     const effectiveBatchSize = decisionFn === getSpeechAudioDecision
         ? getEffectiveFilterBatchSize(batchSize)
         : batchSize;
+    const filterConcurrency = resolveFilterConcurrency(options, effectiveBatchSize);
+    const pipelineScopeWithFilter = options.pipelineScopeWithFilter !== undefined
+        ? Boolean(options.pipelineScopeWithFilter)
+        : (!['0', 'false', 'no', 'off'].includes(String(process.env.PD_FILTER_PIPELINE_SCOPE ?? '').trim().toLowerCase())
+            && decisionFn === getSpeechAudioDecision);
 
-    console.log(`[filter] 开始筛选 ${papers.length} 篇论文（关键词预筛 → 大模型复筛）...`);
+    console.log(`[filter] 开始筛选 ${papers.length} 篇论文（关键词预筛 → 大模型复筛，并发=${filterConcurrency}）...`);
 
     let papersToCheck = papers;
     const keywordDecisions = new Map();
@@ -2089,22 +2115,180 @@ async function filterPapersWithLLM(papers, options = {}) {
             loadDecision(id, decision);
         }
     }
-    // 先取得全部不明确多模态论文的官方材料，再开始任何付费筛选。
     if (!Number.isInteger(scopeConcurrency) || scopeConcurrency < 1 || scopeConcurrency > 8) {
         throw new RangeError(`scopeConcurrency 必须是 1..8 的整数（收到 ${scopeConcurrency}）`);
     }
+
     const scopeById = new Map();
+    const scopeTargetIdSet = new Set();
+    const scopeTargets = [];
+    let skippedAlreadyDecidedScopeCount = 0;
+    for (const paper of papersToCheck) {
+        if (!evaluateKeywordPrefilter(paper).requiresScopeEvidence) continue;
+        const id = normalizedId(paper);
+        const existing = decisions.get(id);
+        // 续跑时仅当已存决定具备完整 inputSha256 绑定（合法 PDF 404 跳过或携带对应 filterScopeEvidence）才跳过官方全文取证。
+        if (existing && typeof existing.related === 'boolean' && !existing.retryable && !existing.fallback) {
+            const isVerifiedPdf404Skip = existing.parseSource === 'official_pdf_404_skipped'
+                && existing.inputSha256 === buildFilterInputSha256(paper);
+            const isVerifiedScopeDecision = Boolean(existing.filterScopeEvidence)
+                && existing.inputSha256 === buildFilterInputSha256(paper, existing.filterScopeEvidence);
+            if (isVerifiedPdf404Skip || isVerifiedScopeDecision) {
+                if (isVerifiedScopeDecision) {
+                    scopeById.set(id, existing.filterScopeEvidence);
+                }
+                skippedAlreadyDecidedScopeCount += 1;
+                continue;
+            }
+            decisions.delete(id);
+        }
+        scopeTargetIdSet.add(id);
+        scopeTargets.push(paper);
+    }
+    if (skippedAlreadyDecidedScopeCount > 0) {
+        console.log(`[filter] 续跑跳过 ${skippedAlreadyDecidedScopeCount} 篇已有明确决定的全文取证候选`);
+    }
+
+    // 关键词排除是当前词表下的正式决定；它覆盖旧的 LLM 决定。
+    for (const [id, decision] of keywordDecisions) decisions.set(id, decision);
+
+    const getFilteredFromDecisions = () => papers.filter(paper => {
+        const id = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
+        return decisions.get(id)?.related === true;
+    });
+
+    const scopeExcludedIds = new Set();
+    for (const paper of papersToCheck) {
+        const id = normalizedId(paper);
+        const existing = decisions.get(id);
+        const ps = existing?.parseSource;
+        if (ps === 'official_pdf_404_skipped'
+            && existing.inputSha256 === buildFilterInputSha256(paper)) {
+            scopeExcludedIds.add(id);
+        } else if (ps === 'scope_body_audio_anchor_prefilter'
+            && existing.filterScopeEvidence
+            && existing.inputSha256 === buildFilterInputSha256(paper, existing.filterScopeEvidence)) {
+            scopeExcludedIds.add(id);
+        }
+    }
+
+    const getLlmCandidatesCount = () => papersToCheck.length - scopeExcludedIds.size;
+
     let scopeBodyAnchorRejectedCount = 0;
-    const scopeTargets = papersToCheck.filter(paper => evaluateKeywordPrefilter(paper).requiresScopeEvidence);
-    if (scopeTargets.length > 0) {
+    let fatalScopeError = null;
+    let firstFilterException = null;
+    let stopDispatch = false;
+
+    // 滑动并发池队列与唤醒器
+    const readyQueue = [];
+    const queueWaiters = [];
+    let scopeProducerDone = scopeTargets.length === 0;
+    const wakeQueueWaiters = () => {
+        while (queueWaiters.length > 0) {
+            const resolve = queueWaiters.shift();
+            resolve();
+        }
+    };
+    const pushReadyPaper = (paper) => {
+        readyQueue.push(paper);
+        wakeQueueWaiters();
+    };
+    const popReadyPaper = async () => {
+        while (true) {
+            if (stopDispatch || fatalScopeError || firstFilterException || checkpointError) return null;
+            if (readyQueue.length > 0) return readyQueue.shift();
+            if (scopeProducerDone) return null;
+            await new Promise(resolve => queueWaiters.push(resolve));
+        }
+    };
+
+    // 非 scope 候选（及已从缓存补齐 scopeEvidence 的复用项）
+    let reusedDecisions = 0;
+    const initialNonScopeReady = [];
+    for (const paper of papersToCheck) {
+        const id = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
+        if (scopeExcludedIds.has(id)) continue;
+        if (scopeTargetIdSet.has(id)) continue;
+        const candidatePaper = scopeById.has(id)
+            ? { ...paper, filterScopeEvidence: scopeById.get(id) }
+            : paper;
+        const existingDecision = decisions.get(id);
+        if (existingDecision && existingDecision.inputSha256 !== buildFilterInputSha256(candidatePaper, candidatePaper.filterScopeEvidence)) {
+            decisions.delete(id);
+        }
+        if (decisions.has(id)) {
+            reusedDecisions += 1;
+        } else {
+            initialNonScopeReady.push(candidatePaper);
+        }
+    }
+
+    const applyScopeOutcome = (outcome) => {
+        const { id, paper } = outcome;
+        if (outcome.kind === 'pdf_404') {
+            decisions.set(id, {
+                id, paper_id: paper.paper_id || paper.arxivId || paper.id || id,
+                title: paper.title || '', related: false,
+                reason: '官方 PDF 返回 404，本批跳过，未判断论文是否相关',
+                rawResponse: '', parseSource: 'official_pdf_404_skipped',
+                error: outcome.error.message, errorCode: outcome.error.code, errorStatus: 404,
+                fallback: false, retryable: false, decidedAt: getBeijingISOString(),
+                inputSha256: buildFilterInputSha256(paper), ...decisionMetadata,
+                arxivId: id
+            });
+            scopeExcludedIds.add(id);
+            return null;
+        }
+        const evidence = outcome.evidence;
+        const bodyAnchor = outcome.bodyAnchor || { pass: true };
+        if (!bodyAnchor.pass) {
+            decisions.set(id, {
+                id,
+                paper_id: paper.paper_id || paper.arxivId || paper.id || id,
+                title: paper.title || '',
+                related: false,
+                reason: '官方全文（References 前正文）未出现语音/音频/音乐锚点，确定性排除',
+                rawResponse: '',
+                parseSource: 'scope_body_audio_anchor_prefilter',
+                error: null,
+                fallback: false,
+                retryable: false,
+                decidedAt: getBeijingISOString(),
+                filterScopeEvidence: evidence,
+                inputSha256: buildFilterInputSha256(paper, evidence),
+                dailyFilterPrefilterSha256: bodyAnchor.dailyFilterPrefilterSha256,
+                ...decisionMetadata
+            });
+            scopeBodyAnchorRejectedCount += 1;
+            scopeExcludedIds.add(id);
+            return null;
+        }
+        scopeById.set(id, evidence);
+        const paperWithScope = { ...paper, filterScopeEvidence: evidence };
+        const existingDecision = decisions.get(id);
+        if (existingDecision && existingDecision.inputSha256 !== buildFilterInputSha256(paperWithScope, evidence)) {
+            decisions.delete(id);
+        }
+        if (decisions.has(id)) {
+            reusedDecisions += 1;
+            return null;
+        }
+        return paperWithScope;
+    };
+
+    const runScopeProducer = async (streamToFilterPool) => {
+        if (scopeTargets.length === 0) {
+            scopeProducerDone = true;
+            wakeQueueWaiters();
+            return;
+        }
         const effectiveScopeConcurrency = Math.min(scopeTargets.length, scopeConcurrency);
         console.log(`[filter] 开始官方全文取证：${scopeTargets.length} 篇候选（并发=${effectiveScopeConcurrency}）`);
-        const scopeOutcomes = new Array(scopeTargets.length);
+        const scopeOutcomes = streamToFilterPool ? null : new Array(scopeTargets.length);
         let cursor = 0;
         let completed = 0;
-        let fatalError = null;
         const worker = async () => {
-            while (!fatalError && cursor < scopeTargets.length) {
+            while (!fatalScopeError && !stopDispatch && !checkpointError && cursor < scopeTargets.length) {
                 const index = cursor++;
                 const paper = scopeTargets[index];
                 const id = normalizedId(paper);
@@ -2114,151 +2298,107 @@ async function filterPapersWithLLM(papers, options = {}) {
                         decisionMetadata.batchDate,
                         decisionOptions.scopeSourceOverrides || {}
                     );
-                    // 在 worker 内立即基于完整官方正文评估音频锚点，使 fullText 随本轮结束立即可被 GC 回收。
                     const bodyAnchor = useKeywordPreFilter
                         ? evaluateScopeBodyAudioAnchor(fullText, paper)
                         : { pass: true };
-                    scopeOutcomes[index] = { kind: 'evidence', id, paper, evidence, bodyAnchor };
+                    const outcome = { kind: 'evidence', id, paper, evidence, bodyAnchor };
                     completed += 1;
                     if (completed === scopeTargets.length || completed % 10 === 0) {
                         console.log(`[filter] 官方全文取证进度: ${completed}/${scopeTargets.length} (并发=${effectiveScopeConcurrency})`);
                     }
+                    if (streamToFilterPool) {
+                        const readyPaper = applyScopeOutcome(outcome);
+                        if (readyPaper && !stopDispatch && !fatalScopeError && !firstFilterException && !checkpointError) {
+                            pushReadyPaper(readyPaper);
+                        }
+                    } else {
+                        scopeOutcomes[index] = outcome;
+                    }
                 } catch (error) {
                     if (error.code !== 'ARXIV_PDF_NOT_FOUND' || error.status !== 404 || error.arxivId !== id) {
-                        if (!fatalError) fatalError = error;
+                        if (!fatalScopeError) fatalScopeError = error;
+                        stopDispatch = true;
+                        wakeQueueWaiters();
                         break;
                     }
-                    scopeOutcomes[index] = { kind: 'pdf_404', id, paper, error };
+                    const outcome = { kind: 'pdf_404', id, paper, error };
                     completed += 1;
                     console.log(`[filter] 跳过官方 PDF 返回 404 的论文：${id}`);
+                    if (streamToFilterPool) {
+                        applyScopeOutcome(outcome);
+                    } else {
+                        scopeOutcomes[index] = outcome;
+                    }
                 }
             }
         };
-        await Promise.all(Array.from({ length: effectiveScopeConcurrency }, worker));
-        if (fatalError) throw fatalError;
-        for (const outcome of scopeOutcomes) {
-            const { id, paper } = outcome;
-            if (outcome.kind === 'pdf_404') {
-                decisions.set(id, {
-                    id, paper_id: paper.paper_id || paper.arxivId || paper.id || id,
-                    title: paper.title || '', related: false,
-                    reason: '官方 PDF 返回 404，本批跳过，未判断论文是否相关',
-                    rawResponse: '', parseSource: 'official_pdf_404_skipped',
-                    error: outcome.error.message, errorCode: outcome.error.code, errorStatus: 404,
-                    fallback: false, retryable: false, decidedAt: getBeijingISOString(),
-                    inputSha256: buildFilterInputSha256(paper), ...decisionMetadata,
-                    // 结构化跳过身份：与 error 文本中的规范化 arXiv ID 相互印证，供后续核验。
-                    arxivId: id
-                });
-                continue;
-            }
-            const evidence = outcome.evidence;
-            const bodyAnchor = outcome.bodyAnchor || { pass: true };
-            if (!bodyAnchor.pass) {
-                decisions.set(id, {
-                    id,
-                    paper_id: paper.paper_id || paper.arxivId || paper.id || id,
-                    title: paper.title || '',
-                    related: false,
-                    reason: '官方全文（References 前正文）未出现语音/音频/音乐锚点，确定性排除',
-                    rawResponse: '',
-                    parseSource: 'scope_body_audio_anchor_prefilter',
-                    error: null,
-                    fallback: false,
-                    retryable: false,
-                    decidedAt: getBeijingISOString(),
-                    filterScopeEvidence: evidence,
-                    inputSha256: buildFilterInputSha256(paper, evidence),
-                    dailyFilterPrefilterSha256: bodyAnchor.dailyFilterPrefilterSha256,
-                    ...decisionMetadata
-                });
-                scopeBodyAnchorRejectedCount += 1;
-                continue;
-            }
-            scopeById.set(id, evidence);
+        try {
+            await Promise.all(Array.from({ length: effectiveScopeConcurrency }, worker));
+        } finally {
+            scopeProducerDone = true;
+            wakeQueueWaiters();
         }
-    }
-    if (scopeBodyAnchorRejectedCount > 0) {
-        console.log(`[filter] 官方全文音频锚点预筛（0 美元）：确定性排除 ${scopeBodyAnchorRejectedCount} 篇无正文音频锚点的多模态候选`);
-    }
-    papersToCheck = papersToCheck.filter(paper => {
-        const ps = decisions.get(normalizedId(paper))?.parseSource;
-        return ps !== 'official_pdf_404_skipped' && ps !== 'scope_body_audio_anchor_prefilter';
-    });
-    papersToCheck = papersToCheck.map(paper => scopeById.has(normalizedId(paper))
-        ? { ...paper, filterScopeEvidence: scopeById.get(normalizedId(paper)) } : paper);
-    for (const paper of papersToCheck) {
-        const id = normalizedId(paper); const decision = decisions.get(id);
-        if (decision && decision.inputSha256 !== buildFilterInputSha256(paper, paper.filterScopeEvidence)) decisions.delete(id);
-    }
-    // 关键词排除是当前词表下的正式决定；它覆盖旧的 LLM 决定。词表/开关变化
-    // 由上层 filterConfigFingerprint 负责使整批缓存失效。
-    for (const [id, decision] of keywordDecisions) decisions.set(id, decision);
-
-    const getFilteredFromDecisions = () => papers.filter(paper => {
-        const id = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
-        return decisions.get(id)?.related === true;
-    });
-
-    const papersNeedingDecision = [];
-    let reusedDecisions = 0;
-    for (const paper of papersToCheck) {
-        const id = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
-        if (decisions.has(id)) {
-            reusedDecisions++;
-        } else {
-            papersNeedingDecision.push(paper);
-        }
-    }
-    if (reusedDecisions > 0) {
-        console.log(`[filter] 复用已有筛选决策 ${reusedDecisions} 篇，待调用模型 ${papersNeedingDecision.length} 篇`);
-    }
-
-    const batches = [];
-
-    let batchStart = 0;
-    // 默认请求先处理一篇，检查账号认证和接口是否可用。这样 401/403/404/400
-    // 不会在多个候选上同时发生；检查通过后恢复配置的并发数。
-    if (decisionFn === getSpeechAudioDecision && papersNeedingDecision.length > 0) {
-        batches.push([papersNeedingDecision[0]]);
-        batchStart = 1;
-    }
-    for (let i = batchStart; i < papersNeedingDecision.length; i += effectiveBatchSize) {
-        batches.push(papersNeedingDecision.slice(i, i + effectiveBatchSize));
-    }
-
-    console.log(`[filter] 分成 ${batches.length} 批处理，每批 ${effectiveBatchSize} 篇`);
-
-    if (batches.length === 0 && typeof onBatchComplete === 'function') {
-        await onBatchComplete({
-            batchIndex: -1,
-            totalBatches: 0,
-            batchResults: [],
-            results: getFilteredFromDecisions(),
-            decisions: Object.fromEntries(decisions),
-            retryableDecisions: {},
-            stats: {
-                totalCandidates: papers.length,
-                llmCandidates: papersToCheck.length,
-                keywordRejected: keywordDecisions.size,
-                decided: decisions.size,
-                retryable: 0,
-                complete: decisions.size === papers.length
+        if (fatalScopeError) return;
+        if (!streamToFilterPool) {
+            for (const outcome of scopeOutcomes) {
+                if (!outcome) continue;
+                const readyPaper = applyScopeOutcome(outcome);
+                if (readyPaper) readyQueue.push(readyPaper);
             }
+        }
+    };
+
+    const checkpointBatchSize = Math.max(1, Number.isInteger(effectiveBatchSize) ? effectiveBatchSize : 5);
+    let checkpointBatchIndex = 0;
+    let pendingBatchResults = [];
+    let checkpointChain = Promise.resolve();
+    let checkpointError = null;
+    let totalDispatchedToModel = 0;
+
+    const flushCheckpoint = async (force = false) => {
+        if (typeof onBatchComplete !== 'function') {
+            pendingBatchResults = [];
+            return;
+        }
+        if (!force && pendingBatchResults.length < checkpointBatchSize) return;
+        const batchResults = pendingBatchResults.splice(0, pendingBatchResults.length);
+        const batchIndex = checkpointBatchIndex++;
+        const runFlush = async () => {
+            if (checkpointError) return;
+            await onBatchComplete({
+                batchIndex,
+                totalBatches: Math.max(checkpointBatchIndex, Math.ceil(Math.max(1, totalDispatchedToModel) / checkpointBatchSize)),
+                batchResults,
+                results: getFilteredFromDecisions(),
+                decisions: Object.fromEntries(decisions),
+                retryableDecisions: Object.fromEntries(retryableDecisions),
+                stats: {
+                    totalCandidates: papers.length,
+                    llmCandidates: getLlmCandidatesCount(),
+                    keywordRejected: keywordDecisions.size,
+                    decided: decisions.size,
+                    retryable: retryableDecisions.size,
+                    complete: decisions.size === papers.length && retryableDecisions.size === 0
+                }
+            });
+        };
+        checkpointChain = checkpointChain.then(runFlush).catch(err => {
+            if (!checkpointError) checkpointError = err;
+            stopDispatch = true;
+            wakeQueueWaiters();
         });
-    }
+        await checkpointChain;
+    };
 
-    for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-        const batch = batches[batchIndex];
-        console.log(`[filter] 处理批次 ${batchIndex + 1}/${batches.length}...`);
-
-        const settled = await Promise.allSettled(batch.map(async (paper) => {
+    const processSingleFilterPaper = async (paper) => {
+        totalDispatchedToModel += 1;
+        const paperId = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
+        try {
             const modelDecision = await activeDecisionFn(paper);
             const isDefinitive = typeof modelDecision.related === 'boolean'
                 && !modelDecision.retryable
                 && !modelDecision.fallback;
             const isRelated = isDefinitive ? modelDecision.related : null;
-            const paperId = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
             const decision = {
                 id: paperId,
                 paper_id: paper.paper_id || paper.arxivId || paper.id || paperId,
@@ -2284,7 +2424,6 @@ async function filterPapersWithLLM(papers, options = {}) {
             } else {
                 retryableDecisions.set(paperId, decision);
             }
-
             if (!isDefinitive) {
                 console.log(`[filter] ↻ 待重试: ${paperId} - ${paper.title.substring(0, 40)}...`);
             } else if (isRelated) {
@@ -2292,24 +2431,20 @@ async function filterPapersWithLLM(papers, options = {}) {
             } else {
                 console.log(`[filter] ✗ 过滤: ${paperId} - ${paper.title.substring(0, 40)}...`);
             }
-            return decision;
-        }));
-        const batchResults = settled.map((result, index) => {
-            if (result.status === 'fulfilled') return result.value;
-            const paper = batch[index];
-            const paperId = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
+            pendingBatchResults.push(decision);
+        } catch (err) {
             const decision = {
                 id: paperId,
                 paper_id: paper.paper_id || paper.arxivId || paper.id || paperId,
                 title: paper.title || '',
                 related: null,
-                reason: `筛选调用异常，等待重试: ${result.reason?.message || result.reason}`,
+                reason: `筛选调用异常，等待重试: ${err?.message || err}`,
                 rawResponse: '',
                 parseSource: 'batch_exception_retryable',
-                error: result.reason?.message || String(result.reason),
-                errorCode: result.reason?.code || null,
-                errorStatus: result.reason?.status ?? null,
-                errorCategory: result.reason?.category || null,
+                error: err?.message || String(err),
+                errorCode: err?.code || null,
+                errorStatus: err?.status ?? null,
+                errorCategory: err?.category || null,
                 fallback: true,
                 retryable: true,
                 decidedAt: getBeijingISOString(),
@@ -2318,63 +2453,129 @@ async function filterPapersWithLLM(papers, options = {}) {
                 ...decisionMetadata
             };
             retryableDecisions.set(paperId, decision);
+            pendingBatchResults.push(decision);
             console.error(`[filter] ↻ ${paperId} 调用抛出异常，已保留同批其他决定并标记待重试: ${decision.error}`);
-            return decision;
+            if (!firstFilterException) firstFilterException = err;
+            stopDispatch = true;
+            wakeQueueWaiters();
+        }
+        if (pendingBatchResults.length >= checkpointBatchSize && !firstFilterException && !fatalScopeError) {
+            await flushCheckpoint(false);
+        }
+    };
+
+    const runFilterSlidingPool = async () => {
+        // 默认请求先处理一篇，检查账号认证和接口是否可用；通过后立即展开滑动并发池。
+        if (decisionFn === getSpeechAudioDecision) {
+            const probePaper = await popReadyPaper();
+            if (!probePaper) return;
+            await processSingleFilterPaper(probePaper);
+            if (pendingBatchResults.length > 0 && !firstFilterException && !fatalScopeError) {
+                await flushCheckpoint(true);
+            }
+            if (stopDispatch || fatalScopeError || firstFilterException) return;
+        }
+        const workerCount = Math.max(1, filterConcurrency);
+        const filterWorker = async () => {
+            while (true) {
+                const paper = await popReadyPaper();
+                if (!paper) break;
+                await processSingleFilterPaper(paper);
+            }
+        };
+        await Promise.all(Array.from({ length: workerCount }, filterWorker));
+    };
+
+    if (pipelineScopeWithFilter) {
+        // 非 scope 候选立即进入滑动并发筛选池，不阻塞在 filterScopeEvidence 之后；
+        // scope 候选完成官方全文取证并通过正文音频锚点后实时流入筛选池。
+        for (const paper of initialNonScopeReady) {
+            readyQueue.push(paper);
+        }
+        await Promise.all([
+            runScopeProducer(true),
+            runFilterSlidingPool()
+        ]);
+    } else {
+        await runScopeProducer(false);
+        if (fatalScopeError) throw fatalScopeError;
+        // 保持原始输入顺序：合并非 scope 候选与通过全文取证的 scope 候选
+        const scopeReadyById = new Map(readyQueue.map(p => [normalizedId(p), p]));
+        readyQueue.length = 0;
+        const nonScopeReadyById = new Map(initialNonScopeReady.map(p => [normalizedId(p), p]));
+        for (const paper of papersToCheck) {
+            const id = normalizedId(paper);
+            if (nonScopeReadyById.has(id)) readyQueue.push(nonScopeReadyById.get(id));
+            else if (scopeReadyById.has(id)) readyQueue.push(scopeReadyById.get(id));
+        }
+        await runFilterSlidingPool();
+    }
+
+    if (scopeBodyAnchorRejectedCount > 0) {
+        console.log(`[filter] 官方全文音频锚点预筛（0 美元）：确定性排除 ${scopeBodyAnchorRejectedCount} 篇无正文音频锚点的多模态候选`);
+    }
+    if (reusedDecisions > 0) {
+        console.log(`[filter] 复用已有筛选决策 ${reusedDecisions} 篇，待调用模型 ${totalDispatchedToModel} 篇`);
+    }
+
+    if (fatalScopeError) {
+        if (pendingBatchResults.length > 0 && typeof onBatchComplete === 'function') {
+            await flushCheckpoint(true);
+        }
+        throw fatalScopeError;
+    }
+
+    if (totalDispatchedToModel === 0 && typeof onBatchComplete === 'function') {
+        await onBatchComplete({
+            batchIndex: -1,
+            totalBatches: 0,
+            batchResults: [],
+            results: getFilteredFromDecisions(),
+            decisions: Object.fromEntries(decisions),
+            retryableDecisions: {},
+            stats: {
+                totalCandidates: papers.length,
+                llmCandidates: getLlmCandidatesCount(),
+                keywordRejected: keywordDecisions.size,
+                decided: decisions.size,
+                retryable: 0,
+                complete: decisions.size === papers.length
+            }
         });
+    } else if (pendingBatchResults.length > 0) {
+        await flushCheckpoint(true);
+    }
+    await checkpointChain;
+    if (checkpointError) throw checkpointError;
 
-        if (typeof onBatchComplete === 'function') {
-            await onBatchComplete({
-                batchIndex,
-                totalBatches: batches.length,
-                batchResults,
-                results: getFilteredFromDecisions(),
-                decisions: Object.fromEntries(decisions),
-                retryableDecisions: Object.fromEntries(retryableDecisions),
-                stats: {
-                    totalCandidates: papers.length,
-                    llmCandidates: papersToCheck.length,
-                    keywordRejected: keywordDecisions.size,
-                    decided: decisions.size,
-                    retryable: retryableDecisions.size,
-                    complete: decisions.size === papers.length && retryableDecisions.size === 0
-                }
-            });
-        }
-
-        const rejected = settled.find(result => result.status === 'rejected');
-        if (rejected) {
-            const error = makeFilterRequestError(
-                `筛选批次存在未处理异常；同批成功决定已保存，停止后续调用: ${rejected.reason?.message || rejected.reason}`,
-                {
-                    code: rejected.reason?.code || 'FILTER_BATCH_ABORTED',
-                    status: rejected.reason?.status,
-                    category: rejected.reason?.category,
-                    scope: rejected.reason?.scope,
-                    retryable: rejected.reason?.retryable,
-                    systemFailure: rejected.reason?.systemFailure,
-                    stopBatch: true,
-                    cause: rejected.reason
-                }
-            );
-            throw error;
-        }
-
-        if (batchIndex < batches.length - 1) {
-            await new Promise(resolve => setTimeout(resolve, delayBetweenBatches));
-        }
+    if (firstFilterException) {
+        const error = makeFilterRequestError(
+            `筛选批次存在未处理异常；同批成功决定已保存，停止后续调用: ${firstFilterException?.message || firstFilterException}`,
+            {
+                code: firstFilterException?.code || 'FILTER_BATCH_ABORTED',
+                status: firstFilterException?.status,
+                category: firstFilterException?.category,
+                scope: firstFilterException?.scope,
+                retryable: firstFilterException?.retryable,
+                systemFailure: firstFilterException?.systemFailure,
+                stopBatch: true,
+                cause: firstFilterException
+            }
+        );
+        throw error;
     }
 
     const results = getFilteredFromDecisions();
     const filterStats = {
         totalCandidates: papers.length,
-        llmCandidates: papersToCheck.length,
+        llmCandidates: getLlmCandidatesCount(),
         keywordRejected: keywordDecisions.size,
         decided: decisions.size,
         retryable: retryableDecisions.size,
         retryableIds: Array.from(retryableDecisions.keys()),
         complete: decisions.size === papers.length && retryableDecisions.size === 0
     };
-    console.log(`[filter] 筛选阶段结束：${papers.length} 篇候选，关键词排除 ${keywordDecisions.size} 篇，LLM 候选 ${papersToCheck.length} 篇，明确决定 ${decisions.size} 篇，待重试 ${retryableDecisions.size} 篇，相关 ${results.length} 篇`);
+    console.log(`[filter] 筛选阶段结束：${papers.length} 篇候选，关键词排除 ${keywordDecisions.size} 篇，LLM 候选 ${getLlmCandidatesCount()} 篇，明确决定 ${decisions.size} 篇，待重试 ${retryableDecisions.size} 篇，相关 ${results.length} 篇`);
     return attachHealth(results, filterStats, '_filterStats');
 }
 
@@ -2407,6 +2608,7 @@ module.exports = {
     parseRetryAfterMs,
     sanitizeFilterErrorMessage,
     getEffectiveFilterBatchSize,
+    resolveFilterConcurrency,
     hasRecentResponseSignature,
     hasSearchResponseSignature,
     hasApiResponseSignature,

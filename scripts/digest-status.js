@@ -131,6 +131,90 @@ function stripPapersLedgerEphemeralFields(paper) {
     return cleaned;
 }
 
+const PAPERS_LEDGER_WARN_BYTES = 30 * 1024 * 1024;
+const PAPERS_LEDGER_COMPACT_COMMAND = 'npm run papers:compact -- --write';
+
+function formatMiB(bytes) {
+    return `${(Number(bytes || 0) / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function inspectPapersLedgerSize(filePath = Config.FILES.papers, options = {}) {
+    const warnBytes = Number.isInteger(options.warnBytes) && options.warnBytes > 0
+        ? options.warnBytes
+        : PAPERS_LEDGER_WARN_BYTES;
+    const fsImpl = options.fs || fs;
+    try {
+        const stat = fsImpl.lstatSync(filePath);
+        if (stat.isSymbolicLink()) {
+            return {
+                filePath,
+                exists: true,
+                bytes: Number(stat.size) || 0,
+                warnBytes,
+                exceedsWarn: false,
+                isSymlink: true,
+                error: null
+            };
+        }
+        const bytes = stat.isFile() ? (Number(stat.size) || 0) : 0;
+        return {
+            filePath,
+            exists: stat.isFile(),
+            bytes,
+            warnBytes,
+            exceedsWarn: stat.isFile() && bytes > warnBytes,
+            isSymlink: false,
+            error: null
+        };
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return {
+                filePath,
+                exists: false,
+                bytes: 0,
+                warnBytes,
+                exceedsWarn: false,
+                isSymlink: false,
+                error: null
+            };
+        }
+        return {
+            filePath,
+            exists: false,
+            bytes: 0,
+            warnBytes,
+            exceedsWarn: false,
+            isSymlink: false,
+            error: error?.message || String(error)
+        };
+    }
+}
+
+function formatPapersLedgerSizeWarning(info) {
+    if (!info || !info.exceedsWarn) return null;
+    const warnBytes = Number.isInteger(info.warnBytes) && info.warnBytes > 0
+        ? info.warnBytes
+        : PAPERS_LEDGER_WARN_BYTES;
+    return `[digest-status] ⚠️ papers.json 体积已达 ${formatMiB(info.bytes)}，超过 ${formatMiB(warnBytes)} 建议阈值，高频写盘会拖慢日更；建议执行: ${PAPERS_LEDGER_COMPACT_COMMAND}`;
+}
+
+function warnIfPapersLedgerExceedsThreshold(serializedBytes, filePath, options = {}) {
+    const warnBytes = Number.isInteger(options.warnBytes) && options.warnBytes > 0
+        ? options.warnBytes
+        : PAPERS_LEDGER_WARN_BYTES;
+    if (!(serializedBytes > warnBytes)) return null;
+    const message = formatPapersLedgerSizeWarning({
+        filePath,
+        exists: true,
+        bytes: serializedBytes,
+        warnBytes,
+        exceedsWarn: true
+    });
+    const warnFn = typeof options.warnFn === 'function' ? options.warnFn : console.warn;
+    if (message) warnFn(message);
+    return message;
+}
+
 function serializePapersDatabase(data) {
     return JSON.stringify(data);
 }
@@ -406,7 +490,9 @@ function savePapersDatabase(data, filePath = Config.FILES.papers) {
         const saved = mergePapersDatabases(current, data);
         saved.lastUpdated = getBeijingISOString();
         saved.generation = current.generation + 1;
-        writeFileAtomic(filePath, serializePapersDatabase(saved), { mode: 0o600 });
+        const serialized = serializePapersDatabase(saved);
+        writeFileAtomic(filePath, serialized, { mode: 0o600 });
+        warnIfPapersLedgerExceedsThreshold(Buffer.byteLength(serialized, 'utf8'), filePath);
         Object.assign(data, saved);
         return saved;
     });
@@ -496,7 +582,9 @@ function updateAnalysisDigestStatuses(analyzedPapers, options = {}) {
         if (updated > 0) {
             papersData.lastUpdated = options.updatedAt || getBeijingISOString();
             papersData.generation = (papersData.generation || 0) + 1;
-            writeFileAtomic(filePath, serializePapersDatabase(papersData), { mode: 0o600 });
+            const serialized = serializePapersDatabase(papersData);
+            writeFileAtomic(filePath, serialized, { mode: 0o600 });
+            warnIfPapersLedgerExceedsThreshold(Buffer.byteLength(serialized, 'utf8'), filePath, options);
         }
         return { updated, papersData };
     }, { recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY });
@@ -539,7 +627,9 @@ async function synchronizeCompletedAnalysisDigestStatuses(resultPath, entryPlan,
         if (updated) {
             currentDatabase.lastUpdated = options.updatedAt || getBeijingISOString();
             currentDatabase.generation = (currentDatabase.generation || 0) + 1;
-            writeFileAtomic(filePath, serializePapersDatabase(currentDatabase), { mode: 0o600 });
+            const serialized = serializePapersDatabase(currentDatabase);
+            writeFileAtomic(filePath, serialized, { mode: 0o600 });
+            warnIfPapersLedgerExceedsThreshold(Buffer.byteLength(serialized, 'utf8'), filePath, options);
         }
         return { updated };
     }, { recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY });
@@ -549,7 +639,11 @@ async function synchronizeCompletedAnalysisDigestStatuses(resultPath, entryPlan,
 }
 
 module.exports = {
+    PAPERS_LEDGER_WARN_BYTES,
+    PAPERS_LEDGER_COMPACT_COMMAND,
     PAPERS_LEDGER_STRIP_ON_WRITE_FIELDS,
+    inspectPapersLedgerSize,
+    formatPapersLedgerSizeWarning,
     stripPapersLedgerEphemeralFields,
     normalizeCompatibleBatchDate,
     inferAnalysisBatchDate,

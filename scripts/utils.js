@@ -23,6 +23,8 @@ const {
     isOpenCodeGoEndpoint,
     classifyOpenCodeGoQuotaResponse,
     replaceCredentialHeaders,
+    acquireInflight,
+    releaseInflight,
     selectApiKey,
     markQuotaExhausted,
     recordAccountUsage,
@@ -1121,12 +1123,51 @@ function parseSseResponse(raw) {
     return null;
 }
 
+const STREAM_300S_CUTOFF_THRESHOLD_MS = 270_000;
+
+function isPrematureStreamDropError(error) {
+    if (!error) return false;
+    const code = String(error.code || '').toUpperCase();
+    if (code === 'STREAM_300S_CUTOFF') return true;
+    if (['ECONNRESET', 'SSE_TERMINAL_EVENT_MISSING', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(code)) {
+        return true;
+    }
+    const msg = String(error.message || '');
+    return /ECONNRESET|socket hang up|aborted|premature close|连接在响应完整结束前提前关闭|缺少 response\.completed/i.test(msg);
+}
+
+function classifyStreamCutoffError(error, {
+    isStreamedRequest = false,
+    elapsedActiveMs = 0,
+    thresholdMs = STREAM_300S_CUTOFF_THRESHOLD_MS
+} = {}) {
+    if (!error || !isStreamedRequest) return error;
+    if (error.retryable === false || error.scope === 'run') return error;
+    const httpStatus = Number(error.status ?? error.statusCode);
+    if (Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus < 500) return error;
+    if (!Number.isFinite(elapsedActiveMs) || !Number.isFinite(thresholdMs) || elapsedActiveMs < thresholdMs) {
+        return error;
+    }
+    if (!isPrematureStreamDropError(error)) return error;
+    if (error.code !== 'STREAM_300S_CUTOFF') {
+        if (error.originalCode === undefined) error.originalCode = error.code || null;
+        error.code = 'STREAM_300S_CUTOFF';
+    }
+    error.retryable = true;
+    error.elapsedActiveMs = Math.round(elapsedActiveMs);
+    if (!/STREAM_300S_CUTOFF/.test(String(error.message || ''))) {
+        error.message = `${error.message || '流式响应中断'} [STREAM_300S_CUTOFF active=${(elapsedActiveMs / 1000).toFixed(1)}s]`;
+    }
+    return error;
+}
+
 function requestJson(urlString, bodyObj, headers, options = {}) {
     const {
         timeoutMs = 60000,
         maxResponseBytes = 16 * 1024 * 1024,
         agent = false,
-        method = 'POST'
+        method = 'POST',
+        stream300sCutoffThresholdMs = STREAM_300S_CUTOFF_THRESHOLD_MS
     } = options;
     if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
         throw new Error(`timeoutMs 必须是正整数，收到: ${timeoutMs}`);
@@ -1148,11 +1189,21 @@ function requestJson(urlString, bodyObj, headers, options = {}) {
         let streamIdleTimer = null;
         const isStreamedRequest = Boolean(bodyObj && bodyObj.stream === true);
         const streamIdleMs = isStreamedRequest ? Math.min(timeoutMs, 180000) : 0;
+        const streamActiveBudget = isStreamedRequest ? createActiveTimeBudget(timeoutMs) : null;
         const finish = (handler, value) => {
             if (settled) return;
             settled = true;
+            const elapsedActiveMs = streamActiveBudget ? streamActiveBudget.elapsedMs() : 0;
+            if (streamActiveBudget) streamActiveBudget.stop();
             if (deadlineTimer) clearTimeout(deadlineTimer);
             if (streamIdleTimer) clearTimeout(streamIdleTimer);
+            if (handler === reject && isStreamedRequest) {
+                value = classifyStreamCutoffError(value, {
+                    isStreamedRequest,
+                    elapsedActiveMs,
+                    thresholdMs: stream300sCutoffThresholdMs
+                });
+            }
             handler(value);
         };
         const resetStreamIdleTimer = (req, res) => {
@@ -1359,6 +1410,14 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
         const transportRequestFn = typeof options.transportRequestFn === 'function'
             ? options.transportRequestFn : requestJson;
         const started = Date.now();
+        const isStreamedRequest = Boolean(bodyObj && bodyObj.stream === true);
+        const streamActiveBudget = isStreamedRequest
+            ? createActiveTimeBudget(options.timeoutMs ?? 60000)
+            : null;
+        const streamCutoffThresholdMs = Number.isFinite(options.stream300sCutoffThresholdMs)
+            && options.stream300sCutoffThresholdMs > 0
+            ? options.stream300sCutoffThresholdMs
+            : STREAM_300S_CUTOFF_THRESHOLD_MS;
         let response;
         let failure;
         let transportStarted = false;
@@ -1381,10 +1440,17 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
             );
             return response;
         } catch (error) {
-            failure = error;
-            if (!response && error?.llmResponse) response = error.llmResponse;
-            throw error;
+            const elapsedActiveMs = streamActiveBudget ? streamActiveBudget.elapsedMs() : 0;
+            const classifiedError = classifyStreamCutoffError(error, {
+                isStreamedRequest,
+                elapsedActiveMs,
+                thresholdMs: streamCutoffThresholdMs
+            });
+            failure = classifiedError;
+            if (!response && classifiedError?.llmResponse) response = classifiedError.llmResponse;
+            throw classifiedError;
         } finally {
+            if (streamActiveBudget) streamActiveBudget.stop();
             // 用量记录里绝不保留请求头、凭据、提示词、响应正文或 URL。
             // 诊断性失败不得重新发起 API 调用。
             if (failure?.code === 'LLM_REQUEST_START_NOT_PERSISTED') throw failure;
@@ -1564,14 +1630,20 @@ async function requestLlmJson(apiUrl, endpoint, model, bodyObj, headers, options
         });
         attemptedAccountIds.add(selection.accountId);
         const requestHeaders = replaceCredentialHeaders(baseHeaders, selection.apiKey);
-        const response = await requestLlmOnce(
-            apiUrl,
-            endpoint,
-            model,
-            bodyObj,
-            requestHeaders,
-            { ...options, timeoutMs: remainingMs, accountId: selection.accountId }
-        );
+        acquireInflight(selection);
+        let response;
+        try {
+            response = await requestLlmOnce(
+                apiUrl,
+                endpoint,
+                model,
+                bodyObj,
+                requestHeaders,
+                { ...options, timeoutMs: remainingMs, accountId: selection.accountId }
+            );
+        } finally {
+            releaseInflight(selection);
+        }
         const quota = classifyOpenCodeGoQuotaResponse(response, { endpoint });
         if (!quota && response?.statusCode === 401) throw new LlmAccountAuthError();
         if (!quota) {
@@ -2612,6 +2684,8 @@ module.exports = {
     parseResponseText,
     getResponsesOutputTruncationError,
     parseSseResponse,
+    STREAM_300S_CUTOFF_THRESHOLD_MS,
+    classifyStreamCutoffError,
     requestJson,
     withRequestDeadline,
     requiresLlmProxy,

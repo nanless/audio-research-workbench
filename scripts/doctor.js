@@ -90,6 +90,8 @@ const DISK_SOFT_LIMIT_RUNTIME = 200 * 1024 ** 3;
 const DISK_SOFT_LIMIT_LOGS = 2 * 1024 ** 3;
 const DISK_SPACE_FAIL_PERCENT = 5;
 const DISK_SPACE_WARN_PERCENT = 15;
+const PAPERS_LEDGER_WARN_BYTES = 30 * 1024 * 1024;
+const PAPERS_LEDGER_COMPACT_COMMAND = 'npm run papers:compact -- --write';
 
 const DISK_TARGETS = Object.freeze([
     { key: 'data/current', label: 'data/current 占用', softLimitBytes: DISK_SOFT_LIMIT_CURRENT },
@@ -1715,10 +1717,82 @@ function createDefaultDeps(projectRoot, nowMs) {
             maxEntries: DISK_MAX_ENTRIES
         }),
         measureDiskSpace: () => measureDiskSpace(projectRoot),
+        measurePapersLedger: () => measurePapersLedgerSize(projectRoot),
         inspectBlog: (env) => inspectBlogRepo(resolveBlogRepoPath(env).path),
         readAccountPool: () => readAccountPoolState(path.join(projectRoot, 'data', 'runtime', 'llm-account-pool.json'), nowMs),
         probeNetwork: (context) => probeNetwork(context)
     };
+}
+
+function measurePapersLedgerSize(projectRoot = PROJECT_ROOT, options = {}) {
+    const warnBytes = Number.isInteger(options.warnBytes) && options.warnBytes > 0
+        ? options.warnBytes
+        : PAPERS_LEDGER_WARN_BYTES;
+    const filePath = options.filePath || path.join(projectRoot, 'data', 'current', 'papers.json');
+    const fsImpl = options.fs || fs;
+    try {
+        const stat = fsImpl.lstatSync(filePath);
+        if (stat.isSymbolicLink()) {
+            return {
+                exists: true,
+                bytes: Number(stat.size) || 0,
+                warnBytes,
+                exceedsWarn: false,
+                isSymlink: true,
+                error: null
+            };
+        }
+        const bytes = stat.isFile() ? (Number(stat.size) || 0) : 0;
+        return {
+            exists: stat.isFile(),
+            bytes,
+            warnBytes,
+            exceedsWarn: stat.isFile() && bytes > warnBytes,
+            isSymlink: false,
+            error: null
+        };
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return {
+                exists: false,
+                bytes: 0,
+                warnBytes,
+                exceedsWarn: false,
+                isSymlink: false,
+                error: null
+            };
+        }
+        return {
+            exists: false,
+            bytes: 0,
+            warnBytes,
+            exceedsWarn: false,
+            isSymlink: false,
+            error: error?.message || String(error)
+        };
+    }
+}
+
+function evaluatePapersLedgerSize(info) {
+    const warnBytes = Number.isInteger(info?.warnBytes) && info.warnBytes > 0
+        ? info.warnBytes
+        : PAPERS_LEDGER_WARN_BYTES;
+    if (info?.exceedsWarn === true) {
+        return makeCheck(
+            'warn',
+            '论文台账体积',
+            `data/current/papers.json 当前 ${formatBytes(info.bytes)}，超过 ${formatBytes(warnBytes)} 建议阈值（大台账会拖慢日更写盘）`,
+            PAPERS_LEDGER_COMPACT_COMMAND
+        );
+    }
+    if (info?.exists && !info?.isSymlink) {
+        return makeCheck(
+            'ok',
+            '论文台账体积',
+            `data/current/papers.json 当前 ${formatBytes(info.bytes)}（低于 ${formatBytes(warnBytes)} 建议阈值）`
+        );
+    }
+    return makeCheck('ok', '论文台账体积', 'data/current/papers.json 尚不存在或无需压缩');
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1783,6 +1857,11 @@ async function runDoctor(options = {}) {
     checks.push(...safeCollect('工作区角色', () => evaluateWorkspaceRole(deps.readWorkspaceRole())));
     checks.push(...safeCollect('磁盘占用', () => checkDiskUsage(deps.measureDisk())));
     checks.push(...safeCollect('可用磁盘空间', () => evaluateDiskSpace(deps.measureDiskSpace())));
+    // 只在 papers.json 体积超过 30 MiB 时增加一行提醒；健康配置的体检项数量保持原样。
+    checks.push(...safeCollect('论文台账体积', () => {
+        const ledger = evaluatePapersLedgerSize(deps.measurePapersLedger());
+        return ledger.ok === 'ok' ? [] : [ledger];
+    }));
     checks.push(...safeCollect('博客仓库', () => evaluateBlogRepo({
         ...deps.inspectBlog(env),
         date: parsed.date,
@@ -1876,6 +1955,8 @@ module.exports = {
     DISK_TARGETS,
     DISK_SPACE_FAIL_PERCENT,
     DISK_SPACE_WARN_PERCENT,
+    PAPERS_LEDGER_WARN_BYTES,
+    PAPERS_LEDGER_COMPACT_COMMAND,
     USAGE,
     makeCheck,
     maskPath,
@@ -1918,6 +1999,8 @@ module.exports = {
     checkDiskUsage,
     measureDiskSpace,
     evaluateDiskSpace,
+    measurePapersLedgerSize,
+    evaluatePapersLedgerSize,
     resolveBlogRepoPath,
     pathKind,
     unquoteGitPath,

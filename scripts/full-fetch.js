@@ -76,6 +76,116 @@ function getEffectiveAnalysisConcurrency(configuredConcurrency, endpoint, model)
     return configuredConcurrency;
 }
 
+function isFilterScopePipeliningEnabled(env = process.env) {
+    const raw = String(env?.PD_FILTER_PIPELINE_SCOPE ?? '').trim().toLowerCase();
+    if (!raw) return true;
+    return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+function resolveCheckpointCoalesceMs(env = process.env) {
+    const raw = env?.PD_CHECKPOINT_COALESCE_MS;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return 1500;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 1500;
+    return Math.min(30_000, Math.floor(parsed));
+}
+
+function buildSameRunFilterScopeEvidenceMap(papers, filterDecisions, { batchDate, batchId } = {}) {
+    const map = new Map();
+    if (!Array.isArray(papers) || !papers.length || !batchDate || !batchId) return map;
+    const protocolCodec = require('./lib/protocol-codec.js');
+    for (const paper of papers) {
+        const nid = normalizedId(paper);
+        if (!nid) continue;
+        const decision = filterDecisions && typeof filterDecisions === 'object' ? filterDecisions[nid] : null;
+        const evidence = (paper && typeof paper.filterScopeEvidence === 'object' && paper.filterScopeEvidence)
+            || (decision && typeof decision.filterScopeEvidence === 'object' && decision.filterScopeEvidence)
+            || null;
+        if (!evidence || !protocolCodec.hasValidHeader(evidence, 'official-modality-scope')) continue;
+        // 严格同日同批次绑定：evidence 必须明确声明且匹配当前 batchDate，缺省或不匹配一律跳过。
+        if (evidence.batchDate !== batchDate) continue;
+        if (decision?.batchDate && decision.batchDate !== batchDate) continue;
+        map.set(nid, {
+            paper,
+            evidence,
+            batchDate,
+            batchId
+        });
+    }
+    return map;
+}
+
+function createBatchedDigestStatusUpdater({ batchDate, updateFn = updateAnalysisDigestStatuses } = {}) {
+    const pending = new Map();
+    return {
+        queue(paper) {
+            const nid = normalizedId(paper);
+            if (!nid) return 0;
+            pending.set(nid, paper);
+            return pending.size;
+        },
+        pendingCount() {
+            return pending.size;
+        },
+        flush() {
+            if (pending.size === 0) return 0;
+            const batch = Array.from(pending.values());
+            updateFn(batch, { batchDate });
+            pending.clear();
+            return batch.length;
+        }
+    };
+}
+
+/**
+ * 并发执行 arXiv 分类抓取与 HuggingFace Papers 原始抓取：
+ * - 先启动 arXiv（让首分类同步/微任务级操作故障可快速中止而不额外发 HF 请求）；
+ * - 在同一事件循环下一 turn（setImmediate）并行启动 HuggingFace 原始抓取；
+ * - HuggingFace 原始抓取不写共享 fetchCheckpoint，等两者均落定后再串行执行
+ *   HF-only arXiv 元数据回填、checkpoint 落盘和固定顺序 mergeAndDeduplicate。
+ */
+async function fetchArxivAndHuggingFaceConcurrently({
+    fetchArxiv,
+    fetchHuggingFace,
+    deferHuggingFaceToNextTurn = true
+} = {}) {
+    let arxivFailedEarly = false;
+    let arxivError = null;
+    let arxivValue = null;
+
+    const arxivPromise = Promise.resolve().then(() => fetchArxiv()).then(
+        value => {
+            arxivValue = value;
+            return value;
+        },
+        error => {
+            arxivFailedEarly = true;
+            arxivError = error;
+            return null;
+        }
+    );
+
+    const startHuggingFace = async () => {
+        if (deferHuggingFaceToNextTurn) {
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        if (arxivFailedEarly) {
+            return { ok: false, skippedDueToArxivFatal: true, error: arxivError, durationMs: 0 };
+        }
+        const hfStartTime = Date.now();
+        try {
+            const value = await fetchHuggingFace();
+            return { ok: true, value, durationMs: Date.now() - hfStartTime };
+        } catch (error) {
+            return { ok: false, error, durationMs: Date.now() - hfStartTime };
+        }
+    };
+
+    const [, hfOutcome] = await Promise.all([arxivPromise, startHuggingFace()]);
+    if (arxivError) throw arxivError;
+    return { arxiv: arxivValue, huggingface: hfOutcome };
+}
+
 function createProductionArxivRequestScheduler(options = {}) {
     return createHostTaskScheduler({
         sleepFn: options.sleepFn,
@@ -994,6 +1104,7 @@ async function resumeFilterStage({
         scopeConcurrency: Config.FILTER_CONFIG.scopeConcurrency,
         delayBetweenBatches: Config.FILTER_CONFIG.delayBetweenBatchesMs,
         useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
+        pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
         initialDecisions: filterDecisions,
         decisionMetadata: { filterModel, filterPromptHash, batchDate: today },
         onBatchComplete: async ({ results, decisions, retryableDecisions }) => {
@@ -1962,120 +2073,146 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
 
         // 全部分类共用主机调度器。分页与重试遵守至少三秒间隔及限流等待，
         // 摘要读取官方 Atom 返回内容，同批跨分类论文在本层合并。
+        // arXiv 分类抓取与 HuggingFace Papers 原始抓取并发执行；HF 元数据回填、
+        // checkpoint 保存与 mergeAndDeduplicate 在两者都落定后按固定顺序执行。
         const arxivRequestScheduler = createProductionArxivRequestScheduler();
         const arxivStrategyState = {};
         let step1HadArxiv429 = false;
-        for (let i = 0; i < shuffledCategories.length; i++) {
-            const category = shuffledCategories[i];
-            const cachedCategory = fetchCheckpoint.arxiv[category.id];
-            if (isReusableArxivCheckpoint(cachedCategory, fetchBoundary, category.id, historicalDedupIds, batchDate)) {
-                console.log(`  [${i+1}/${shuffledCategories.length}] 复用已有抓取结果：${category.name} (${category.id})，共 ${cachedCategory.papers.length} 篇`);
-                sourceHealth.arxiv.categories.push(cachedCategory.health);
-                for (const p of cachedCategory.papers) {
-                    p.fetchedAt = batchStartedAt;
-                    const id = normalizedId(p);
-                    if (id && !existingIds.has(id)) {
-                        existingIds.add(id);
-                        const aggregatePaper = structuredClone(p);
-                        arxivPapers.push(aggregatePaper);
-                        arxivById.set(id, aggregatePaper);
-                    } else if (id && arxivById.has(id)) {
-                        mergePaperCategories(arxivById.get(id), p);
+        const cachedHf = fetchCheckpoint.huggingface;
+        const canReuseCachedHf = Boolean(
+            cachedHf?.status === 'complete'
+            && cachedHf.health?.ok === true
+            && hasCoveredFetchBoundary(cachedHf.health, fetchBoundary, true)
+            && Array.isArray(cachedHf.papers)
+        );
+
+        const { huggingface: hfConcurrentOutcome } = await fetchArxivAndHuggingFaceConcurrently({
+            fetchArxiv: async () => {
+                for (let i = 0; i < shuffledCategories.length; i++) {
+                    const category = shuffledCategories[i];
+                    const cachedCategory = fetchCheckpoint.arxiv[category.id];
+                    if (isReusableArxivCheckpoint(cachedCategory, fetchBoundary, category.id, historicalDedupIds, batchDate)) {
+                        console.log(`  [${i+1}/${shuffledCategories.length}] 复用已有抓取结果：${category.name} (${category.id})，共 ${cachedCategory.papers.length} 篇`);
+                        sourceHealth.arxiv.categories.push(cachedCategory.health);
+                        for (const p of cachedCategory.papers) {
+                            p.fetchedAt = batchStartedAt;
+                            const id = normalizedId(p);
+                            if (id && !existingIds.has(id)) {
+                                existingIds.add(id);
+                                const aggregatePaper = structuredClone(p);
+                                arxivPapers.push(aggregatePaper);
+                                arxivById.set(id, aggregatePaper);
+                            } else if (id && arxivById.has(id)) {
+                                mergePaperCategories(arxivById.get(id), p);
+                            }
+                        }
+                        continue;
                     }
-                }
-                continue;
-            }
-            console.log(`  [${i+1}/${shuffledCategories.length}] 抓取 ${category.name} (${category.id})...`);
-            const fetchStartTime = Date.now();
-            let papers = [];
-            let fetchError = null;
-            let categoryFetchHealth = null;
-            try {
-                papers = await fetchDailyArxivCategory(
-                    category.id,
-                    fetchBoundary,
-                    // 同批次跨类别重复项必须返回到本层合并 categories；这里只排除历史基线。
-                    historicalExistingIds,
-                    {
-                        requestScheduler: arxivRequestScheduler,
-                        strategyState: arxivStrategyState,
-                        officialOaiRecovery: options.officialOaiRecovery === true,
-                        announcementEvidence: announcementRestart?.announcements.get(category.id),
-                        triggerFailure: cachedCategory?.status === 'failed' ? cachedCategory.health : undefined,
-                        createOaiEvidenceDir: () => path.join(Config.DATA_DIR, 'runtime', 'daily-oai-source-runs',
-                            batchId, crypto.randomUUID(), category.id)
+                    console.log(`  [${i+1}/${shuffledCategories.length}] 抓取 ${category.name} (${category.id})...`);
+                    const fetchStartTime = Date.now();
+                    let papers = [];
+                    let fetchError = null;
+                    let categoryFetchHealth = null;
+                    try {
+                        papers = await fetchDailyArxivCategory(
+                            category.id,
+                            fetchBoundary,
+                            // 同批次跨类别重复项必须返回到本层合并 categories；这里只排除历史基线。
+                            historicalExistingIds,
+                            {
+                                requestScheduler: arxivRequestScheduler,
+                                strategyState: arxivStrategyState,
+                                officialOaiRecovery: options.officialOaiRecovery === true,
+                                announcementEvidence: announcementRestart?.announcements.get(category.id),
+                                triggerFailure: cachedCategory?.status === 'failed' ? cachedCategory.health : undefined,
+                                createOaiEvidenceDir: () => path.join(Config.DATA_DIR, 'runtime', 'daily-oai-source-runs',
+                                    batchId, crypto.randomUUID(), category.id)
+                            }
+                        );
+                        pinPapersToBatch(papers, batchStartedAt, batchDate);
+                        categoryFetchHealth = papers._sourceHealth || null;
+                        if (!hasCoveredFetchBoundary(categoryFetchHealth, fetchBoundary, false, papers, category.id, historicalDedupIds, batchDate)) {
+                            throw new Error('arXiv 抓取未证明覆盖上次日更至本批开始的完整时间范围');
+                        }
+                    } catch (e) {
+                        fetchError = e;
+                        papers = [];
+                        categoryFetchHealth = e.sourceHealth || categoryFetchHealth || null;
+                        console.log(`    ⚠️ ${category.id} 抓取失败: ${e.message}`);
                     }
-                );
-                pinPapersToBatch(papers, batchStartedAt, batchDate);
-                categoryFetchHealth = papers._sourceHealth || null;
-                if (!hasCoveredFetchBoundary(categoryFetchHealth, fetchBoundary, false, papers, category.id, historicalDedupIds, batchDate)) {
-                    throw new Error('arXiv 抓取未证明覆盖上次日更至本批开始的完整时间范围');
+                    const fetchDuration = Date.now() - fetchStartTime;
+                    if (fetchError) {
+                        const categoryHealth = buildArxivCategoryHealth(category, {
+                            fetchHealth: categoryFetchHealth,
+                            durationMs: fetchDuration,
+                            error: fetchError
+                        });
+                        sourceHealth.arxiv.categories.push(categoryHealth);
+                        fetchCheckpoint.arxiv[category.id] = { status: 'failed', papers: [], health: categoryHealth };
+                        saveFetchCheckpoint(fetchCheckpoint);
+                        if (fetchError?.status === 429
+                            || categoryFetchHealth?.statusCode === 429
+                            || categoryFetchHealth?.rateLimited === true
+                            || /(?:HTTP\s*429|429|rate limit|限流)/i.test(String(fetchError?.message || ''))) {
+                            step1HadArxiv429 = true;
+                            require('./lib/arxiv-origin-gate.js').sharedArxivOriginGate.recordCooldown(30000);
+                        }
+                        if (isDailyXmlOperationalError(fetchError)) throw fetchError;
+                    }
+
+                    // 合并同批跨分类论文并保留分类
+                    let newInCategory = 0, dupInCategory = 0;
+                    for (const p of papers) {
+                        const id = normalizedId(p.paper_id || p.arxivId);
+                        if (existingIds.has(id)) {
+                            dupInCategory++;
+                            if (arxivById.has(id)) mergePaperCategories(arxivById.get(id), p);
+                        } else {
+                            existingIds.add(id);
+                            const aggregatePaper = structuredClone(p);
+                            arxivPapers.push(aggregatePaper);
+                            arxivById.set(id, aggregatePaper);
+                            newInCategory++;
+                        }
+                    }
+                    if (!fetchError) {
+                        const categoryHealth = buildArxivCategoryHealth(category, {
+                            papers,
+                            fetchHealth: categoryFetchHealth,
+                            durationMs: fetchDuration,
+                            newInCategory,
+                            duplicateInCategory: dupInCategory
+                        });
+                        sourceHealth.arxiv.categories.push(categoryHealth);
+                        fetchCheckpoint.arxiv[category.id] = { status: 'complete', papers, health: categoryHealth };
+                        saveFetchCheckpoint(fetchCheckpoint);
+                    }
+                    console.log(`    ${category.id}: 获取 ${papers.length} 篇, 新增 ${newInCategory} 篇, 跨类别去重 ${dupInCategory} 篇`);
+
+                    // 核心类别检查：无新论文时继续运行（可能是已知论文太多）
+                    if (!fetchError && category.priority === 'core' && papers.length === 0) {
+                        console.log(`\nℹ️ 核心类别 ${category.id}（${category.name}）无新论文（可能均已被收录）`);
+                        console.log(`   继续运行，尝试其他来源...`);
+                    }
+
+                    // 同一调度器跨分类保留下一次可请求时间；分页和失败重试已执行间隔与退避。
+                    // 抓取用时长也可能只是补抓页数多，不能据此再追加“疑似限流”等待。
                 }
-            } catch (e) {
-                fetchError = e;
-                papers = [];
-                categoryFetchHealth = e.sourceHealth || categoryFetchHealth || null;
-                console.log(`    ⚠️ ${category.id} 抓取失败: ${e.message}`);
-            }
-            const fetchDuration = Date.now() - fetchStartTime;
-            if (fetchError) {
-                const categoryHealth = buildArxivCategoryHealth(category, {
-                    fetchHealth: categoryFetchHealth,
-                    durationMs: fetchDuration,
-                    error: fetchError
+            },
+            fetchHuggingFace: async () => {
+                if (canReuseCachedHf) {
+                    return { reused: true, papers: cachedHf.papers, health: cachedHf.health };
+                }
+                const fetched = await fetchHuggingFacePapers(historicalExistingIds, {
+                    days: Config.HUGGINGFACE_CONFIG.defaultDays,
+                    minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
+                    fetchedAt: batchStartedAt,
+                    cutoffDate: fetchBoundary.continuity?.overlapCutoffDate || fetchBoundary.lastDigestDate,
+                    boundary: fetchBoundary
                 });
-                sourceHealth.arxiv.categories.push(categoryHealth);
-                fetchCheckpoint.arxiv[category.id] = { status: 'failed', papers: [], health: categoryHealth };
-                saveFetchCheckpoint(fetchCheckpoint);
-                if (fetchError?.status === 429
-                    || categoryFetchHealth?.statusCode === 429
-                    || categoryFetchHealth?.rateLimited === true
-                    || /(?:HTTP\s*429|429|rate limit|限流)/i.test(String(fetchError?.message || ''))) {
-                    step1HadArxiv429 = true;
-                    require('./lib/arxiv-origin-gate.js').sharedArxivOriginGate.recordCooldown(30000);
-                }
-                if (isDailyXmlOperationalError(fetchError)) throw fetchError;
+                return { reused: false, papers: fetched };
             }
-
-            // 合并同批跨分类论文并保留分类
-            let newInCategory = 0, dupInCategory = 0;
-            for (const p of papers) {
-                const id = normalizedId(p.paper_id || p.arxivId);
-                if (existingIds.has(id)) {
-                    dupInCategory++;
-                    if (arxivById.has(id)) mergePaperCategories(arxivById.get(id), p);
-                } else {
-                    existingIds.add(id);
-                    const aggregatePaper = structuredClone(p);
-                    arxivPapers.push(aggregatePaper);
-                    arxivById.set(id, aggregatePaper);
-                    newInCategory++;
-                }
-            }
-            if (!fetchError) {
-                const categoryHealth = buildArxivCategoryHealth(category, {
-                    papers,
-                    fetchHealth: categoryFetchHealth,
-                    durationMs: fetchDuration,
-                    newInCategory,
-                    duplicateInCategory: dupInCategory
-                });
-                sourceHealth.arxiv.categories.push(categoryHealth);
-                fetchCheckpoint.arxiv[category.id] = { status: 'complete', papers, health: categoryHealth };
-                saveFetchCheckpoint(fetchCheckpoint);
-            }
-            console.log(`    ${category.id}: 获取 ${papers.length} 篇, 新增 ${newInCategory} 篇, 跨类别去重 ${dupInCategory} 篇`);
-
-            // 核心类别检查：无新论文时继续运行（可能是已知论文太多）
-            if (!fetchError && category.priority === 'core' && papers.length === 0) {
-                console.log(`\nℹ️ 核心类别 ${category.id}（${category.name}）无新论文（可能均已被收录）`);
-                console.log(`   继续运行，尝试其他来源...`);
-            }
-
-            // 同一调度器跨分类保留下一次可请求时间；分页和失败重试已执行间隔与退避。
-            // 抓取用时长也可能只是补抓页数多，不能据此再追加“疑似限流”等待。
-
-        }
+        });
 
         console.log(`\narxiv 抓取完成: ${arxivPapers.length} 篇`);
         const step1ArxivClean = sourceHealth.arxiv.categories.every(item => item?.ok === true);
@@ -2084,12 +2221,10 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             step1HadArxiv429 = true;
         }
 
-        // ========== 第二步：从 HuggingFace Papers 抓取 ==========
-        console.log('\n📥 第二步：从 HuggingFace Papers 抓取论文');
+        // ========== 第二步：整理并行抓取的 HuggingFace Papers 结果与 HF-only arXiv 元数据回填 ==========
+        console.log('\n📥 第二步：从 HuggingFace Papers 抓取论文（已与 arXiv 并行抓取）');
 
-        const hfStartTime = Date.now();
-        const cachedHf = fetchCheckpoint.huggingface;
-        if (cachedHf?.status === 'complete' && cachedHf.health?.ok === true && hasCoveredFetchBoundary(cachedHf.health, fetchBoundary, true) && Array.isArray(cachedHf.papers)) {
+        if (canReuseCachedHf) {
             hfPapers = cachedHf.papers;
             sourceHealth.huggingface = cachedHf.health;
             console.log(`  复用已有的 HuggingFace 抓取结果，共 ${hfPapers.length} 篇`);
@@ -2109,65 +2244,65 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
                 fetchCheckpoint.huggingface = { status: 'complete', papers: hfPapers, health: sourceHealth.huggingface };
                 saveFetchCheckpoint(fetchCheckpoint);
             }
-        } else try {
-            hfPapers = await fetchHuggingFacePapers(historicalExistingIds, {
-                days: Config.HUGGINGFACE_CONFIG.defaultDays,
-                minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
-                fetchedAt: batchStartedAt,
-                cutoffDate: fetchBoundary.continuity?.overlapCutoffDate || fetchBoundary.lastDigestDate,
-                boundary: fetchBoundary
-            });
-            if (!hasCoveredFetchBoundary(hfPapers._sourceHealth, fetchBoundary, true)) {
-                throw new Error('HuggingFace 抓取未证明完整补更日期范围');
-            }
-            const arxivFetchedIdSet = new Set(arxivPapers.map(normalizedId).filter(Boolean));
-            const hfOnlyNeedingBackfill = hfPapers.filter(p => {
-                const nid = normalizedId(p);
-                return nid && !arxivFetchedIdSet.has(nid) && (!Array.isArray(p.categories) || p.categories.length === 0);
-            });
-            let hfBackfill;
-            if (step1HadArxiv429 && hfOnlyNeedingBackfill.length > 0) {
-                console.log(`  ⏭️ Step 1 已触发 arXiv 429 限流，跳过本轮 ${hfOnlyNeedingBackfill.length} 篇 HF-only 论文的 arXiv 元数据回填，待续跑补齐`);
-                hfBackfill = {
-                    enrichedCount: 0,
-                    attemptedCount: hfOnlyNeedingBackfill.length,
-                    failedCount: hfOnlyNeedingBackfill.length,
-                    skippedDueToArxiv429: true
-                };
-            } else {
-                hfBackfill = await enrichHfOnlyPapersWithArxivMetadata(hfPapers, arxivFetchedIdSet, {
-                    requestScheduler: arxivRequestScheduler
-                });
-                if (hfBackfill.enrichedCount > 0) {
-                    console.log(`  🏷️ 已为 ${hfBackfill.enrichedCount}/${hfBackfill.attemptedCount} 篇 HF-only 论文回填官方 arXiv 分类与生命周期元数据`);
+        } else {
+            const hfPostStartTime = Date.now();
+            try {
+                if (!hfConcurrentOutcome.ok) {
+                    throw hfConcurrentOutcome.error;
                 }
+                hfPapers = hfConcurrentOutcome.value.papers;
+                if (!hasCoveredFetchBoundary(hfPapers._sourceHealth, fetchBoundary, true)) {
+                    throw new Error('HuggingFace 抓取未证明完整补更日期范围');
+                }
+                const arxivFetchedIdSet = new Set(arxivPapers.map(normalizedId).filter(Boolean));
+                const hfOnlyNeedingBackfill = hfPapers.filter(p => {
+                    const nid = normalizedId(p);
+                    return nid && !arxivFetchedIdSet.has(nid) && (!Array.isArray(p.categories) || p.categories.length === 0);
+                });
+                let hfBackfill;
+                if (step1HadArxiv429 && hfOnlyNeedingBackfill.length > 0) {
+                    console.log(`  ⏭️ Step 1 已触发 arXiv 429 限流，跳过本轮 ${hfOnlyNeedingBackfill.length} 篇 HF-only 论文的 arXiv 元数据回填，待续跑补齐`);
+                    hfBackfill = {
+                        enrichedCount: 0,
+                        attemptedCount: hfOnlyNeedingBackfill.length,
+                        failedCount: hfOnlyNeedingBackfill.length,
+                        skippedDueToArxiv429: true
+                    };
+                } else {
+                    hfBackfill = await enrichHfOnlyPapersWithArxivMetadata(hfPapers, arxivFetchedIdSet, {
+                        requestScheduler: arxivRequestScheduler
+                    });
+                    if (hfBackfill.enrichedCount > 0) {
+                        console.log(`  🏷️ 已为 ${hfBackfill.enrichedCount}/${hfBackfill.attemptedCount} 篇 HF-only 论文回填官方 arXiv 分类与生命周期元数据`);
+                    }
+                }
+                pinPapersToBatch(hfPapers, batchStartedAt, batchDate);
+                sourceHealth.huggingface = {
+                    ...(hfPapers._sourceHealth || {}),
+                    ok: true,
+                    fetched: hfPapers.length,
+                    days: Config.HUGGINGFACE_CONFIG.defaultDays,
+                    minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
+                    durationMs: (hfConcurrentOutcome.durationMs || 0) + (Date.now() - hfPostStartTime),
+                    arxivBackfillComplete: Boolean((hfBackfill.failedCount || 0) === 0)
+                };
+                fetchCheckpoint.huggingface = { status: 'complete', papers: hfPapers, health: sourceHealth.huggingface };
+                saveFetchCheckpoint(fetchCheckpoint);
+            } catch (e) {
+                hfPapers = [];
+                sourceHealth.huggingface = {
+                    ...(e.sourceHealth || {}),
+                    ok: false,
+                    fetched: 0,
+                    days: Config.HUGGINGFACE_CONFIG.defaultDays,
+                    minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
+                    durationMs: (hfConcurrentOutcome?.durationMs || 0) + (Date.now() - hfPostStartTime),
+                    error: e.message
+                };
+                fetchCheckpoint.huggingface = { status: 'failed', papers: [], health: sourceHealth.huggingface };
+                saveFetchCheckpoint(fetchCheckpoint);
+                console.log(`  ⚠️ HuggingFace Papers 抓取失败: ${e.message}`);
             }
-            pinPapersToBatch(hfPapers, batchStartedAt, batchDate);
-            sourceHealth.huggingface = {
-                ...(hfPapers._sourceHealth || {}),
-                ok: true,
-                fetched: hfPapers.length,
-                days: Config.HUGGINGFACE_CONFIG.defaultDays,
-                minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
-                durationMs: Date.now() - hfStartTime,
-                arxivBackfillComplete: Boolean((hfBackfill.failedCount || 0) === 0)
-            };
-            fetchCheckpoint.huggingface = { status: 'complete', papers: hfPapers, health: sourceHealth.huggingface };
-            saveFetchCheckpoint(fetchCheckpoint);
-        } catch (e) {
-            hfPapers = [];
-            sourceHealth.huggingface = {
-                ...(e.sourceHealth || {}),
-                ok: false,
-                fetched: 0,
-                days: Config.HUGGINGFACE_CONFIG.defaultDays,
-                minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
-                durationMs: Date.now() - hfStartTime,
-                error: e.message
-            };
-            fetchCheckpoint.huggingface = { status: 'failed', papers: [], health: sourceHealth.huggingface };
-            saveFetchCheckpoint(fetchCheckpoint);
-            console.log(`  ⚠️ HuggingFace Papers 抓取失败: ${e.message}`);
         }
 
         console.log(`\nHuggingFace Papers 抓取完成: ${hfPapers.length} 篇`);
@@ -2271,6 +2406,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             scopeConcurrency: Config.FILTER_CONFIG.scopeConcurrency,
             delayBetweenBatches: Config.FILTER_CONFIG.delayBetweenBatchesMs,
             useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
+            pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
             initialDecisions: filterDecisions,
             decisionMetadata: {
                 filterModel,
@@ -2437,8 +2573,16 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
         ? dailyFreshSources.dailyFreshSourceReference(dailySourcePlan) : null;
     let captureOutcome = { results: [], skipped: [] };
     if (dailySourcePlan) {
-        console.log(`  📚 日更 source phase：封存 ${dailySourcePlan.paperIds.length} 篇官方 arXiv PDF/TXT 后再分析`);
-        captureOutcome = await dailyFreshSources.captureDailyFreshSources(dailySourcePlan);
+        const sameRunScopeEvidenceById = buildSameRunFilterScopeEvidenceMap(filteredNew, filterDecisions, {
+            batchDate: today,
+            batchId
+        });
+        console.log(`  📚 日更 source phase：封存 ${dailySourcePlan.paperIds.length} 篇官方 arXiv PDF/TXT 后再分析`
+            + (sameRunScopeEvidenceById.size > 0 ? `（其中 ${sameRunScopeEvidenceById.size} 篇具备同批官方全文取证可核验复用）` : ''));
+        captureOutcome = await dailyFreshSources.captureDailyFreshSources(dailySourcePlan, {
+            bindArxivOriginConcurrency: true,
+            ...(sameRunScopeEvidenceById.size > 0 ? { sameRunScopeEvidenceById } : {})
+        });
         // 官方 PDF 在全部候选地址都 404 的论文，按用户要求少量跳过，不阻塞整批。
         // 跳过只接受这一类确定性缺失，并且受篇数上限约束；其他失败照旧停止。
         if (captureOutcome.skipped.length) {
@@ -2553,69 +2697,95 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
         });
     }
 
-    const runDailyAnalysis = () => analyzeBatch(papersToAnalyze, {
-        checkpointFilePath: outputFile,
-        concurrency: ANALYSIS_CONCURRENCY,
-        maxRetries: ANALYSIS_RETRY_MAX,
-        maxRounds: Config.ANALYSIS_CONFIG.batchMaxRounds,
-        retryDelayMs: ANALYSIS_RETRY_DELAY_MS,
-        onRoundDone: require('./digest-run-report').createAnalysisBatchRetryReporter(outputFile, {
-            workflow: 'daily', batchDate: today, sourceReference: dailyFreshSourceRun,
-            papers: papersToAnalyze
-        }),
-        analyzeFn: dailySourcePlan ? dailyFreshSources.createDailyAnalyzeFn(dailySourcePlan) : null,
-        preparePaperLocked: paper => {
-            const storedAnalysisRecord = loadStoredAnalysisRecord(outputFile, paper);
-            if (dailySourcePlan && isSuccessfulAnalysisRecord(storedAnalysisRecord)
-                && dailyFreshSources.isPaperReusableForAnalysis(storedAnalysisRecord, dailySourcePlan)) {
-                return { paper: storedAnalysisRecord, skip: true, reason: '该论文已由其他进程完成' };
-            }
-            const merged = mergeStoredAnalysisState(paper, storedAnalysisRecord);
-            return { paper: dailySourcePlan ? dailyFreshSources.prepareDailyPaper(merged, dailySourcePlan) : merged, skip: false };
-        },
-        onPaperResultLocked: async (paper, result) => {
-            if (result.skipped) return;
-            const attempted = result.result || { ...paper, analysis: null, parsed: null, error: result.error || '分析失败' };
-            // 原始失败与费用已经逐次落盘；内存只保留每篇最新状态。
-            analyzedPapers.set(normalizedId(attempted), attempted);
-            await mergeAndSaveResults([attempted], outputFile, {
-                timestamp: getBeijingISOString(),
-                status: 'running'
-            });
-            updateAnalysisDigestStatuses([attempted], { batchDate: today });
-        },
-        onPaperStart: (idx, total, paper) => {
-            console.log(`  [${idx + 1}/${total}] ▶ 开始: ${paper.title.substring(0, 50)}...`);
-        },
-        onPaperDone: (idx, total, paper, result, duration) => {
-            const durSec = (duration / 1000).toFixed(1);
-            if (result.skipped) {
-                console.log(`  [${idx + 1}/${total}] ⏭️ 已有成功的分析结果，保留原记录 | ${paper.title.substring(0, 50)}...`);
-            } else if (result.success) {
-                const score = result.parsed?.score ? `[${result.parsed.score}分]` : '[N/A]';
-                const rank = result.parsed?.rankBucket || '未分档';
-                const primaryTask = result.parsed?.primaryTaskTag || '';
-                const extra = primaryTask ? ` ${primaryTask}` : '';
-                console.log(`  [${idx + 1}/${total}] ✅ 完成 ${score} ${rank}${extra} | ${durSec}s | ${paper.title.substring(0, 50)}...`);
-            } else {
-                console.log(`  [${idx + 1}/${total}] ❌ 本轮失败 | ${durSec}s | ${paper.title.substring(0, 50)}... | ${result.error}`);
-            }
-        },
-        onBatchDone: async (batchNum, batchResults, context = {}) => {
-            const batchSuccess = batchResults.filter(r => r.success).length;
-            const batchSkipped = batchResults.filter(r => r.skipped).length;
-            const batchFailed = batchResults.length - batchSuccess - batchSkipped;
-            const batchScores = batchResults.filter(r => r.success && r.parsed?.score).map(r => r.parsed.score);
-            const batchScoreInfo = batchScores.length > 0 ? ` 评分: ${batchScores.join(', ')}` : '';
-            const totalBatches = Math.ceil(papersToAnalyze.length / ANALYSIS_CONCURRENCY);
-            const round = context.round || 1;
-            console.log(`  ── 第 ${round}/${Config.ANALYSIS_CONFIG.batchMaxRounds} 轮，分组 ${batchNum}${round === 1 ? `/${totalBatches}` : ''} 完成: 成功 ${batchSuccess}/${batchResults.length}${batchScoreInfo}${batchSkipped > 0 ? ` | 跳过 ${batchSkipped}` : ''}${batchFailed > 0 ? ` | 失败 ${batchFailed}` : ''}\n`);
-
-            const snapshot = readJsonFileStrict(outputFile, { allowMissing: true });
-            const savedAnalysisPapers = Array.isArray(snapshot) ? snapshot : (snapshot?.papers || []);
-            console.log(`  💾 批次状态已更新: 本批成功 ${batchSuccess} 篇，结果文件中共保存 ${savedAnalysisPapers.length} 篇`);
-        }
+    const digestStatusBatcher = createBatchedDigestStatusUpdater({ batchDate: today });
+    const analysisBatchRetryReporter = require('./digest-run-report').createAnalysisBatchRetryReporter(outputFile, {
+        workflow: 'daily', batchDate: today, sourceReference: dailyFreshSourceRun,
+        papers: papersToAnalyze
     });
+    const checkpointCoalesceMs = resolveCheckpointCoalesceMs();
+    const runDailyAnalysis = async () => {
+        let analysisError = null;
+        let outcome = null;
+        try {
+            outcome = await analyzeBatch(papersToAnalyze, {
+                checkpointFilePath: outputFile,
+                checkpointCoalesceMs,
+                concurrency: ANALYSIS_CONCURRENCY,
+                maxRetries: ANALYSIS_RETRY_MAX,
+                maxRounds: Config.ANALYSIS_CONFIG.batchMaxRounds,
+                retryDelayMs: ANALYSIS_RETRY_DELAY_MS,
+                onRoundDone: async (...args) => {
+                    digestStatusBatcher.flush();
+                    return analysisBatchRetryReporter(...args);
+                },
+                analyzeFn: dailySourcePlan ? dailyFreshSources.createDailyAnalyzeFn(dailySourcePlan) : null,
+                preparePaperLocked: paper => {
+                    const storedAnalysisRecord = loadStoredAnalysisRecord(outputFile, paper);
+                    if (dailySourcePlan && isSuccessfulAnalysisRecord(storedAnalysisRecord)
+                        && dailyFreshSources.isPaperReusableForAnalysis(storedAnalysisRecord, dailySourcePlan)) {
+                        return { paper: storedAnalysisRecord, skip: true, reason: '该论文已由其他进程完成' };
+                    }
+                    const merged = mergeStoredAnalysisState(paper, storedAnalysisRecord);
+                    return { paper: dailySourcePlan ? dailyFreshSources.prepareDailyPaper(merged, dailySourcePlan) : merged, skip: false };
+                },
+                onPaperResultLocked: async (paper, result) => {
+                    if (result.skipped) return;
+                    const attempted = result.result || { ...paper, analysis: null, parsed: null, error: result.error || '分析失败' };
+                    // 原始失败与费用已经逐次落盘；内存只保留每篇最新状态。
+                    // deep-analysis-result.json 仍逐篇原子持久化；体积较大的 papers.json 合并到轮次边界与结束前一次原子写入。
+                    analyzedPapers.set(normalizedId(attempted), attempted);
+                    await mergeAndSaveResults([attempted], outputFile, {
+                        timestamp: getBeijingISOString(),
+                        status: 'running'
+                    });
+                    digestStatusBatcher.queue(attempted);
+                },
+                onPaperStart: (idx, total, paper) => {
+                    console.log(`  [${idx + 1}/${total}] ▶ 开始: ${paper.title.substring(0, 50)}...`);
+                },
+                onPaperDone: (idx, total, paper, result, duration) => {
+                    const durSec = (duration / 1000).toFixed(1);
+                    if (result.skipped) {
+                        console.log(`  [${idx + 1}/${total}] ⏭️ 已有成功的分析结果，保留原记录 | ${paper.title.substring(0, 50)}...`);
+                    } else if (result.success) {
+                        const score = result.parsed?.score ? `[${result.parsed.score}分]` : '[N/A]';
+                        const rank = result.parsed?.rankBucket || '未分档';
+                        const primaryTask = result.parsed?.primaryTaskTag || '';
+                        const extra = primaryTask ? ` ${primaryTask}` : '';
+                        console.log(`  [${idx + 1}/${total}] ✅ 完成 ${score} ${rank}${extra} | ${durSec}s | ${paper.title.substring(0, 50)}...`);
+                    } else {
+                        console.log(`  [${idx + 1}/${total}] ❌ 本轮失败 | ${durSec}s | ${paper.title.substring(0, 50)}... | ${result.error}`);
+                    }
+                },
+                onBatchDone: async (batchNum, batchResults, context = {}) => {
+                    const batchSuccess = batchResults.filter(r => r.success).length;
+                    const batchSkipped = batchResults.filter(r => r.skipped).length;
+                    const batchFailed = batchResults.length - batchSuccess - batchSkipped;
+                    const batchScores = batchResults.filter(r => r.success && r.parsed?.score).map(r => r.parsed.score);
+                    const batchScoreInfo = batchScores.length > 0 ? ` 评分: ${batchScores.join(', ')}` : '';
+                    const totalBatches = Math.ceil(papersToAnalyze.length / ANALYSIS_CONCURRENCY);
+                    const round = context.round || 1;
+                    console.log(`  ── 第 ${round}/${Config.ANALYSIS_CONFIG.batchMaxRounds} 轮，分组 ${batchNum}${round === 1 ? `/${totalBatches}` : ''} 完成: 成功 ${batchSuccess}/${batchResults.length}${batchScoreInfo}${batchSkipped > 0 ? ` | 跳过 ${batchSkipped}` : ''}${batchFailed > 0 ? ` | 失败 ${batchFailed}` : ''}\n`);
+
+                    const snapshot = readJsonFileStrict(outputFile, { allowMissing: true });
+                    const savedAnalysisPapers = Array.isArray(snapshot) ? snapshot : (snapshot?.papers || []);
+                    console.log(`  💾 批次状态已更新: 本批成功 ${batchSuccess} 篇，结果文件中共保存 ${savedAnalysisPapers.length} 篇`);
+                }
+            });
+        } catch (error) {
+            analysisError = error;
+        }
+        if (analysisError) {
+            try {
+                digestStatusBatcher.flush();
+            } catch (flushError) {
+                console.error(`⚠️ 异常退出前批量刷新 papers.json 状态失败: ${flushError?.message || flushError}`);
+            }
+            throw analysisError;
+        }
+        digestStatusBatcher.flush();
+        return outcome;
+    };
     const { stats: analysisStats } = dailySourcePlan
         ? await dailyFreshSources.withDailyFreshAnalysisContext(dailySourcePlan, runDailyAnalysis)
         : await runDailyAnalysis();
@@ -2769,6 +2939,11 @@ module.exports = {
     refreshCommittedPublishedPaperIds,
     runFullFetch,
     getEffectiveAnalysisConcurrency,
+    isFilterScopePipeliningEnabled,
+    resolveCheckpointCoalesceMs,
+    buildSameRunFilterScopeEvidenceMap,
+    createBatchedDigestStatusUpdater,
+    fetchArxivAndHuggingFaceConcurrently,
     createProductionArxivRequestScheduler,
     autoArchiveCurrentData,
     inferLegacyAnalysisArrayBatchDate,

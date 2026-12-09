@@ -249,23 +249,235 @@ function bounded(items, concurrency, callback) {
     return Promise.all(Array.from({ length: Math.min(items.length, concurrency) }, worker)).then(groups => groups.flat());
 }
 
+function resolveDailyCaptureConcurrency(options = {}) {
+    if (options.concurrency !== undefined) return options.concurrency;
+    if (options.bindArxivOriginConcurrency === true) {
+        const rawEnv = process.env.PD_ARXIV_MAX_CONCURRENCY;
+        const parsed = Number.parseInt(String(rawEnv || '').trim(), 10);
+        if (Number.isInteger(parsed)) {
+            return Math.max(1, Math.min(6, parsed));
+        }
+        return 3;
+    }
+    // 未显式绑定 PD_ARXIV_MAX_CONCURRENCY 时保留既有八路上限，兼容既有直接调用单测。
+    return Math.min(8, Config.ANALYSIS_CONFIG.concurrency);
+}
+
+function writePrivateSealedFile(directory, filename, bytes) {
+    const target = path.join(directory, filename);
+    const payload = Buffer.from(bytes);
+    let fd;
+    try {
+        fd = fs.openSync(target,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
+        fs.writeFileSync(fd, payload);
+        fs.fsyncSync(fd);
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+function fsyncDirectoryBestEffort(directory) {
+    let fd;
+    try {
+        fd = fs.openSync(directory, fs.constants.O_RDONLY);
+        fs.fsyncSync(fd);
+    } catch (error) {
+        if (!['EINVAL', 'EPERM', 'EISDIR', 'ENOTSUP', 'EACCES', 'EBADF'].includes(error.code)) throw error;
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+function reuseSameRunFilterScopeSource(plan, arxivId, scopeEntry, options = {}) {
+    if (!scopeEntry || typeof scopeEntry !== 'object' || Array.isArray(scopeEntry)) {
+        fail(`${arxivId} 的同批次 filterScopeEvidence 复用记录无效`);
+    }
+    const evidence = scopeEntry.evidence || scopeEntry.filterScopeEvidence;
+    const paper = scopeEntry.paper;
+    if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) || !paper || typeof paper !== 'object') {
+        fail(`${arxivId} 的同批次 filterScopeEvidence 缺少论文对象或来源证明`);
+    }
+    if (!require('./protocol-codec.js').hasValidHeader(evidence, 'official-modality-scope')) {
+        fail(`${arxivId} 的 filterScopeEvidence 缺少合法协议头 official-modality-scope`);
+    }
+    // 严格绑定同一批次日期与批号：严禁跨日或跨运行复用。
+    if (scopeEntry.batchDate !== plan.batchDate || evidence.batchDate !== plan.batchDate) {
+        fail(`${arxivId} 的 filterScopeEvidence 批次日期与当前运行不一致（拒绝跨日复用）`);
+    }
+    if (typeof scopeEntry.batchId !== 'string' || !scopeEntry.batchId || scopeEntry.batchId !== plan.batchId) {
+        fail(`${arxivId} 的 filterScopeEvidence 缺少当前运行 batchId 绑定（拒绝跨运行复用）`);
+    }
+    if (evidence.arxivId !== arxivId || evidence.generation !== SOURCE_GENERATION) {
+        fail(`${arxivId} 的 filterScopeEvidence 论文身份或 generation 与当前计划不匹配`);
+    }
+    if (!SHA.test(String(evidence.sourceManifestSha256 || ''))
+        || !SHA.test(String(evidence.textSha256 || ''))
+        || !SHA.test(String(evidence.pdfSha256 || ''))
+        || !SHA.test(String(evidence.runtimeSha256 || ''))) {
+        fail(`${arxivId} 的 filterScopeEvidence 缺少合法的四文件 SHA-256 摘要`);
+    }
+    const expectedCandidateSha = require('./filter-input-contract.js').buildFilterInputSha256(paper);
+    if (evidence.candidateInputSha256 !== expectedCandidateSha) {
+        fail(`${arxivId} 的 filterScopeEvidence 候选输入 SHA-256 不一致`);
+    }
+    const rawScopeBaseDir = path.resolve(options.scopeSourcesRootDir || Config.FILES.freshArxivFetchedSourcesDir);
+    let safeBaseDir;
+    try {
+        safeBaseDir = safeDirectory(rawScopeBaseDir, false, 'filter-scope 根目录');
+    } catch (error) {
+        if (error instanceof DailyFreshSourcePlanError) throw error;
+        fail(`${arxivId} 的 filter-scope 根目录不可访问：${error.message}`);
+    }
+    let safeEvidenceRoot;
+    try {
+        safeEvidenceRoot = safeDirectory(evidence.rootDir, false, 'filterScopeEvidence 来源目录');
+    } catch (error) {
+        if (error instanceof DailyFreshSourcePlanError) throw error;
+        fail(`${arxivId} 的 filterScopeEvidence 来源目录不可访问：${error.message}`);
+    }
+    const allowedRoots = [
+        path.join(safeBaseDir, 'filter-scope', plan.batchDate, expectedCandidateSha),
+        path.join(safeBaseDir, 'filter-scope-v1', plan.batchDate, expectedCandidateSha)
+    ];
+    let resolvedScopeRoot = null;
+    for (const candidateRoot of allowedRoots) {
+        let safeCandidateRoot = null;
+        try {
+            safeCandidateRoot = safeDirectory(candidateRoot, false, 'filter-scope 受控目录');
+        } catch (error) {
+            if (error?.code === 'ENOENT') continue;
+            throw error;
+        }
+        if (safeEvidenceRoot === safeCandidateRoot) {
+            resolvedScopeRoot = safeCandidateRoot;
+            break;
+        }
+    }
+    if (!resolvedScopeRoot) {
+        fail(`${arxivId} 的 filterScopeEvidence 来源目录不属于本批次同日受控目录`);
+    }
+
+    // 校验官方 arXiv 规范 URL，防止任何伪造域名或篡改路径；PDF 来源支持带版本回退地址（如 <id>v1.pdf）。
+    const sourceKind = evidence.source === 'html' ? 'text' : (evidence.source === 'pdf' ? 'pdf' : '');
+    if (!sourceKind) fail(`${arxivId} 的 filterScopeEvidence 正文来源类型非法`);
+    let boundTextSourceId = undefined;
+    if (sourceKind === 'pdf') {
+        let extractedPdfId = null;
+        try {
+            const match = decodeURIComponent(new URL(String(evidence.officialUrl || '')).pathname)
+                .match(/^\/pdf\/(\d{4}\.\d{4,5}(?:v[1-9]\d*)?)(?:\.pdf)?$/);
+            if (match) extractedPdfId = match[1];
+        } catch (_) { /* 交给 officialUrl 严格报错 */ }
+        boundTextSourceId = (typeof evidence.sourceId === 'string' && evidence.sourceId.trim())
+            || extractedPdfId
+            || arxivId;
+    }
+    const canonicalTextUrl = arxivSource.officialUrl(
+        evidence.officialUrl,
+        sourceKind,
+        arxivId,
+        boundTextSourceId
+    );
+    if (canonicalTextUrl !== evidence.officialUrl) {
+        fail(`${arxivId} 的 filterScopeEvidence 官方 URL 非规范地址`);
+    }
+
+    // 严格通过 readFreshArxivRewriteSource 验证四个封存文件（权限 0600、单硬链、无软链、SHA 与清单一致）。
+    const stored = arxivSource.readFreshArxivRewriteSource({
+        rootDir: resolvedScopeRoot,
+        arxivId,
+        generation: SOURCE_GENERATION
+    });
+    if (stored.sourceManifestSha256 !== evidence.sourceManifestSha256
+        || stored.manifest.text.responseSha256 !== evidence.textSha256
+        || stored.manifest.pdf.responseSha256 !== evidence.pdfSha256
+        || stored.manifest.runtimeMetadata.responseSha256 !== evidence.runtimeSha256
+        || stored.manifest.text.url !== evidence.officialUrl
+        || stored.manifest.text.source !== evidence.source) {
+        fail(`${arxivId} 的 filterScopeEvidence 四文件 SHA-256 或官方 URL 与封存字节不匹配`);
+    }
+    const pdfSourceIdMatch = decodeURIComponent(new URL(stored.manifest.pdf.url).pathname)
+        .match(/^\/pdf\/(\d{4}\.\d{4,5}(?:v[1-9]\d*)?)(?:\.pdf)?$/);
+    arxivSource.officialUrl(stored.manifest.pdf.url, 'pdf', arxivId, pdfSourceIdMatch?.[1] || arxivId);
+
+    const manifestBytes = readPrivateBytes(path.join(stored.directory, arxivSource.MANIFEST_NAME), 'filter-scope 来源清单', 1024 * 1024);
+    const runtimeBytes = readPrivateBytes(path.join(stored.directory, arxivSource.RUNTIME_METADATA_NAME), 'filter-scope 来源元数据', 64 * 1024 * 1024);
+    if (sha256(manifestBytes) !== evidence.sourceManifestSha256
+        || sha256(runtimeBytes) !== evidence.runtimeSha256
+        || sha256(stored.textBytes) !== evidence.textSha256
+        || sha256(stored.pdf) !== evidence.pdfSha256) {
+        fail(`${arxivId} 的 filterScopeEvidence 原始字节校验失败`);
+    }
+
+    const root = safeDirectory(plan.sourcesDir, true, '每日来源存放目录');
+    const target = arxivSource.sourceDirectory(root, arxivId, SOURCE_GENERATION);
+    if (fs.existsSync(target)) {
+        const existing = arxivSource.readFreshArxivRewriteSource({ rootDir: root, arxivId, generation: SOURCE_GENERATION });
+        return { ...existing, status: 'recovered', fetched: false };
+    }
+    const paperDir = safeDirectory(path.join(root, arxivId), true, '论文来源目录');
+    const genName = arxivSource.generationName(SOURCE_GENERATION);
+    const temporary = path.join(paperDir, `.${genName}.${crypto.randomUUID()}.tmp`);
+    fs.mkdirSync(temporary, { mode: 0o700 });
+    try {
+        writePrivateSealedFile(temporary, arxivSource.TEXT_NAME, stored.textBytes);
+        writePrivateSealedFile(temporary, arxivSource.PDF_NAME, stored.pdf);
+        writePrivateSealedFile(temporary, arxivSource.RUNTIME_METADATA_NAME, runtimeBytes);
+        writePrivateSealedFile(temporary, arxivSource.MANIFEST_NAME, manifestBytes);
+        fsyncDirectoryBestEffort(temporary);
+        try {
+            fs.renameSync(temporary, target);
+        } catch (error) {
+            if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
+        }
+        if (fs.existsSync(temporary)) {
+            fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 2 });
+        }
+        fsyncDirectoryBestEffort(paperDir);
+        const materialized = arxivSource.readFreshArxivRewriteSource({
+            rootDir: root,
+            arxivId,
+            generation: SOURCE_GENERATION
+        });
+        if (materialized.sourceManifestSha256 !== evidence.sourceManifestSha256) {
+            fail(`${arxivId} 复用 filterScopeEvidence 落盘后清单 SHA 不一致`);
+        }
+        return { ...materialized, status: 'reused_filter_scope', fetched: false };
+    } catch (error) {
+        if (fs.existsSync(temporary)) {
+            fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 2 });
+        }
+        throw error;
+    }
+}
+
 async function captureDailyFreshSources(plan, options = {}) {
     if (!dailyFormats.header(plan, CONTRACT) || !Array.isArray(plan.paperIds)) fail('每日来源计划无效');
     const capture = options.capture || arxivSource.captureFreshArxivRewriteSource;
     if (typeof capture !== 'function') fail('需要来源捕获函数');
-    // 来源下载独立保留八路上限，增加模型分析并发不应使新日更在下载前失败。
     // 显式传入的非法值仍交给 bounded 拒绝，不把 0 当作默认配置。
-    const concurrency = options.concurrency ?? Math.min(8, Config.ANALYSIS_CONFIG.concurrency);
+    const concurrency = resolveDailyCaptureConcurrency(options);
     const skipLimit = options.skipLimit ?? sourceSkip.resolveSkipLimit();
     if (!Number.isSafeInteger(skipLimit) || skipLimit < 0 || skipLimit > sourceSkip.MAX_LIMIT) {
         fail('可跳过篇数必须是 0 到 5 之间的整数');
     }
+    const scopeReuseMap = options.sameRunScopeEvidenceById instanceof Map
+        ? options.sameRunScopeEvidenceById
+        : (options.sameRunScopeEvidenceById && typeof options.sameRunScopeEvidenceById === 'object'
+            ? new Map(Object.entries(options.sameRunScopeEvidenceById))
+            : null);
     const identity = analysisIdentity(plan);
     const skipped = [];
     const results = await bounded(plan.paperIds, concurrency, async arxivId => {
         let captured;
         try {
-            captured = await capture({ rootDir: plan.sourcesDir, arxivId, generation: SOURCE_GENERATION });
+            const reuseEntry = scopeReuseMap ? scopeReuseMap.get(arxivId) : null;
+            if (reuseEntry && !arxivSource.generationExists(plan.sourcesDir, arxivId, SOURCE_GENERATION)) {
+                captured = reuseSameRunFilterScopeSource(plan, arxivId, reuseEntry, options);
+            } else {
+                captured = await capture({ rootDir: plan.sourcesDir, arxivId, generation: SOURCE_GENERATION });
+            }
         } catch (error) {
             // 只有官方 PDF 在全部候选地址都 404 时才允许跳过；其他错误保持原样停止。
             if (!sourceSkip.isSkippableSourceError(error)
@@ -735,7 +947,7 @@ function withDailyFreshAnalysisContext(plan, callback, options = {}) {
 }
 
 module.exports = { savedPaidFingerprintOperatorCheckpoint, factFeedbackDirectory, SOURCE_GENERATION, DailyFreshSourcePlanError, stableHash,
-    createDailyFreshSourcePlan, captureDailyFreshSources, readDailyFreshSource, isPaperBoundToPlan, isPaperReusableForAnalysis,
+    createDailyFreshSourcePlan, captureDailyFreshSources, resolveDailyCaptureConcurrency, reuseSameRunFilterScopeSource, readDailyFreshSource, isPaperBoundToPlan, isPaperReusableForAnalysis,
     prepareDailyPaper, createDailyAnalyzeFn, withDailyFreshAnalysisContext,
     dailyFreshSourceReference, readDailyFreshSourcePlan, requireDailyFreshSourceRecoveryPlan, requireLockedDailyFreshSourceRecoveryPlan, requireFinalDailyFreshSourceRecoveryPlan, prepareDailyFreshSourceRecoveryPayload,
     withDailyFreshPaperSource, ephemeralReaderFigures, ephemeralPrimaryImage };

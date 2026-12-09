@@ -1400,8 +1400,78 @@ function comparePriorityTier1(left, right) {
     return 0;
 }
 
-function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy) {
+const SOFT_BUCKET_HEALTHY_MIN_PCT = 10;
+const activeInflightCounts = new Map();
+
+function resolveInflightKey(selectionOrAccountId, serviceId = null) {
+    if (selectionOrAccountId && typeof selectionOrAccountId === 'object') {
+        const acctId = String(selectionOrAccountId.accountId || '').trim();
+        const svcId = String(selectionOrAccountId.serviceId || serviceId || '').trim();
+        return acctId ? (svcId ? `${svcId}:${acctId}` : acctId) : '';
+    }
+    const acctId = String(selectionOrAccountId || '').trim();
+    const svcId = String(serviceId || '').trim();
+    return acctId ? (svcId ? `${svcId}:${acctId}` : acctId) : '';
+}
+
+function acquireInflight(selectionOrAccountId, serviceId = null) {
+    const key = resolveInflightKey(selectionOrAccountId, serviceId);
+    if (!key) return 0;
+    const next = (activeInflightCounts.get(key) || 0) + 1;
+    activeInflightCounts.set(key, next);
+    return next;
+}
+
+function releaseInflight(selectionOrAccountId, serviceId = null) {
+    const key = resolveInflightKey(selectionOrAccountId, serviceId);
+    if (!key) return 0;
+    const prev = activeInflightCounts.get(key) || 0;
+    const next = Math.max(0, prev - 1);
+    if (next === 0) activeInflightCounts.delete(key);
+    else activeInflightCounts.set(key, next);
+    return next;
+}
+
+function getInflightCount(selectionOrAccountId, serviceId = null) {
+    const key = resolveInflightKey(selectionOrAccountId, serviceId);
+    if (!key) return 0;
+    return activeInflightCounts.get(key) || 0;
+}
+
+function resetInflightCounts() {
+    activeInflightCounts.clear();
+}
+
+function resolveExpiryBucketWindowDays(options = {}) {
+    const raw = options.expiryBucketWindowDays !== undefined
+        ? options.expiryBucketWindowDays
+        : process.env.PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return 0;
+    const parsed = Number.parseInt(String(raw).trim(), 10);
+    if (!Number.isInteger(parsed) || parsed < 0) return 0;
+    return Math.min(7, parsed);
+}
+
+function beijingDateDiffDays(earlierDateStr, laterDateStr) {
+    if (!earlierDateStr || !laterDateStr) return Infinity;
+    if (earlierDateStr === laterDateStr) return 0;
+    const earlierMs = Date.parse(`${earlierDateStr}T00:00:00Z`);
+    const laterMs = Date.parse(`${laterDateStr}T00:00:00Z`);
+    if (!Number.isFinite(earlierMs) || !Number.isFinite(laterMs)) return Infinity;
+    return Math.round((laterMs - earlierMs) / DAY_MS);
+}
+
+function isHealthyForSoftBucket(evaluated, minHealthyPct = SOFT_BUCKET_HEALTHY_MIN_PCT) {
+    return Boolean(evaluated)
+        && evaluated.effectiveMonthlyRemainingPct >= minHealthyPct
+        && evaluated.effectiveWeeklyRemainingPct >= minHealthyPct
+        && evaluated.effectiveRolling5hRemainingPct >= minHealthyPct;
+}
+
+function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy, options = {}) {
     const accounts = service?.accounts || {};
+    const serviceId = typeof options.serviceId === 'string' ? options.serviceId : null;
+    const ignoreInflight = options.ignoreInflight === true;
     if (strategy !== 'equal_rotation') {
         const tier1 = [];
         for (let index = 0; index < orderedAccountIds.length; index += 1) {
@@ -1416,11 +1486,38 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
         if (tier1.length > 0) {
             tier1.sort((a, b) => comparePriorityTier1(a, b) || (a.index - b.index));
             const best = tier1[0];
-            const tied = tier1.filter(item => comparePriorityTier1(item, best) === 0);
-            let picked = best;
-            if (tied.length > 1 && affinityKey) {
-                const pickOffset = parseInt(sha256(affinityKey).slice(0, 8), 16) % tied.length;
-                picked = tied[pickOffset];
+            const windowDays = resolveExpiryBucketWindowDays(options);
+            const minHealthyPct = Number.isFinite(options.softBucketMinHealthyPct)
+                ? options.softBucketMinHealthyPct
+                : SOFT_BUCKET_HEALTHY_MIN_PCT;
+            const bestHealthy = isHealthyForSoftBucket(best.eval, minHealthyPct);
+            const softBucket = tier1.filter(item => {
+                if (item === best || comparePriorityTier1(item, best) === 0) return true;
+                if (!bestHealthy || !isHealthyForSoftBucket(item.eval, minHealthyPct)) return false;
+                const dayDiff = beijingDateDiffDays(
+                    best.eval.monthlyCycle.expiryBeijingDate,
+                    item.eval.monthlyCycle.expiryBeijingDate
+                );
+                return dayDiff >= 0 && dayDiff <= windowDays;
+            });
+            let candidates = softBucket;
+            if (!ignoreInflight && softBucket.length > 1) {
+                let minInflight = Infinity;
+                const withInflight = softBucket.map(item => {
+                    const count = getInflightCount(item.accountId, serviceId);
+                    if (count < minInflight) minInflight = count;
+                    return { item, inflight: count };
+                });
+                candidates = withInflight
+                    .filter(entry => entry.inflight === minInflight)
+                    .map(entry => entry.item);
+            }
+            let picked = candidates[0];
+            if (candidates.length > 1 && affinityKey) {
+                // 按规范 accountId 顺序稳定映射 paperId 亲和槽位，不受配置顺序或轻微额度波动漂移。
+                const stableCandidates = [...candidates].sort((a, b) => a.index - b.index);
+                const pickOffset = parseInt(sha256(affinityKey).slice(0, 8), 16) % stableCandidates.length;
+                picked = stableCandidates[pickOffset];
             }
             return { selectedIndex: picked.index, accountId: picked.accountId, selectionMode: 'expiry_priority', evaluated: picked.eval };
         }
@@ -1532,12 +1629,19 @@ function selectApiKey(apiKeys, endpoint, stateFile, options = {}) {
                 ([gid, g]) => gid !== identity.groupId && (nowMs - Number(g?.lastSelectedAtMs || 0)) > STALE_GROUP_MS
             );
             if (service && group && Number.isSafeInteger(group.rotationCursor) && !stalePruneNeeded) {
-                const candidate = choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy);
+                const candidate = choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy, {
+                    serviceId: identity.serviceId,
+                    expiryBucketWindowDays: options.expiryBucketWindowDays,
+                    softBucketMinHealthyPct: options.softBucketMinHealthyPct,
+                    ignoreInflight: options.ignoreInflight
+                });
                 if (candidate && candidate.selectionMode !== 'equal_rotation') {
                     const nextId = candidate.accountId;
                     const acctStatus = service.accounts?.[nextId]?.status;
                     const lastSelected = Number(group.lastSelectedAtMs || 0);
-                    const sameActiveOrAffinity = candidate.selectionMode === 'affinity' || group.activeAccountId === nextId;
+                    const sameActiveOrAffinity = candidate.selectionMode === 'affinity'
+                        || group.activeAccountId === nextId
+                        || (candidate.selectionMode === 'expiry_priority' && Boolean(affinityKey));
                     if (sameActiveOrAffinity && acctStatus !== 'quota_blocked'
                         && lastSelected > 0 && nowMs >= lastSelected && (nowMs - lastSelected) < 60_000) {
                         return {
@@ -1564,7 +1668,12 @@ function selectApiKey(apiKeys, endpoint, stateFile, options = {}) {
         const group = service.groups[identity.groupId] || { activeAccountId: null, switchedAt: null };
         service.groups[identity.groupId] = group;
 
-        const candidate = choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy);
+        const candidate = choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs, affinityKey, strategy, {
+            serviceId: identity.serviceId,
+            expiryBucketWindowDays: options.expiryBucketWindowDays,
+            softBucketMinHealthyPct: options.softBucketMinHealthyPct,
+            ignoreInflight: options.ignoreInflight
+        });
         if (!candidate) throw buildExhaustedError(service, orderedAccountIds, nowMs);
 
         const nextId = candidate.accountId;
@@ -2100,7 +2209,8 @@ function describePoolPriorities(apiKeys, endpoint, state, options = {}) {
     });
 
     const nextCandidate = choosePoolCandidate(
-        service, orderedAccountIds, group, new Set(), nowMs, '', strategy
+        service, orderedAccountIds, group, new Set(), nowMs, '', strategy,
+        { serviceId: identity.serviceId, ignoreInflight: true }
     );
     const nextSlot = nextCandidate ? slotById.get(nextCandidate.accountId) : null;
     const nextMode = nextCandidate ? nextCandidate.selectionMode : null;
@@ -2908,6 +3018,11 @@ module.exports = {
     resolveLiveSyncTimeoutMs,
     replaceCredentialHeaders,
     acquireStateLock,
+    acquireInflight,
+    releaseInflight,
+    getInflightCount,
+    resetInflightCounts,
+    SOFT_BUCKET_HEALTHY_MIN_PCT,
     selectApiKey,
     markQuotaExhausted,
     recordAccountUsage,

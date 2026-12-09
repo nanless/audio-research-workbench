@@ -810,7 +810,11 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
             [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
             SCORING_AUDIT_MAX_TOKENS,
             { temperature: SCORING_AUDIT_TEMPERATURE,
-                usageContext: { stage: 'scoringAudit', contentAttempt: attempt } }
+                usageContext: {
+                    ...(options.paperId ? { paperId: options.paperId } : {}),
+                    stage: 'scoringAudit',
+                    contentAttempt: attempt
+                } }
         );
         try {
             const parsedAudit = parseScoringAuditResult(raw, allowedEvidenceIds);
@@ -5439,8 +5443,9 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     : (conceptTermsContext ? EXTRACTION_REPAIR_TEMPERATURE : API_READER_REPAIR_TEMPERATURE),
                 ...(conceptTermsContext ? { reasoningStage: 'apiReaderConceptTerms' } : {}),
                 ...(!repairContext && transportFailures > 0
-                    && /aborted|ECONNRESET|ETIMEDOUT|REQUEST_STREAM_IDLE_TIMEOUT|socket hang up|Client network socket disconnected/i
-                        .test(String(recovered?.lastTransportError || ''))
+                    && (recovered?.lastTransportErrorCode === 'STREAM_300S_CUTOFF'
+                        || /STREAM_300S_CUTOFF|aborted|ECONNRESET|ETIMEDOUT|REQUEST_STREAM_IDLE_TIMEOUT|socket hang up|Client network socket disconnected/i
+                            .test(String(recovered?.lastTransportError || '')))
                     ? { reasoningEffortOverride: 'high' } : {}),
                 ...(ordinalCapability ? { readerTargetOrdinalCapability: ordinalCapability } : {}),
                 overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
@@ -9653,7 +9658,7 @@ function retainFinalTagCheckpoints(paper, analysisManifest) {
     paper.analysisStageCheckpoints = { structureRepair: structureCheckpointText, [tagRecord.checkpointKey]: tagCheckpointText };
 }
 
-function saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest = null) {
+function saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest = null, checkpointOptions = {}) {
     paper.analysisCheckpoint = String(analysis || '');
     paper.analysisManifest = analysisManifest;
     if (imageManifest) {
@@ -9661,8 +9666,14 @@ function saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest
         paper.imageManifest = sanitizedImageManifest;
         paper.analysisRecoveryImageManifest = sanitizedImageManifest;
     }
+    const omitStageKeys = checkpointOptions?.omitStageKeys instanceof Set
+        ? checkpointOptions.omitStageKeys
+        : new Set(Array.isArray(checkpointOptions?.omitStageKeys) ? checkpointOptions.omitStageKeys : []);
     paper.analysisStageCheckpoints = paper.analysisStageCheckpoints || {};
     for (const stage of RECOVERY_STAGE_ORDER) {
+        if (omitStageKeys.has(stage)) continue;
+        // apiReaderArticle 的正文检查点必须绑定评分完成后的非空主分析，不能被空字符串或评分前草稿占位。
+        if (stage === 'apiReaderArticle' && !paper.analysisCheckpoint) continue;
         const key = physicalRecoveryStage(analysisManifest, stage, paper.analysisStageCheckpoints);
         if (isRecoveryStageComplete(analysisManifest, stage)
             && typeof paper.analysisStageCheckpoints[key] !== 'string') {
@@ -9840,6 +9851,7 @@ function classifyModelRequestError(sourceError, config = DEEP_CONFIG) {
         return sourceError;
     }
     const transientCodes = new Set([
+        'STREAM_300S_CUTOFF',
         'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT',
         'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
         'REQUEST_DEADLINE_EXCEEDED', 'REQUEST_SOCKET_TIMEOUT',
@@ -9945,13 +9957,87 @@ function resolveConfiguredStageTemperature(config) {
     return API_TEMPERATURE;
 }
 
+const PAPER_STICKY_CACHE_STAGE_FAMILIES = Object.freeze({
+    primaryAnalysis: 'analysis',
+    revision: 'analysis',
+    tableRepair: 'analysis',
+    methodRepair: 'analysis',
+    structureRepair: 'analysis',
+    coreSummaryRepair: 'analysis',
+    tagSelection: 'analysis',
+    openSourceScan: 'opensource',
+    scoringAudit: 'scoring',
+    apiReaderArticle: 'reader',
+    apiReaderRepair: 'reader',
+    apiReaderConceptTerms: 'reader',
+    apiReaderImageProbe: 'reader'
+});
+
+function resolveRawPaperAffinityId(config) {
+    let raw = (typeof config?.affinityKey === 'string' && config.affinityKey.trim())
+        || (typeof config?.usageContext?.paperId === 'string' && config.usageContext.paperId.trim())
+        || '';
+    if (!raw) {
+        try {
+            const scoped = require('./lib/llm-usage.js').usageContext(config?.usageContext)?.paperId;
+            if (typeof scoped === 'string' && scoped.trim()) raw = scoped.trim();
+        } catch (_) { /* ignore */ }
+    }
+    if (!raw) return '';
+    return raw
+        .replace(/^arxiv:/i, '')
+        .replace(/^(\d{4}\.\d{4,5})v\d+$/i, '$1');
+}
+
+function resolvePromptCachePaperId(config) {
+    const raw = (typeof config?.usageContext?.paperId === 'string' && config.usageContext.paperId.trim())
+        || (typeof config?.affinityKey === 'string' && config.affinityKey.trim())
+        || resolveRawPaperAffinityId(config);
+    if (!raw) return '';
+    const withoutArxivPrefix = raw.replace(/^arxiv:/i, '');
+    const cleaned = withoutArxivPrefix.replace(/[^A-Za-z0-9._-]/g, '');
+    // 标准短 arXiv ID（如 2611.12345）直接保留可读形式；会议长 ID 或含冒号/非 ASCII 字符的 ID 使用无碰撞哈希后缀，避免前 24 字符全部冲突。
+    if (cleaned && cleaned.length <= 24 && cleaned === withoutArxivPrefix) {
+        return cleaned;
+    }
+    const prefix = cleaned.slice(0, 7) || 'p';
+    const digest = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+    return `${prefix}-${digest}`;
+}
+
 function buildStagePromptCacheKey(config) {
     const rawStage = config?.reasoningStage || config?.usageContext?.stage;
     const stage = typeof rawStage === 'string' ? rawStage.trim() : '';
     if (!stage) return undefined;
     const modelTag = String(config?.model || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24);
-    // 同阶段跨论文共享静态提示词前缀；同篇论文多阶段/重试通过 paperId 亲和槽位命中同一账号热缓存。
+    const stageFamily = PAPER_STICKY_CACHE_STAGE_FAMILIES[stage];
+    const paperId = stageFamily ? resolvePromptCachePaperId(config) : '';
+    if (paperId && stageFamily) {
+        // 同篇论文多阶段与重试共享 paper-sticky 前缀键，配对账号池 paperId 亲和路由提升 KV 缓存命中。
+        return `pd:paper:${paperId}:${stageFamily}:${modelTag}`.slice(0, 64);
+    }
+    // 同阶段跨论文共享静态提示词前缀；无 paperId 时保持原阶段前缀键。
     return `pd:${stage}:${modelTag}`;
+}
+
+function orderPaperStickyPromptPrefix(prompt) {
+    const text = String(prompt || '');
+    if (!text) return text;
+    // gap-fill.md: 把不可变的「论文原文」排在动态「已有分析」之前，使多轮审校与主分析共享稳定前缀。
+    const paperInputRe = /(<paper_input>[\s\S]*?\n\n)(已有分析：\n\n[\s\S]*?)(\n\n)(论文原文：\n\n[\s\S]*?)(\n<\/paper_input>)/;
+    if (paperInputRe.test(text)) {
+        return text.replace(paperInputRe, (_m, head, existingBlock, sep, sourceBlock, tail) =>
+            `${head}${sourceBlock}${sep}${existingBlock}${tail}`
+        );
+    }
+    // tag-repair.md: 把不可变的「论文原文证据：」/「论文原文：」排在动态「当前标签校验错误：」之前。
+    const tagRepairRe = /(当前标签校验错误：[\s\S]*?)(\n\n)(论文原文(?:证据)?：\n[\s\S]*?)(\n<\/paper_input>)/;
+    if (tagRepairRe.test(text)) {
+        return text.replace(tagRepairRe, (_m, feedbackBlock, sep, sourceBlock, tail) =>
+            `${sourceBlock}${sep}${feedbackBlock}${tail}`
+        );
+    }
+    return text;
 }
 
 function shouldTriggerScoringConsensus({ firstScore, previousRunScore = null, capsApplied = [] }) {
@@ -9959,8 +10045,25 @@ function shouldTriggerScoringConsensus({ firstScore, previousRunScore = null, ca
     if (firstScore >= 8.0) return true;
     const tierBoundaries = [6.0, 7.5, 8.5];
     if (tierBoundaries.some(boundary => Math.abs(firstScore - boundary) <= 0.2 + 1e-9)) return true;
-    if (Array.isArray(capsApplied) && capsApplied.length > 0) return true;
     if (Number.isFinite(previousRunScore) && Math.abs(firstScore - previousRunScore) > SCORING_STABILITY_THRESHOLD) {
+        return true;
+    }
+    if (Array.isArray(capsApplied) && capsApplied.length > 0) {
+        const deterministicCapRules = new Set([
+            'multi_component_without_direct_ablation',
+            'multi_component_with_partial_ablation',
+            'internal_evaluation_without_sample_scale',
+            'engineering_claim_without_measured_or_reusable_evidence',
+            'system_internal_without_measured_deployment'
+        ]);
+        const onlyDeterministicCaps = capsApplied.every(cap => {
+            const rule = typeof cap === 'string' ? cap : cap?.rule;
+            return typeof rule === 'string' && deterministicCapRules.has(rule);
+        });
+        const farFromBoundaries = tierBoundaries.every(boundary => Math.abs(firstScore - boundary) >= 0.4 - 1e-9);
+        if (firstScore < 7.0 && onlyDeterministicCaps && farFromBoundaries) {
+            return false;
+        }
         return true;
     }
     return false;
@@ -10051,23 +10154,27 @@ async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RET
 
                 if (attempt < maxRetries) {
                     const disconnectCode = String(classified.code || '').toUpperCase();
-                    const isLongGatewayDrop = (classified.category === 'network' || classified.category === 'stream_terminal')
-                        && (disconnectCode === 'ECONNRESET'
-                            || disconnectCode === 'ETIMEDOUT'
-                            || disconnectCode === 'REQUEST_STREAM_IDLE_TIMEOUT'
-                            || /socket hang up|ECONNRESET/i.test(String(classified.message || '')));
+                    const isStream300sCutoff = disconnectCode === 'STREAM_300S_CUTOFF';
+                    const isLongGatewayDrop = isStream300sCutoff
+                        || ((classified.category === 'network' || classified.category === 'stream_terminal')
+                            && (disconnectCode === 'ECONNRESET'
+                                || disconnectCode === 'ETIMEDOUT'
+                                || disconnectCode === 'REQUEST_STREAM_IDLE_TIMEOUT'
+                                || /socket hang up|ECONNRESET/i.test(String(classified.message || ''))));
                     const currentResolvedEffort = reasoningEffortOverride || resolveStageReasoningEffort(
                         process.env.PD_OPENAI_RESPONSES_REASONING_EFFORT,
                         cfg.model,
                         stageName
                     );
                     if (apiType === 'openai_responses'
-                        && stageName === 'apiReaderArticle'
-                        && isLongGatewayDrop
-                        && attemptElapsedMs >= 240_000
+                        && (stageName === 'apiReaderArticle' || stageName === 'primaryAnalysis')
+                        && (isStream300sCutoff || (isLongGatewayDrop && attemptElapsedMs >= 240_000))
                         && currentResolvedEffort === 'xhigh') {
                         reasoningEffortOverride = 'high';
-                        console.log(`    [api] ⬇️  单次长文请求耗时 ${(attemptElapsedMs / 1000).toFixed(1)}s 触及网关上限，下一次传输重试降档 reasoning.effort: xhigh → high`);
+                        const elapsedSec = Number.isFinite(classified.elapsedActiveMs)
+                            ? (classified.elapsedActiveMs / 1000).toFixed(1)
+                            : (attemptElapsedMs / 1000).toFixed(1);
+                        console.log(`    [api] ⬇️  ${stageName} 单次请求耗时 ${elapsedSec}s 触及网关上限 (${disconnectCode || 'GATEWAY_DROP'})，下一次传输重试降档 reasoning.effort: xhigh → high`);
                     }
                     const delay = Math.pow(2, attempt) * API_RETRY_BASE_DELAY_MS;
                     if (getActiveRemainingTimeoutMs(overallTimeoutMs, budget.elapsedMs()) <= delay) {
@@ -10093,7 +10200,8 @@ async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RET
             const isSinglePaperTransientDisconnect = (
                 lastError.category === 'network' || lastError.category === 'stream_terminal'
             ) && (
-                disconnectCode === 'ECONNRESET'
+                disconnectCode === 'STREAM_300S_CUTOFF'
+                || disconnectCode === 'ECONNRESET'
                 || disconnectCode === 'ETIMEDOUT'
                 || disconnectCode === 'REQUEST_STREAM_IDLE_TIMEOUT'
                 || /socket hang up|ECONNRESET/i.test(String(lastError.message || ''))
@@ -10220,6 +10328,9 @@ async function _callModelOnce(messages, maxTokens, config, budget, apiType, time
                     maxResponseBytes,
                     apiKeys: Array.isArray(config.apiKeys) ? config.apiKeys : [config.key].filter(Boolean),
                     accountPoolStateFile: require('./config.js').FILES.llmAccountPoolState,
+                    ...(resolveRawPaperAffinityId(config)
+                        ? { affinityKey: resolveRawPaperAffinityId(config) }
+                        : {}),
                     usageContext: config.usageContext,
                     usageSink: config.usageSink,
                     usageDirectory: config.usageDirectory,
@@ -10289,6 +10400,12 @@ async function callModel(messages, maxTokens = 8000, options = {}) {
         usageContext: options.usageContext,
         ...(typeof options.reasoningStage === 'string' && options.reasoningStage.trim()
             ? { reasoningStage: options.reasoningStage.trim() }
+            : {}),
+        ...(typeof options.reasoningEffortOverride === 'string' && options.reasoningEffortOverride.trim()
+            ? { reasoningEffortOverride: options.reasoningEffortOverride.trim() }
+            : {}),
+        ...(typeof options.affinityKey === 'string' && options.affinityKey.trim()
+            ? { affinityKey: options.affinityKey.trim() }
             : {}),
         ...(typeof options.promptCacheKey === 'string' && options.promptCacheKey.trim()
             ? { promptCacheKey: options.promptCacheKey.trim() }
@@ -11675,6 +11792,364 @@ function validateSavedScoringAuditCandidate(paper, analysisManifest, handle, can
         savedScoringAuditFirstRequestBody(original, scoringInputAnalysis, scoringEvidenceContext));
 }
 
+function isParallelReaderBranchEnabled(env = process.env) {
+    const raw = String(env?.PD_PARALLEL_READER_BRANCH ?? '').trim().toLowerCase();
+    return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+function isPrimaryStreamCutoffRetry(analysisManifest) {
+    const stage = analysisManifest?.stages?.primaryAnalysis;
+    if (!stage || stage.status === 'complete') return false;
+    return String(stage.errorCode || '').toUpperCase() === 'STREAM_300S_CUTOFF'
+        || /STREAM_300S_CUTOFF/i.test(String(stage.error || ''));
+}
+
+const DETERMINISTIC_OSS_IGNORED_HOSTS = new Set([
+    'arxiv.org', 'www.arxiv.org', 'orcid.org', 'www.orcid.org',
+    'creativecommons.org', 'w3.org', 'www.w3.org', 'ieee.org', 'ieeexplore.ieee.org',
+    'acm.org', 'dl.acm.org', 'springer.com', 'link.springer.com', 'openreview.net',
+    'semanticscholar.org', 'www.semanticscholar.org', 'aclanthology.org',
+    'isca-archive.org', 'www.isca-archive.org', 'neurips.cc', 'proceedings.mlr.press',
+    'scholar.google.com', 'doi.org', 'dx.doi.org'
+]);
+
+function canUseDeterministicOpenSourceScan(paper, sourceText) {
+    if (paper?.source === 'conference') return true;
+    const text = String(sourceText || '');
+    if (!text.trim()) return false;
+    try {
+        if (require('./lib/daily-fact-review').reviewFeedback('openSourceScan', getPaperArxivId(paper))) {
+            return false;
+        }
+    } catch (_) { /* ignore */ }
+    if (typeof extractPaperSourceRepositoryCandidates === 'function'
+        && extractPaperSourceRepositoryCandidates(text).length > 0) {
+        return false;
+    }
+    if (resolveMetadataResourceLinks(paper).length > 0
+        || String(paper?.hf_project_page || '').trim()
+        || String(paper?.hf_github_repo || '').trim()) {
+        return false;
+    }
+    if (typeof paper?.comment === 'string' && /https?:\/\/|github|hugging|demo|code|project/i.test(paper.comment)) {
+        return false;
+    }
+    // 检查是否含任何非学术引用 URL 或常见仓库/演示/开源承诺线索；零歧义时直接确定性生成。
+    for (const match of text.matchAll(/https?:\/\/([a-z0-9.-]+)(?:\/[^\s<>()\[\]{}"']*)?/gi)) {
+        const host = String(match[1] || '').toLowerCase();
+        const full = String(match[0] || '').toLowerCase();
+        if (full.includes('10.5281/zenodo.')) return false;
+        if (!DETERMINISTIC_OSS_IGNORED_HOSTS.has(host)) return false;
+    }
+    if (/\b(?:github\.com|github\.io|gitlab\.com|huggingface\.co|hf\.co|modelscope\.cn|zenodo\.org|colab\.research\.google\.com|kaggle\.com|bitbucket\.org|sourceforge\.net|sites\.google\.com|4open\.science|drive\.google\.com|osf\.io|figshare\.com|project\s+page|demo\s+page|companion\s+(?:web)?site|audio\s+samples?|sound\s+examples?|listening\s+samples?|source\s+code|open[- ]?sourc(?:e|ed|ing)|publicly\s+available|available\s+upon|upon\s+acceptance|upon\s+publication|make\s+(?:[\w-]+\s+){0,5}available|releas(?:e|ed|es|ing)|publish(?:ed|es|ing)?|(?:code|weights?|checkpoints?|models?|datasets?|corpus|scripts?|implementation|demo)\s+(?:is|are|will\s+be|has\s+been|have\s+been)?\s*(?:available|provided))\b/i.test(text)) {
+        return false;
+    }
+    return true;
+}
+
+async function runDemoLinkScanProbes(paper, analysis, options = {}) {
+    const inspectDemo = options.inspectDemoPageDetailed || inspectDemoPageDetailed;
+    const probeSpace = options.probeHuggingFaceSpaceStatus || probeHuggingFaceSpaceStatus;
+    const probeArtifact = options.probeRepositoryArtifactsDetailed || probeRepositoryArtifactsDetailed;
+    const initialLinks = resolveMetadataResourceLinks(paper);
+    let demoFoundLinks = [...initialLinks];
+    const demoScanFailures = [];
+    const audioDemoProbes = [];
+    const artifactProbes = [];
+
+    const hasPrimaryOpenSource = hasOpenSourceLinks(analysis);
+    const demoUrls = resolveDemoPageCandidates(paper, analysis);
+    const hfSpaceUrls = extractHuggingFaceSpaceUrls(analysis);
+
+    if (!hasPrimaryOpenSource && demoUrls.length > 0) {
+        console.log(`    [deep] 🔍 发现 ${demoUrls.length} 个 demo 页面，并发检查开源链接与音频演示能力...`);
+        const allOpenSourceLinks = [...demoFoundLinks];
+        const targets = demoUrls.slice(0, 3);
+        const demoSettled = await Promise.allSettled(targets.map(async url => {
+            let isRawReadme = false;
+            try {
+                isRawReadme = new URL(url).hostname.toLowerCase() === 'raw.githubusercontent.com';
+            } catch (_) {
+                isRawReadme = true;
+            }
+            const allowProjectPageRepos = !isRawReadme;
+            const detail = await inspectDemo(url, {
+                probeAudioSamples: !isRawReadme,
+                probeSpaceStatus: !isRawReadme
+            });
+            return { url, allowProjectPageRepos, detail };
+        }));
+        for (let i = 0; i < demoSettled.length; i++) {
+            const settled = demoSettled[i];
+            const url = targets[i];
+            if (settled.status === 'rejected') {
+                const e = settled.reason;
+                if (e?.code !== 'DEMO_TRANSIENT_FAILURE') throw e;
+                demoScanFailures.push({ url, error: e.message });
+                console.log(`    [deep] ℹ️  Demo 暂不可达，按 unavailable 记录并继续: ${url}`);
+                continue;
+            }
+            const { allowProjectPageRepos, detail } = settled.value;
+            const links = (detail.links || [])
+                .filter(link => isMetadataResourceDiscoveryLink(paper, link, { allowProjectPageRepos }));
+            allOpenSourceLinks.push(...links);
+            if (detail.audioDemo && (
+                detail.audioDemo.audioTagCount > 0
+                || detail.audioDemo.audioSampleCount > 0
+                || detail.audioDemo.hasBaselineComparison
+                || (Array.isArray(detail.audioDemo.spaceStatuses) && detail.audioDemo.spaceStatuses.length > 0)
+            )) {
+                audioDemoProbes.push({
+                    url: detail.finalUrl || url,
+                    ...(detail.finalUrl && detail.finalUrl !== url ? { originalUrl: url } : {}),
+                    reachable: detail.reachable,
+                    ...detail.audioDemo
+                });
+            }
+        }
+        demoFoundLinks = [...new Set(allOpenSourceLinks)];
+        if (allOpenSourceLinks.length > 0) {
+            console.log(`    [deep] ✅ 从 demo 页面发现 ${demoFoundLinks.length} 个开源链接`);
+        } else {
+            console.log(`    [deep] ℹ️  demo 页面未发现开源链接`);
+        }
+    } else if (hasPrimaryOpenSource) {
+        const audioPageCandidates = demoUrls.filter(u => {
+            try { return new URL(u).hostname.toLowerCase() !== 'raw.githubusercontent.com'; }
+            catch (_) { return false; }
+        }).slice(0, 2);
+        const audioSettled = await Promise.allSettled(audioPageCandidates.map(async url => ({
+            url,
+            detail: await inspectDemo(url, { probeAudioSamples: true, probeSpaceStatus: true })
+        })));
+        for (let i = 0; i < audioSettled.length; i++) {
+            const settled = audioSettled[i];
+            const url = audioPageCandidates[i];
+            if (settled.status === 'rejected') {
+                const e = settled.reason;
+                if (e?.code !== 'DEMO_TRANSIENT_FAILURE') throw e;
+                demoScanFailures.push({ url, error: e.message });
+                continue;
+            }
+            const { detail } = settled.value;
+            if (detail.audioDemo && (
+                detail.audioDemo.audioTagCount > 0
+                || detail.audioDemo.audioSampleCount > 0
+                || detail.audioDemo.hasBaselineComparison
+                || (Array.isArray(detail.audioDemo.spaceStatuses) && detail.audioDemo.spaceStatuses.length > 0)
+            )) {
+                audioDemoProbes.push({
+                    url: detail.finalUrl || url,
+                    ...(detail.finalUrl && detail.finalUrl !== url ? { originalUrl: url } : {}),
+                    reachable: detail.reachable,
+                    ...detail.audioDemo
+                });
+            }
+        }
+    }
+
+    const alreadyProbedSpaces = new Set(
+        audioDemoProbes.flatMap(p => (p.spaceStatuses || []).map(s => s.spaceUrl))
+    );
+    const pendingSpaces = hfSpaceUrls.slice(0, 2).filter(spaceUrl => !alreadyProbedSpaces.has(spaceUrl));
+    if (pendingSpaces.length > 0) {
+        const spaceSettled = await Promise.allSettled(pendingSpaces.map(async spaceUrl => ({
+            spaceUrl,
+            status: await probeSpace(spaceUrl)
+        })));
+        for (const settled of spaceSettled) {
+            if (settled.status === 'rejected') throw settled.reason;
+            const { spaceUrl, status } = settled.value;
+            audioDemoProbes.push({
+                url: spaceUrl,
+                reachable: status.ok,
+                audioTagCount: 0,
+                audioSampleCount: 0,
+                sampleUrls: [],
+                audioFormats: [],
+                hasBaselineComparison: false,
+                comparisonSystems: [],
+                spaceUrls: [spaceUrl],
+                spaceStatuses: [status]
+            });
+        }
+    }
+
+    const artifactCandidateUrls = extractArtifactProbeCandidateUrls(analysis, demoFoundLinks).slice(0, 4);
+    if (artifactCandidateUrls.length > 0) {
+        const nonGithubIndexed = [];
+        const githubIndexed = [];
+        artifactCandidateUrls.forEach((artifactUrl, index) => {
+            if (/^https:\/\/(?:www\.)?github\.com\//i.test(artifactUrl)) {
+                githubIndexed.push({ index, url: artifactUrl });
+            } else {
+                nonGithubIndexed.push({ index, url: artifactUrl });
+            }
+        });
+        const orderedProbeResults = new Array(artifactCandidateUrls.length).fill(null);
+        const nonGithubTask = Promise.allSettled(nonGithubIndexed.map(async ({ index, url }) => {
+            const probeResult = await probeArtifact(url);
+            if (probeResult && probeResult.platform !== 'unsupported') {
+                orderedProbeResults[index] = probeResult;
+            }
+        }));
+        const githubTask = (async () => {
+            let githubRateLimited = false;
+            for (const { index, url } of githubIndexed) {
+                if (githubRateLimited) continue;
+                const probeResult = await probeArtifact(url);
+                if (probeResult && probeResult.platform !== 'unsupported') {
+                    if (probeResult.platform === 'github' && probeResult.rateLimited === true) {
+                        githubRateLimited = true;
+                    }
+                    orderedProbeResults[index] = probeResult;
+                }
+            }
+        })();
+        const [nonGithubSettled] = await Promise.all([nonGithubTask, githubTask]);
+        const nonGithubRejected = nonGithubSettled.find(item => item.status === 'rejected');
+        if (nonGithubRejected) throw nonGithubRejected.reason;
+        for (const probeResult of orderedProbeResults) {
+            if (probeResult) artifactProbes.push(probeResult);
+        }
+    }
+
+    return { demoFoundLinks, demoScanFailures, audioDemoProbes, artifactProbes };
+}
+
+const BRANCH_A_STAGE_KEYS = Object.freeze([
+    'primaryAnalysis', 'openSourceScan', 'demoLinkScan', 'revision',
+    'tableRepair', 'methodRepair', 'structureRepair', 'tagSelection', 'taxonomySeal', 'coreSummaryRepair'
+]);
+const BRANCH_B_PAPER_FIELDS = Object.freeze([
+    'apiReaderArticle', 'apiReaderPlan', 'apiReaderFigures',
+    'apiReaderAuthors', 'apiReaderResources', 'apiReaderArticleSha256', 'apiReaderPlanSha256'
+]);
+const BRANCH_B_CONTRACT_KEYS = Object.freeze([
+    'apiReaderArticle', 'apiReaderSourceBindings', 'apiReaderAuthorIdentity',
+    'apiReaderResourceIdentity', 'readerResourceClaims', 'apiReaderFigurePersistence'
+]);
+
+function mergeDualBranchStateToCanonical(targetPaper, targetManifest, branchAState, branchBState) {
+    if (!targetManifest.stages) targetManifest.stages = {};
+    if (!targetPaper.analysisStageCheckpoints) targetPaper.analysisStageCheckpoints = {};
+
+    if (branchAState && typeof branchAState === 'object') {
+        if (typeof branchAState.analysisCheckpoint === 'string') {
+            targetPaper.analysisCheckpoint = branchAState.analysisCheckpoint;
+        }
+        if (branchAState.analysisStageCheckpoints && typeof branchAState.analysisStageCheckpoints === 'object') {
+            for (const key of BRANCH_A_STAGE_KEYS) {
+                if (typeof branchAState.analysisStageCheckpoints[key] === 'string') {
+                    targetPaper.analysisStageCheckpoints[key] = branchAState.analysisStageCheckpoints[key];
+                }
+            }
+        }
+        if (branchAState.analysisManifest?.stages) {
+            for (const key of BRANCH_A_STAGE_KEYS) {
+                if (branchAState.analysisManifest.stages[key] !== undefined) {
+                    targetManifest.stages[key] = structuredClone(branchAState.analysisManifest.stages[key]);
+                }
+            }
+        }
+        if (branchAState.analysisManifest?.contracts) {
+            targetManifest.contracts = { ...(targetManifest.contracts || {}) };
+            for (const [k, v] of Object.entries(branchAState.analysisManifest.contracts)) {
+                if (!BRANCH_B_CONTRACT_KEYS.includes(k)) {
+                    targetManifest.contracts[k] = structuredClone(v);
+                }
+            }
+        }
+    }
+
+    if (branchBState && typeof branchBState === 'object') {
+        const bPaper = branchBState.paper || branchBState;
+        const bManifest = branchBState.analysisManifest || bPaper?.analysisManifest;
+        for (const field of BRANCH_B_PAPER_FIELDS) {
+            if (bPaper && bPaper[field] !== undefined) {
+                targetPaper[field] = bPaper[field];
+            }
+        }
+        if (bManifest?.stages?.apiReaderArticle !== undefined) {
+            targetManifest.stages.apiReaderArticle = structuredClone(bManifest.stages.apiReaderArticle);
+        }
+        if (bManifest?.contracts) {
+            targetManifest.contracts = { ...(targetManifest.contracts || {}) };
+            for (const key of BRANCH_B_CONTRACT_KEYS) {
+                if (bManifest.contracts[key] !== undefined) {
+                    targetManifest.contracts[key] = structuredClone(bManifest.contracts[key]);
+                }
+            }
+        }
+        if (bPaper) {
+            transferDeferredReaderCandidate(bPaper, targetPaper);
+        }
+    }
+    return { paper: targetPaper, analysisManifest: targetManifest };
+}
+
+async function executeDualBranchAnalysisAndReader({ runBranchA, runBranchB, onMerge = null, requestStop = null }) {
+    const stopControl = require('./lib/analysis-stop-control');
+    const triggerStop = typeof requestStop === 'function' ? requestStop : stopControl.requestAnalysisStop;
+    const stopCode = stopControl.CODE;
+
+    const guardedBranchA = async () => {
+        try {
+            const value = await runBranchA();
+            if (value?.primaryFailureResult?.errorScope === 'run') {
+                triggerStop(value.primaryFailureResult.errorCode || 'primary_run_scope_error');
+            }
+            return value;
+        } catch (error) {
+            if (error?.scope === 'run' && error?.code !== stopCode) {
+                triggerStop(error.code || 'branch_a_run_scope_error');
+            }
+            throw error;
+        }
+    };
+
+    const guardedBranchB = async () => {
+        try {
+            return await runBranchB();
+        } catch (error) {
+            if (error?.scope === 'run' && error?.code !== stopCode) {
+                triggerStop(error.code || 'branch_b_run_scope_error');
+            }
+            throw error;
+        }
+    };
+
+    const [branchAOutcome, branchBOutcome] = await Promise.allSettled([
+        Promise.resolve().then(guardedBranchA),
+        Promise.resolve().then(guardedBranchB)
+    ]);
+    if (typeof onMerge === 'function') {
+        await onMerge({ branchAOutcome, branchBOutcome });
+    }
+    const errA = branchAOutcome.status === 'rejected' ? branchAOutcome.reason : null;
+    const errB = branchBOutcome.status === 'rejected' ? branchBOutcome.reason : null;
+    const primaryIsRunScope = branchAOutcome.status === 'fulfilled'
+        && branchAOutcome.value?.primaryFailureResult?.errorScope === 'run';
+
+    // 优先保留根因 scope='run' 错误（不被同批触发的 ANALYSIS_STOP_REQUESTED 或普通论文级错误掩盖）。
+    if (errA?.scope === 'run' && errA?.code !== stopCode) throw errA;
+    if (errB?.scope === 'run' && errB?.code !== stopCode) throw errB;
+    if (primaryIsRunScope) {
+        return {
+            branchA: branchAOutcome.value,
+            branchB: branchBOutcome.status === 'fulfilled' ? branchBOutcome.value : null
+        };
+    }
+    if (errA?.scope === 'run') throw errA;
+    if (errB?.scope === 'run') throw errB;
+    if (errA) throw errA;
+    if (errB) throw errB;
+    return {
+        branchA: branchAOutcome.value,
+        branchB: branchBOutcome.value
+    };
+}
+
 /**
  * 深度分析单篇论文（全文 + 图片）
  */
@@ -12190,6 +12665,321 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         const error = new Error('原Reader纠错恢复缺少可复用的主分析检查点，保留未完成记录');
         error.code = 'READER_UPSTREAM_PRIMARY_NOT_REUSABLE'; error.retryable = false; throw error;
     }
+
+    const executeApiReaderStageInto = async (
+        targetPaper,
+        targetManifest,
+        {
+            analysisText,
+            verifiedResources,
+            readerCapabilityPolicy: policyForReader,
+            naturalResourceProse: naturalProseForReader,
+            evidenceContext: evidenceForReader,
+            fingerprint: fingerprintForReader,
+            recordConsistencyNow = true,
+            persistCheckpointNow = true
+        }
+    ) => {
+        let generatedReaderResult = null;
+        let readerGenerationCompleted = false;
+        try {
+            targetPaper.apiReaderResources = verifiedResources;
+            const generateReader = () => generateApiReaderArticleDetailed(
+                targetPaper, analysisText, evidenceForReader, {
+                    naturalResourceProse: naturalProseForReader,
+                    ...(options.resolvedReaderCandidate !== undefined ? { resolvedReaderCandidate: options.resolvedReaderCandidate, resolvedReaderCandidateParent } : {}),
+                    structuredArtifacts: sourceDetails.structuredArtifacts,
+                    sourceText: rawTextForAnalysis,
+                    reviewFeedback: require('./lib/daily-fact-review').reviewFeedback('apiReaderArticle', arxivId)
+                }
+            );
+            generatedReaderResult = await (replayCombinedReaderOnly
+                ? require('./lib/analysis-stop-control').withModelRequestsForbidden(generateReader) : generateReader());
+            readerGenerationCompleted = true;
+            const injectedReaderResult = injectApiReaderFigures(
+                generatedReaderResult,
+                sourceDetails.structuredArtifacts,
+                arxivId,
+                { textOnly: isReaderTextOnlyPaper(targetPaper) }
+            );
+            const directContext = require('./lib/direct-rewrite-analysis-context.js');
+            const directMaterializer = directContext.directReaderMaterializer();
+            const freshContext = require('./lib/fresh-analysis-context.js');
+            const figureEvidenceList = Array.isArray(generatedReaderResult.imageEvidence)
+                ? generatedReaderResult.imageEvidence : [];
+            const dailyFigureEvidence = freshContext.isDailyFreshSourceScope()
+                ? new Set(figureEvidenceList
+                    .filter(item => item?.kind === 'figure' && item.status === 'ready')
+                    .map(item => `${item.ordinal}\u0000${item.url}`))
+                : null;
+            const historicalPermanentFailedFigures = !dailyFigureEvidence && freshContext.isSealedFourFileArxivScope()
+                ? new Set([
+                    ...figureEvidenceList
+                        .filter(item => item?.kind === 'figure' && item.status && item.status !== 'ready')
+                        .map(item => `${item.ordinal}\u0000${item.url}`),
+                    ...(imageManifest?.downloadOutcomes || [])
+                        .filter(item => item?.status === 'permanent_reject' && item.url)
+                        .map(item => item.url)
+                ])
+                : null;
+            const figuresForMaterialization = dailyFigureEvidence
+                ? injectedReaderResult.figures.filter(figure => (
+                    dailyFigureEvidence.has(`${figure.ordinal}\u0000${figure.url}`)
+                ))
+                : historicalPermanentFailedFigures && historicalPermanentFailedFigures.size > 0
+                    ? injectedReaderResult.figures.filter(figure => (
+                        !historicalPermanentFailedFigures.has(`${figure.ordinal}\u0000${figure.url}`)
+                        && !historicalPermanentFailedFigures.has(figure.url)
+                    ))
+                    : injectedReaderResult.figures;
+            const materializedFigures = directContext.getDirectRewriteAnalysisContext()
+                ? bindDirectApiReaderFiguresToEvidence(
+                    figuresForMaterialization,
+                    generatedReaderResult.imageEvidence
+                )
+                : await (directMaterializer || materializeApiReaderFigures)(
+                    figuresForMaterialization, arxivId
+                );
+            const materializedFigureOrdinals = new Set(
+                materializedFigures.map(item => item.ordinal)
+            );
+            const readerResult = {
+                ...injectedReaderResult,
+                plan: {
+                    ...injectedReaderResult.plan,
+                    figurePlacements: (injectedReaderResult.plan.figurePlacements || [])
+                        .filter(item => materializedFigureOrdinals.has(item.figureOrdinal))
+                },
+                article: pruneUnmaterializedApiReaderFigureBlocks(
+                    injectedReaderResult.article,
+                    injectedReaderResult.figures,
+                    materializedFigures
+                ),
+                figures: directContext.getDirectRewriteAnalysisContext()
+                    ? materializedFigures.map(directContext.stripEphemeralFigureFields)
+                    : materializedFigures
+            };
+            require('./lib/daily-fact-review').validateRepairedClaims('apiReaderArticle', readerResult.article, arxivId);
+            enforceReaderResourceClaims(readerResourceClaimDraftFromArticle(readerResult.plan, readerResult.article),
+                verifiedResources, rawTextForAnalysis);
+            const previousOperatorReaderStage = structuredClone(targetManifest.stages.apiReaderArticle);
+            const previousSupersededOperatorProof = (
+                previousOperatorReaderStage?.ordinalPatchHistory?.reason === 'operator-correction-supersedes-ordinal-completion'
+                && previousOperatorReaderStage.ordinalPatchHistory.previousCompletionProof
+            ) ? previousOperatorReaderStage.ordinalPatchHistory.previousCompletionProof : null;
+            const operatorSupersedes = require('./lib/daily-reader-operator-correction').hasOperatorProof(readerResult.operatorCorrectionProof);
+            const previousOperatorCompletionProof = operatorSupersedes
+                ? previousOperatorReaderStage?.ordinalCompletionProof
+                    || previousSupersededOperatorProof
+                    || (readerResult.ordinalPatchCompilations?.length
+                        ? require('./lib/reader-target-ordinal-patch').verifiedSupersededCompletionPointer(targetPaper)
+                        : null)
+                : null;
+            if (require('./lib/daily-reader-operator-correction').hasOperatorProof(readerResult.operatorCorrectionProof)
+                && !readerResult.ordinalPatchCompilations?.length
+                && (previousOperatorReaderStage?.ordinalCompletionProof || targetPaper.readerRevisionHistory?.completionProof)) {
+                throw new Error('Zero-record operator replacement of an ordinary completion requires the authenticated Reader-only refresh finalizer');
+            }
+            targetPaper.apiReaderArticle = readerResult.article;
+            targetPaper.apiReaderPlan = readerResult.plan;
+            targetPaper.apiReaderFigures = readerResult.figures;
+            if (directContext.getDirectRewriteAnalysisContext()) {
+                directContext.assertNoPersistentFigureFields(targetPaper.apiReaderFigures);
+            }
+            targetPaper.apiReaderAuthors = resolveVerifiedReaderAuthors(targetPaper, sourceDetails, {
+                conferencePdfAuthorParserVersion: preferredConferenceAuthorParserVersion(targetPaper, sourceDetails)
+            });
+            if (!targetPaper.apiReaderResources
+                || targetPaper.apiReaderResources.sourceTextSha256 !== targetPaper.sourceSha256) {
+                targetPaper.apiReaderResources = verifiedResources;
+            }
+            if (targetManifest.stages.openSourceScan) {
+                readerIdentityFormat.assignOpenSourceBinding(targetManifest.stages.openSourceScan, targetPaper.apiReaderResources);
+                targetManifest.stages.openSourceScan.resourceEvidenceSha256 =
+                    targetPaper.apiReaderResources.identitySha256;
+            }
+            targetPaper.apiReaderArticleSha256 = crypto.createHash('sha256')
+                .update(readerResult.article).digest('hex');
+            targetPaper.apiReaderPlanSha256 = stableFingerprint(readerResult.plan);
+            if (recordConsistencyNow) {
+                recordCrossStageConsistencyWarnings(targetPaper, analysisText, readerResult.article, readerResult.plan, {
+                    manifestStage: targetManifest.stages?.apiReaderArticle
+                });
+            }
+            targetManifest.contracts = {
+                ...(targetManifest.contracts || {}),
+                apiReaderArticle: readerResult.plan.contract,
+                apiReaderSourceBindings: readerResult.plan.sourceBindingsContract,
+                apiReaderAuthorIdentity: targetPaper.apiReaderAuthors.identity.contract,
+                apiReaderResourceIdentity: targetPaper.apiReaderResources.contract,
+                readerResourceClaims: API_READER_RESOURCE_CLAIMS_CONTRACT,
+                ...(directContext.getDirectRewriteAnalysisContext()
+                    ? { apiReaderFigurePersistence: directContext.EPHEMERAL_FIGURE_PERSISTENCE_CONTRACT }
+                    : {})
+            };
+            const apiReaderWriteContract = currentPromptTextContract('apiReaderArticle');
+            const apiReaderWriteRepairContract = currentPromptTextContract('apiReaderRepair');
+            const conceptTermsBindings = require('./lib/reader-repair').conceptTermsRepairPromptBindings(readerResult.draftOrderMappings);
+            const apiReaderWriteFingerprint = buildApiReaderExecutionFingerprint(
+                buildApiReaderBaseFingerprint(
+                    apiReaderWriteContract, apiReaderWriteRepairContract, arxivId),
+                evidenceForReader,
+                sourceDetails.structuredArtifacts,
+                policyForReader,
+                targetManifest.stages.apiReaderArticle,
+                naturalProseForReader
+            );
+            markRecoveryStage(targetManifest, 'apiReaderArticle', 'complete', {
+                fingerprint: apiReaderWriteFingerprint,
+                ...require('./lib/daily-fact-review').fingerprintFields('apiReaderArticle'),
+                ...(boundFactReview ? { reviewFeedbackSha256: crypto.createHash('sha256').update(
+                    require('./lib/daily-fact-review').reviewFeedback('apiReaderArticle', arxivId)).digest('hex') } : {}),
+                ...apiReaderRequestPolicyFields(),
+                promptTextContract: apiReaderWriteContract,
+                repairPromptTextContract: apiReaderWriteRepairContract,
+                ...readerContentMode.fields('source-only'),
+                ...require('./lib/reader-resource-prose').fields(naturalProseForReader),
+                attempts: readerResult.attempts,
+                fullAttempts: readerResult.fullAttempts,
+                transportFailures: readerResult.transportFailures,
+                ...(readerResult.ordinalPatchCompilations?.length ? {
+                    ordinalPatchContract: require('./lib/reader-target-ordinal-patch').CONTRACT,
+                    ordinalPatchCompilations: structuredClone(readerResult.ordinalPatchCompilations) } : {}),
+                ...(conceptTermsBindings.length ? { conceptTermsRepairPromptBindings: conceptTermsBindings } : {}),
+                model: DEEP_CONFIG.model,
+                protocol: detectApiType(DEEP_CONFIG.endpoint, DEEP_CONFIG.model),
+                temperature: API_READER_INITIAL_TEMPERATURE,
+                repairTemperature: API_READER_REPAIR_TEMPERATURE,
+                maxTokens: API_READER_MAX_TOKENS,
+                repairMaxTokens: resolveApiReaderBaseRepairMaxTokens(),
+                repairTruncationRetryPolicy: API_READER_REPAIR_TRUNCATION_RETRY_POLICY,
+                repairTruncationRetryMaxTokens: resolveApiReaderRepairRetryMaxTokens(),
+                maxResponseBytes: API_MAX_RESPONSE_BYTES,
+                overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
+                transportMaxRetries: API_READER_TRANSPORT_MAX_RETRIES,
+                promptTemplateSha256: promptTemplateSha256(
+                    promptFilePathForContract('apiReaderArticle', apiReaderWriteContract)
+                ),
+                repairPromptTemplateSha256: promptTemplateSha256(
+                    promptFilePathForContract('apiReaderRepair', apiReaderWriteRepairContract)
+                ),
+                evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION,
+                evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
+                contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
+                evidenceSha256: crypto.createHash('sha256').update(evidenceForReader).digest('hex'),
+                articleSha256: targetPaper.apiReaderArticleSha256,
+                planSha256: targetPaper.apiReaderPlanSha256,
+                figureCount: readerResult.figures.length,
+                figuresSha256: stableFingerprint(readerResult.figures),
+                readerAuthorsSha256: stableFingerprint(targetPaper.apiReaderAuthors),
+                readerAuthorIdentitySha256: targetPaper.apiReaderAuthors.identitySha256,
+                resourceIdentitySha256: targetPaper.apiReaderResources.identitySha256,
+                ...readerResourceClaimsFormat.stageFields(),
+                resourceCount: targetPaper.apiReaderResources.resources.length,
+                structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
+                qualityMetrics: readerResult.qualityMetrics,
+                ...readerIdentityFormat.stageFields(targetPaper.apiReaderAuthors, targetPaper.apiReaderResources),
+                ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),
+                ...(readerResult.resolvedReaderCandidateReplayProof ? { resolvedReaderCandidateReplayProof: readerResult.resolvedReaderCandidateReplayProof } : {}),
+                sourceBindingsSha256: readerResult.plan.sourceBindingsSha256,
+                sourceBindingsSourceTextSha256: targetPaper.sourceSha256,
+                tableBindingCount: readerResult.plan.tableBindings.length,
+                formulaBindingCount: readerResult.plan.formulaBindings.length,
+                ...(policyForReader ? {
+                    readerCapabilityPolicyContract: policyForReader.contract,
+                    readerCapabilityPolicySha256: policyForReader.policySha256
+                } : {}),
+                imageEvidenceCount: readerResult.imageEvidence?.length || 0,
+                imageEvidenceSha256: stableFingerprint(readerResult.imageEvidence || []),
+                ...(readerResult.modelImagePreflightEvidenceSha256 ? {
+                    modelImagePreflightEvidenceSha256: readerResult.modelImagePreflightEvidenceSha256,
+                    providerImageExclusions: structuredClone(readerResult.providerImageExclusions || []),
+                    providerImageExclusionCount: readerResult.providerImageExclusions?.length || 0,
+                    providerImageExclusionSha256: stableFingerprint(readerResult.providerImageExclusions || [])
+                } : {}),
+                ...apiReaderOperatorExecution(readerResult.operatorCorrectionProof)
+            });
+            if (readerResult.supersededOrdinalPatchCompilations?.length) {
+                require('./lib/reader-target-ordinal-patch').recordSupersededOrdinalChain(
+                    targetManifest.stages.apiReaderArticle, readerResult.supersededOrdinalPatchCompilations);
+            }
+            if (readerResult.ordinalPatchCompilations?.length
+                || (operatorSupersedes && previousOperatorCompletionProof)) {
+                const previous = previousOperatorReaderStage;
+                if (operatorSupersedes) {
+                    targetManifest.stages.apiReaderArticle.ordinalPatchHistory = {
+                        ...require('./lib/protocol-codec').recordHeader('reader-ordinal-history', 'reader-ordinal-history'),
+                        reason: 'operator-correction-supersedes-ordinal-completion',
+                        compilations: structuredClone(readerResult.ordinalPatchCompilations || []),
+                        previousCompletionProof: previousOperatorCompletionProof,
+                        previousStage: previous ? {
+                            articleSha256: previous.articleSha256,
+                            planSha256: previous.planSha256,
+                            ordinalPatchContract: previous.ordinalPatchContract || null,
+                            ...(previous.ordinalPatchSchemaFingerprint ? { ordinalPatchSchemaFingerprint: previous.ordinalPatchSchemaFingerprint } : {}),
+                            ordinalPatchCompilations: previous.ordinalPatchCompilations || []
+                        } : null
+                    };
+                    delete targetManifest.contracts.readerTargetOrdinalPatch;
+                    delete targetManifest.stages.apiReaderArticle.ordinalPatchContract;
+                    delete targetManifest.stages.apiReaderArticle.ordinalPatchSchemaFingerprint;
+                    delete targetManifest.stages.apiReaderArticle.ordinalPatchCompilations;
+                    delete targetManifest.stages.apiReaderArticle.ordinalCompletionProof;
+                } else {
+                    const proof = require('./lib/reader-target-ordinal-patch').sealCompletion(targetPaper, readerResult);
+                    targetManifest.stages.apiReaderArticle.ordinalCompletionProof = proof;
+                }
+            }
+            const dailyOperator = require('./lib/daily-reader-operator-correction');
+            require('./lib/reader-target-ordinal-patch').clearSupersededCompletionMarker(targetPaper);
+            if (dailyOperator.hasOperatorProof(targetManifest.stages.apiReaderArticle.operatorProvenance)) {
+                dailyOperator.sealPaidFingerprintCompletion(targetPaper, analysisText);
+                require('./lib/reader-target-ordinal-patch').validateCompletion(targetPaper);
+            }
+            transferDeferredReaderCandidate(generatedReaderResult, targetPaper);
+            if (persistCheckpointNow) {
+                saveAnalysisCheckpoint(targetPaper, analysisText, targetManifest, imageManifest);
+            }
+            console.log(`    [deep] ✅ 初学研究者读者文章已生成`);
+        } catch (error) {
+            markRecoveryStage(
+                targetManifest,
+                'apiReaderArticle',
+                error.code === 'CONTRACT_REJECTED' ? 'contract_rejected' : 'invalid_output',
+                { error: error.message, fingerprint: fingerprintForReader,
+                    ...require('./lib/daily-fact-review').fingerprintFields('apiReaderArticle') }
+            );
+            if (persistCheckpointNow) {
+                saveAnalysisCheckpoint(targetPaper, analysisText, targetManifest, imageManifest);
+            }
+            throw readerGenerationCompleted
+                ? preserveReaderPostProcessingRetryability(error)
+                : suppressOuterRetryAfterReaderExhaustion(error);
+        }
+    };
+
+    const useParallelReaderBranch = isParallelReaderBranchEnabled()
+        && !localFactRepairPlan
+        && !options.requireCompletedPrimaryCheckpoint
+        && !options.resumeSavedReaderUpstreamOnly
+        && !replayCombinedReaderOnly
+        && !boundFactReview
+        && options.coreSummaryDiagnosticId === undefined
+        && options.replayLatestCoreSummaryDiagnostic !== true
+        && !options.savedScoringAudit
+        && !isRecoveryStageComplete(analysisManifest, 'apiReaderArticle')
+        && !isRecoveryStageComplete(analysisManifest, 'coreSummaryRepair');
+
+    let branchBVerifiedResources = null;
+    let branchBResourceSeedSection = null;
+    let branchBResourceCandidatesFingerprint = null;
+    let branchBReaderCompleted = false;
+    let selectedImageUrls = [...imageManifest.selected];
+
+    const runBranchAPipeline = async (prefetchedResourcesPromise = null) => {
+    const primaryEffortOverride = isPrimaryStreamCutoffRetry(analysisManifest)
+        ? { reasoningEffortOverride: 'high' }
+        : {};
     // 第 1 轮：主分析
     if (analysis) {
         console.log(`    [deep] ↩ 从主分析 checkpoint 恢复 (${analysis.length} chars)`);
@@ -12203,7 +12993,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         });
         try {
             const rawPatch = await callModel([{ role: 'user', content: localPrompt }],
-                REPAIR_MAX_TOKENS, { usageContext: { stage: 'primaryAnalysis' } });
+                REPAIR_MAX_TOKENS, { usageContext: { paperId: arxivId, stage: 'primaryAnalysis' } });
             const repaired = localFactRepair.applyPatch(localFactRepairInput, localFactRepairPlan, rawPatch);
             require('./lib/daily-fact-review').validateRepairedClaims('primaryAnalysis', repaired.analysis, arxivId);
             localFactRepair.validateHeadings(repaired.analysis);
@@ -12234,7 +13024,9 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         try {
             analysis = await callModelWithConfig(
                 [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-                API_MAX_TOKENS, API_MAX_RETRIES, { ...DEEP_CONFIG, usageContext: { stage: 'primaryAnalysis' },
+                API_MAX_TOKENS, API_MAX_RETRIES, { ...DEEP_CONFIG,
+                    ...primaryEffortOverride,
+                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis' },
                     ...(primaryAnalysisRequestPolicy
                         ? { primaryThinkingMode: primaryAnalysisRequestPolicy.thinkingMode } : {}) }
             );
@@ -12250,18 +13042,21 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             console.log(`    [deep] ✅ 主模型文本分析完成 (${analysis.length} chars)`);
         } catch (err) {
             markRecoveryStage(analysisManifest, 'primaryAnalysis', 'transient_failure', { error: err.message,
+                errorCode: err.code || null,
                 ...require('./lib/daily-fact-review').fingerprintFields('primaryAnalysis') });
             saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
             console.error(`    [deep] 主模型文本分析失败: ${err.message}`);
             return {
-                ...paper, ...sourceAcquisitionRecord, sourceWarnings,
-                analysis: null, analysisManifest, imageManifest,
-                error: err.message,
-                errorCode: err.code || null,
-                errorCategory: err.category || null,
-                errorStatus: err.status || null,
-                errorScope: err.scope || null,
-                errorRetryable: err.retryable !== false
+                primaryFailureResult: {
+                    ...paper, ...sourceAcquisitionRecord, sourceWarnings,
+                    analysis: null, analysisManifest, imageManifest,
+                    error: err.message,
+                    errorCode: err.code || null,
+                    errorCategory: err.category || null,
+                    errorStatus: err.status || null,
+                    errorScope: err.scope || null,
+                    errorRetryable: err.retryable !== false
+                }
             };
         }
     } else {
@@ -12275,7 +13070,9 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         try {
             analysis = await callModel(
                 [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-                API_MAX_TOKENS, { usageContext: { stage: 'primaryAnalysis' },
+                API_MAX_TOKENS, {
+                    ...primaryEffortOverride,
+                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis' },
                     ...(primaryAnalysisRequestPolicy
                         ? { primaryThinkingMode: primaryAnalysisRequestPolicy.thinkingMode } : {}) }
             );
@@ -12291,23 +13088,26 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             console.log(`    [deep] ✅ 文本分析完成`);
         } catch (err) {
             markRecoveryStage(analysisManifest, 'primaryAnalysis', 'transient_failure', { error: err.message,
+                errorCode: err.code || null,
                 ...require('./lib/daily-fact-review').fingerprintFields('primaryAnalysis') });
             saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
             console.error(`    [deep] 文本分析失败: ${err.message}`);
             return {
-                ...paper, ...sourceAcquisitionRecord, sourceWarnings,
-                analysis: null, analysisManifest, imageManifest,
-                error: err.message,
-                errorCode: err.code || null,
-                errorCategory: err.category || null,
-                errorStatus: err.status || null,
-                errorScope: err.scope || null,
-                errorRetryable: err.retryable !== false
+                primaryFailureResult: {
+                    ...paper, ...sourceAcquisitionRecord, sourceWarnings,
+                    analysis: null, analysisManifest, imageManifest,
+                    error: err.message,
+                    errorCode: err.code || null,
+                    errorCategory: err.category || null,
+                    errorStatus: err.status || null,
+                    errorScope: err.scope || null,
+                    errorRetryable: err.retryable !== false
+                }
             };
         }
     }
 
-    let selectedImageUrls = [...imageManifest.selected];
+    const prefetchedResources = prefetchedResourcesPromise ? await prefetchedResourcesPromise : null;
 
     // 第 2 轮：开源扫描
     const openSourceStage = prepareTextRecoveryStage(
@@ -12320,11 +13120,16 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     analysis = openSourceStage.analysis;
     if (!isRecoveryStageComplete(analysisManifest, 'openSourceScan')) {
         try {
-            const ossText = await scanOpensource(
-                paper,
-                rawTextForAnalysis,
-                openSourceStage.evidenceContext
-            );
+            if (prefetchedResources?.ossError) {
+                throw prefetchedResources.ossError;
+            }
+            const ossText = prefetchedResources?.ossText !== undefined
+                ? prefetchedResources.ossText
+                : await scanOpensource(
+                    paper,
+                    rawTextForAnalysis,
+                    openSourceStage.evidenceContext
+                );
             if (ossText) {
                 analysis = mergeSectionByTitle(analysis, '开源详情', ossText);
                 analysis = syncResourceFieldsFromOpenSource(analysis, ossText);
@@ -12361,122 +13166,20 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     let demoFoundLinks = resolveMetadataResourceLinks(paper);
     if (!isRecoveryStageComplete(analysisManifest, 'demoLinkScan')) {
         let demoScanError = null;
-        const demoScanFailures = [];
-        const audioDemoProbes = [];
-        const artifactProbes = [];
+        let demoScanFailures = [];
+        let audioDemoProbes = [];
+        let artifactProbes = [];
         try {
-            const hasPrimaryOpenSource = hasOpenSourceLinks(analysis);
-            const demoUrls = resolveDemoPageCandidates(paper, analysis);
-            const hfSpaceUrls = extractHuggingFaceSpaceUrls(analysis);
-            if (!hasPrimaryOpenSource && demoUrls.length > 0) {
-                console.log(`    [deep] 🔍 发现 ${demoUrls.length} 个 demo 页面，检查开源链接与音频演示能力...`);
-                const allOpenSourceLinks = [...demoFoundLinks];
-                for (const url of demoUrls.slice(0, 3)) { // 最多检查 3 个
-                    try {
-                        let isRawReadme = false;
-                        try {
-                            isRawReadme = new URL(url).hostname.toLowerCase() === 'raw.githubusercontent.com';
-                        } catch (_) {
-                            isRawReadme = true;
-                        }
-                        const allowProjectPageRepos = !isRawReadme;
-                        const detail = await inspectDemoPageDetailed(url, {
-                            probeAudioSamples: !isRawReadme,
-                            probeSpaceStatus: !isRawReadme
-                        });
-                        const links = detail.links
-                            .filter(link => isMetadataResourceDiscoveryLink(paper, link, { allowProjectPageRepos }));
-                        allOpenSourceLinks.push(...links);
-                        if (detail.audioDemo && (
-                            detail.audioDemo.audioTagCount > 0
-                            || detail.audioDemo.audioSampleCount > 0
-                            || detail.audioDemo.hasBaselineComparison
-                            || (Array.isArray(detail.audioDemo.spaceStatuses) && detail.audioDemo.spaceStatuses.length > 0)
-                        )) {
-                            audioDemoProbes.push({
-                                url: detail.finalUrl || url,
-                                ...(detail.finalUrl && detail.finalUrl !== url ? { originalUrl: url } : {}),
-                                reachable: detail.reachable,
-                                ...detail.audioDemo
-                            });
-                        }
-                    } catch (e) {
-                        if (e?.code !== 'DEMO_TRANSIENT_FAILURE') throw e;
-                        // Demo 是否可用只是补充证据。失败照旧记进阶段清单，但不能
-                        // 因为 demo 挂了，就把一篇本来完整的论文变成永远失败的
-                        // 分析。
-                        demoScanFailures.push({ url, error: e.message });
-                        console.log(`    [deep] ℹ️  Demo 暂不可达，按 unavailable 记录并继续: ${url}`);
-                    }
-                }
-                demoFoundLinks = [...new Set(allOpenSourceLinks)];
-                if (allOpenSourceLinks.length > 0) {
-                    console.log(`    [deep] ✅ 从 demo 页面发现 ${demoFoundLinks.length} 个开源链接`);
-                } else {
-                    console.log(`    [deep] ℹ️  demo 页面未发现开源链接`);
-                }
-            } else if (hasPrimaryOpenSource) {
-                const audioPageCandidates = demoUrls.filter(u => {
-                    try { return new URL(u).hostname.toLowerCase() !== 'raw.githubusercontent.com'; }
-                    catch (_) { return false; }
-                }).slice(0, 2);
-                for (const url of audioPageCandidates) {
-                    try {
-                        const detail = await inspectDemoPageDetailed(url, {
-                            probeAudioSamples: true,
-                            probeSpaceStatus: true
-                        });
-                        if (detail.audioDemo && (
-                            detail.audioDemo.audioTagCount > 0
-                            || detail.audioDemo.audioSampleCount > 0
-                            || detail.audioDemo.hasBaselineComparison
-                            || (Array.isArray(detail.audioDemo.spaceStatuses) && detail.audioDemo.spaceStatuses.length > 0)
-                        )) {
-                            audioDemoProbes.push({
-                                url: detail.finalUrl || url,
-                                ...(detail.finalUrl && detail.finalUrl !== url ? { originalUrl: url } : {}),
-                                reachable: detail.reachable,
-                                ...detail.audioDemo
-                            });
-                        }
-                    } catch (e) {
-                        if (e?.code !== 'DEMO_TRANSIENT_FAILURE') throw e;
-                        demoScanFailures.push({ url, error: e.message });
-                    }
-                }
+            if (prefetchedResources?.demoScanError) {
+                throw prefetchedResources.demoScanError;
             }
-            const alreadyProbedSpaces = new Set(
-                audioDemoProbes.flatMap(p => (p.spaceStatuses || []).map(s => s.spaceUrl))
-            );
-            for (const spaceUrl of hfSpaceUrls.slice(0, 2)) {
-                if (alreadyProbedSpaces.has(spaceUrl)) continue;
-                const status = await probeHuggingFaceSpaceStatus(spaceUrl);
-                audioDemoProbes.push({
-                    url: spaceUrl,
-                    reachable: status.ok,
-                    audioTagCount: 0,
-                    audioSampleCount: 0,
-                    sampleUrls: [],
-                    audioFormats: [],
-                    hasBaselineComparison: false,
-                    comparisonSystems: [],
-                    spaceUrls: [spaceUrl],
-                    spaceStatuses: [status]
-                });
-            }
-            const artifactCandidateUrls = extractArtifactProbeCandidateUrls(analysis, demoFoundLinks).slice(0, 4);
-            let githubRateLimited = false;
-            for (const artifactUrl of artifactCandidateUrls) {
-                const isGitHubUrl = /^https:\/\/(?:www\.)?github\.com\//i.test(artifactUrl);
-                if (isGitHubUrl && githubRateLimited) continue;
-                const probeResult = await probeRepositoryArtifactsDetailed(artifactUrl);
-                if (probeResult && probeResult.platform !== 'unsupported') {
-                    if (probeResult.platform === 'github' && probeResult.rateLimited === true) {
-                        githubRateLimited = true;
-                    }
-                    artifactProbes.push(probeResult);
-                }
-            }
+            const probeOutcome = prefetchedResources?.demoScanOutcome
+                ? prefetchedResources.demoScanOutcome
+                : await runDemoLinkScanProbes(paper, analysis);
+            demoFoundLinks = probeOutcome.demoFoundLinks;
+            demoScanFailures = probeOutcome.demoScanFailures;
+            audioDemoProbes = probeOutcome.audioDemoProbes;
+            artifactProbes = probeOutcome.artifactProbes;
         } catch (e) {
             demoScanError = e;
             console.log(`    [deep] ⚠️  检查 demo 页面失败: ${e.message}`);
@@ -13037,6 +13740,173 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             throw error;
         }
     }
+    return { primaryFailureResult: null };
+    };
+
+    if (useParallelReaderBranch) {
+        console.log('    [deep] ⚡ 启用双分支并行：Branch A (主分析/审校/修复) ∥ Branch B (开源与演示探测 → API Reader)');
+        const readerPaper = structuredClone(paper);
+        const readerManifest = structuredClone(analysisManifest);
+        let resolveResourcePrep;
+        const resourcePrepPromise = new Promise(resolve => {
+            resolveResourcePrep = resolve;
+        });
+
+        const runBranchBPipeline = async () => {
+            let ossSeedAnalysis = '';
+            let branchBDemoStage = readerManifest.stages?.demoLinkScan || {};
+            let ossText;
+            // openSourceScan 与 demoLinkScan 分离交付：即使 demoLinkScan 失败，已付费的 ossText 仍交付给 Branch A 落盘保存。
+            try {
+                if (isRecoveryStageComplete(readerManifest, 'openSourceScan')) {
+                    const existingText = readerPaper.analysisStageCheckpoints?.demoLinkScan
+                        || readerPaper.analysisStageCheckpoints?.openSourceScan
+                        || readerPaper.analysisCheckpoint
+                        || '';
+                    ossSeedAnalysis = existingText;
+                } else {
+                    const openSourceEvidence = buildStageEvidenceContext('openSourceScan', '', rawTextForAnalysis);
+                    ossText = await scanOpensource(readerPaper, rawTextForAnalysis, openSourceEvidence);
+                    if (!ossText) {
+                        const error = new Error('开源扫描输出为空');
+                        error.code = 'INVALID_STAGE_OUTPUT';
+                        throw error;
+                    }
+                    ossSeedAnalysis = /^##\s*开源详情/m.test(ossText) ? ossText : `## 开源详情\n${ossText}`;
+                }
+            } catch (ossError) {
+                resolveResourcePrep({ ossError });
+                throw ossError;
+            }
+
+            let demoScanOutcome = null;
+            try {
+                if (!isRecoveryStageComplete(readerManifest, 'demoLinkScan')) {
+                    demoScanOutcome = await runDemoLinkScanProbes(readerPaper, ossSeedAnalysis);
+                    if (demoScanOutcome.demoFoundLinks.length > 0) {
+                        ossSeedAnalysis = updateOpensourceFromDemoLinks(ossSeedAnalysis, demoScanOutcome.demoFoundLinks);
+                    }
+                    branchBDemoStage = {
+                        status: 'complete',
+                        linksFound: demoScanOutcome.demoFoundLinks.length,
+                        discoveredLinks: demoScanOutcome.demoFoundLinks,
+                        ...(demoScanOutcome.audioDemoProbes.length > 0 ? { audioDemoProbes: demoScanOutcome.audioDemoProbes } : {}),
+                        ...(demoScanOutcome.artifactProbes.length > 0 ? { artifactProbes: demoScanOutcome.artifactProbes } : {}),
+                        unavailable: demoScanOutcome.demoScanFailures,
+                        fingerprint: recoveryFingerprints.demoLinkScan
+                    };
+                }
+                resolveResourcePrep({
+                    ...(ossText !== undefined ? { ossText } : {}),
+                    ...(demoScanOutcome ? { demoScanOutcome } : {})
+                });
+            } catch (demoScanError) {
+                resolveResourcePrep({
+                    ...(ossText !== undefined ? { ossText } : {}),
+                    demoScanError
+                });
+                throw demoScanError;
+            }
+
+            const branchResources = await buildApiReaderResourceIdentity(
+                ossSeedAnalysis, rawTextForAnalysis, branchBDemoStage,
+                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            );
+            branchBVerifiedResources = branchResources;
+            branchBResourceSeedSection = extractSectionByTitle(ossSeedAnalysis, '开源详情') || ossSeedAnalysis;
+            branchBResourceCandidatesFingerprint = stableFingerprint(
+                extractApiReaderResourceCandidates(ossSeedAnalysis)
+            );
+            readerPaper.apiReaderResources = branchResources;
+
+            // 清除旧失败/历史残留的 apiReaderArticle 阶段记录，确保写入指纹与当前协议/策略完全一致。
+            if (readerManifest.stages) delete readerManifest.stages.apiReaderArticle;
+            const branchReaderPolicy = validateReaderCapabilityPolicy(
+                conferenceAnalysisContext.conferenceWeakReaderCapabilityPolicy(
+                    readerPaper, sourceDetails.structuredArtifacts
+                )
+            );
+            const branchNaturalResourceProse = require('./lib/reader-resource-prose').enabled(
+                options, readerManifest.stages.apiReaderArticle
+            );
+            const branchEvidenceContext = buildApiReaderEvidenceContext(
+                '',
+                rawTextForAnalysis,
+                sourceDetails.structuredArtifacts,
+                arxivId,
+                branchReaderPolicy,
+                branchResources,
+                branchNaturalResourceProse
+            );
+            const branchReaderBaseFingerprint = buildApiReaderBaseFingerprint(
+                currentPromptTextContract('apiReaderArticle'),
+                currentPromptTextContract('apiReaderRepair'),
+                arxivId
+            );
+            const branchReaderFingerprint = buildApiReaderExecutionFingerprint(
+                branchReaderBaseFingerprint,
+                branchEvidenceContext,
+                sourceDetails.structuredArtifacts,
+                branchReaderPolicy,
+                readerManifest.stages.apiReaderArticle,
+                branchNaturalResourceProse
+            );
+            await executeApiReaderStageInto(readerPaper, readerManifest, {
+                analysisText: '',
+                verifiedResources: branchResources,
+                readerCapabilityPolicy: branchReaderPolicy,
+                naturalResourceProse: branchNaturalResourceProse,
+                evidenceContext: branchEvidenceContext,
+                fingerprint: branchReaderFingerprint,
+                recordConsistencyNow: false,
+                persistCheckpointNow: false
+            });
+            return { paper: readerPaper, analysisManifest: readerManifest };
+        };
+
+        let branchAPrimaryFailure = null;
+        await executeDualBranchAnalysisAndReader({
+            runBranchA: () => runBranchAPipeline(resourcePrepPromise),
+            runBranchB: runBranchBPipeline,
+            onMerge: ({ branchAOutcome, branchBOutcome }) => {
+                if (branchBOutcome.status === 'fulfilled' && branchBOutcome.value) {
+                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, branchBOutcome.value);
+                    branchBReaderCompleted = true;
+                    // 评分完成前绝不将空字符串或评分前草稿写入 apiReaderArticle 检查点；等评分后再对齐。
+                    if (paper.analysisStageCheckpoints) {
+                        delete paper.analysisStageCheckpoints.apiReaderArticle;
+                    }
+                } else if (readerManifest.stages?.apiReaderArticle) {
+                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, {
+                        paper: readerPaper,
+                        analysisManifest: readerManifest
+                    });
+                }
+                if (branchAOutcome.status === 'fulfilled' && branchAOutcome.value?.primaryFailureResult) {
+                    branchAPrimaryFailure = {
+                        ...branchAOutcome.value.primaryFailureResult,
+                        ...(branchBReaderCompleted ? {
+                            apiReaderArticle: paper.apiReaderArticle,
+                            apiReaderPlan: paper.apiReaderPlan,
+                            apiReaderFigures: paper.apiReaderFigures,
+                            apiReaderAuthors: paper.apiReaderAuthors,
+                            apiReaderResources: paper.apiReaderResources,
+                            apiReaderArticleSha256: paper.apiReaderArticleSha256,
+                            apiReaderPlanSha256: paper.apiReaderPlanSha256
+                        } : {}),
+                        analysisManifest
+                    };
+                }
+                saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest, {
+                    omitStageKeys: ['apiReaderArticle']
+                });
+            }
+        });
+        if (branchAPrimaryFailure) return branchAPrimaryFailure;
+    } else {
+        const sequentialOutcome = await runBranchAPipeline(null);
+        if (sequentialOutcome?.primaryFailureResult) return sequentialOutcome.primaryFailureResult;
+    }
 
     // 评分前，先核对资源链接的来源和可达状态，再同步开源声明。
     // 只有通过公网地址与重定向检查、返回 2xx/3xx 的资源，或已绑定元数据且满足完整 README 验证要求的仓库，才能标为可用。
@@ -13048,10 +13918,22 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     const savedScoringCandidate = savedScoringRecovery.readSavedScoringAudit(
         options.savedScoringAudit, paper, rawTextForAnalysis, structuralAnalysis);
     const previousReaderResources = savedScoringCandidate?.paper.apiReaderResources || paper.apiReaderResources;
-    const verifiedReaderResources = await buildApiReaderResourceIdentity(
-        structuralAnalysis, rawTextForAnalysis, analysisManifest.stages.demoLinkScan,
-        { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
-    );
+    const canReuseBranchBResources = typeof branchBVerifiedResources !== 'undefined'
+        && Boolean(branchBVerifiedResources)
+        && (
+            (typeof branchBResourceSeedSection === 'string'
+                && (extractSectionByTitle(structuralAnalysis, '开源详情') || '').trim() === branchBResourceSeedSection.trim())
+            || (typeof branchBResourceCandidatesFingerprint === 'string'
+                && typeof extractApiReaderResourceCandidates === 'function'
+                && typeof stableFingerprint === 'function'
+                && stableFingerprint(extractApiReaderResourceCandidates(structuralAnalysis)) === branchBResourceCandidatesFingerprint)
+        );
+    const verifiedReaderResources = canReuseBranchBResources
+        ? branchBVerifiedResources
+        : await buildApiReaderResourceIdentity(
+            structuralAnalysis, rawTextForAnalysis, analysisManifest.stages.demoLinkScan,
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+        );
     paper.apiReaderResources = verifiedReaderResources;
     const demoArtifactProbes = analysisManifest.stages.demoLinkScan?.artifactProbes;
     const scoringEvidenceOpts = Array.isArray(demoArtifactProbes) && demoArtifactProbes.length > 0
@@ -13144,7 +14026,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             let scoringResult = await auditTypeAwareScoringDetailed(
                 scoringInputAnalysis,
                 rawTextForAnalysis,
-                { evidenceContext: scoringEvidenceContext,
+                { paperId: getPaperArxivId(paper),
+                    evidenceContext: scoringEvidenceContext,
                     verifiedResourceIdentity: paper.apiReaderResources, declaredStage: scoringRequestDeclaration,
                     ...(scoringEvidenceOpts || {}) }
             );
@@ -13180,6 +14063,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 firstResult: scoringResult, firstScore: scoringDelta.finalScore,
                 requiresConsensus: consensusRequired,
                 auditAgain: () => auditTypeAwareScoringDetailed(scoringInputAnalysis, rawTextForAnalysis, {
+                    paperId: getPaperArxivId(paper),
                     evidenceContext: scoringEvidenceContext, verifiedResourceIdentity: paper.apiReaderResources,
                     declaredStage: scoringRequestDeclaration,
                     ...(scoringEvidenceOpts || {})
@@ -13293,11 +14177,16 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         verifiedReaderResources,
         naturalResourceProse
     );
-    // 核验按记录声明的版本重算，写入按当前版本。旧记录没有这个字段，所以核验
-    // 指纹里不带 promptTextContract，与改动前逐字节一致；一旦这条记录被失效后
-    // 重建，写回的就是当前版本，两个值分开记录才不会互相污染。
+    // 核验按当前 analysisManifest.stages.apiReaderArticle 声明的版本重算（包括刚由 Branch B
+    // 完成并合并的新阶段记录），写入按当前版本，避免在续跑论文上误用 Branch B 之前的旧基础指纹。
+    const currentApiReaderBaseFingerprint = buildApiReaderBaseFingerprint(
+        textStagePromptTextContract(paper, analysisManifest, 'apiReaderArticle'),
+        textStageRepairPromptTextContract(paper, analysisManifest),
+        arxivId,
+        analysisManifest?.stages?.apiReaderArticle || null
+    );
     const apiReaderFingerprint = buildApiReaderExecutionFingerprint(
-        recoveryFingerprints.apiReaderArticle,
+        currentApiReaderBaseFingerprint,
         apiReaderEvidenceContext,
         sourceDetails.structuredArtifacts,
         readerCapabilityPolicy,
@@ -13431,288 +14320,29 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         apiReaderFingerprint
     );
     if (!isRecoveryStageComplete(analysisManifest, 'apiReaderArticle')) {
-        let generatedReaderResult = null;
-        let readerGenerationCompleted = false;
-        try {
-            paper.apiReaderResources = verifiedReaderResources;
-            const generateReader = () => generateApiReaderArticleDetailed(
-                paper, analysis, apiReaderEvidenceContext, {
-                    naturalResourceProse,
-                    ...(options.resolvedReaderCandidate !== undefined ? { resolvedReaderCandidate: options.resolvedReaderCandidate, resolvedReaderCandidateParent } : {}),
-                    structuredArtifacts: sourceDetails.structuredArtifacts,
-                    sourceText: rawTextForAnalysis,
-                    reviewFeedback: require('./lib/daily-fact-review').reviewFeedback('apiReaderArticle', arxivId)
-                }
-            );
-            generatedReaderResult = await (replayCombinedReaderOnly
-                ? require('./lib/analysis-stop-control').withModelRequestsForbidden(generateReader) : generateReader());
-            readerGenerationCompleted = true;
-            const injectedReaderResult = injectApiReaderFigures(
-                generatedReaderResult,
-                sourceDetails.structuredArtifacts,
-                arxivId,
-                { textOnly: isReaderTextOnlyPaper(paper) }
-            );
-            const directContext = require('./lib/direct-rewrite-analysis-context.js');
-            const directMaterializer = directContext.directReaderMaterializer();
-            // 每日全新来源运行可能发现一张图，它的像素被有上限的下载器永久拒绝（比如
-            // 响应体超过 6 MiB 上限）。这种情况下 Reader 提示词正确地拿不到像素，因此
-            // 生成的文章必须略去这张图，而不是要求直接证据核验流程去证明从未观察到的
-            // 字节。历史直接运行仍要求每张声明的图片都有确切证据，缺少证据就拒绝。
-            const freshContext = require('./lib/fresh-analysis-context.js');
-            const figureEvidenceList = Array.isArray(generatedReaderResult.imageEvidence)
-                ? generatedReaderResult.imageEvidence : [];
-            const dailyFigureEvidence = freshContext.isDailyFreshSourceScope()
-                ? new Set(figureEvidenceList
-                    .filter(item => item?.kind === 'figure' && item.status === 'ready')
-                    .map(item => `${item.ordinal}\u0000${item.url}`))
-                : null;
-            const historicalPermanentFailedFigures = !dailyFigureEvidence && freshContext.isSealedFourFileArxivScope()
-                ? new Set([
-                    ...figureEvidenceList
-                        .filter(item => item?.kind === 'figure' && item.status && item.status !== 'ready')
-                        .map(item => `${item.ordinal}\u0000${item.url}`),
-                    ...(imageManifest?.downloadOutcomes || [])
-                        .filter(item => item?.status === 'permanent_reject' && item.url)
-                        .map(item => item.url)
-                ])
-                : null;
-            const figuresForMaterialization = dailyFigureEvidence
-                ? injectedReaderResult.figures.filter(figure => (
-                    dailyFigureEvidence.has(`${figure.ordinal}\u0000${figure.url}`)
-                ))
-                : historicalPermanentFailedFigures && historicalPermanentFailedFigures.size > 0
-                    ? injectedReaderResult.figures.filter(figure => (
-                        !historicalPermanentFailedFigures.has(`${figure.ordinal}\u0000${figure.url}`)
-                        && !historicalPermanentFailedFigures.has(figure.url)
-                    ))
-                    : injectedReaderResult.figures;
-            const materializedFigures = directContext.getDirectRewriteAnalysisContext()
-                ? bindDirectApiReaderFiguresToEvidence(
-                    figuresForMaterialization,
-                    generatedReaderResult.imageEvidence
-                )
-                : await (directMaterializer || materializeApiReaderFigures)(
-                    figuresForMaterialization, arxivId
-                );
-            const materializedFigureOrdinals = new Set(
-                materializedFigures.map(item => item.ordinal)
-            );
-            const readerResult = {
-                ...injectedReaderResult,
-                plan: {
-                    ...injectedReaderResult.plan,
-                    figurePlacements: (injectedReaderResult.plan.figurePlacements || [])
-                        .filter(item => materializedFigureOrdinals.has(item.figureOrdinal))
-                },
-                article: pruneUnmaterializedApiReaderFigureBlocks(
-                    injectedReaderResult.article,
-                    injectedReaderResult.figures,
-                    materializedFigures
-                ),
-                figures: directContext.getDirectRewriteAnalysisContext()
-                    ? materializedFigures.map(directContext.stripEphemeralFigureFields)
-                    : materializedFigures
-            };
-            require('./lib/daily-fact-review').validateRepairedClaims('apiReaderArticle', readerResult.article, arxivId);
-            enforceReaderResourceClaims(readerResourceClaimDraftFromArticle(readerResult.plan, readerResult.article),
-                verifiedReaderResources, rawTextForAnalysis);
-            const previousOperatorReaderStage = structuredClone(analysisManifest.stages.apiReaderArticle);
-            const previousSupersededOperatorProof = (
-                previousOperatorReaderStage?.ordinalPatchHistory?.reason === 'operator-correction-supersedes-ordinal-completion'
-                && previousOperatorReaderStage.ordinalPatchHistory.previousCompletionProof
-            ) ? previousOperatorReaderStage.ordinalPatchHistory.previousCompletionProof : null;
-            const operatorSupersedes = require('./lib/daily-reader-operator-correction').hasOperatorProof(readerResult.operatorCorrectionProof);
-            const previousOperatorCompletionProof = operatorSupersedes
-                ? previousOperatorReaderStage?.ordinalCompletionProof
-                    || previousSupersededOperatorProof
-                    || (readerResult.ordinalPatchCompilations?.length
-                        ? require('./lib/reader-target-ordinal-patch').verifiedSupersededCompletionPointer(paper)
-                        : null)
-                : null;
-            if (require('./lib/daily-reader-operator-correction').hasOperatorProof(readerResult.operatorCorrectionProof)
-                && !readerResult.ordinalPatchCompilations?.length
-                && (previousOperatorReaderStage?.ordinalCompletionProof || paper.readerRevisionHistory?.completionProof)) {
-                throw new Error('Zero-record operator replacement of an ordinary completion requires the authenticated Reader-only refresh finalizer');
-            }
-            paper.apiReaderArticle = readerResult.article;
-            paper.apiReaderPlan = readerResult.plan;
-            paper.apiReaderFigures = readerResult.figures;
-            if (directContext.getDirectRewriteAnalysisContext()) {
-                directContext.assertNoPersistentFigureFields(paper.apiReaderFigures);
-            }
-            paper.apiReaderAuthors = resolveVerifiedReaderAuthors(paper, sourceDetails, {
-                conferencePdfAuthorParserVersion: preferredConferenceAuthorParserVersion(paper, sourceDetails)
-            });
-            if (!paper.apiReaderResources
-                || paper.apiReaderResources.sourceTextSha256 !== paper.sourceSha256) {
-                paper.apiReaderResources = verifiedReaderResources;
-            }
+        await executeApiReaderStageInto(paper, analysisManifest, {
+            analysisText: analysis,
+            verifiedResources: verifiedReaderResources,
+            readerCapabilityPolicy,
+            naturalResourceProse,
+            evidenceContext: apiReaderEvidenceContext,
+            fingerprint: apiReaderFingerprint,
+            recordConsistencyNow: true,
+            persistCheckpointNow: true
+        });
+    } else if (branchBReaderCompleted
+        || (isRecoveryStageComplete(analysisManifest, 'scoringAudit')
+            && paper.analysisStageCheckpoints?.apiReaderArticle !== analysis)) {
+        if (analysisManifest.stages.openSourceScan && paper.apiReaderResources) {
             readerIdentityFormat.assignOpenSourceBinding(analysisManifest.stages.openSourceScan, paper.apiReaderResources);
-            analysisManifest.stages.openSourceScan.resourceEvidenceSha256 =
-                paper.apiReaderResources.identitySha256;
-            paper.apiReaderArticleSha256 = crypto.createHash('sha256')
-                .update(readerResult.article).digest('hex');
-            paper.apiReaderPlanSha256 = stableFingerprint(readerResult.plan);
-            recordCrossStageConsistencyWarnings(paper, analysis, readerResult.article, readerResult.plan, {
-                manifestStage: analysisManifest.stages?.apiReaderArticle
-            });
-            analysisManifest.contracts = {
-                ...(analysisManifest.contracts || {}),
-                apiReaderArticle: readerResult.plan.contract,
-                apiReaderSourceBindings: readerResult.plan.sourceBindingsContract,
-                apiReaderAuthorIdentity: paper.apiReaderAuthors.identity.contract,
-                apiReaderResourceIdentity: paper.apiReaderResources.contract,
-                readerResourceClaims: API_READER_RESOURCE_CLAIMS_CONTRACT,
-                ...(directContext.getDirectRewriteAnalysisContext()
-                    ? { apiReaderFigurePersistence: directContext.EPHEMERAL_FIGURE_PERSISTENCE_CONTRACT }
-                    : {})
-            };
-            // 走到这里说明阶段是本次新建的，正文和修复提示词都一定来自当前版本。
-            // 写回的身份一律按当前文件重算，不复用上面那枚核验指纹：核验按记录声明的
-            // 历史 SHA 算（可能来自 Git 原始对象），把它写进新记录就等于声明
-            // 了一份这次并没有读的提示词；下次运行按新记录声明值复算又会判不等，Reader
-            // 会每一轮都被清掉重写。正文和修复提示词要分别按各自当前版本算。
-            const apiReaderWriteContract = currentPromptTextContract('apiReaderArticle');
-            const apiReaderWriteRepairContract = currentPromptTextContract('apiReaderRepair');
-            const conceptTermsBindings = require('./lib/reader-repair').conceptTermsRepairPromptBindings(readerResult.draftOrderMappings);
-            const apiReaderWriteFingerprint = buildApiReaderExecutionFingerprint(
-                buildApiReaderBaseFingerprint(
-                    apiReaderWriteContract, apiReaderWriteRepairContract, arxivId),
-                apiReaderEvidenceContext,
-                sourceDetails.structuredArtifacts,
-                readerCapabilityPolicy,
-                analysisManifest.stages.apiReaderArticle,
-                naturalResourceProse
-            );
-            markRecoveryStage(analysisManifest, 'apiReaderArticle', 'complete', {
-                fingerprint: apiReaderWriteFingerprint,
-                ...require('./lib/daily-fact-review').fingerprintFields('apiReaderArticle'),
-                ...(boundFactReview ? { reviewFeedbackSha256: crypto.createHash('sha256').update(
-                    require('./lib/daily-fact-review').reviewFeedback('apiReaderArticle', arxivId)).digest('hex') } : {}),
-                ...apiReaderRequestPolicyFields(),
-                promptTextContract: apiReaderWriteContract,
-                repairPromptTextContract: apiReaderWriteRepairContract,
-                ...readerContentMode.fields('source-only'),
-                ...require('./lib/reader-resource-prose').fields(naturalResourceProse),
-                attempts: readerResult.attempts,
-                fullAttempts: readerResult.fullAttempts,
-                transportFailures: readerResult.transportFailures,
-                ...(readerResult.ordinalPatchCompilations?.length ? {
-                    ordinalPatchContract: require('./lib/reader-target-ordinal-patch').CONTRACT,
-                    ordinalPatchCompilations: structuredClone(readerResult.ordinalPatchCompilations) } : {}),
-                ...(conceptTermsBindings.length ? { conceptTermsRepairPromptBindings: conceptTermsBindings } : {}),
-                model: DEEP_CONFIG.model,
-                protocol: detectApiType(DEEP_CONFIG.endpoint, DEEP_CONFIG.model),
-                temperature: API_READER_INITIAL_TEMPERATURE,
-                repairTemperature: API_READER_REPAIR_TEMPERATURE,
-                maxTokens: API_READER_MAX_TOKENS,
-                repairMaxTokens: resolveApiReaderBaseRepairMaxTokens(),
-                repairTruncationRetryPolicy: API_READER_REPAIR_TRUNCATION_RETRY_POLICY,
-                repairTruncationRetryMaxTokens: resolveApiReaderRepairRetryMaxTokens(),
-                maxResponseBytes: API_MAX_RESPONSE_BYTES,
-                overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
-                transportMaxRetries: API_READER_TRANSPORT_MAX_RETRIES,
-                promptTemplateSha256: promptTemplateSha256(
-                    promptFilePathForContract('apiReaderArticle', apiReaderWriteContract)
-                ),
-                repairPromptTemplateSha256: promptTemplateSha256(
-                    promptFilePathForContract('apiReaderRepair', apiReaderWriteRepairContract)
-                ),
-                evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION,
-                evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
-                contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
-                evidenceSha256: crypto.createHash('sha256').update(apiReaderEvidenceContext).digest('hex'),
-                articleSha256: paper.apiReaderArticleSha256,
-                planSha256: paper.apiReaderPlanSha256,
-                figureCount: readerResult.figures.length,
-                figuresSha256: stableFingerprint(readerResult.figures),
-                readerAuthorsSha256: stableFingerprint(paper.apiReaderAuthors),
-                readerAuthorIdentitySha256: paper.apiReaderAuthors.identitySha256,
-                resourceIdentitySha256: paper.apiReaderResources.identitySha256,
-                ...readerResourceClaimsFormat.stageFields(),
-                resourceCount: paper.apiReaderResources.resources.length,
-                structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
-                qualityMetrics: readerResult.qualityMetrics,
-                ...readerIdentityFormat.stageFields(paper.apiReaderAuthors, paper.apiReaderResources),
-                ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),
-                ...(readerResult.resolvedReaderCandidateReplayProof ? { resolvedReaderCandidateReplayProof: readerResult.resolvedReaderCandidateReplayProof } : {}),
-                sourceBindingsSha256: readerResult.plan.sourceBindingsSha256,
-                sourceBindingsSourceTextSha256: paper.sourceSha256,
-                tableBindingCount: readerResult.plan.tableBindings.length,
-                formulaBindingCount: readerResult.plan.formulaBindings.length,
-                ...(readerCapabilityPolicy ? {
-                    readerCapabilityPolicyContract: readerCapabilityPolicy.contract,
-                    readerCapabilityPolicySha256: readerCapabilityPolicy.policySha256
-                } : {}),
-                imageEvidenceCount: readerResult.imageEvidence?.length || 0,
-                imageEvidenceSha256: stableFingerprint(readerResult.imageEvidence || []),
-                ...(readerResult.modelImagePreflightEvidenceSha256 ? {
-                    modelImagePreflightEvidenceSha256: readerResult.modelImagePreflightEvidenceSha256,
-                    providerImageExclusions: structuredClone(readerResult.providerImageExclusions || []),
-                    providerImageExclusionCount: readerResult.providerImageExclusions?.length || 0,
-                    providerImageExclusionSha256: stableFingerprint(readerResult.providerImageExclusions || [])
-                } : {}),
-                ...apiReaderOperatorExecution(readerResult.operatorCorrectionProof)
-            });
-            // 非序号补丁改写基线后，旧序号链只作阶段历史保留；本阶段不声明 ordinal
-            // 合同，也不写完成索引（没有可冷核重放的完成证明）。历史必须在完成快照
-            // 之前写入，否则之后补的字段会让已封存 stage 快照与当前 stage 不一致。
-            if (readerResult.supersededOrdinalPatchCompilations?.length) {
-                require('./lib/reader-target-ordinal-patch').recordSupersededOrdinalChain(
-                    analysisManifest.stages.apiReaderArticle, readerResult.supersededOrdinalPatchCompilations);
-            }
-            if (readerResult.ordinalPatchCompilations?.length
-                || (operatorSupersedes && previousOperatorCompletionProof)) {
-                // 人工修正改写了正文：旧的序号完成证明只对旧稿成立，保留成历史证据，
-                // 本次阶段由 operatorProvenance 绑定新稿，不再拿旧完成记录做冷核重放。
-                const previous = previousOperatorReaderStage;
-                if (operatorSupersedes) {
-                    analysisManifest.stages.apiReaderArticle.ordinalPatchHistory = {
-                        ...require('./lib/protocol-codec').recordHeader('reader-ordinal-history', 'reader-ordinal-history'),
-                        reason: 'operator-correction-supersedes-ordinal-completion',
-                        compilations: structuredClone(readerResult.ordinalPatchCompilations || []),
-                        previousCompletionProof: previousOperatorCompletionProof,
-                        previousStage: previous ? {
-                            articleSha256: previous.articleSha256,
-                            planSha256: previous.planSha256,
-                            ordinalPatchContract: previous.ordinalPatchContract || null,
-                            ...(previous.ordinalPatchSchemaFingerprint ? { ordinalPatchSchemaFingerprint: previous.ordinalPatchSchemaFingerprint } : {}),
-                            ordinalPatchCompilations: previous.ordinalPatchCompilations || []
-                        } : null
-                    };
-                    delete analysisManifest.contracts.readerTargetOrdinalPatch;
-                    delete analysisManifest.stages.apiReaderArticle.ordinalPatchContract;
-                    delete analysisManifest.stages.apiReaderArticle.ordinalPatchSchemaFingerprint;
-                    delete analysisManifest.stages.apiReaderArticle.ordinalPatchCompilations;
-                    delete analysisManifest.stages.apiReaderArticle.ordinalCompletionProof;
-                } else {
-                    const proof = require('./lib/reader-target-ordinal-patch').sealCompletion(paper, readerResult);
-                    analysisManifest.stages.apiReaderArticle.ordinalCompletionProof = proof;
-                }
-            }
-            const dailyOperator = require('./lib/daily-reader-operator-correction');
-            require('./lib/reader-target-ordinal-patch').clearSupersededCompletionMarker(paper);
-            if (dailyOperator.hasOperatorProof(analysisManifest.stages.apiReaderArticle.operatorProvenance)) {
-                dailyOperator.sealPaidFingerprintCompletion(paper, analysis);
-                require('./lib/reader-target-ordinal-patch').validateCompletion(paper);
-            }
-            saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
-            transferDeferredReaderCandidate(generatedReaderResult, paper);
-            console.log(`    [deep] ✅ 初学研究者读者文章已生成`);
-        } catch (error) {
-            markRecoveryStage(
-                analysisManifest,
-                'apiReaderArticle',
-                error.code === 'CONTRACT_REJECTED' ? 'contract_rejected' : 'invalid_output',
-                { error: error.message, fingerprint: apiReaderFingerprint,
-                    ...require('./lib/daily-fact-review').fingerprintFields('apiReaderArticle') }
-            );
-            saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
-            throw readerGenerationCompleted
-                ? preserveReaderPostProcessingRetryability(error)
-                : suppressOuterRetryAfterReaderExhaustion(error);
+            analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = paper.apiReaderResources.identitySha256;
         }
+        recordCrossStageConsistencyWarnings(paper, analysis, paper.apiReaderArticle, paper.apiReaderPlan, {
+            manifestStage: analysisManifest.stages?.apiReaderArticle
+        });
+        paper.analysisStageCheckpoints = paper.analysisStageCheckpoints || {};
+        paper.analysisStageCheckpoints.apiReaderArticle = analysis;
+        saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
     }
 
     // 最后一轮：副模型基于最终文本筛选高价值图片，代码按 JSON 计划做受限局部插图合并。
@@ -13949,7 +14579,7 @@ async function scanOpensource(paper, sourceText, preparedEvidence = null) {
     // 会议来源包本来就带着经过核验的 PDF 或文本来源。它们的资源发现要保持绑定原文、
     // 结果确定：这份六行的清单用不着模型，而一次格式错误的单发模型响应不能让一份本来
     // 完整的会议分析卡住。
-    if (paper?.source === 'conference') {
+    if (canUseDeterministicOpenSourceScan(paper, sourceText)) {
         return buildDeterministicOpenSourceScan(sourceText);
     }
     const baseEvidence = typeof preparedEvidence === 'string'
@@ -13972,7 +14602,7 @@ async function scanOpensource(paper, sourceText, preparedEvidence = null) {
         // 上限必须容得下推理：deepseek 开 max 时推理 token 与可见输出共用额度，
         // 8000 会让 78k 字符的扫描在 59 秒就截断，整篇判失败。
         return await callModel([{ role: 'user', content: prompt }], OPEN_SOURCE_SCAN_MAX_TOKENS,
-            { usageContext: { stage: 'openSourceScan' } });
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'openSourceScan' } });
     } catch (error) {
         // 明确的结构化拒答不再重复请求；这一节只从原文逐字提取资源 URL。
         // 不把未知空输出、网络、认证、配额或终态错误冒充拒答。
@@ -14022,17 +14652,18 @@ async function reviseAnalysis(paper, existingAnalysis, sourceText, preparedEvide
     const evidence = typeof preparedEvidence === 'string'
         ? preparedEvidence
         : buildStageEvidenceContext('revision', existingAnalysis, sourceText);
-    const prompt = appendPrimaryFactReviewPrompt(loadPrompt(currentTextStagePromptPath('revision'), {
+    const renderedPrompt = orderPaperStickyPromptPrefix(loadPrompt(currentTextStagePromptPath('revision'), {
         title: paper.title,
         arxivId: getPaperArxivId(paper),
         existingAnalysis: existingAnalysis,
         textForAnalysis: evidence,
         tagPromptText: TAG_RULES.projection
-    }), 'revision', paper) + require('./lib/conference-analysis-context.js')
+    }));
+    const prompt = appendPrimaryFactReviewPrompt(renderedPrompt, 'revision', paper) + require('./lib/conference-analysis-context.js')
         .formatReviewReanalysisPromptWarning(paper, { includeStructuredTables: true });
     const request = options.callModelFn || callModel;
     const revised = await request([{ role: 'user', content: prompt }], REVISION_MAX_TOKENS,
-        { usageContext: { stage: 'revision' } });
+        { usageContext: { paperId: getPaperArxivId(paper), stage: 'revision' } });
     require('./lib/daily-fact-review').validateRepairedClaims('revision', revised, getPaperArxivId(paper));
     return revised;
 }
@@ -14187,17 +14818,17 @@ async function repairTagSelection(paper, analysis, evidenceContext, issue, optio
     const callModelFn = options.callModelFn || callModel;
     let feedback = issue;
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const prompt = loadPrompt(currentTextStagePromptPath('tagSelection'), {
+        const prompt = orderPaperStickyPromptPrefix(loadPrompt(currentTextStagePromptPath('tagSelection'), {
             title: paper.title || '',
             arxivId: getPaperArxivId(paper),
             validationFeedback: feedback,
             textForAnalysis: evidenceContext,
             tagPromptText: TAG_RULES.projection
-        });
+        }));
         const raw = await callModelFn(
             [{ role: 'user', content: prompt }],
             TEXT_RECOVERY_STAGE_CONFIG.tagSelection.maxTokens,
-            { usageContext: { stage: 'tagSelection' } }
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'tagSelection' } }
         );
         try {
             const repaired = applyTagSelection(analysis, parseTagRepairResult(raw), options);
@@ -14473,7 +15104,7 @@ async function repairCoreSummarySection(
         try {
             rawResponse = String(await repairCallModel([{ role: 'user', content: prompt }],
                 coreRepairBudget,
-                { usageContext: { stage: 'coreSummaryRepair' },
+                { usageContext: { paperId: getPaperArxivId(paper), stage: 'coreSummaryRepair' },
                     ...(resolveRepairRequestPolicy('coreSummaryRepair')
                         ? { repairThinkingMode: resolveRepairRequestPolicy('coreSummaryRepair').thinkingMode } : {}) }) || '');
         } catch (error) {
@@ -14567,7 +15198,7 @@ async function repairMissingAnalysisSections(
         }), 'structureRepair', paper);
         const repairCallModel = options.callModelFn || callModel;
         const repairedText = await repairCallModel([{ role: 'user', content: prompt }], STRUCTURE_MAX_TOKENS,
-            { usageContext: { stage: 'structureRepair' },
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'structureRepair' },
                 ...(resolveRepairRequestPolicy('structureRepair')
                     ? { repairThinkingMode: resolveRepairRequestPolicy('structureRepair').thinkingMode } : {}) });
         const cleaned = cleanGapFillPrefix(repairedText.trim());
@@ -14677,7 +15308,7 @@ async function checkAndFixMethodSection(paper, analysis, sourceText, preparedEvi
     }), 'methodRepair', paper);
 
     const fixedSection = await callModel([{ role: 'user', content: prompt }], REPAIR_MAX_TOKENS,
-        { usageContext: { stage: 'methodRepair' } });
+        { usageContext: { paperId: getPaperArxivId(paper), stage: 'methodRepair' } });
     const normalizedFixedSection = normalizeSectionContent('方法概述和架构', fixedSection);
     if (!normalizedFixedSection || !isMethodSectionDetailed(normalizedFixedSection)) {
         const error = new Error('方法补充输出未达到 600 中文字符、三段结构化说明的要求');
@@ -14713,7 +15344,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
     }), 'tableRepair', paper);
 
     const fixedSection = await callModelFn([{ role: 'user', content: prompt }], REPAIR_MAX_TOKENS,
-        { usageContext: { stage: 'tableRepair' },
+        { usageContext: { paperId: getPaperArxivId(paper), stage: 'tableRepair' },
                 ...(resolveRepairRequestPolicy('tableRepair')
                     ? { repairThinkingMode: resolveRepairRequestPolicy('tableRepair').thinkingMode } : {}) });
     if (!fixedSection || String(fixedSection).trim().length < 60) {
@@ -15056,7 +15687,18 @@ module.exports = {
     calculateScoringDelta,
     shouldTriggerScoringConsensus,
     resolveConfiguredStageTemperature,
+    resolveRawPaperAffinityId,
+    resolvePromptCachePaperId,
     buildStagePromptCacheKey,
+    buildConfiguredModelRequestBody,
+    orderPaperStickyPromptPrefix,
+    PAPER_STICKY_CACHE_STAGE_FAMILIES,
+    isParallelReaderBranchEnabled,
+    isPrimaryStreamCutoffRetry,
+    canUseDeterministicOpenSourceScan,
+    runDemoLinkScanProbes,
+    mergeDualBranchStateToCanonical,
+    executeDualBranchAnalysisAndReader,
     wrapMultilineLatexAligned,
     joinHierarchicalHeaderLayers,
     validateApiReaderTableExtrema,

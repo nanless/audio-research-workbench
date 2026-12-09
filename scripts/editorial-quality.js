@@ -742,14 +742,26 @@ function findReaderTemplatePhrases(text, options = {}) {
     return findings;
 }
 
-// 只诊断已复现的读者语言问题，不替换术语、删句或改动来源证据。
-// 等长遮盖保留原始 index；引用、代码与公式不作为作者自己的解释检查。
-function findReaderLanguageIssues(text, { contextText = '', sourceText = '', documentText = '', editorialProfile = '' } = {}) {
-    const original = String(text ?? '');
+const PIXEL_FIGURE_CLICHE_RE = new RegExp([
+    /(?:(?:该图|图中|原图|上图|下图|图\s*\d+|左图|右图|主图|子图|多面板|[一二三四五六七八九十\d]+面板)[^。！？\n]{0,12})?像素显示/,
+    /(?:该图|图中|原图|上图|下图|图\s*\d+|左图|右图|主图|子图|多面板|[一二三四五六七八九十\d]+面板)[^。！？\n]{0,12}(?<!(?:所有|全部|其余|剩余|相邻|邻近|[每单各逐两三四五六七八九十\d个])[ \t]?)像素(?:中|分(?:为|成|作|别|上下|左右)|对应)/,
+    /(?:^|(?<=[。！？\n]))[ \t]*像素(?:中[ \t]*(?:左|右|上|下|顶|底|横轴|纵轴|坐标|图例|面板|栏|框|行|列|侧|第[一二三四五六七八九十\d]|红|蓝|绿|灰|黑|白|黄|橙|紫|青|深|浅|实线|虚线|点线|折线|曲线|柱|条|箭头|方框|方块|色块|阴影|标注|文字|数字|数值|标签|可见|可以看到|展示|标出|标明|给出|绘|画|呈)|分(?:上下|左右|别(?:对应|展示|显示|给|绘|标|画|为|是|呈现)|(?:为|成|作)[^，,。！？\n]{0,8}(?:栏|面板|行|列|子图|框|格|侧|半|左|右|上|下)))/,
+    /(?<!(?:所有|全部|其余|剩余|相邻|邻近|[每单各逐两三四五六七八九十\d个])[ \t]?)像素对应(?:左|右|上|下|顶|底|中|第|各|原图|曲线|折线|柱|条形|面板|栏|框|箭头|颜色|红|蓝|绿|灰|黑|实线|虚线|横轴|纵轴|坐标|图例|数值|数字|表\s*\d+|图\s*\d+|文字|标签|方块|色块)/
+].map(pattern => pattern.source).join('|'), 'gu');
+
+const KNOWN_MISTRANSLATION_RE = /甲骨文分配|零平均意见分|点[ \t]*wise(?![A-Za-z0-9_])/giu;
+
+function maskEditorialNonProse(original, {
+    maskUrls = false,
+    maskQuotes = false,
+    maskCitations = false,
+    maskOutlineChineseOrdinals = false
+} = {}) {
+    const text = String(original ?? '');
     const mask = value => value.replace(/[^\r\n]/g, ' ');
     let fence = null;
     let mathEnd = null;
-    let visible = original.split(/(?<=\n)/u).map(line => {
+    let visible = text.split(/(?<=\n)/u).map(line => {
         const trimmed = line.trim();
         const marker = trimmed.match(/^(`{3,}|~{3,})/u);
         if (fence) {
@@ -783,6 +795,97 @@ function findReaderLanguageIssues(text, { contextText = '', sourceText = '', doc
             (_, index) => table.startLine + index)));
     visible = visible.split('\n').map((line, index) => tableLines.has(index)
         ? mask(line) : line).join('\n');
+    if (maskUrls) {
+        visible = visible
+            .replace(/https?:\/\/[^\s)）\]】>"'`]+/gu, mask)
+            .replace(/\]\([^)\n]+\)/gu, mask);
+    }
+    if (maskCitations) {
+        visible = visible
+            .replace(/\[[^\]\n]{1,80}(?:19|20)\d{2}[^\]\n]{0,20}\]/gu, mask)
+            .replace(/[（(][^()（）\n]{1,80}(?:19|20)\d{2}[^()（）\n]{0,20}[)）]/gu, mask);
+    }
+    if (maskQuotes) {
+        visible = visible.replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/gu, mask);
+    }
+    if (maskOutlineChineseOrdinals) {
+        visible = visible.replace(/^[ \t]*(?:#{1,6}[ \t]+)?[一二三四五六七八九十]+\.[ \t]+/gmu, mask);
+    }
+    return visible;
+}
+
+function findPixelFigureCliches(text) {
+    const original = String(text ?? '');
+    const visible = maskEditorialNonProse(original, { maskUrls: true, maskQuotes: true });
+    return collectRegexMatches(visible, PIXEL_FIGURE_CLICHE_RE, 'pixel_figure_cliche')
+        .map(finding => ({
+            ...finding,
+            match: original.slice(finding.index, finding.index + finding.match.length)
+        }));
+}
+
+function findKnownMistranslations(text) {
+    const original = String(text ?? '');
+    const visible = maskEditorialNonProse(original, { maskUrls: true });
+    const paragraphBreaks = [...visible.matchAll(/\r?\n[ \t]*\r?\n/gu)];
+    const findings = [];
+    for (const finding of collectRegexMatches(visible, KNOWN_MISTRANSLATION_RE, 'known_mistranslation')) {
+        const precedingBreak = paragraphBreaks.findLast(item => item.index < finding.index);
+        const start = precedingBreak ? precedingBreak.index + precedingBreak[0].length : 0;
+        const prefix = visible.slice(Math.max(start, finding.index - 24), finding.index);
+        if (/(?:不(?:应|宜|能|该)?被?(?:叫|译成|译为|译作)|不要(?:译成|译为|写成)|避免(?:称为|译为)|禁(?:译|写))\s*[“「"']?$/u.test(prefix)
+            || /(?:原文(?:所称|称作|称为|记作|写作)|即原文(?:的)?)\s*[“「"']?$/u.test(prefix)) continue;
+        findings.push({
+            ...finding,
+            match: original.slice(finding.index, finding.index + finding.match.length)
+        });
+    }
+    return findings;
+}
+
+function findBrokenChineseBoldOpeners(text) {
+    const original = String(text ?? '');
+    const mask = value => value.replace(/[^\r\n]/g, ' ');
+    let visible = maskEditorialNonProse(original, { maskUrls: true, maskQuotes: true });
+    // 先等长屏蔽合法成对闭合的 ***...*** 与 **...**，避免把正常闭合后的空格（如“**问题与瓶颈：** 本文”）误判为破损开标记。
+    visible = visible
+        .replace(/\*{3}[^\s*](?:(?:(?!\*{3})[^\n])*?[^\s*])?\*{3}/gu, mask)
+        .replace(/\*\*[^\s*](?:(?:(?!\*\*)[^\n])*?[^\s*])?\*\*/gu, mask);
+    // 消费整段破损加粗 `** 中文...**`（含其闭合 `**`），防止同一破损加粗的闭合标记 `** 后文` 被二次误报。
+    return collectRegexMatches(visible, /\*\*[ \t]+[\p{Script=Han}](?:(?:(?!\*\*)[^\n])*?\*\*)?/gu, 'broken_chinese_bold_opener')
+        .map(finding => {
+            const opener = finding.match.match(/^\*\*[ \t]+[\p{Script=Han}]/u)[0];
+            return {
+                ...finding,
+                match: original.slice(finding.index, finding.index + opener.length)
+            };
+        });
+}
+
+function findMixedAsciiChinesePunctuation(text) {
+    const original = String(text ?? '');
+    const visible = maskEditorialNonProse(original, {
+        maskUrls: true,
+        maskQuotes: true,
+        maskCitations: true,
+        maskOutlineChineseOrdinals: true
+    });
+    return [
+        ...collectRegexMatches(visible, /[\p{Script=Han}],[ \t]*[\p{Script=Han}]/gu, 'mixed_ascii_comma'),
+        ...collectRegexMatches(visible, /[\p{Script=Han}](?<!\.)\.(?!\.)[ \t]*[\p{Script=Han}]/gu, 'mixed_ascii_period')
+    ]
+        .sort((left, right) => left.index - right.index)
+        .map(finding => ({
+            ...finding,
+            match: original.slice(finding.index, finding.index + finding.match.length)
+        }));
+}
+
+// 只诊断已复现的读者语言问题，不替换术语、删句或改动来源证据。
+// 等长遮盖保留原始 index；引用、代码与公式不作为作者自己的解释检查。
+function findReaderLanguageIssues(text, { contextText = '', sourceText = '', documentText = '', editorialProfile = '', enforceStrictEditorial = false } = {}) {
+    const original = String(text ?? '');
+    const visible = maskEditorialNonProse(original);
     const issues = [];
     const rules = [
         {
@@ -963,6 +1066,28 @@ function findReaderLanguageIssues(text, { contextText = '', sourceText = '', doc
             line: finding.line,
             message: finding.message
         });
+    }
+    if (enforceStrictEditorial === true) {
+        for (const finding of findPixelFigureCliches(original)) {
+            issues.push({
+                code: 'reader_workflow_leakage',
+                reason: finding.reason,
+                match: finding.match,
+                index: finding.index,
+                line: finding.line,
+                message: '这句使用了图读提示词套话（如“像素显示/像素中/像素分为/像素对应”）。请直接切入图示结构机制、曲线趋势或对照结论，保留原数字与来源证据。'
+            });
+        }
+        for (const finding of findKnownMistranslations(original)) {
+            issues.push({
+                code: 'reader_awkward_translation',
+                reason: finding.reason,
+                match: finding.match,
+                index: finding.index,
+                line: finding.line,
+                message: '这句存在已知音频/机器学习术语错译（如“甲骨文分配”“零平均意见分”“点 wise”）。请改写为准确的“Oracle / 理论上限”“zero-MOS / MOS”或“逐点 / point-wise”，保留原数值与来源证据。'
+            });
+        }
     }
     return issues.sort((left, right) => left.index - right.index);
 }
@@ -1705,7 +1830,13 @@ function findMissingComparisonUnits(text, options = {}) {
     const percentMetricsRe = isStructured ? STRUCTURED_EDITORIAL_PERCENT_METRICS_RE : PERCENT_METRICS_RE;
     const directionRe = isStructured ? STRUCTURED_EDITORIAL_DIRECTION_RE : DIRECTION_RE;
     const metricTokenSrc = buildMetricTokenSource(percentMetricsRe);
-    const normalizeComparisonProse = raw => stripCodeLinksAndUrls(raw)
+    const normalizeComparisonProse = raw => String(raw ?? '')
+        .replace(/`[^`]*`/g, match => ' '.repeat(match.length))
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/https?:\/\/[^\s)]+/g, match => ' '.repeat(match.length))
+        // 词内字面下划线保留为标识符边界（如 UTMOS_foo 不得被拆成 UTMOS foo），
+        // 仅移除成对强调/删除线标记，同时保留末尾单星号技术变体名。
+        .replace(/\*{2,}|~+|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu, '')
         // 否则「一对一分配」会被读成两个数值后面跟一个「分」。
         .replace(/(?<![\d零〇一二两三四五六七八九十百千万亿])(?:一|1)\s*对\s*(?:一|1)(?=\s*(?:分配|匹配|映射|对应|关联|对齐|约束|配对))/gu,
             match => ' '.repeat(match.length));
@@ -2074,7 +2205,55 @@ function findMissingComparisonUnits(text, options = {}) {
                 );
         }
         const clauseNonPercentMetricRe = /(?<![A-Za-z0-9_.-])(?:UTMOS|DNSMOS|NISQA|ViSQOL|WV-MOS|WVMOS|SMOS|CMOS|DMOS|NMOS|PMOS|QMOS|OMOS|PESQ|MOS|SI-SDRi?|SDRi?|SNRi?|SAR|SIR|STOI|ESTOI|FAD|FVD|FID|JEDi|CLAP|RTF|TTFA|TTFT|MCD|LSD|SIM|SECS|CIDEr|SPIDEr|METEOR|SPICE|BLEU(?:-[1-4])?|ROUGE(?:-[12L])?|FENSE|PSNR|SSIM|LPIPS|PPL|Perplexity|NLL|KL|KLD|MAE|MSE|RMSE|NMSE|ELBO|CCC|PCC|ICC|Spearman|Pearson|Kendall|Cohen(?:'s|’s)?\s*(?:κ|kappa)|G-Eval|BERTScore|VMAF|ERLE|L[12]\s*(?:loss|误差|损失)|Loss)(?![A-Za-z0-9_.-])|(?:峰值信噪比|结构相似度|困惑度|负对数似然|均方根误差|均方误差|平均绝对误差|信噪比|失真|延迟|时延|首包延迟|实时率|吞吐量?|显存|内存|参数量|码率|比特率|采样率|帧率|帧数|平均(?:主观)?意见分|主观评分|客观评分|相关系数|相似度|编辑距离|分布距离|损失值?|能耗|功耗)/giu;
-        const nearestClauseMetricOwner = (surface, offset) => {
+        const clauseNonPercentNegatePrefixRe = /(?:不是|并非|而非|不能|不应|不宜|不要|不代表|不表示|不意味着|非\s*$)/u;
+        const clauseNonPercentNegateBetweenRe = /(?:并没有|并未|没有|未能|不曾|不是|并非|而非|不能|不应|不宜|不要|未(?:能|曾)?(?:提升|提高|微升|改善|增加|上升|升至|降至|下降|降低|减少|达到|增至|减至))/u;
+        const positiveMosMetricRe = /^(?:UTMOS|DNSMOS|NISQA|ViSQOL|WV-MOS|WVMOS|SMOS|DMOS|NMOS|PMOS|QMOS|OMOS|MOS)$/i;
+        const signedMosMetricRe = /^(?:CMOS|PESQ)$/i;
+        const parseNumericMagnitude = (raw, surface, valueOffset) => {
+            const token = String(raw || '').trim();
+            if (!token) return null;
+            if (/^\d/.test(token)) {
+                let parsed = Number.parseFloat(token.replace(/,/g, ''));
+                if (!Number.isFinite(parsed)) return null;
+                if (typeof valueOffset === 'number' && valueOffset > 0) {
+                    const beforeVal = String(surface || '').slice(0, valueOffset);
+                    if (/(?:^|[^\dA-Za-z_\s])\s*[-−]\s*$/u.test(beforeVal)) {
+                        parsed = -parsed;
+                    }
+                }
+                return parsed;
+            }
+            if (/[十百千万亿]/.test(token)) return 10;
+            const digitMap = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+            const [intPart, fracPart = ''] = token.split('点');
+            if (intPart.length === 1 && intPart in digitMap) {
+                let parsed = digitMap[intPart];
+                if (fracPart && /^[零〇一二三四五六七八九]+$/.test(fracPart)) {
+                    parsed += Number.parseFloat(`0.${[...fracPart].map(ch => digitMap[ch]).join('')}`);
+                }
+                if (typeof valueOffset === 'number' && valueOffset > 0) {
+                    const beforeVal = String(surface || '').slice(0, valueOffset);
+                    if (/(?:^|[^\dA-Za-z_\s])\s*(?:[-−]|负)\s*$/u.test(beforeVal)) {
+                        parsed = -parsed;
+                    }
+                }
+                return parsed;
+            }
+            return null;
+        };
+        const isWithinNonPercentMetricBounds = (metricText, surface, candidateValues = []) => {
+            if (!candidateValues.length) return true;
+            const isPositiveMos = positiveMosMetricRe.test(metricText);
+            const isSignedMos = !isPositiveMos && signedMosMetricRe.test(metricText);
+            if (!isPositiveMos && !isSignedMos) return true;
+            const minVal = isPositiveMos ? 0 : (/^PESQ$/i.test(metricText) ? -0.5 : -5);
+            const maxVal = 5;
+            return candidateValues.every(({ raw, offset: valueOffset }) => {
+                const num = parseNumericMagnitude(raw, surface, valueOffset);
+                return num === null || (num >= minVal && num <= maxVal);
+            });
+        };
+        const nearestClauseMetricOwner = (surface, offset, candidateValues = []) => {
             const before = String(surface || '').slice(0, offset);
             const clauseStart = Math.max(
                 before.lastIndexOf('，'), before.lastIndexOf(','),
@@ -2086,7 +2265,15 @@ function findMissingComparisonUnits(text, options = {}) {
                 .filter(m => !modelQualifierFollowingRe.test(clauseBefore.slice(m.index + m[0].length)))
                 .map(m => ({ kind: 'percent', index: m.index, end: m.index + m[0].length, keys: canonicalBarePercentMetricKeys(m[0]), text: m[0] }));
             const nonPercentHits = [...clauseBefore.matchAll(new RegExp(clauseNonPercentMetricRe.source, 'giu'))]
-                .filter(m => !modelQualifierFollowingRe.test(clauseBefore.slice(m.index + m[0].length)))
+                .filter(m => {
+                    if (modelQualifierFollowingRe.test(clauseBefore.slice(m.index + m[0].length))) return false;
+                    const prefixBeforeMetric = clauseBefore.slice(0, m.index);
+                    if (clauseNonPercentNegatePrefixRe.test(prefixBeforeMetric)) return false;
+                    const betweenMetricAndVal = clauseBefore.slice(m.index + m[0].length);
+                    if (clauseNonPercentNegateBetweenRe.test(betweenMetricAndVal)) return false;
+                    if (!isWithinNonPercentMetricBounds(m[0], surface, candidateValues)) return false;
+                    return true;
+                })
                 .map(m => ({ kind: 'non_percent', index: m.index, end: m.index + m[0].length, text: m[0] }));
             const allHits = [...percentHits, ...nonPercentHits]
                 .sort((a, b) => a.end - b.end || (b.end - b.index) - (a.end - a.index));
@@ -2103,8 +2290,8 @@ function findMissingComparisonUnits(text, options = {}) {
             );
             const nonPctFollowingUnitRe = /^\s*(?:%|个百分点|pp(?![A-Za-z])|点|分|倍|个|条|段|篇|张|种|类|组|套|块|步|轮|层|题|份|例|名|人|台|所|对|阶段|数据集|测试集|验证集|时|小时|路|模型|系统|骨干|样本|片段|词元|接口|分支|特征|维度|维|模态|bins?|位小数|句(?=$|[^A-Za-z0-9_.])|位\s*(?:评分者|评审者|受试者))/iu;
             const otherNonPercentMetricRe = new RegExp(clauseNonPercentMetricRe.source, 'iu');
-            const activePercentMetricKeysAt = offset => {
-                const nearestInClause = nearestClauseMetricOwner(numericText, offset);
+            const activePercentMetricKeysAt = (offset, candidateValues = []) => {
+                const nearestInClause = nearestClauseMetricOwner(numericText, offset, candidateValues);
                 if (nearestInClause) {
                     return nearestInClause.kind === 'percent' ? nearestInClause.keys : new Set();
                 }
@@ -2138,7 +2325,12 @@ function findMissingComparisonUnits(text, options = {}) {
             for (const m of numericText.matchAll(rangeDeltaRe)) {
                 const spanStart = m.index;
                 const spanEnd = m.index + m[0].length;
-                const activeKeys = activePercentMetricKeysAt(spanStart);
+                const firstOffset = spanStart + m[0].indexOf(m[1]);
+                const secondOffset = spanStart + m[0].lastIndexOf(m[2]);
+                const activeKeys = activePercentMetricKeysAt(spanStart, [
+                    { raw: m[1], offset: firstOffset },
+                    { raw: m[2], offset: secondOffset }
+                ]);
                 if (activeKeys.size === 0) continue;
                 coveredRangeSpans.push([spanStart, spanEnd]);
                 if (isDeclaredMetricScaleForKeys(activeKeys)) continue;
@@ -2156,7 +2348,10 @@ function findMissingComparisonUnits(text, options = {}) {
                     const spanStart = m.index;
                     const spanEnd = m.index + m[0].length;
                     if (coveredRangeSpans.some(([s, e]) => spanStart >= s && spanEnd <= e)) continue;
-                    const activeKeys = activePercentMetricKeysAt(spanStart);
+                    const valOffset = spanStart + m[0].lastIndexOf(m[1]);
+                    const activeKeys = activePercentMetricKeysAt(spanStart, [
+                        { raw: m[1], offset: valOffset }
+                    ]);
                     if (activeKeys.size === 0) continue;
                     if (isDeclaredMetricScaleForKeys(activeKeys)) continue;
                     if (explicitScoreUnit.test(m[0]) || /\bpp(?![A-Za-z])/i.test(m[0])) continue;
@@ -2212,22 +2407,28 @@ function findMissingComparisonUnits(text, options = {}) {
         };
         const comparisonPattern = new RegExp(`从\\s*(${quantity})\\s*(?:提高到|提升到|增加到|下降到|降低到|减少到|降至|升至|到|至)\\s*(${quantity})`, 'gu');
         for (const comparison of numericText.matchAll(comparisonPattern)) {
-            const nearestOwner = nearestClauseMetricOwner(numericText, comparison.index);
+            const first = comparison.index + comparison[0].indexOf(comparison[1]);
+            const second = comparison.index + comparison[0].lastIndexOf(comparison[2]);
+            const nearestOwner = nearestClauseMetricOwner(numericText, comparison.index, [
+                { raw: comparison[1], offset: first },
+                { raw: comparison[2], offset: second }
+            ]);
             if (nearestOwner && nearestOwner.kind === 'non_percent') continue;
             const prefix = numericText.slice(0, comparison.index).split(/[，,；;]/).at(-1);
             if (!percentMetricsRe.test(prefix)) continue;
-            const first = comparison.index + comparison[0].indexOf(comparison[1]);
-            const second = comparison.index + comparison[0].lastIndexOf(comparison[2]);
             addComparisonOwner(first, prefix);
             addComparisonOwner(second, prefix);
         }
         const resultPattern = new RegExp(`(?:提高到|提升至|提升到|升至|降低到|下降到|降至)\\s*(${quantity})`, 'gu');
         for (const result of numericText.matchAll(resultPattern)) {
-            const nearestOwner = nearestClauseMetricOwner(numericText, result.index);
+            const valOffset = result.index + result[0].lastIndexOf(result[1]);
+            const nearestOwner = nearestClauseMetricOwner(numericText, result.index, [
+                { raw: result[1], offset: valOffset }
+            ]);
             if (nearestOwner && nearestOwner.kind === 'non_percent') continue;
             const prefix = numericText.slice(0, result.index).split(/[，,；;]/).at(-1);
             if (percentMetricsRe.test(prefix)) {
-                addComparisonOwner(result.index + result[0].lastIndexOf(result[1]), prefix);
+                addComparisonOwner(valOffset, prefix);
             }
         }
         const isBarePctScale = raw => (
@@ -2276,20 +2477,10 @@ function findMissingComparisonUnits(text, options = {}) {
                 const inExplicit = explicitComparisonValueOwners.has(match.index)
                     && [...explicitComparisonValueOwners.get(match.index)].some(k => governingKeys.has(k));
                 if (!inWindow && !inExplicit) return false;
-                const ownerAtMatch = nearestClauseMetricOwner(numericText, match.index);
-                if (ownerAtMatch && ownerAtMatch.kind === 'non_percent') return false;
-                if (match.index < metricMatch.index) {
-                    const between = numericText.slice(match.index + match[0].length, metricMatch.index);
-                    if (/[，,；;]/u.test(between) && (!ownerAtMatch || ownerAtMatch.kind !== 'percent')) {
-                        return false;
-                    }
-                } else {
-                    const between = numericText.slice(metricMatch.index + metricMatch[0].length, match.index);
-                    if (/[，,；;]/u.test(between) && ownerAtMatch && ownerAtMatch.kind === 'non_percent') {
-                        return false;
-                    }
-                }
-                return true;
+                const ownerAtMatch = nearestClauseMetricOwner(numericText, match.index, [
+                    { raw: match[0], offset: match.index }
+                ]);
+                return !(ownerAtMatch && ownerAtMatch.kind === 'non_percent');
             });
             const pctScaleNearbyMatches = nearbyMatchObjs.filter(match => isBarePctScale(match[0]));
             if (!pctScaleNearbyMatches.length) return false;
@@ -2787,15 +2978,33 @@ function validateEditorialQuality(input, options = {}) {
     const fullDocumentText = typeof input === 'string'
         ? input
         : QUALITY_SECTION_NAMES.map(name => sections[name] || '').filter(Boolean).join('\n\n');
+    const strictEditorial = options.enforceStrictEditorial === true;
     for (const section of QUALITY_SECTION_NAMES) {
         const body = sections[section];
         const languageFindings = findReaderLanguageIssues(body, {
             sourceText: options.sourceText || '',
             documentText: fullDocumentText,
-            editorialProfile: options.editorialProfile || ''
+            editorialProfile: options.editorialProfile || '',
+            enforceStrictEditorial: strictEditorial
         });
         for (const finding of languageFindings) {
             issues.push(issue(finding.code, finding.message, { section, ...finding }));
+        }
+        if (strictEditorial) {
+            for (const finding of findBrokenChineseBoldOpeners(body)) {
+                issues.push(issue(
+                    'broken_chinese_bold',
+                    '中文加粗开标记 `**` 后存在多余空格导致 Markdown 加粗失效，请删去开标记后的空格',
+                    { section, ...finding }
+                ));
+            }
+            for (const finding of findMixedAsciiChinesePunctuation(body)) {
+                issues.push(issue(
+                    'mixed_ascii_punctuation',
+                    '中文连续正文中混用了半角 ASCII 逗号或句点，请改用全角中文标点“，”或“。”',
+                    { section, ...finding }
+                ));
+            }
         }
         for (const finding of findQuantitativeChineseNumerals(body, { editorialProfile: options.editorialProfile,
             legacyFractionNormalization: options.legacyFractionNormalization === true })) {
@@ -2932,7 +3141,7 @@ function stripFencedCodeForHierarchy(body) {
 
 const STRUCTURED_HEADING_BARE_ENGLISH_RE = /(?<=[\u4e00-\u9fff][ \t]*)(?:grounding|grounded|pending|backchannel(?:ing)?|embodied|scaling|alignment|rollout|trade-?off|lookahead|pipeline|baseline|critic)(?=[ \t]*(?:[\u4e00-\u9fff]|[，,。；;！？!?]|$))/u;
 
-function findStructuredSectionIssues(sections = []) {
+function findStructuredSectionIssues(sections = [], options = {}) {
     if (!Array.isArray(sections) || sections.length === 0) return { issues: [], warnings: [] };
     const issues = [];
     const warnings = [];
@@ -3041,6 +3250,21 @@ function findStructuredSectionIssues(sections = []) {
             }
         }
     }
+    if (options?.blockSevereCrossSection === true || options?.enforceStrictEditorial === true) {
+        const article = sections
+            .map(section => `### ${String(section?.heading || '').trim()}\n\n${String(section?.body || '')}`)
+            .join('\n\n');
+        const { findReaderSectionNearDuplicates } = require('./lib/reader-contract.js');
+        const { STRUCTURED_EDITORIAL } = require('./lib/reader-record-format.js');
+        const nearDups = findReaderSectionNearDuplicates(article, sections, {
+            editorialProfile: options?.editorialProfile || STRUCTURED_EDITORIAL,
+            blockSevereCrossSection: true
+        });
+        for (const finding of nearDups) {
+            if (finding.severity === 'error') issues.push(finding);
+            else warnings.push(finding);
+        }
+    }
     return { issues, warnings };
 }
 
@@ -3056,6 +3280,10 @@ module.exports = {
     findQuantitativeChineseNumerals,
     normalizeIssueBoundReaderQuantitativeNumerals,
     findReaderTemplatePhrases,
+    findPixelFigureCliches,
+    findKnownMistranslations,
+    findBrokenChineseBoldOpeners,
+    findMixedAsciiChinesePunctuation,
     findReaderLanguageIssues,
     findStructuredSectionIssues,
     normalizeDanglingReaderConnectors,

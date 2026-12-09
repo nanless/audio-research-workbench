@@ -462,6 +462,12 @@
         "prompts/history/26c091a711a706fa69dfdd3ad31bb72c766faea111fd6322d4c2202d96eeb8e8.md"
       ]
     },
+    "26e2a1ffb193949b2d28a8fe1141e6770a56d5ef7e8cf67e2aec08c7aefb5aee": {
+      "blobOid": "707f3c15bf34b757424f817210bbc804871c9a43",
+      "paths": [
+        "prompts/current/api-reader-article.md"
+      ]
+    },
     "2768aa929957873342c722b6928021ccf99d1c0449d4f5c4d5c104f6c0b64306": {
       "blobOid": "399cb86846d0de953740239d55eebb4929df3cca",
       "paths": [
@@ -1196,11 +1202,23 @@
         "prompts/current/api-reader-article.md"
       ]
     },
+    "7919e6ea2a7db3e73dfa25e670b773af5dbe10bbe0c6f78ff766ca990308850d": {
+      "blobOid": "ecc152ea08f427b3c11d36844843eb7b89daa20b",
+      "paths": [
+        "prompts/current/api-reader-repair.md"
+      ]
+    },
     "7923eedaa2b9239274af49d943e9f290f3df563b7c02b4e81a4f2fa7897b108e": {
       "blobOid": "47cc5b79706bbc45e61bd11191f180e3375dba94",
       "paths": [
         "prompts/api-reader-article-v11.md",
         "prompts/current/api-reader-article.md"
+      ]
+    },
+    "79d415cf205fef6e1fc3d7883b2ae6f3480f4b6883e0bf5c10a165ba212b049c": {
+      "blobOid": "4572e93355bb30c84da9469dd92130e6a64fc363",
+      "paths": [
+        "prompts/current/core-summary-repair.md"
       ]
     },
     "79eef5600bb126a83de4f258d103633a0f6270c972e707488a1fa3c6419ce379": {
@@ -1333,6 +1351,12 @@
       "blobOid": "e20b68a3001f20a33630ac6baaddbffd6b8b62d4",
       "paths": [
         "prompts/filter.md"
+      ]
+    },
+    "89657d9331bca46ee8341752016247a50d3dd7bb2e901afdb541996cf553dd93": {
+      "blobOid": "c2cf98744768afd4e5834b5ffb338f99dee11120",
+      "paths": [
+        "prompts/current/deep-analysis.md"
       ]
     },
     "896f4c523ab52891aebe8280227f0148a4722bf54d956b093ae7dbe3510f429f": {
@@ -2418,6 +2442,12 @@
       "blobOid": "64d7979f9c310ab68c191e483342b28bb0f32355",
       "paths": [
         "prompts/deep-analysis.md"
+      ]
+    },
+    "fabac26c99d9f579622d99c15904cbf8679b4ebd8a25faa11299cb958545ecfe": {
+      "blobOid": "0cd1e4052aef4d756dbce4e48659a0a5086fb897",
+      "paths": [
+        "prompts/current/scoring-audit.md"
       ]
     },
     "fbe077aba8cd63e24341f0951941b95187400b053a493bff6cfb446d76c2b356": {
