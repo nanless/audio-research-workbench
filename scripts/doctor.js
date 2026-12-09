@@ -88,6 +88,8 @@ const DISK_MAX_ENTRIES = 150000;
 const DISK_SOFT_LIMIT_CURRENT = 8 * 1024 ** 3;
 const DISK_SOFT_LIMIT_RUNTIME = 200 * 1024 ** 3;
 const DISK_SOFT_LIMIT_LOGS = 2 * 1024 ** 3;
+const DISK_SPACE_FAIL_PERCENT = 5;
+const DISK_SPACE_WARN_PERCENT = 15;
 
 const DISK_TARGETS = Object.freeze([
     { key: 'data/current', label: 'data/current 占用', softLimitBytes: DISK_SOFT_LIMIT_CURRENT },
@@ -935,6 +937,70 @@ function checkDiskUsage(measurements) {
     });
 }
 
+function measureDiskSpace(projectRoot = PROJECT_ROOT, options = {}) {
+    const fsModule = options.fsModule || fs;
+    const target = path.resolve(String(projectRoot));
+    if (typeof fsModule.statfsSync !== 'function') {
+        return { ok: false, path: target, error: '当前 Node 运行时不支持 fs.statfsSync' };
+    }
+    let stat;
+    try {
+        stat = fsModule.statfsSync(target);
+    } catch (error) {
+        return { ok: false, path: target, error: error?.code || error?.message || String(error) };
+    }
+    const bsize = Number(stat?.bsize);
+    const blocks = Number(stat?.blocks);
+    const bavail = Number(stat?.bavail);
+    if (!Number.isFinite(bsize) || bsize <= 0
+        || !Number.isFinite(blocks) || blocks <= 0
+        || !Number.isFinite(bavail) || bavail < 0) {
+        return { ok: false, path: target, error: 'statfsSync 返回了无效的块统计值' };
+    }
+    const totalBytes = blocks * bsize;
+    const availableBytes = Math.min(totalBytes, bavail * bsize);
+    return {
+        ok: true,
+        path: target,
+        totalBytes,
+        availableBytes,
+        availablePercent: (availableBytes / totalBytes) * 100
+    };
+}
+
+function evaluateDiskSpace(info) {
+    const state = info || {};
+    if (!state.ok
+        || !Number.isFinite(state.totalBytes) || state.totalBytes <= 0
+        || !Number.isFinite(state.availableBytes) || state.availableBytes < 0) {
+        return makeCheck(
+            'fail',
+            '可用磁盘空间',
+            `无法检查磁盘剩余空间: ${truncatedText(maskTextPaths(state.error || 'statfs 数据无效'), 120)}`,
+            '确认工作区所在文件系统可访问，或运行 df -h 手动核对剩余空间'
+        );
+    }
+    const availablePercent = (state.availableBytes / state.totalBytes) * 100;
+    const baseDetail = `可用 ${formatBytes(state.availableBytes)} / 总计 ${formatBytes(state.totalBytes)}（剩余 ${availablePercent.toFixed(1)}%）`;
+    if (availablePercent < DISK_SPACE_FAIL_PERCENT) {
+        return makeCheck(
+            'fail',
+            '可用磁盘空间',
+            `可用 ${formatBytes(state.availableBytes)} / 总计 ${formatBytes(state.totalBytes)}（剩余 ${availablePercent.toFixed(1)}%，低于 ${DISK_SPACE_FAIL_PERCENT}% 危险阈值）`,
+            '先释放磁盘空间再启动新批次：npm run storage:pdf-dedupe 合并重复 PDF、npm run papers:compact 压缩账本，或 npm run storage:status / npm run storage:prune 清理缓存'
+        );
+    }
+    if (availablePercent < DISK_SPACE_WARN_PERCENT) {
+        return makeCheck(
+            'warn',
+            '可用磁盘空间',
+            `可用 ${formatBytes(state.availableBytes)} / 总计 ${formatBytes(state.totalBytes)}（剩余 ${availablePercent.toFixed(1)}%，低于 ${DISK_SPACE_WARN_PERCENT}% 预警阈值）`,
+            '建议提前释放空间：npm run storage:status 查看分布，npm run storage:pdf-dedupe 合并重复 PDF，npm run papers:compact 压缩账本'
+        );
+    }
+    return makeCheck('ok', '可用磁盘空间', baseDetail);
+}
+
 // ═══════════════════════════════════════════════════════
 // 博客仓库
 // ═══════════════════════════════════════════════════════
@@ -1648,6 +1714,7 @@ function createDefaultDeps(projectRoot, nowMs) {
             budgetMs: DISK_TOTAL_BUDGET_MS,
             maxEntries: DISK_MAX_ENTRIES
         }),
+        measureDiskSpace: () => measureDiskSpace(projectRoot),
         inspectBlog: (env) => inspectBlogRepo(resolveBlogRepoPath(env).path),
         readAccountPool: () => readAccountPoolState(path.join(projectRoot, 'data', 'runtime', 'llm-account-pool.json'), nowMs),
         probeNetwork: (context) => probeNetwork(context)
@@ -1715,6 +1782,7 @@ async function runDoctor(options = {}) {
     checks.push(...safeCollect('运行环境', () => evaluateSandbox(options.processEnv || process.env)));
     checks.push(...safeCollect('工作区角色', () => evaluateWorkspaceRole(deps.readWorkspaceRole())));
     checks.push(...safeCollect('磁盘占用', () => checkDiskUsage(deps.measureDisk())));
+    checks.push(...safeCollect('可用磁盘空间', () => evaluateDiskSpace(deps.measureDiskSpace())));
     checks.push(...safeCollect('博客仓库', () => evaluateBlogRepo({
         ...deps.inspectBlog(env),
         date: parsed.date,
@@ -1806,6 +1874,8 @@ module.exports = {
     SECONDARY_MODEL_ENV,
     DEFAULT_BLOG_REPO,
     DISK_TARGETS,
+    DISK_SPACE_FAIL_PERCENT,
+    DISK_SPACE_WARN_PERCENT,
     USAGE,
     makeCheck,
     maskPath,
@@ -1846,6 +1916,8 @@ module.exports = {
     walkDirSizeLimited,
     measureDiskUsage,
     checkDiskUsage,
+    measureDiskSpace,
+    evaluateDiskSpace,
     resolveBlogRepoPath,
     pathKind,
     unquoteGitPath,

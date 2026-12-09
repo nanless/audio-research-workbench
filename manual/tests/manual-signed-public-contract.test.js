@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { savedBytes } = require('./helpers/signed-manual-public-output.cjs');
-const { validateManualTakeoverManifest } = require('../../scripts/analysis-contract.js');
+const analysisContract = require('../../scripts/analysis-contract.js');
+const { validateManualTakeoverManifest } = analysisContract;
 const CURRENT = 'manual-agents-sol-high-v2';
 
 // 此处独立写出已发布 v5 的输入规则，不调用待测代码计算预期 SHA。
@@ -44,6 +45,13 @@ test('通过正式入口生成的 native v6 原输出按已知阶段输入规则
         });
         assert.equal(item.inputSha256, expected, stage);
     }
+    // 预热 R4 惰性加载的 manual 契约模块；本次对象校验本身仍严格禁止任何文件 I/O。
+    void [
+        analysisContract.CURRENT_MODEL_POLICY,
+        analysisContract.MANUAL_RESEARCH_CONTRACT,
+        analysisContract.FRESH_AUTHORING_CONTRACT,
+        analysisContract.MANUAL_TUTORIAL_PAYLOAD_CONTRACT
+    ];
     // 模块已正常导入；这次校验只读传入对象，不借助样例中的旧绝对路径读取文件。
     const mocks = ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'realpathSync']
         .map(name => t.mock.method(fs, name, () => { throw new Error('本次对象校验不应读取文件'); }));

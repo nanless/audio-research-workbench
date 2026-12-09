@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 'use strict';
-// 静态反向依赖图、协议/渲染指纹闭包识别与受影响单测执行器（默认只读；--run-tests 串行跑受影响单测）。
+// 静态反向依赖图、协议/渲染指纹闭包识别与受影响单测执行器（默认只读；--run-tests 按受控并发跑受影响单测）。
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { collectWorkflowImplementationFiles } = require('./lib/workflow-implementation-files.js');
+const {
+    SERIAL_JS_TEST_FILES,
+    splitJsTestFiles,
+    resolveJsTestConcurrency: sharedResolveJsTestConcurrency,
+    buildIsolatedTestEnv
+} = require('./lib/test-runner-helpers.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const REAL_ROOT = fs.realpathSync(ROOT);
@@ -25,7 +31,8 @@ const GENERATED_CLIENT_DIRS = new Set([
 // 这些模块包含用于索引或参数校验的路径字面量样例，不构成运行时调用边（其真实 require 仍正常解析）。
 const NON_EXEC_LITERAL_FILES = new Set([
     'scripts/impact.js', 'tests/impact.test.js', 'scripts/docs-consistency.js',
-    'tests/scripts-index.test.js', 'tests/documentation.test.js'
+    'tests/scripts-index.test.js', 'tests/documentation.test.js',
+    'scripts/lib/workflow-implementation-files.js'
 ]);
 
 const MAX_WILDCARD_TESTS = 50;
@@ -812,6 +819,52 @@ function groupPythonTestsBySuiteDir(pyTests) {
         }));
 }
 
+function resolveJsTestConcurrency(options = {}) {
+    if (options && (options.testConcurrency !== undefined || options.concurrency !== undefined)) {
+        return sharedResolveJsTestConcurrency(options);
+    }
+    if (options && Object.prototype.hasOwnProperty.call(options, 'PD_TEST_CONCURRENCY')) {
+        return sharedResolveJsTestConcurrency(options);
+    }
+    const envSource = options?.env ? { ...process.env, ...options.env } : process.env;
+    return sharedResolveJsTestConcurrency(envSource);
+}
+
+function resolvePythonTestWorkers(options = {}) {
+    const raw = options.pythonWorkers !== undefined ? options.pythonWorkers : process.env.PD_PYTHON_TEST_WORKERS;
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 32) return parsed;
+        throw new Error(`PD_PYTHON_TEST_WORKERS 必须是 1..32 的整数，实际: ${raw}`);
+    }
+    const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus()?.length || 2);
+    return Math.min(6, Math.max(1, cpus));
+}
+
+function partitionJsTests(jsTests, serialSet = SERIAL_JS_TEST_FILES) {
+    return splitJsTestFiles(jsTests, { serialSet });
+}
+
+function formatBatchTerminationNotice(kind, res, { timeoutMs, batch, offset, total }) {
+    const first = batch[0] || '(empty)';
+    const last = batch[batch.length - 1] || first;
+    const rangeLabel = batch.length === 1
+        ? `${offset + 1}/${total} (${first})`
+        : `${offset + 1}-${offset + batch.length}/${total} (${first} .. ${last})`;
+    const details = [];
+    if (res.signal) details.push(`signal=${res.signal}`);
+    if (res.error) {
+        const code = res.error.code ? ` [${res.error.code}]` : '';
+        details.push(`error=${res.error.message || res.error}${code}`);
+    }
+    if (res.status !== 0 && res.status !== null && res.status !== undefined) {
+        details.push(`exitCode=${res.status}`);
+    }
+    const timedOut = Boolean(res.error?.code === 'ETIMEDOUT' || (res.signal === 'SIGKILL' && res.error));
+    const timeoutLabel = `timeout=${timeoutMs}ms${timedOut ? ' (超时强制终止)' : ''}`;
+    return `[impact] ${kind} 测试批次异常终止 [${rangeLabel}]: ${details.join(', ') || 'unknown failure'}; ${timeoutLabel}`;
+}
+
 function runAffectedTests(impactResult, options = {}) {
     const baseRoot = resolveBaseRoot(options.root || ROOT);
     const graph = buildDependencyGraph({ ...options, root: baseRoot });
@@ -825,6 +878,8 @@ function runAffectedTests(impactResult, options = {}) {
     const maxBufferBytes = 64 * 1024 * 1024;
     const quietStdout = Boolean(options.json);
     const pipeChildOutput = quietStdout || Boolean(options.quiet);
+    const jsConcurrency = resolveJsTestConcurrency(options);
+    const pyWorkers = resolvePythonTestWorkers(options);
 
     let jsTests = (impactResult.exactTests?.js || []).filter(file => regularFileExists(baseRoot, file));
     let pyTests = (impactResult.exactTests?.python || []).filter(file => regularFileExists(baseRoot, file));
@@ -862,52 +917,77 @@ function runAffectedTests(impactResult, options = {}) {
     }
 
     const pycacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-digest-impact-pycache-'));
-    const childEnv = {
-        ...process.env,
+    const childEnv = buildIsolatedTestEnv(process.env, baseRoot, {
         ...(options.env || {}),
         VERIFY_PROJECT_DISABLE_FILE_LOGS: '1',
         PYTHONPYCACHEPREFIX: pycacheDir
-    };
+    });
     delete childEnv.NODE_TEST_CONTEXT;
     const pythonRuntime = regularFileExists(baseRoot, 'scripts/python-runtime.sh')
         ? 'scripts/python-runtime.sh'
         : path.join(REAL_ROOT, 'scripts', 'python-runtime.sh');
+    const pythonTestRunner = regularFileExists(baseRoot, 'scripts/run_python_tests.py')
+        ? 'scripts/run_python_tests.py'
+        : path.join(REAL_ROOT, 'scripts', 'run_python_tests.py');
 
     let jsOk = true;
     let pyOk = true;
     try {
         if (jsTests.length) {
-            logLine(`[impact] 串行执行 JavaScript 受影响单测 (${jsTests.length})...`);
-            for (let offset = 0; offset < jsTests.length; offset += jsBatchSize) {
-                const batch = jsTests.slice(offset, offset + jsBatchSize);
-                const res = runner(process.execPath, ['--test', '--test-concurrency=1', ...batch], {
-                    cwd: baseRoot,
-                    env: childEnv,
-                    stdio: pipeChildOutput ? 'pipe' : 'inherit',
-                    encoding: 'utf8',
-                    timeout: testTimeoutMs,
-                    killSignal: 'SIGKILL',
-                    maxBuffer: maxBufferBytes,
-                    shell: false
-                });
-                if (quietStdout && !options.quiet) {
-                    if (res.stdout) process.stderr.write(String(res.stdout));
-                    if (res.stderr) process.stderr.write(String(res.stderr));
+            const serialSet = options.serialJsTests instanceof Set ? options.serialJsTests : SERIAL_JS_TEST_FILES;
+            const buckets = jsConcurrency <= 1
+                ? [{ label: 'JavaScript (串行)', files: jsTests, concurrency: 1 }]
+                : (() => {
+                    const { parallel, serial } = partitionJsTests(jsTests, serialSet);
+                    const list = [];
+                    if (parallel.length) list.push({ label: `JavaScript (并发=${Math.min(jsConcurrency, parallel.length)})`, files: parallel, concurrency: jsConcurrency });
+                    if (serial.length) list.push({ label: 'JavaScript (共享路径串行桶)', files: serial, concurrency: 1 });
+                    return list;
+                })();
+            for (const bucket of buckets) {
+                logLine(`[impact] 执行 ${bucket.label} 受影响单测 (${bucket.files.length})...`);
+                for (let offset = 0; offset < bucket.files.length; offset += jsBatchSize) {
+                    const batch = bucket.files.slice(offset, offset + jsBatchSize);
+                    const batchConcurrency = Math.min(bucket.concurrency, batch.length);
+                    const res = runner(process.execPath, ['--test', `--test-concurrency=${batchConcurrency}`, ...batch], {
+                        cwd: baseRoot,
+                        env: childEnv,
+                        stdio: pipeChildOutput ? 'pipe' : 'inherit',
+                        encoding: 'utf8',
+                        timeout: testTimeoutMs,
+                        killSignal: 'SIGKILL',
+                        maxBuffer: maxBufferBytes,
+                        shell: false
+                    });
+                    if (quietStdout && !options.quiet) {
+                        if (res.stdout) process.stderr.write(String(res.stdout));
+                        if (res.stderr) process.stderr.write(String(res.stderr));
+                    }
+                    if (res.error || res.signal) {
+                        console.error(formatBatchTerminationNotice('JavaScript', res, {
+                            timeoutMs: testTimeoutMs,
+                            batch,
+                            offset,
+                            total: bucket.files.length
+                        }));
+                    }
+                    if (res.error || res.signal || res.status !== 0) jsOk = false;
                 }
-                if (res.error || res.signal || res.status !== 0) jsOk = false;
             }
         }
         if (pyTests.length) {
-            logLine(`[impact] 串行执行 Python 受影响单测 (${pyTests.length})...`);
-            for (const group of groupPythonTestsBySuiteDir(pyTests)) {
+            const groups = groupPythonTestsBySuiteDir(pyTests);
+            logLine(`[impact] 并行执行 Python 受影响单测 (${pyTests.length}, workers=${Math.min(pyWorkers, pyTests.length)})...`);
+            for (const group of groups) {
                 const absSuiteDir = path.join(baseRoot, ...group.suiteDir.split('/'));
                 const existingPyPath = childEnv.PYTHONPATH ? String(childEnv.PYTHONPATH) : '';
                 const suiteEnv = {
                     ...childEnv,
                     PYTHONPATH: existingPyPath ? `${absSuiteDir}${path.delimiter}${existingPyPath}` : absSuiteDir
                 };
-                const pyTimeoutMs = options.testTimeoutMs ?? Math.max(300000, group.modules.length * 15000);
-                const res = runner('bash', [pythonRuntime, '-m', 'unittest', ...group.modules], {
+                const groupWorkers = Math.min(pyWorkers, group.modules.length);
+                const pyTimeoutMs = options.testTimeoutMs ?? Math.max(300000, Math.ceil(group.modules.length / groupWorkers) * 30000);
+                const res = runner('bash', [pythonRuntime, pythonTestRunner, '--workers', String(groupWorkers), ...group.modules], {
                     cwd: baseRoot,
                     env: suiteEnv,
                     stdio: pipeChildOutput ? 'pipe' : 'inherit',
@@ -920,6 +1000,14 @@ function runAffectedTests(impactResult, options = {}) {
                 if (quietStdout && !options.quiet) {
                     if (res.stdout) process.stderr.write(String(res.stdout));
                     if (res.stderr) process.stderr.write(String(res.stderr));
+                }
+                if (res.error || res.signal) {
+                    console.error(formatBatchTerminationNotice(`Python (${group.suiteDir})`, res, {
+                        timeoutMs: pyTimeoutMs,
+                        batch: group.files,
+                        offset: 0,
+                        total: group.files.length
+                    }));
                 }
                 if (res.error || res.signal || res.status !== 0) {
                     pyOk = false;
@@ -1067,6 +1155,8 @@ function main(argv = process.argv.slice(2), options = {}) {
 
 module.exports = {
     MAP,
+    NON_EXEC_LITERAL_FILES,
+    SERIAL_JS_TEST_FILES,
     VERIFY_REMINDER,
     clearCaches,
     buildDependencyGraph,
@@ -1075,6 +1165,12 @@ module.exports = {
     impactOfTargets,
     parseGitPorcelainZPaths,
     impactFromGitStatus,
+    resolveJsTestConcurrency,
+    resolvePythonTestWorkers,
+    partitionJsTests,
+    splitJsTestFiles,
+    buildIsolatedTestEnv,
+    formatBatchTerminationNotice,
     runAffectedTests,
     parseCliArgs,
     main

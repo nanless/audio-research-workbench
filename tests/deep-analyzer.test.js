@@ -1599,6 +1599,8 @@ describe('deep-analyzer 的小节辅助函数', () => {
     it('稳定 HTML 404 只尝试一轮，且图片发现可复用永久 miss', async () => {
         const { fetchArxivTextDetailed, fetchArxivImageUrls } = require('../scripts/deep-analyzer.js');
         const originalFetch = global.fetch;
+        const previousHttpsProxy = process.env.HTTPS_PROXY;
+        process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
         let calls = 0;
         global.fetch = async () => {
             calls++;
@@ -1615,6 +1617,8 @@ describe('deep-analyzer 的小节辅助函数', () => {
             assert.strictEqual(calls, 6);
         } finally {
             global.fetch = originalFetch;
+            if (previousHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+            else process.env.HTTPS_PROXY = previousHttpsProxy;
         }
     });
 

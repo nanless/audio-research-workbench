@@ -235,7 +235,14 @@ test('真实长封存来源正常分析取样只记录局部警告，作者来�
     Config.ANALYSIS_CONFIG.apiMaxRetries = 1;
     delete require.cache[file];
     const analyzer = require(file);
-    t.after(() => { require.cache[file] = previous; Config.ANALYSIS_CONFIG.apiMaxRetries = previousRetries; });
+    const previousHttpsProxy = process.env.HTTPS_PROXY;
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
+    t.after(() => {
+        require.cache[file] = previous;
+        Config.ANALYSIS_CONFIG.apiMaxRetries = previousRetries;
+        if (previousHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+        else process.env.HTTPS_PROXY = previousHttpsProxy;
+    });
     const analyze = daily.createDailyAnalyzeFn(plan, { analyze: paper => analyzer.analyzePaperDeep(paper) });
     const result = await daily.withDailyFreshAnalysisContext(plan, () => analyze({
         arxivId: id, title: 'Long sealed source', authors: expected.map(author => author.name)

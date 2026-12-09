@@ -25,6 +25,13 @@ const CATALOG_CONTRACT = codec.contract('conference-filter-evidence-catalog');
 const REPORT_CONTRACT = codec.contract('conference-filter-evidence-report');
 const LOCATOR_CONTRACT = codec.contract('conference-abstract-locator');
 const BLOCKED_VERIFICATION_CONTRACT = codec.contract('conference-pdf-extraction-blocked-verification');
+const TEXT_ONLY_ARTIFACT_CONTRACT = 'conference-filter-text-only-artifacts-v1';
+const TEXT_ONLY_RECEIPT_CONTRACT = 'conference-filter-text-only-extraction-receipt-v1';
+const TEXT_ONLY_VERIFICATION_CONTRACT = 'conference-filter-text-only-extraction-verification-v1';
+const TEXT_ONLY_EXTRACTOR_NAME = 'audio-paper-digest-conference-text-only';
+const EVIDENCE_MODES = new Set(['text-only', 'full']);
+const DEFAULT_EVIDENCE_MODE = 'text-only';
+const COW_FALLBACK_ERROR_CODES = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const SAFE_NAME = /^[a-z0-9][a-z0-9._-]{0,159}$/;
 const SHA_RE = /^[a-f0-9]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -350,11 +357,25 @@ function extractionRequestFor({ paperId, replay, snapshot, projectionSha256, pdf
         options: { ...clone(extractionApi.OPTIONS), ...(historical
             ? { normalization: codec.historicalContract('conference-pdf-text-normalization', 'unicode-nfc-lf-rstrip') } : {}) } };
 }
+function copyFileCow(src, dst, options = {}) {
+    const fsModule = options.fsModule || fs;
+    const exclFlag = options.exclusive === false ? 0 : (fsModule.constants?.COPYFILE_EXCL || 0);
+    const ficloneFlag = fsModule.constants?.COPYFILE_FICLONE || 0;
+    if (ficloneFlag) {
+        try {
+            fsModule.copyFileSync(src, dst, exclFlag | ficloneFlag);
+            return { mode: 'ficlone' };
+        } catch (error) {
+            if (!COW_FALLBACK_ERROR_CODES.has(error?.code)) throw error;
+        }
+    }
+    fsModule.copyFileSync(src, dst, exclFlag);
+    return { mode: 'copy' };
+}
 function copyPdf(source, target, expectedSha) {
     const before = fs.lstatSync(source);
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size > 256 * 1024 * 1024) fail('source PDF is unsafe');
-    const flags = fs.constants.COPYFILE_EXCL | (fs.constants.COPYFILE_FICLONE || 0);
-    fs.copyFileSync(source, target, flags); fs.chmodSync(target, 0o600);
+    copyFileCow(source, target, { exclusive: true }); fs.chmodSync(target, 0o600);
     const copied = readRegular(target, 256 * 1024 * 1024, 'staged PDF');
     const after = fs.lstatSync(source);
     if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || copied.sha256 !== expectedSha) {
@@ -394,6 +415,190 @@ const EXTRACTOR_ALLOWED_ENV_KEYS = Object.freeze([
 function extractorEnvironment() {
     return require('../env-loader.js').buildChildProcessEnv({}, EXTRACTOR_ALLOWED_ENV_KEYS);
 }
+const TEXT_ONLY_EXTRACTOR_PYTHON = [
+    'import json, os, sys, tempfile',
+    'from pathlib import Path',
+    'mode, manifest_name, item_root_raw, scripts_dir = sys.argv[1:5]',
+    'sys.path.insert(0, scripts_dir)',
+    'import conference_extractor as ce',
+    'from runtime_guard import require_external_runtime',
+    'require_external_runtime("conference-filter-evidence-extract.py")',
+    'ARTIFACT_CONTRACT = "conference-filter-text-only-artifacts-v1"',
+    'RECEIPT_CONTRACT = "conference-filter-text-only-extraction-receipt-v1"',
+    'VERIFICATION_CONTRACT = "conference-filter-text-only-extraction-verification-v1"',
+    'EXTRACTOR_NAME = "audio-paper-digest-conference-text-only"',
+    'def compute_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes):',
+    '    request = ce.validate_request(ce._strict_json_object(manifest_bytes, "manifest"), manifest_name)',
+    '    metadata = ce._strict_json_object(metadata_bytes, "metadata")',
+    '    metadata_sha = ce.sha256_bytes(metadata_bytes)',
+    '    if metadata_sha != request["source"]["metadata"]["sha256"]:',
+    '        raise ce._fail("metadata SHA-256 differs from extraction request")',
+    '    ce._validate_metadata_identity(metadata, request)',
+    '    pdf_sha = ce.sha256_bytes(pdf_bytes)',
+    '    if pdf_sha != request["source"]["pdf"]["sha256"]:',
+    '        raise ce._fail("PDF SHA-256 differs from extraction request")',
+    '    if not pdf_bytes.startswith(b"%PDF-"):',
+    '        raise ce._fail("PDF source does not have a standard PDF header")',
+    '    backend = ce.load_pypdf_backend(request)',
+    '    options = dict(request["options"])',
+    '    extraction_error = None',
+    '    pages = None',
+    '    try:',
+    '        pages = backend.extract_pages(pdf_bytes)',
+    '    except ce.ConferenceExtractionError as exc:',
+    '        extraction_error = exc',
+    '    except Exception as exc:',
+    '        extraction_error = ce.ConferencePdfExtractionError(str(exc))',
+    '    text_bytes = None',
+    '    artifact_bytes = None',
+    '    page_count = None',
+    '    non_whitespace = None',
+    '    status = "blocked"',
+    '    blocked_reason = None',
+    '    if pages is not None:',
+    '        if not isinstance(pages, list) or len(pages) > ce.MAX_PAGES:',
+    '            pages = None',
+    '            extraction_error = ce.ConferencePdfExtractionError("PDF backend returned an invalid page collection")',
+    '        elif not pages:',
+    '            extraction_error = ce.ConferencePdfExtractionError("PDF contains no pages")',
+    '        else:',
+    '            pages = [ce._normalize_page_text(p) for p in pages]',
+    '            text_bytes, ranges = ce._page_ranges(pages)',
+    '            page_count = len(pages)',
+    '            non_whitespace = sum(1 for ch in text_bytes.decode("utf-8") if not ch.isspace())',
+    '            if len(text_bytes) > ce.MAX_DERIVED_BYTES:',
+    '                extraction_error = ce.ConferencePdfExtractionError(f"extracted text exceeds derived limit: {len(text_bytes)}")',
+    '                text_bytes = None',
+    '            else:',
+    '                minimum_chars = options["minimumTextCharacters"]',
+    '                short = non_whitespace < minimum_chars',
+    '                status = "blocked" if short else "ready"',
+    '                blocked_reason = ({"code": "TEXT_TOO_SHORT", "message": f"extracted non-whitespace text is below {minimum_chars} characters: actual {non_whitespace}"} if short else None)',
+    '                artifact = {',
+    '                    "contract": ARTIFACT_CONTRACT,',
+    '                    "mode": "text-only",',
+    '                    "offsetUnit": ce.OFFSET_UNIT,',
+    '                    "flattenedTextSha256": ce.sha256_bytes(text_bytes),',
+    '                    "pages": ranges,',
+    '                }',
+    '                artifact["payloadSha256"] = ce.sha256_bytes(ce._compact_json_bytes(artifact))',
+    '                artifact_bytes = ce._json_bytes(artifact)',
+    '    if pages is None or (extraction_error is not None and artifact_bytes is None):',
+    '        status = "blocked"',
+    '        blocked_reason = blocked_reason or {"code": "PDF_EXTRACTION_FAILED", "message": str(extraction_error or "PDF extraction failed")}',
+    '    text_desc = None if text_bytes is None else {"file": request["outputs"]["textFile"], "sha256": ce.sha256_bytes(text_bytes), "utf8Bytes": len(text_bytes), "nonWhitespaceCharacters": non_whitespace}',
+    '    art_desc = None if artifact_bytes is None else {"file": request["outputs"]["artifactsFile"], "sha256": ce.sha256_bytes(artifact_bytes)}',
+    '    receipt_body = {',
+    '        "contract": RECEIPT_CONTRACT,',
+    '        "mode": "text-only",',
+    '        "status": status,',
+    '        "textReplayable": status == "ready",',
+    '        "structuredReplayable": False,',
+    '        "paperId": request["paperId"],',
+    '        "sourceIdentity": request["sourceIdentity"],',
+    '        "request": {"file": manifest_name, "sha256": ce.sha256_bytes(manifest_bytes)},',
+    '        "source": {',
+    '            "metadata": {**request["source"]["metadata"], "sha256": metadata_sha},',
+    '            "pdf": {**request["source"]["pdf"], "sha256": pdf_sha},',
+    '        },',
+    '        "extractor": {',
+    '            "name": EXTRACTOR_NAME,',
+    '            "implementationSha256": ce.extractor_implementation_sha256(),',
+    '            "backend": {"name": backend.name, "version": backend.version},',
+    '        },',
+    '        "options": options,',
+    '        "pageCount": page_count,',
+    '        "text": text_desc,',
+    '        "artifacts": art_desc,',
+    '        "blockedReason": blocked_reason,',
+    '    }',
+    '    receipt = ce._build_receipt(receipt_body)',
+    '    receipt_bytes = ce._json_bytes(receipt)',
+    '    outputs = {}',
+    '    if text_bytes is not None and artifact_bytes is not None:',
+    '        outputs["textFile"] = (request["outputs"]["textFile"], text_bytes)',
+    '        outputs["artifactsFile"] = (request["outputs"]["artifactsFile"], artifact_bytes)',
+    '    outputs["receiptFile"] = (request["outputs"]["receiptFile"], receipt_bytes)',
+    '    return request, status, receipt, outputs',
+    'def make_verification(request, status, receipt, manifest_bytes, metadata_bytes, pdf_bytes, outputs):',
+    '    text_sha = ce.sha256_bytes(outputs["textFile"][1]) if "textFile" in outputs else None',
+    '    art_sha = ce.sha256_bytes(outputs["artifactsFile"][1]) if "artifactsFile" in outputs else None',
+    '    receipt_file_sha = ce.sha256_bytes(outputs["receiptFile"][1])',
+    '    if status == "blocked":',
+    '        body = {',
+    '            **ce._header_for_request(request, "conference-pdf-extraction-blocked-verification", "verified-unavailable-text"),',
+    '            "status": "verified-blocked",',
+    '            "paperId": request["paperId"],',
+    '            "sourceIdentity": request["sourceIdentity"],',
+    '            "blockedReason": dict(receipt["blockedReason"]),',
+    '            "requestSha256": ce.sha256_bytes(manifest_bytes),',
+    '            "metadataSha256": ce.sha256_bytes(metadata_bytes),',
+    '            "pdfSha256": ce.sha256_bytes(pdf_bytes),',
+    '            "textSha256": text_sha,',
+    '            "artifactsSha256": art_sha,',
+    '            "receiptFileSha256": receipt_file_sha,',
+    '            "receiptSha256": receipt["receiptSha256"],',
+    '        }',
+    '        return {**body, "verificationSha256": ce._stable_hash(body)}',
+    '    body = {',
+    '        "contract": VERIFICATION_CONTRACT,',
+    '        "status": "verified",',
+    '        "paperId": request["paperId"],',
+    '        "sourceIdentity": request["sourceIdentity"],',
+    '        "requestSha256": ce.sha256_bytes(manifest_bytes),',
+    '        "metadataSha256": ce.sha256_bytes(metadata_bytes),',
+    '        "pdfSha256": ce.sha256_bytes(pdf_bytes),',
+    '        "textSha256": text_sha,',
+    '        "artifactsSha256": art_sha,',
+    '        "receiptFileSha256": receipt_file_sha,',
+    '        "receiptSha256": receipt["receiptSha256"],',
+    '    }',
+    '    return {**body, "verificationSha256": ce._stable_hash(body)}',
+    'try:',
+    '    root_fd = ce._open_root(Path(item_root_raw))',
+    '    try:',
+    '        manifest_bytes = ce._read_regular_single_link(root_fd, manifest_name, ce.MAX_MANIFEST_BYTES, "manifest")',
+    '        req_preview = ce.validate_request(ce._strict_json_object(manifest_bytes, "manifest"), manifest_name)',
+    '        metadata_bytes = ce._read_regular_single_link(root_fd, req_preview["source"]["metadata"]["file"], ce.MAX_METADATA_BYTES, "metadata")',
+    '        pdf_bytes = ce._read_regular_single_link(root_fd, req_preview["source"]["pdf"]["file"], ce.MAX_PDF_BYTES, "PDF")',
+    '        request, status, receipt, outputs = compute_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes)',
+    '        if mode == "apply":',
+    '            for output_name in request["outputs"].values():',
+    '                try:',
+    '                    os.stat(output_name, dir_fd=root_fd, follow_symlinks=False)',
+    '                except FileNotFoundError:',
+    '                    continue',
+    '                raise ce._fail(f"output already exists: {output_name}")',
+    '            ordered = [outputs[k] for k in ("textFile", "artifactsFile", "receiptFile") if k in outputs]',
+    '            ce._reserve_and_write(root_fd, ordered)',
+    '        elif mode == "verify":',
+    '            for key, output_name in request["outputs"].items():',
+    '                if key in outputs:',
+    '                    current = ce._read_regular_single_link(root_fd, output_name, ce.MAX_DERIVED_BYTES, f"existing {key}")',
+    '                    if current != outputs[key][1]:',
+    '                        raise ce._fail(f"existing {key} differs from fresh text-only extraction replay")',
+    '                else:',
+    '                    try:',
+    '                        os.stat(output_name, dir_fd=root_fd, follow_symlinks=False)',
+    '                    except FileNotFoundError:',
+    '                        continue',
+    '                    raise ce._fail(f"text-only extraction has unexpected output: {output_name}")',
+    '        else:',
+    '            raise ce._fail(f"unsupported mode: {mode}")',
+    '    finally:',
+    '        os.close(root_fd)',
+    '    verification = make_verification(request, status, receipt, manifest_bytes, metadata_bytes, pdf_bytes, outputs)',
+    '    print(json.dumps(verification, ensure_ascii=False, separators=(",", ":")))',
+    'except Exception as exc:',
+    '    print(f"[conference-filter-evidence-text-only] {exc}", file=sys.stderr)',
+    '    raise SystemExit(1)'
+].join('\n');
+
+function normalizeEvidenceMode(value) {
+    const mode = value === undefined || value === null ? DEFAULT_EVIDENCE_MODE : String(value);
+    if (!EVIDENCE_MODES.has(mode)) fail(`evidenceMode must be one of ${[...EVIDENCE_MODES].join(', ')}`);
+    return mode;
+}
 function runExtractorHelper(itemRoot, mode) {
     const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
     const script = path.resolve(__dirname, '..', 'conference-filter-evidence-extract.py');
@@ -405,6 +610,135 @@ function runExtractorHelper(itemRoot, mode) {
     try { return JSON.parse(String(child.stdout).trim()); }
     catch { fail('pinned extractor did not return one JSON result'); }
 }
+function runTextOnlyExtractorHelper(itemRoot, mode) {
+    const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
+    const scriptsDir = path.resolve(__dirname, '..');
+    const child = spawnSync('bash', [runtime, '-c', TEXT_ONLY_EXTRACTOR_PYTHON, mode, 'request.json', itemRoot, scriptsDir], {
+        cwd: path.resolve(__dirname, '..', '..'), encoding: 'utf8', timeout: 45 * 60 * 1000,
+        maxBuffer: 8 * 1024 * 1024, env: extractorEnvironment(), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    if (child.status !== 0) fail(`pinned text-only extractor failed: ${String(child.stderr || child.error?.message || '').trim().split(/\r?\n/).at(-1)}`);
+    try { return JSON.parse(String(child.stdout).trim()); }
+    catch { fail('pinned text-only extractor did not return one JSON result'); }
+}
+function normalizeTextOnlyVerification(value) {
+    exact(value, ['contract', 'status', 'paperId', 'sourceIdentity', 'requestSha256', 'metadataSha256',
+        'pdfSha256', 'textSha256', 'artifactsSha256', 'receiptFileSha256', 'receiptSha256', 'verificationSha256'],
+        'text-only extraction verification');
+    if (value.contract !== TEXT_ONLY_VERIFICATION_CONTRACT || value.status !== 'verified') {
+        fail('text-only extraction verification contract/status is invalid');
+    }
+    for (const field of ['requestSha256', 'metadataSha256', 'pdfSha256', 'textSha256', 'artifactsSha256',
+        'receiptFileSha256', 'receiptSha256', 'verificationSha256']) {
+        assertSha(value[field], `text-only verification ${field}`);
+    }
+    const body = clone(value); delete body.verificationSha256;
+    if (value.verificationSha256 !== stableHash(body)) fail('text-only extraction verification self-SHA drifted');
+    return clone(value);
+}
+function isTextOnlyExtractionBundle(itemRoot) {
+    const receiptPath = direct(itemRoot, 'extraction-receipt.json');
+    if (!fs.existsSync(receiptPath)) return false;
+    try {
+        const loaded = readJson(receiptPath, 'extraction receipt probe');
+        return loaded.value?.contract === TEXT_ONLY_RECEIPT_CONTRACT;
+    } catch {
+        return false;
+    }
+}
+function loadTextOnlyExtraction(itemRoot, { replay = true, verification: providedVerification = null } = {}) {
+    const requestLoaded = readJson(direct(itemRoot, 'request.json'), 'text-only extraction request');
+    const metadataLoaded = readJson(direct(itemRoot, 'metadata.json'), 'text-only metadata projection');
+    const pdfLoaded = readRegular(direct(itemRoot, 'paper.pdf'), 256 * 1024 * 1024, 'text-only staged PDF');
+    const receiptLoaded = readJson(direct(itemRoot, 'extraction-receipt.json'), 'text-only extraction receipt');
+    const receipt = receiptLoaded.value;
+    exact(receipt, ['contract', 'mode', 'status', 'textReplayable', 'structuredReplayable', 'paperId',
+        'sourceIdentity', 'request', 'source', 'extractor', 'options', 'pageCount', 'text', 'artifacts',
+        'blockedReason', 'receiptSha256'], 'text-only extraction receipt');
+    if (receipt.contract !== TEXT_ONLY_RECEIPT_CONTRACT || receipt.mode !== 'text-only'
+        || receipt.structuredReplayable !== false
+        || !['ready', 'blocked'].includes(receipt.status)
+        || receipt.textReplayable !== (receipt.status === 'ready')) {
+        fail('text-only extraction receipt contract/mode/status is invalid');
+    }
+    const receiptBody = clone(receipt); delete receiptBody.receiptSha256;
+    if (assertSha(receipt.receiptSha256, 'text-only receipt SHA') !== stableHash(receiptBody)) {
+        fail('text-only extraction receipt self-SHA drifted');
+    }
+    if (receipt.paperId !== requestLoaded.value?.paperId
+        || receipt.sourceIdentity !== requestLoaded.value?.sourceIdentity
+        || receipt.request?.file !== 'request.json'
+        || receipt.request?.sha256 !== requestLoaded.sha256
+        || receipt.source?.metadata?.sha256 !== metadataLoaded.sha256
+        || receipt.source?.pdf?.sha256 !== pdfLoaded.sha256
+        || receipt.extractor?.name !== TEXT_ONLY_EXTRACTOR_NAME
+        || receipt.extractor?.backend?.name !== extractionApi.BACKEND_NAME
+        || receipt.extractor?.backend?.version !== extractionApi.BACKEND_VERSION) {
+        fail('text-only extraction receipt does not bind staged inputs or pinned backend');
+    }
+    if (receipt.status === 'blocked') {
+        const verifiedBlocked = providedVerification || runTextOnlyExtractorHelper(itemRoot, 'verify');
+        return blockedSnapshot(itemRoot, verifiedBlocked);
+    }
+    const textLoaded = readRegular(direct(itemRoot, receipt.text.file), 64 * 1024 * 1024, 'text-only extracted text');
+    const artifactLoaded = readJson(direct(itemRoot, receipt.artifacts.file), 'text-only extraction artifact');
+    if (textLoaded.sha256 !== receipt.text.sha256 || artifactLoaded.sha256 !== receipt.artifacts.sha256) {
+        fail('text-only extracted bytes drifted from extraction receipt');
+    }
+    const artifact = artifactLoaded.value;
+    exact(artifact, ['contract', 'mode', 'offsetUnit', 'flattenedTextSha256', 'pages', 'payloadSha256'], 'text-only artifact');
+    if (artifact.contract !== TEXT_ONLY_ARTIFACT_CONTRACT || artifact.mode !== 'text-only'
+        || artifact.offsetUnit !== extractionApi.OFFSET_UNIT
+        || artifact.flattenedTextSha256 !== textLoaded.sha256) {
+        fail('text-only artifact header or text SHA is invalid');
+    }
+    const { payloadSha256, ...artifactBody } = artifact;
+    if (assertSha(payloadSha256, 'text-only artifact payloadSha256') !== sha256(Buffer.from(JSON.stringify(artifactBody), 'utf8'))) {
+        fail('text-only artifact payloadSha256 drifted');
+    }
+    pageArtifact(artifact, textLoaded.bytes);
+    let verification;
+    if (replay) {
+        verification = normalizeTextOnlyVerification(runTextOnlyExtractorHelper(itemRoot, 'verify'));
+    } else if (providedVerification) {
+        verification = normalizeTextOnlyVerification(providedVerification);
+    } else {
+        const vBody = {
+            contract: TEXT_ONLY_VERIFICATION_CONTRACT,
+            status: 'verified',
+            paperId: receipt.paperId,
+            sourceIdentity: receipt.sourceIdentity,
+            requestSha256: requestLoaded.sha256,
+            metadataSha256: metadataLoaded.sha256,
+            pdfSha256: pdfLoaded.sha256,
+            textSha256: textLoaded.sha256,
+            artifactsSha256: artifactLoaded.sha256,
+            receiptFileSha256: receiptLoaded.sha256,
+            receiptSha256: receipt.receiptSha256
+        };
+        verification = normalizeTextOnlyVerification({ ...vBody, verificationSha256: stableHash(vBody) });
+    }
+    if (verification.paperId !== receipt.paperId || verification.sourceIdentity !== receipt.sourceIdentity
+        || verification.requestSha256 !== requestLoaded.sha256
+        || verification.metadataSha256 !== metadataLoaded.sha256
+        || verification.pdfSha256 !== pdfLoaded.sha256
+        || verification.textSha256 !== textLoaded.sha256
+        || verification.artifactsSha256 !== artifactLoaded.sha256
+        || verification.receiptFileSha256 !== receiptLoaded.sha256
+        || verification.receiptSha256 !== receipt.receiptSha256) {
+        fail('text-only verification does not bind current extraction files');
+    }
+    return {
+        status: 'ready',
+        paperId: receipt.paperId,
+        sourceIdentity: receipt.sourceIdentity,
+        pdf: { sha256: pdfLoaded.sha256 },
+        text: { file: receipt.text.file, sha256: textLoaded.sha256 },
+        artifacts: { file: receipt.artifacts.file, sha256: artifactLoaded.sha256 },
+        receipt: { file: 'extraction-receipt.json', fileSha256: receiptLoaded.sha256, receiptSha256: receipt.receiptSha256 },
+        verification
+    };
+}
 function blockedSnapshot(itemRoot, verificationValue) {
     const verification = normalizeBlockedVerification(verificationValue);
     return { status: 'blocked', paperId: verification.paperId, sourceIdentity: verification.sourceIdentity,
@@ -413,13 +747,22 @@ function blockedSnapshot(itemRoot, verificationValue) {
             receiptSha256: verification.receiptSha256 }, verification,
         blockedReason: clone(verification.blockedReason) };
 }
-function defaultExtract(itemRoot) {
+function defaultExtract(itemRoot, _context = {}, { evidenceMode = DEFAULT_EVIDENCE_MODE } = {}) {
+    const mode = normalizeEvidenceMode(evidenceMode);
+    if (mode === 'text-only') {
+        const result = runTextOnlyExtractorHelper(itemRoot, 'apply');
+        if (result.status === 'verified-blocked') return blockedSnapshot(itemRoot, result);
+        return loadTextOnlyExtraction(itemRoot, { replay: false, verification: result });
+    }
     const result = runExtractorHelper(itemRoot, 'apply');
     if (result.status === 'verified-blocked') return blockedSnapshot(itemRoot, result);
     const handle = extractionApi.loadExtractionHandle(itemRoot, 'extraction-receipt.json');
     return { status: 'ready', ...extractionApi.extractionHandleSnapshot(handle) };
 }
 function loadExistingExtraction(itemRoot) {
+    if (isTextOnlyExtractionBundle(itemRoot)) {
+        return loadTextOnlyExtraction(itemRoot, { replay: true });
+    }
     try {
         const handle = extractionApi.loadExtractionHandle(itemRoot, 'extraction-receipt.json');
         return { status: 'ready', ...extractionApi.extractionHandleSnapshot(handle) };
@@ -428,11 +771,12 @@ function loadExistingExtraction(itemRoot) {
         catch (blockedError) { fail(`existing extraction bundle is neither authenticated ready nor blocked: ${blockedError.message}`); }
     }
 }
-function runExtractionWorker(itemRoot, mode) {
+function runExtractionWorker(itemRoot, mode, evidenceMode = DEFAULT_EVIDENCE_MODE) {
+    const resolvedEvidenceMode = normalizeEvidenceMode(evidenceMode);
     return new Promise((resolve, reject) => {
         // A terminal SIGINT reaches the coordinator. The isolated subprocess can
         // finish the current extraction and its pinned replay before it exits.
-        const child = fork(__filename, [mode, itemRoot, String(process.pid)], {
+        const child = fork(__filename, [mode, itemRoot, String(process.pid), resolvedEvidenceMode], {
             detached: true, execArgv: [], env: extractorEnvironment(),
             stdio: ['ignore', 'ignore', 'inherit', 'ipc']
         });
@@ -455,8 +799,8 @@ function runExtractionWorker(itemRoot, mode) {
     });
 }
 function extractionWorkerMain() {
-    const [mode, root, ownerPid] = process.argv.slice(2);
-    if (!process.send || !['apply', 'verify'].includes(mode) || !path.isAbsolute(root)
+    const [mode, root, ownerPid, rawEvidenceMode = DEFAULT_EVIDENCE_MODE] = process.argv.slice(2);
+    if (!process.send || !['apply', 'verify'].includes(mode) || !EVIDENCE_MODES.has(rawEvidenceMode) || !path.isAbsolute(root)
         || path.basename(path.dirname(root)) !== 'items' || !SHA_RE.test(path.basename(root))) {
         throw new Error('会议摘要提取子进程只能由取证入口启动。');
     }
@@ -472,7 +816,9 @@ function extractionWorkerMain() {
             if (operation.reason !== 'live_local_owner' || operation.owner?.pid !== Number(ownerPid)) {
                 fail('the extraction worker has no active evidence run owner');
             }
-            return mode === 'apply' ? defaultExtract(root) : loadExistingExtraction(root);
+            return mode === 'apply'
+                ? defaultExtract(root, {}, { evidenceMode: rawEvidenceMode })
+                : loadExistingExtraction(root);
         }, LOCK_OPTIONS);
         result = { extraction };
     } catch (error) {
@@ -693,7 +1039,10 @@ function verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHand
         || snapshot.catalogSha256 !== receipt.discovery.catalogSha256
         || snapshot.reportSha256 !== receipt.discovery.reportSha256) fail('checkpoint source/discovery binding drifted');
     if (receipt.evidence.status === 'extraction-blocked') {
-        const blocked = blockedSnapshot(itemRoot, runExtractorHelper(itemRoot, 'verify'));
+        const verifyResult = isTextOnlyExtractionBundle(itemRoot)
+            ? runTextOnlyExtractorHelper(itemRoot, 'verify')
+            : runExtractorHelper(itemRoot, 'verify');
+        const blocked = blockedSnapshot(itemRoot, verifyResult);
         if (blocked.paperId !== member.paperId || blocked.sourceIdentity !== member.sourceIdentity
             || blocked.pdf.sha256 !== pdfLoaded.sha256
             || blocked.receipt.fileSha256 !== receipt.extraction.receiptFileSha256
@@ -716,7 +1065,12 @@ function verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHand
         const exactBytes = textLoaded.bytes.subarray(receipt.evidence.textStart, receipt.evidence.textEnd);
         if (sha256(exactBytes) !== receipt.evidence.sha256 || exactBytes.toString('utf8') !== receipt.evidence.text) fail('checkpoint abstract slice does not replay');
     }
-    if (deep) (extractLoader || (root => extractionApi.extractionHandleSnapshot(extractionApi.loadExtractionHandle(root, 'extraction-receipt.json'))))(itemRoot);
+    if (deep) {
+        const defaultDeepLoader = root => (isTextOnlyExtractionBundle(root)
+            ? loadTextOnlyExtraction(root, { replay: true })
+            : extractionApi.extractionHandleSnapshot(extractionApi.loadExtractionHandle(root, 'extraction-receipt.json')));
+        (extractLoader || defaultDeepLoader)(itemRoot);
+    }
     return receipt;
 }
 function summary(state) {
@@ -798,7 +1152,8 @@ function evidenceRunResult(runRoot, state, processed) {
     return { status: completed ? 'complete' : 'pending', ...summary(state), processed };
 }
 function prepareEvidence(options = {}) {
-    const { apply, evidenceRunsRoot, runId, discoveryHandle, extract } = options;
+    const { apply, evidenceRunsRoot, runId, discoveryHandle, extract, evidenceMode } = options;
+    const resolvedEvidenceMode = normalizeEvidenceMode(evidenceMode);
     const plan = evidenceRunPlan(options);
     const { snapshot, processLimit, now } = plan;
     if (!apply) {
@@ -806,6 +1161,7 @@ function prepareEvidence(options = {}) {
         return { status: 'dry-run', ...summary(state), processed: 0 };
     }
     const runRoot = evidenceRunRoot(evidenceRunsRoot, runId);
+    const activeExtract = extract || ((itemRoot, context) => defaultExtract(itemRoot, context, { evidenceMode: resolvedEvidenceMode }));
     return withFileLockSync(path.join(runRoot, '.operation'), () => {
         let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
         for (const member of state.members.filter(item => item.status !== 'pending')) {
@@ -815,7 +1171,7 @@ function prepareEvidence(options = {}) {
         while (processed < processLimit) {
             const member = state.members.find(item => item.status === 'pending');
             if (!member) break;
-            const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, extract, now });
+            const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, extract: activeExtract, now });
             state = saveProcessedMember(state, member, result, stateFile, now);
             processed += 1;
         }
@@ -823,9 +1179,10 @@ function prepareEvidence(options = {}) {
     }, LOCK_OPTIONS);
 }
 async function prepareEvidenceConcurrent(options = {}) {
-    const { apply, evidenceRunsRoot, runId, discoveryHandle, concurrency, signal,
-        extract = itemRoot => runExtractionWorker(itemRoot, 'apply'),
-        loadExtraction = itemRoot => runExtractionWorker(itemRoot, 'verify') } = options;
+    const { apply, evidenceRunsRoot, runId, discoveryHandle, concurrency, signal, evidenceMode } = options;
+    const resolvedEvidenceMode = normalizeEvidenceMode(evidenceMode);
+    const extract = options.extract || (itemRoot => runExtractionWorker(itemRoot, 'apply', resolvedEvidenceMode));
+    const loadExtraction = options.loadExtraction || (itemRoot => runExtractionWorker(itemRoot, 'verify', resolvedEvidenceMode));
     if (!apply || !Number.isSafeInteger(concurrency) || concurrency < 2 || concurrency > MAX_CONCURRENCY) {
         fail(`concurrent evidence requires apply with concurrency 2..${MAX_CONCURRENCY}`);
     }
@@ -952,7 +1309,11 @@ if (require.main === module) extractionWorkerMain();
 module.exports = { RUN_CONTRACT, PROJECTION_CONTRACT, RECEIPT_CONTRACT, CATALOG_CONTRACT,
     REPORT_CONTRACT, LOCATOR_CONTRACT, DEFAULT_LOCATOR_PROFILE, AAAI_LOCATOR_PROFILE, LOCATOR_RULES,
     AAAI_LOCATOR_RULES, LOCATOR_PROFILES, LOCATOR_IMPLEMENTATION_SHA256, ABSTRACT_MIN_CHARS,
-    ABSTRACT_MAX_CHARS, MAX_CONCURRENCY, UUID_RE, stableHash, locateAbstract, initialState, normalizeState, buildSourceMetadataRecord,
+    ABSTRACT_MAX_CHARS, MAX_CONCURRENCY, UUID_RE,
+    TEXT_ONLY_ARTIFACT_CONTRACT, TEXT_ONLY_RECEIPT_CONTRACT, TEXT_ONLY_VERIFICATION_CONTRACT,
+    TEXT_ONLY_EXTRACTOR_NAME, EVIDENCE_MODES, DEFAULT_EVIDENCE_MODE,
+    copyFileCow, normalizeEvidenceMode, isTextOnlyExtractionBundle, loadTextOnlyExtraction,
+    stableHash, locateAbstract, initialState, normalizeState, buildSourceMetadataRecord,
     locatorProfileForConference, locatorBindingForConference,
     extractionRequestFor, prepareEvidence, prepareEvidenceConcurrent, inspectEvidence, loadEvidenceHandle, evidenceHandleSnapshot,
     evidenceHandleMemberSnapshots,

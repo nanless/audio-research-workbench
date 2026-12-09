@@ -704,6 +704,7 @@ test('createDefaultDeps(tmpRoot) 冒烟：不写文件、不联网', t => {
     assert.equal(deps.readWorkspaceRole().ok, false);
     assert.equal(deps.readAccountPool().exists, false);
     assert.equal(deps.measureDisk().length, 3);
+    assert.equal(deps.measureDiskSpace().ok, true);
     const blog = deps.inspectBlog({ PAPER_DIGEST_BLOG_REPO: directory });
     assert.equal(blog.exists, true);
     assert.equal(blog.postsExists, false);
@@ -1072,6 +1073,13 @@ function fakeDeps(overrides = {}) {
             { key: 'data/runtime', exists: true, complete: true, bytes: 2048, files: 2, entries: 4, budgetMs: 100 },
             { key: 'logs', exists: true, complete: true, bytes: 4096, files: 3, entries: 5, budgetMs: 100 }
         ],
+        measureDiskSpace: () => ({
+            ok: true,
+            path: '/fake/project',
+            totalBytes: 1000 * 1024 ** 3,
+            availableBytes: 500 * 1024 ** 3,
+            availablePercent: 50
+        }),
         inspectBlog: () => ({
             repoPath: '/Users/tester/blog',
             exists: true,
@@ -1093,7 +1101,8 @@ test('runDoctor offline：不联网、不抛错、无 fail 时退出码 0', asyn
         deps: fakeDeps()
     });
     assert.equal(result.exitCode, 0);
-    assert.equal(result.checks.length, 15);
+    assert.equal(result.checks.length, 16);
+    assert.equal(byLabel(result.checks, '可用磁盘空间').ok, 'ok');
     assert.equal(byLabel(result.checks, '网络探测').ok, 'warn');
     assert.match(byLabel(result.checks, '网络探测').detail, /--offline/);
     assert.ok(!result.checks.some(check => check.ok === 'fail'));
@@ -1105,7 +1114,7 @@ test('runDoctor offline：不联网、不抛错、无 fail 时退出码 0', asyn
 test('runDoctor：仅在主副池共用 key 时增加凭据隔离 warn 行', async () => {
     const parsed = doctor.parseArgs(['--offline']);
     const healthy = await doctor.runDoctor({ parsed, projectRoot: '/fake/project', deps: fakeDeps() });
-    assert.equal(healthy.checks.length, 15, '健康配置不新增体检行');
+    assert.equal(healthy.checks.length, 16, '健康配置不新增凭据隔离体检行');
     assert.equal(byLabel(healthy.checks, '凭据隔离'), undefined);
     assert.equal(healthy.exitCode, 0);
 

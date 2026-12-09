@@ -3,6 +3,7 @@
 这些函数只读取页面源码或渲染结果，检查时不修改页面内容。
 """
 
+import datetime
 import html
 from html.parser import HTMLParser
 import re
@@ -245,12 +246,60 @@ _DISPLAY_BARRIER_TAGS = _RAWTEXT_RCDATA_TAGS | frozenset({
 })
 
 
+MATH_FALLBACK_ZERO_SINCE = '2026-11-26'
+
+
 def _has_katex_error_class(attrs):
     return any(
         key == 'class'
         and any(tok.lower() == 'katex-error' for tok in str(val or '').split())
         for key, val in attrs
     )
+
+
+def _has_math_fallback_class(attrs):
+    return any(
+        key == 'class'
+        and any(tok.lower() == 'math-fallback' for tok in str(val or '').split())
+        for key, val in attrs
+    )
+
+
+def extract_rendered_page_date(frontmatter=None, source_path=None, rendered_html=None):
+    """提取页面发布日期（YYYY-MM-DD），与门户 CI verify-build.js 保持一致。"""
+    if isinstance(frontmatter, dict):
+        raw_date = frontmatter.get('date')
+        if isinstance(raw_date, (datetime.date, datetime.datetime)):
+            return raw_date.strftime('%Y-%m-%d')
+        if isinstance(raw_date, str):
+            match = re.match(r'^(\d{4}-\d{2}-\d{2})(?:$|[^0-9])', raw_date.strip().strip('"\''))
+            if match:
+                return match.group(1)
+    if rendered_html:
+        html_text = str(rendered_html)
+        for pattern in (
+            r'<meta\b[^>]*\bproperty=["\']?article:published_time["\']?[^>]*\bcontent=["\']?(\d{4}-\d{2}-\d{2})',
+            r'<meta\b[^>]*\bcontent=["\']?(\d{4}-\d{2}-\d{2})[^"\'>]*["\']?[^>]*\bproperty=["\']?article:published_time["\']?',
+            r'"datePublished"\s*:\s*"(\d{4}-\d{2}-\d{2})',
+            r'<time\b[^>]*\bdatetime=["\']?(\d{4}-\d{2}-\d{2})',
+        ):
+            match = re.search(pattern, html_text, flags=re.IGNORECASE)
+            if match:
+                return match.group(1)
+    if source_path:
+        normalized = str(source_path).replace('\\', '/')
+        match = re.search(r'(?:^|/)(\d{4}-\d{2}-\d{2})(?:[-/.]|$)', normalized)
+        if match:
+            return match.group(1)
+    return ''
+
+
+def math_fallback_forbidden_for_page(frontmatter=None, source_path=None, rendered_html=None):
+    """自 2026-11-26 起的新页面与门户 CI 对齐，禁止 KaTeX 降级为 math-fallback。"""
+    page_date = extract_rendered_page_date(
+        frontmatter=frontmatter, source_path=source_path, rendered_html=rendered_html,
+    )
+    return bool(page_date and page_date >= MATH_FALLBACK_ZERO_SINCE)
 
 
 def _is_hidden_style_or_attr(attrs_map, *, check_aria_hidden=True):
@@ -269,7 +318,7 @@ def _is_hidden_style_or_attr(attrs_map, *, check_aria_hidden=True):
     ))
 
 
-def extract_rendered_display_formulas(text):
+def extract_rendered_display_formulas(text, *, allow_math_fallback=True):
     """Extract verbatim inner TeX strings from closed KaTeX SSR display formulas.
 
     Returns a list of decoded inner TeX strings (one per valid display formula)
@@ -283,13 +332,15 @@ def extract_rendered_display_formulas(text):
          `<semantics>` (with visual MathML child + exactly one
          `<annotation encoding="application/x-tex">`) AND a single non-empty
          visible `<span class="katex-html">`, with zero errors or invalid tags.
-      2. Closed block-level `<code class="... math-fallback ...">` emitted by
-         `render_katex_formula.html` when KaTeX rejects an unsupported source
-         TeX macro (e.g. `\\vskip`), containing non-empty plain text only, with
+      2. When `allow_math_fallback=True` (legacy pages with `date < 2026-11-26`
+         only; pages with `date >= 2026-11-26` forbid `math-fallback` to match
+         Portal CI `MATH_FALLBACK_ZERO_SINCE`), closed block-level
+         `<code class="... math-fallback ...">` emitted by
+         `render_katex_formula.html`, containing non-empty plain text only, with
          no inline sibling text or phrasing elements in its enclosing container.
     """
     text = str(text or '')
-    if 'katex-display' not in text and 'math-fallback' not in text:
+    if 'katex-display' not in text and not (allow_math_fallback and 'math-fallback' in text):
         return []
     offsets = _html_line_offsets(text)
 
@@ -552,7 +603,8 @@ def extract_rendered_display_formulas(text):
                 and parent_ok
             )
             is_block_fallback = (
-                tag == 'code' and 'math-fallback' in class_tokens
+                allow_math_fallback
+                and tag == 'code' and 'math-fallback' in class_tokens
                 and not poison and not hidden and self.hidden_depth == 0
                 and self.disallowed_ancestor_depth == 0
                 and parent_ok
@@ -798,14 +850,11 @@ def extract_rendered_display_formulas(text):
     return [item for item in parser.formulas if item is not None]
 
 
-def _rendered_currency_dollar_positions(text, include_any_cell_dollars=False):
+def _rendered_currency_dollar_positions(text):
     """保留 HTML td/th 的父元素身份，不把单元格当正文。
 
     只有真实表格行里的直接纯文本才算数。嵌套标记、注释、公式和多个美元
     符号都不继承货币例外。这里产出的是只读诊断视图，绝不改动渲染字节。
-
-    include_any_cell_dollars=True 时，表格单元格里的所有 $ 都豁免裸 $ 检查：
-    单元格文本由表格来源核验逐格负责（与来源逐字一致），本闸只管正文。
     """
     if '$' not in text:
         return set()
@@ -829,6 +878,10 @@ def _rendered_currency_dollar_positions(text, include_any_cell_dollars=False):
                 self.stack.append(tag)
                 self.tag_counts[tag] = self.tag_counts.get(tag, 0) + 1
 
+        def handle_startendtag(self, tag, attrs):
+            if self.cell is not None:
+                self.cell['valid'] = False
+
         def handle_data(self, data):
             if self.cell is not None:
                 line, column = self.getpos()
@@ -838,11 +891,10 @@ def _rendered_currency_dollar_positions(text, include_any_cell_dollars=False):
             if self.cell is not None and tag == self.cell['tag']:
                 parts = self.cell['parts']
                 value = ''.join(data for _position, data in parts)
-                if self.cell['valid'] and parts and (include_any_cell_dollars
-                        or is_publish_currency_literal(value)
+                if self.cell['valid'] and parts and (is_publish_currency_literal(value)
                         or is_publish_currency_unit_literal(value)):
                     for position, data in parts:
-                        if '$' in data:
+                        if position is not None and '$' in data:
                             self.positions.add(position + data.index('$'))
                 self.cell = None
             if self.tag_counts.get(tag, 0) > 0:
@@ -867,10 +919,14 @@ def _rendered_currency_dollar_positions(text, include_any_cell_dollars=False):
 
         def handle_entityref(self, name):
             if self.cell is not None:
-                self.cell['valid'] = False
+                if name == 'amp':
+                    self.cell['parts'].append((None, '&'))
+                else:
+                    self.cell['valid'] = False
 
         def handle_charref(self, name):
-            self.handle_entityref(name)
+            if self.cell is not None:
+                self.cell['valid'] = False
 
     parser = CurrencyCells()
     parser.feed(text)
@@ -1164,7 +1220,7 @@ def _mask_literal_markdown_image_alt_brackets(text):
     return ''.join(chars)
 
 
-def math_and_emphasis_issues(text, label, *, rendered_html=False):
+def math_and_emphasis_issues(text, label, *, rendered_html=False, reject_math_fallback=False):
     """Hugo 可能把语法渲染成破碎的纯文本时，这里按失败处理。"""
     base = text if rendered_html else strip_fenced_code_for_format_gate(text)
     clean = mask_closed_code_for_format_gate(base, rendered_html=rendered_html)
@@ -1173,7 +1229,9 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False):
                        mask_closed_code_for_format_gate(strip_fenced_code_for_format_gate(delimiter_view)))
     issues = []
     if rendered_html:
-        issues.extend(_rendered_math_error_issues(text, label))
+        issues.extend(_rendered_math_error_issues(
+            text, label, reject_math_fallback=reject_math_fallback,
+        ))
     for opening, closing, name in (
             (r'\(', r'\)', r'\(…\)'), (r'\[', r'\]', r'\[…\]')):
         # 真正的定界符可能跟在偶数长度的 TeX 转义串后面，例如以 ``\\`` 结尾的
@@ -1191,19 +1249,8 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False):
         issues.append(
             f'{label} 包含裸 $$；块级公式必须使用 \\[…\\] 而非 $$…$$'
         )
-    if rendered_html:
-        currency_dollars = set(_rendered_currency_dollar_positions(base, include_any_cell_dollars=True))
-        # 实体引用会让位置累加器偏移，这里再按原始 HTML 的 td/th 区间直接收集单元格里的 $：
-        # 单元格文本由表格来源核验逐格负责，正文与公式不受影响；含嵌套标记的单元格不豁免。
-        for match in re.finditer(r'<(td|th)\b[^>]*>(.*?)</\1>', base, re.DOTALL | re.IGNORECASE):
-            body = match.group(2)
-            if '<' in body:
-                continue
-            body_start = match.start(2)
-            currency_dollars.update(body_start + item.start() for item in re.finditer(r'\$', body))
-    else:
-        currency_dollars = {position for start, end in publish_table_currency_spans(clean)
-                            for position in range(start, end) if clean[position] == '$'}
+    currency_dollars = (_rendered_currency_dollar_positions(base) if rendered_html
+                        else {start for start, _end in publish_table_currency_spans(clean)})
     if any(match.start() not in currency_dollars
            for match in re.finditer(r'(?<![\\$])\$(?!\$)', clean)):
         issues.append(
@@ -1734,6 +1781,337 @@ def mask_source_bound_author_dollars(rendered, artifact):
 
 
 
+def _normalize_prose_dollar_anchor_text(value):
+    """对齐 Goldmark typographer 与空白折叠后的纯文本锚点，仅用于只读诊断比对。"""
+    text = str(value or '')
+    text = (text
+            .replace('\u201c', '"').replace('\u201d', '"')
+            .replace('\u2018', "'").replace('\u2019', "'")
+            .replace('\u2026', '...')
+            .replace('\u2014', '-').replace('\u2013', '-'))
+    text = re.sub(r'[ \t]+', ' ', text)
+    return text.strip()
+
+
+def _decode_commonmark_code_span(raw_span):
+    """提取 CommonMark 行内代码 span 的可见纯文本，匹配 Hugo HTML `<code>` 节点。"""
+    match = re.match(r'^(`+)([\s\S]*)\1$', raw_span)
+    if not match:
+        return ''
+    inner = match.group(2).replace('\r\n', ' ').replace('\n', ' ')
+    if len(inner) >= 2 and inner.startswith(' ') and inner.endswith(' ') and inner.strip(' '):
+        inner = inner[1:-1]
+    return inner
+
+
+def _unescape_commonmark_prose(segment):
+    """按 CommonMark 规则单遍解码反斜杠转义（不动数学定界符 \\( \\) \\[ \\]）。"""
+    return re.sub(r'\\([\\!"#$%&\'*+,\-./:;<=>?@^_`{|}~])', r'\1', segment)
+
+
+def mask_source_bound_escaped_prose_dollars(rendered, artifact):
+    """仅遮蔽源 Markdown 正文中显式反斜杠转义（\\$）授权的 HTML 字面 $。
+
+    只产出只读诊断视图，绝不改动 HTML 或源码字节。源 Markdown 中未转义的裸 $、
+    偶数反斜杠 \\\\$、围栏/行内代码/URL/注释/隐藏块/表格/公式中的 \\$ 一律不授权；
+    标题、作者列表与论文图注仍由各自更严格的专用核验负责。每个源 \\$ 锚点按多重集
+    计数严格一对一授权可见 HTML 文本节点中的对应 $。
+    """
+    rendered = str(rendered or '')
+    source = str((artifact or {}).get('body') or '')
+    if r'\$' not in source or '$' not in rendered:
+        return rendered
+
+    protected_source = mask_protected_markdown_table_regions(source, protect_quotes=False)
+    inline_boundary_re = re.compile(
+        r'https?://[^\s<>()]+'
+        r'|(?<!\\)(?:\\\\)*\\\[[\s\S]*?(?<!\\)(?:\\\\)*\\\]'
+        r'|(?<!\\)(?:\\\\)*\\\([^\n]*?(?<!\\)(?:\\\\)*\\\)'
+        r'|!\[(?:\\.|[^\]\\\n])*\]\([^)\n]*\)'
+        r'|\[((?:\\.|[^\]\\\n])*)\]\([^)\n]*\)'
+        r'|</?[A-Za-z][^>\n]*>'
+        r'|(?<!\\)(?:\\\\)*(?:\*{1,3}|~~|(?<![A-Za-z0-9])_{1,3}|_{1,3}(?![A-Za-z0-9]))'
+    )
+    escaped_dollar_re = re.compile(r'(?<!\\)(?:\\\\)*\\\$')
+    unescaped_dollar_re = re.compile(r'(?<!\\)(?:\\\\)*\$')
+    expected = {}
+
+    def _register_segment(raw_segment, prev_code=None):
+        if not raw_segment or r'\$' not in raw_segment:
+            return
+        if not escaped_dollar_re.search(raw_segment):
+            return
+        # 同一文本段里只要混入任何未转义 $（含偶数反斜杠 \\$），整段拒绝授权。
+        if unescaped_dollar_re.search(raw_segment):
+            return
+        decoded = html.unescape(_unescape_commonmark_prose(raw_segment))
+        norm = _normalize_prose_dollar_anchor_text(decoded)
+        if not norm or '$' not in norm:
+            return
+        bare_only = not re.sub(r'[\s$]+', '', norm)
+        starts_with_escaped = bool(re.match(r'^\s*(?:\\\\)*\\\$', raw_segment))
+        if prev_code is not None and (bare_only or starts_with_escaped):
+            key = ('after-code', prev_code.strip(), norm)
+        elif bare_only:
+            # 没有任何上下文且不紧跟行内代码的裸 $ 不予授权，防止宽泛绕过。
+            return
+        else:
+            key = ('text', norm)
+        expected[key] = expected.get(key, 0) + 1
+
+    def _scan_prose_chunk(chunk, initial_prev_code=None):
+        cursor = 0
+        prev_code = initial_prev_code
+        for match in inline_boundary_re.finditer(chunk):
+            if match.start() > cursor:
+                _register_segment(chunk[cursor:match.start()], prev_code=prev_code)
+            prev_code = None
+            link_label = match.group(1)
+            if link_label:
+                _scan_prose_chunk(link_label, initial_prev_code=None)
+            cursor = match.end()
+        if cursor < len(chunk):
+            _register_segment(chunk[cursor:], prev_code=prev_code)
+
+    in_authors_section = False
+    for raw_line, visible_line in zip(source.splitlines(), protected_source.splitlines()):
+        stripped = raw_line.lstrip()
+        if re.match(r'^#{1,6}\s+👥\s*作者与机构\s*$', stripped):
+            in_authors_section = True
+            continue
+        if re.match(r'^#{1,6}\s+', stripped):
+            in_authors_section = False
+            continue
+        if in_authors_section or visible_line != raw_line:
+            continue
+        if (not stripped or stripped.startswith('|')
+                or stripped.startswith('![') or stripped.startswith('[![')
+                or stripped.startswith('*论文图 ')
+                or re.match(r'^>\s*英文题目：', stripped)):
+            continue
+        if r'\$' not in raw_line:
+            continue
+        line = raw_line
+        while True:
+            updated = re.sub(r'^ {0,3}(?:>[ \t]?)+', '', line)
+            updated = re.sub(r'^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+', '', updated)
+            if updated == line:
+                break
+            line = updated
+        code_ranges = markdown_inline_code_ranges(line)
+        cursor = 0
+        prev_code = None
+        for c_start, c_end in code_ranges:
+            if c_start > cursor:
+                _scan_prose_chunk(line[cursor:c_start], initial_prev_code=prev_code)
+            prev_code = _decode_commonmark_code_span(line[c_start:c_end])
+            cursor = c_end
+        if cursor < len(line):
+            _scan_prose_chunk(line[cursor:], initial_prev_code=prev_code)
+
+    if not expected:
+        return rendered
+
+    offsets = _html_line_offsets(rendered)
+    passthrough_math_re = re.compile(
+        r'(?<!\\)(?:\\\\)*\\\[[\s\S]*?(?<!\\)(?:\\\\)*\\\]'
+        r'|(?<!\\)(?:\\\\)*\\\([^\n]*?(?<!\\)(?:\\\\)*\\\)'
+    )
+    forbidden_tags = frozenset({
+        'script', 'style', 'textarea', 'template', 'noscript',
+        'pre', 'code', 'svg', 'math', 'merror',
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'td', 'th',
+    })
+
+    class ProseDollars(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.root = {'tag': '#root', 'forbidden': False, 'last_code': None, 'run': []}
+            self.stack = [self.root]
+            self.active_code = None
+            self.positions = set()
+
+        def _flush_frame_run(self, frame):
+            run = frame['run']
+            if not run:
+                return
+            prev_code = frame['last_code']
+            frame['last_code'] = None
+            frame['run'] = []
+            if frame['forbidden']:
+                return
+            # 按换行切分为逻辑行片段，逐字符保留原文偏移（仅 literal 文本里的 $ 记偏移）。
+            lines = [[]]
+            for seg_text, seg_offset in run:
+                if seg_offset is None:
+                    for ch in seg_text:
+                        if ch == '\n':
+                            lines.append([])
+                        else:
+                            lines[-1].append((ch, None))
+                else:
+                    for idx, ch in enumerate(seg_text):
+                        if ch == '\n':
+                            lines.append([])
+                        else:
+                            lines[-1].append((ch, seg_offset + idx))
+            first_sub = True
+            for char_entries in lines:
+                if not char_entries:
+                    first_sub = False
+                    continue
+                line_text = ''.join(ch for ch, _off in char_entries)
+                if '$' not in line_text:
+                    first_sub = False
+                    continue
+                sub_spans = []
+                cur = 0
+                for m in passthrough_math_re.finditer(line_text):
+                    if m.start() > cur:
+                        sub_spans.append((cur, m.start()))
+                    cur = m.end()
+                if cur < len(line_text):
+                    sub_spans.append((cur, len(line_text)))
+                for s_start, s_end in sub_spans:
+                    sub_text = line_text[s_start:s_end]
+                    sub_dollars = [
+                        off for ch, off in char_entries[s_start:s_end]
+                        if ch == '$' and off is not None
+                    ]
+                    if sub_dollars:
+                        norm = _normalize_prose_dollar_anchor_text(sub_text)
+                        matched_key = None
+                        if first_sub and prev_code is not None:
+                            candidate = ('after-code', prev_code.strip(), norm)
+                            if expected.get(candidate, 0) > 0:
+                                matched_key = candidate
+                        if matched_key is None and re.sub(r'[\s$]+', '', norm):
+                            candidate = ('text', norm)
+                            if expected.get(candidate, 0) > 0:
+                                matched_key = candidate
+                        if matched_key is not None:
+                            expected[matched_key] -= 1
+                            self.positions.update(sub_dollars)
+                    first_sub = False
+
+        def handle_starttag(self, tag, attrs):
+            parent = self.stack[-1]
+            self._flush_frame_run(parent)
+            parent['last_code'] = None
+            attr_map = dict(attrs)
+            unique_attrs = len(attr_map) == len(attrs)
+            class_tokens = set(str(attr_map.get('class') or '').split())
+            is_katex = bool(class_tokens & (_KATEX_WRAPPER_CLASSES | _KATEX_PAYLOAD_CLASSES))
+            hidden = _is_hidden_style_or_attr(attr_map)
+            forbidden = (
+                parent['forbidden']
+                or not unique_attrs
+                or hidden
+                or tag in forbidden_tags
+                or _has_katex_error_class(attrs)
+                or is_katex
+            )
+            if (tag == 'code' and not parent['forbidden'] and unique_attrs
+                    and not hidden and not _has_katex_error_class(attrs)
+                    and not _has_math_fallback_class(attrs)
+                    and self.active_code is None):
+                self.active_code = {'depth': len(self.stack), 'parts': [], 'valid': True}
+            elif self.active_code is not None:
+                self.active_code['valid'] = False
+            if tag not in _HTML_VOID_TAGS:
+                self.stack.append({
+                    'tag': tag,
+                    'forbidden': forbidden,
+                    'last_code': None,
+                    'run': [],
+                })
+
+        def handle_startendtag(self, tag, attrs):
+            parent = self.stack[-1]
+            self._flush_frame_run(parent)
+            parent['last_code'] = None
+            if self.active_code is not None:
+                self.active_code['valid'] = False
+
+        def handle_data(self, value):
+            if self.active_code is not None:
+                self.active_code['parts'].append(value)
+                return
+            frame = self.stack[-1]
+            if not frame['forbidden']:
+                line, column = self.getpos()
+                frame['run'].append((value, offsets[line - 1] + column))
+
+        def handle_entityref(self, name):
+            decoded = html.unescape('&' + name + ';')
+            if self.active_code is not None:
+                self.active_code['parts'].append(decoded)
+                return
+            frame = self.stack[-1]
+            if not frame['forbidden']:
+                frame['run'].append((decoded, None))
+
+        def handle_charref(self, name):
+            decoded = html.unescape('&#' + name + ';')
+            if self.active_code is not None:
+                self.active_code['parts'].append(decoded)
+                return
+            frame = self.stack[-1]
+            if not frame['forbidden']:
+                frame['run'].append((decoded, None))
+
+        def handle_comment(self, _value):
+            parent = self.stack[-1]
+            self._flush_frame_run(parent)
+            parent['last_code'] = None
+            if self.active_code is not None:
+                self.active_code['valid'] = False
+
+        def handle_decl(self, decl):
+            self.handle_comment(decl)
+
+        def handle_pi(self, data):
+            self.handle_comment(data)
+
+        def handle_endtag(self, tag):
+            if len(self.stack) <= 1:
+                return
+            top = self.stack[-1]
+            self._flush_frame_run(top)
+            if top['tag'] != tag:
+                # 标签失配时标记当前外层帧失效，绝不放行后续裸 $。
+                top['forbidden'] = True
+                if self.active_code is not None:
+                    self.active_code['valid'] = False
+                return
+            self.stack.pop()
+            parent = self.stack[-1]
+            if self.active_code is not None and len(self.stack) == self.active_code['depth']:
+                if self.active_code['valid']:
+                    parent['last_code'] = ''.join(self.active_code['parts'])
+                else:
+                    parent['last_code'] = None
+                self.active_code = None
+            else:
+                parent['last_code'] = None
+
+    parser = ProseDollars()
+    try:
+        parser.feed(rendered)
+        parser.close()
+        parser._flush_frame_run(parser.root)
+    except Exception:
+        return rendered
+    if not parser.positions:
+        return rendered
+    result = list(rendered)
+    for pos in parser.positions:
+        if pos < 0 or pos >= len(result) or result[pos] != '$':
+            return rendered
+        result[pos] = ' '
+    return ''.join(result)
+
+
 def mask_source_bound_literal_asterisks(rendered, artifact):
     """Mask only exact plain HTML text authorized by explicitly escaped source.
 
@@ -2019,11 +2397,14 @@ def rendered_article_fragment(rendered):
     return body.group(1) if body else rendered
 
 
-def _rendered_math_error_issues(text, label):
-    """拒绝 Hugo/KaTeX/MathML 渲染阶段遗留的数学错误节点（<merror> / katex-error）。"""
+def _rendered_math_error_issues(text, label, *, reject_math_fallback=False):
+    """拒绝 Hugo/KaTeX/MathML 渲染阶段遗留的数学错误节点（<merror> / katex-error），
+    并在 date >= 2026-11-26 页面上拒绝 KaTeX 降级节点（<code class="math-fallback">）。
+    """
     text = str(text or '')
     lower = text.lower()
-    if 'merror' not in lower and 'katex-error' not in lower:
+    if ('merror' not in lower and 'katex-error' not in lower
+            and not (reject_math_fallback and 'math-fallback' in lower)):
         return []
 
     class MathErrors(HTMLParser):
@@ -2035,6 +2416,7 @@ def _rendered_math_error_issues(text, label):
             self.skip_counts = {}
             self.has_merror = False
             self.has_katex_error = False
+            self.math_fallback_count = 0
 
         def _inspect(self, tag, attrs):
             if self.skip_stack:
@@ -2043,6 +2425,8 @@ def _rendered_math_error_issues(text, label):
                 self.has_merror = True
             if _has_katex_error_class(attrs):
                 self.has_katex_error = True
+            if reject_math_fallback and tag == 'code' and _has_math_fallback_class(attrs):
+                self.math_fallback_count += 1
 
         def handle_starttag(self, tag, attrs):
             self._inspect(tag, attrs)
@@ -2072,6 +2456,11 @@ def _rendered_math_error_issues(text, label):
         issues.append(f'{label} Hugo HTML 数学渲染包含错误: <merror>')
     if parser.has_katex_error:
         issues.append(f'{label} Hugo HTML 数学渲染包含错误: katex-error')
+    if reject_math_fallback and parser.math_fallback_count > 0:
+        issues.append(
+            f'{label} Hugo HTML 数学渲染包含降级节点（自 {MATH_FALLBACK_ZERO_SINCE} 起禁止 math-fallback）: '
+            f'<code class="math-fallback"> ({parser.math_fallback_count} 处)'
+        )
     return issues
 
 
@@ -2083,6 +2472,20 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
         current_tutorial = format_gate_is_current_tutorial(frontmatter)
         current_api_reader = format_gate_is_current_api_reader(frontmatter)
         if not current_tutorial and not current_api_reader:
+            # 汇总页等非独立 Reader 页面自 2026-11-26 起同样与门户 CI 对齐禁止 math-fallback。
+            extra_candidates = rendered_page_candidates(
+                output_dir, frontmatter.get('title'), artifact.get('path'),
+            )
+            if len(extra_candidates) == 1:
+                extra_path, extra_rendered = extra_candidates[0]
+                if math_fallback_forbidden_for_page(
+                    frontmatter, artifact.get('path'), rendered_html=extra_rendered,
+                ):
+                    extra_html = rendered_article_fragment(extra_rendered)
+                    extra_label = f'{Path(artifact["path"]).name} -> {extra_path.name}'
+                    issues.extend(_rendered_math_error_issues(
+                        extra_html, extra_label, reject_math_fallback=True,
+                    ))
             continue
         source_label = Path(artifact['path']).name
         title_corruption_re = re.compile(r'\{\{|\}\}|\\\(|\\\)|\\\[|\\\]|\\"')
@@ -2108,10 +2511,19 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
                 )
         reader_html = rendered_article_fragment(rendered)
         gate_html = mask_rendered_symbolic_table_cells(mask_source_bound_literal_asterisks(
-            mask_source_bound_author_dollars(mask_source_bound_title_dollars(
-                mask_source_bound_figure_caption_dollars(reader_html, artifact), artifact), artifact), artifact))
+            mask_source_bound_escaped_prose_dollars(
+                mask_source_bound_author_dollars(mask_source_bound_title_dollars(
+                    mask_source_bound_figure_caption_dollars(reader_html, artifact), artifact), artifact),
+                artifact),
+            artifact))
         rendered_label = f'{source_label} -> {rendered_path.name}'
-        issues.extend(math_and_emphasis_issues(gate_html, rendered_label, rendered_html=True))
+        reject_math_fallback = math_fallback_forbidden_for_page(
+            frontmatter, artifact.get('path'), rendered,
+        )
+        issues.extend(math_and_emphasis_issues(
+            gate_html, rendered_label, rendered_html=True,
+            reject_math_fallback=reject_math_fallback,
+        ))
         if '**' in mask_closed_code_for_format_gate(gate_html, rendered_html=True):
             issues.append(
                 f'{rendered_label} Hugo HTML 残留 Markdown 加粗标记 **'

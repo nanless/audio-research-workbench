@@ -19,6 +19,47 @@ const PATH_KEY_RE = /(?:^|_)(?:cache|asset|file|local|input|output|materialized)
 const PDF_SHA_RE = /^[a-f0-9]{64}$/i;
 const MAX_RECEIPT_BYTES = 4 * 1024 * 1024;
 const MAX_LOCK_OWNER_BYTES = 64 * 1024;
+const MAX_LIFECYCLE_JSON_BYTES = 256 * 1024 * 1024;
+const FAST_JSON_PARSE_MAX_BYTES = 8 * 1024 * 1024;
+const LIFECYCLE_GC_CONTRACT = 'runtime-storage-lifecycle-gc-v1';
+const RECLAIMED_REJECTED_BULK_CONTRACT = 'runtime-storage-reclaimed-rejected-bulk-v1';
+const RECLAIMED_REJECTED_BULK_FILENAME = '.reclaimed-rejected-bulk.json';
+const LIFECYCLE_GC_DEFAULT_CATEGORIES = Object.freeze(['staging', 'sources', 'scratch']);
+const LIFECYCLE_GC_CATEGORIES = Object.freeze(['staging', 'sources', 'scratch', 'rejected-evidence']);
+const LIFECYCLE_GC_SCOPES = Object.freeze(['all', ...LIFECYCLE_GC_CATEGORIES]);
+const LIFECYCLE_STAGING_MIN_ORPHAN_AGE_DAYS = 7;
+const LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON = 'cold_replay_receipt_unsupported';
+const LIFECYCLE_SCRATCH_DIR_PATTERNS = Object.freeze([
+    /^branch-cleanup-.+/,
+    /^project-cleanup-.+/,
+    /^aborted-.+/,
+    /^daily-tag-cards-.+/,
+    /^daily-resume-.+/,
+    /^daily-202\d+-full$/,
+    /^daily-execution-202\d.*$/
+]);
+const LIFECYCLE_RUNTIME_LOCK_SCAN_GROUPS = Object.freeze([
+    'locks',
+    'conference-processes',
+    'conference-queues',
+    'conference-filter-evidence-runs',
+    'conference-filters',
+    'conference-page-staging',
+    'conference-sources',
+    'conference-ledgers',
+    'conference-publications',
+    'conference-aggregates',
+    'conference-staging-sources',
+    'conference-analysis-executions',
+    'conference-executions',
+    'fetched-arxiv-sources',
+    'daily-fresh-source-runs',
+    'page-source-crosswalks',
+    'fresh-rewrites',
+    'historical-direct-rewrite-registries',
+    'paper-source-authorities',
+    'daily-deployment-observations'
+]);
 
 function isInside(candidate, root) {
     const relative = path.relative(path.resolve(root), path.resolve(candidate));
@@ -520,17 +561,86 @@ function walk(root, visitor, blockers = [], options = {}) {
 }
 
 function treeStats(root) {
-    const result = { path: path.resolve(root), exists: fs.existsSync(root), files: 0, directories: 0, symlinks: 0, bytes: 0, errors: [] };
-    if (!result.exists) return result;
-    walk(root, (_entryPath, stat) => {
-        if (stat.isFile()) {
-            result.files += 1;
-            result.bytes += stat.size;
-        } else if (stat.isDirectory()) {
-            result.directories += 1;
+    const resolvedRoot = path.resolve(root);
+    const result = { path: resolvedRoot, exists: false, files: 0, directories: 0, symlinks: 0, bytes: 0, errors: [] };
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(resolvedRoot);
+    } catch (error) {
+        if (error?.code === 'ENOENT') return result;
+        result.exists = fs.existsSync(resolvedRoot);
+        result.errors.push({ type: 'io', path: resolvedRoot, message: error.message });
+        return result;
+    }
+    result.exists = true;
+    if (rootStat.isSymbolicLink()) {
+        result.errors.push({ type: 'symlink', path: resolvedRoot, message: '检测到符号链接' });
+        result.symlinks = 1;
+        return result;
+    }
+    if (rootStat.isFile()) {
+        result.files = 1;
+        result.bytes = rootStat.size;
+        return result;
+    }
+    if (!rootStat.isDirectory()) return result;
+
+    result.directories = 1;
+    const stack = [resolvedRoot];
+    while (stack.length > 0) {
+        const dirPath = stack.pop();
+        let entries;
+        try {
+            entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        } catch (error) {
+            result.errors.push({ type: 'io', path: dirPath, message: error.message });
+            continue;
         }
-    }, result.errors);
-    result.symlinks = result.errors.filter(item => item.type === 'symlink').length;
+        for (const entry of entries) {
+            const childPath = path.join(dirPath, entry.name);
+            if (entry.isSymbolicLink()) {
+                result.errors.push({ type: 'symlink', path: childPath, message: '检测到符号链接' });
+                result.symlinks += 1;
+                continue;
+            }
+            if (entry.isDirectory()) {
+                result.directories += 1;
+                stack.push(childPath);
+                continue;
+            }
+            if (entry.isFile()) {
+                try {
+                    const stat = fs.lstatSync(childPath);
+                    if (stat.isSymbolicLink()) {
+                        result.errors.push({ type: 'symlink', path: childPath, message: '检测到符号链接' });
+                        result.symlinks += 1;
+                    } else if (stat.isFile()) {
+                        result.files += 1;
+                        result.bytes += stat.size;
+                    }
+                } catch (error) {
+                    result.errors.push({ type: 'io', path: childPath, message: error.message });
+                }
+                continue;
+            }
+            // 回退路径：部分文件系统 dirent 类型未知时用 lstatSync 核验
+            try {
+                const stat = fs.lstatSync(childPath);
+                if (stat.isSymbolicLink()) {
+                    result.errors.push({ type: 'symlink', path: childPath, message: '检测到符号链接' });
+                    result.symlinks += 1;
+                } else if (stat.isDirectory()) {
+                    result.directories += 1;
+                    stack.push(childPath);
+                } else if (stat.isFile()) {
+                    result.files += 1;
+                    result.bytes += stat.size;
+                }
+            } catch (error) {
+                result.errors.push({ type: 'io', path: childPath, message: error.message });
+            }
+        }
+    }
     return result;
 }
 
@@ -553,20 +663,95 @@ function runtimeTopLevelTargets(layout) {
 
 function getStorageStatus(options = {}) {
     const layout = getLayout(options.projectRoot);
-    const targets = [
-        { key: 'data/current', root: layout.current },
-        { key: 'data/archive', root: layout.archive },
-        { key: 'data/runtime', root: layout.runtime },
-        { key: 'logs', root: layout.logs },
-        ...layout.controlled.filter(item => item.key !== 'logs').map(item => ({ key: item.key, root: item.root })),
+    const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const extraRuntimeTargets = runtimeTopLevelTargets(layout);
+    const runtimeChildTargets = [
         ...layout.protectedRuntime,
-        ...runtimeTopLevelTargets(layout)
+        ...extraRuntimeTargets
     ];
-    return {
+
+    // 检查 data/runtime 是否为可读普通目录：若是，则聚合其全部直接子项结果，避免对 data/runtime 重复遍历两次。
+    let runtimeReadableDir = false;
+    try {
+        const runtimeStat = fs.lstatSync(layout.runtime);
+        if (!runtimeStat.isSymbolicLink() && runtimeStat.isDirectory()) {
+            fs.readdirSync(layout.runtime);
+            runtimeReadableDir = true;
+        }
+    } catch (_) {
+        runtimeReadableDir = false;
+    }
+
+    const scannedRuntimeChildren = runtimeChildTargets.map(target => ({ key: target.key, ...treeStats(target.root) }));
+    let runtimeTargetStats;
+    if (runtimeReadableDir) {
+        const runtimeAggregate = {
+            key: 'data/runtime',
+            path: path.resolve(layout.runtime),
+            exists: true,
+            files: 0,
+            directories: 1,
+            symlinks: 0,
+            bytes: 0,
+            errors: []
+        };
+        const sortedChildren = [...scannedRuntimeChildren].sort((a, b) => a.path.localeCompare(b.path));
+        for (const child of sortedChildren) {
+            if (!child.exists && child.errors.length === 0) continue;
+            runtimeAggregate.files += child.files;
+            runtimeAggregate.directories += child.directories;
+            runtimeAggregate.symlinks += child.symlinks;
+            runtimeAggregate.bytes += child.bytes;
+            if (child.errors.length > 0) runtimeAggregate.errors.push(...child.errors);
+        }
+        runtimeTargetStats = runtimeAggregate;
+    } else {
+        runtimeTargetStats = { key: 'data/runtime', ...treeStats(layout.runtime) };
+    }
+
+    const headTargets = [
+        { key: 'data/current', ...treeStats(layout.current) },
+        { key: 'data/archive', ...treeStats(layout.archive) },
+        runtimeTargetStats,
+        { key: 'logs', ...treeStats(layout.logs) },
+        ...layout.controlled
+            .filter(item => item.key !== 'logs')
+            .map(item => ({ key: item.key, ...treeStats(item.root) }))
+    ];
+
+    const result = {
         projectRoot: layout.projectRoot,
-        generatedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
-        targets: targets.map(target => ({ key: target.key, ...treeStats(target.root) }))
+        generatedAt: new Date(nowMs).toISOString(),
+        targets: [...headTargets, ...scannedRuntimeChildren]
     };
+
+    // 默认不执行昂贵的 lifecycle-gc 全量引用扫描，避免拖慢 storage:status / storage:report；
+    // 仅在显式传 includeLifecycleSummary: true（CLI --with-lifecycle-gc）时附加汇总。
+    if (options.includeLifecycleSummary === true) {
+        try {
+            const lifecyclePlan = buildLifecycleGcPlan({
+                projectRoot: layout.projectRoot,
+                nowMs,
+                envFile: options.envFile,
+                spawnSync: options.spawnSync,
+                scope: options.lifecycleScope || 'all'
+            });
+            result.lifecycleGc = summarizeLifecycleGcPlan(lifecyclePlan);
+        } catch (error) {
+            result.lifecycleGc = {
+                contract: LIFECYCLE_GC_CONTRACT,
+                scope: options.lifecycleScope || 'all',
+                generatedAt: result.generatedAt,
+                totalCandidateCount: 0,
+                totalReclaimableFiles: 0,
+                totalReclaimableBytes: 0,
+                blockerCount: 1,
+                error: error.message,
+                categories: {}
+            };
+        }
+    }
+    return result;
 }
 
 function readJsonObject(filename, blockers) {
@@ -848,18 +1033,29 @@ function scanPdfDeclarations(layout, declarations, blockers, runtimeReal = null)
                 }
             }
         }
+        const inEvidenceRunItem = parts[0] === 'conference-filter-evidence-runs'
+            && parts.length === 5
+            && parts[2] === 'items';
         if (isEvidenceReceipt && value.discovery) {
-            addPdfDeclaration(declarations, blockers, path.join(path.dirname(entryPath), 'paper.pdf'),
-                value.discovery.pdfSha256, entryPath, 'evidence-receipt', layout.runtime, runtimeReal);
+            const targetPdf = path.join(path.dirname(entryPath), 'paper.pdf');
+            if (!inEvidenceRunItem
+                || !isVerifiedReclaimedRejectedPdf(path.dirname(entryPath), targetPdf, value.discovery.pdfSha256, blockers)) {
+                addPdfDeclaration(declarations, blockers, targetPdf,
+                    value.discovery.pdfSha256, entryPath, 'evidence-receipt', layout.runtime, runtimeReal);
+            }
         }
         if (isExtractionReceipt && value.source?.pdf) {
             const relFile = typeof value.source.pdf.file === 'string' ? value.source.pdf.file.trim() : '';
             if (!relFile) {
                 blockers.push({ type: 'invalid_receipt', path: entryPath, message: 'extraction receipt 缺少合法的 PDF file' });
             } else {
-                addPdfDeclaration(declarations, blockers,
-                    path.join(path.dirname(entryPath), relFile),
-                    value.source.pdf.sha256, entryPath, 'extraction-receipt', layout.runtime, runtimeReal);
+                const targetPdf = path.join(path.dirname(entryPath), relFile);
+                if (!(inEvidenceRunItem && relFile === 'paper.pdf'
+                    && isVerifiedReclaimedRejectedPdf(path.dirname(entryPath), targetPdf, value.source.pdf.sha256, blockers))) {
+                    addPdfDeclaration(declarations, blockers,
+                        targetPdf,
+                        value.source.pdf.sha256, entryPath, 'extraction-receipt', layout.runtime, runtimeReal);
+                }
             }
         }
         if (isSourceManifest) {
@@ -2305,6 +2501,2084 @@ function pruneStorage(options = {}) {
     };
 }
 
+function isVerifiedReclaimedRejectedPdf(itemDir, pdfPath, declaredSha, blockers) {
+    const expectedHash = declaredPdfHash(declaredSha);
+    if (!expectedHash) return false;
+    try {
+        fs.lstatSync(pdfPath);
+        // paper.pdf 仍存在时，一律走正常声明与字节核验，不跳过。
+        return false;
+    } catch (error) {
+        if (error?.code !== 'ENOENT') return false;
+    }
+    const receiptPath = path.join(itemDir, RECLAIMED_REJECTED_BULK_FILENAME);
+    try {
+        fs.lstatSync(receiptPath);
+    } catch (error) {
+        if (error?.code === 'ENOENT') return false;
+        blockers.push({ type: 'io', path: receiptPath, message: error.message });
+        return false;
+    }
+    const receipt = readJsonObject(receiptPath, blockers);
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return false;
+    if (receipt.contract !== RECLAIMED_REJECTED_BULK_CONTRACT) return false;
+    // 交叉校验 itemName 与 evidenceRunId 与目录路径严格一致，防止跨目录伪造/移植回执
+    const resolvedItemDir = path.resolve(itemDir);
+    const expectedItemName = path.basename(resolvedItemDir);
+    const expectedItemsParent = path.basename(path.dirname(resolvedItemDir));
+    const expectedRunId = path.basename(path.dirname(path.dirname(resolvedItemDir)));
+    if (expectedItemsParent !== 'items'
+        || typeof receipt.itemName !== 'string'
+        || receipt.itemName !== expectedItemName
+        || typeof receipt.evidenceRunId !== 'string'
+        || receipt.evidenceRunId !== expectedRunId) {
+        return false;
+    }
+    const pdfEntry = receipt.files && typeof receipt.files === 'object' ? receipt.files['paper.pdf'] : null;
+    if (!pdfEntry || typeof pdfEntry !== 'object') return false;
+    return declaredPdfHash(pdfEntry.sha256) === expectedHash;
+}
+
+function readBoundedFdLocal(fd, expectedSize, maxBytes) {
+    if (expectedSize > maxBytes) {
+        throw new Error(`文件超过允许读取上限 (${maxBytes} bytes)`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, Math.max(4096, expectedSize || 4096));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (total <= maxBytes) {
+        const toRead = Math.min(buf.length, maxBytes + 1 - total);
+        const count = fs.readSync(fd, buf, 0, toRead, null);
+        if (count <= 0) break;
+        chunks.push(Buffer.from(buf.subarray(0, count)));
+        total += count;
+    }
+    if (total > maxBytes) {
+        throw new Error(`文件在读取期间超过允许上限 (${maxBytes} bytes)`);
+    }
+    return Buffer.concat(chunks, total);
+}
+
+function readSafeLifecycleFileText(filename, blockers, maxBytes = MAX_LIFECYCLE_JSON_BYTES) {
+    let named;
+    try {
+        named = fs.lstatSync(filename);
+    } catch (error) {
+        blockers.push({ type: 'io', path: filename, message: error.message });
+        return null;
+    }
+    if (named.isSymbolicLink()) {
+        blockers.push({ type: 'symlink', path: filename, message: '引用或清单文件不能是符号链接' });
+        return null;
+    }
+    if (!named.isFile() || (process.platform !== 'win32' && named.nlink !== 1) || named.size > maxBytes) {
+        blockers.push({ type: 'unsafe_receipt', path: filename, message: '引用或清单文件必须是大小受限、单硬链接的普通文件' });
+        return null;
+    }
+    let fd;
+    try {
+        fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW || 0));
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile()
+            || (process.platform !== 'win32' && opened.nlink !== 1)
+            || opened.dev !== named.dev
+            || opened.ino !== named.ino) {
+            blockers.push({ type: 'changed_receipt', path: filename, message: '引用或清单文件在读取期间身份已变化' });
+            return null;
+        }
+        const raw = readBoundedFdLocal(fd, opened.size, maxBytes).toString('utf8');
+        const after = fs.fstatSync(fd);
+        if (after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size) {
+            blockers.push({ type: 'changed_receipt', path: filename, message: '引用或清单文件在读取期间内容已变化' });
+            return null;
+        }
+        return { text: raw, stat: opened };
+    } catch (error) {
+        blockers.push({ type: 'io', path: filename, message: error.message });
+        return null;
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+function readSafeLifecycleJson(filename, blockers, maxBytes = MAX_LIFECYCLE_JSON_BYTES) {
+    const read = readSafeLifecycleFileText(filename, blockers, maxBytes);
+    if (!read) return null;
+    try {
+        const value = JSON.parse(read.text.replace(/^\uFEFF/, ''));
+        return { value, text: read.text, stat: read.stat };
+    } catch (error) {
+        blockers.push({ type: 'invalid_json', path: filename, message: error.message });
+        return null;
+    }
+}
+
+function isSafeSingleSegment(name) {
+    return typeof name === 'string'
+        && name.length > 0
+        && name === name.trim()
+        && name !== '.'
+        && name !== '..'
+        && !name.includes('/')
+        && !name.includes('\\')
+        && !name.includes('\0');
+}
+
+function extractStagingTripleFromPath(rawPath) {
+    if (typeof rawPath !== 'string' || !rawPath) return null;
+    const normalized = rawPath.replace(/\\/g, '/');
+    const match = normalized.match(/(?:^|\/)conference-page-staging\/([^/]+)\/([^/]+)\/([^/]+)(?:\/|$)/);
+    if (!match) return null;
+    const [, uuid, tagSha, rendererSha] = match;
+    if (!isSafeSingleSegment(uuid) || !isSafeSingleSegment(tagSha) || !isSafeSingleSegment(rendererSha)) return null;
+    return `${uuid}/${tagSha}/${rendererSha}`;
+}
+
+function addHexRef(value, fullShas, impl12s) {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim().toLowerCase();
+    if (/^[a-f0-9]{64}$/.test(trimmed)) {
+        fullShas.add(trimmed);
+        impl12s.add(trimmed.slice(0, 12));
+    } else if (/^[a-f0-9]{12}$/.test(trimmed)) {
+        impl12s.add(trimmed);
+    }
+}
+
+function extractGenerationShasFromText(text, fullShas, impl12s) {
+    if (typeof text !== 'string' || !text.includes('generation-')) return;
+    const re = /generation-([a-f0-9]{64})/gi;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+        const sha = match[1].toLowerCase();
+        fullShas.add(sha);
+        impl12s.add(sha.slice(0, 12));
+    }
+}
+
+function resolveLifecycleScopes(scope = 'all') {
+    const normalized = typeof scope === 'string' ? scope.trim() : 'all';
+    if (!LIFECYCLE_GC_SCOPES.includes(normalized)) {
+        throw new Error(`lifecycle-gc 不支持的 --scope 参数: ${scope}（仅支持 ${LIFECYCLE_GC_SCOPES.join(' / ')}）`);
+    }
+    return {
+        scope: normalized,
+        // 默认 --scope all 仅包含可安全冷重放的 staging / sources / scratch；
+        // rejected-evidence 因 conference-filter-evidence.js 尚未支持回执冷重放，仅在显式 --scope rejected-evidence 时作为只读预览运行。
+        selectedCategories: normalized === 'all' ? [...LIFECYCLE_GC_DEFAULT_CATEGORIES] : [normalized]
+    };
+}
+
+const LIFECYCLE_LOCK_SCAN_SKIP_DIRS = new Set([
+    'items',
+    'assets',
+    'reader-assets',
+    'reader-attempts',
+    'analysis-repair-attempts',
+    'decisions',
+    'llm-intents',
+    'llm-responses',
+    'figure-crop-derivations',
+    'figure-publication-views',
+    'figure-source-revalidations',
+    'pdfs',
+    'receipts'
+]);
+
+function scanRuntimeActiveLocksForLifecycle(layout, blockers) {
+    const staleLocksRoot = path.resolve(layout.runtime, 'stale-locks');
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(layout.runtime);
+    } catch (error) {
+        if (error?.code === 'ENOENT') return;
+        blockers.push({ type: 'io', path: layout.runtime, message: error.message });
+        return;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+
+    const groupSet = new Set(LIFECYCLE_RUNTIME_LOCK_SCAN_GROUPS);
+    const MAX_LOCK_SCAN_DEPTH = 4;
+    const visit = (dirPath, depth, topGroup) => {
+        let names;
+        try {
+            names = fs.readdirSync(dirPath).sort();
+        } catch (error) {
+            blockers.push({ type: 'io', path: dirPath, message: error.message });
+            return;
+        }
+        for (const name of names) {
+            const fullPath = path.join(dirPath, name);
+            if (isInside(fullPath, staleLocksRoot)) continue;
+            let stat;
+            try {
+                stat = fs.lstatSync(fullPath);
+            } catch (error) {
+                if (error?.code === 'ENOENT') continue;
+                blockers.push({ type: 'io', path: fullPath, message: error.message });
+                continue;
+            }
+            if (stat.isSymbolicLink()) {
+                if (isLockOrReclaimEntryName(name) || depth === 0) {
+                    blockers.push({ type: 'symlink', path: fullPath, message: 'data/runtime 检测到符号链接' });
+                }
+                continue;
+            }
+            if (!(name === '.hugo_build.lock' && stat.isFile()) && isLockOrReclaimEntryName(name)) {
+                inspectLockEntry(fullPath, blockers, { regularFileType: 'active_lock' });
+                continue;
+            }
+            if (!stat.isDirectory() || depth >= MAX_LOCK_SCAN_DEPTH) continue;
+            if (depth === 0) {
+                if (groupSet.has(name)) visit(fullPath, 1, name);
+                continue;
+            }
+            if (LIFECYCLE_LOCK_SCAN_SKIP_DIRS.has(name)) continue;
+            if (topGroup === 'conference-page-staging' && depth >= 1 && !name.includes('lock')) continue;
+            if (topGroup === 'conference-analysis-executions' && depth >= 2 && !name.includes('lock')) continue;
+            if (topGroup === 'conference-sources' && depth >= 2 && !name.includes('lock')) continue;
+            visit(fullPath, depth + 1, topGroup);
+        }
+    };
+    visit(layout.runtime, 0, null);
+}
+
+function inspectDirectoryStatsAndSafety(dirPath, blockers, staleLocksRoot) {
+    let bytes = 0;
+    let files = 0;
+    let maxMtimeMs = -Infinity;
+    let safe = true;
+    const stack = [path.resolve(dirPath)];
+    while (stack.length > 0) {
+        const entryPath = stack.pop();
+        let stat;
+        try {
+            stat = fs.lstatSync(entryPath);
+        } catch (error) {
+            blockers.push({ type: 'io', path: entryPath, message: error.message });
+            safe = false;
+            continue;
+        }
+        if (stat.isSymbolicLink()) {
+            blockers.push({ type: 'symlink', path: entryPath, message: '回收候选目录内检测到符号链接' });
+            safe = false;
+            continue;
+        }
+        if (Number.isFinite(stat.mtimeMs) && stat.mtimeMs > maxMtimeMs) {
+            maxMtimeMs = stat.mtimeMs;
+        }
+        const base = path.basename(entryPath);
+        if (!(base === '.hugo_build.lock' && stat.isFile())
+            && !isInside(entryPath, staleLocksRoot)
+            && isLockOrReclaimEntryName(base)) {
+            inspectLockEntry(entryPath, blockers, { regularFileType: 'active_lock' });
+            safe = false;
+            continue;
+        }
+        if (stat.isFile()) {
+            bytes += stat.size;
+            files += 1;
+            continue;
+        }
+        if (!stat.isDirectory()) {
+            blockers.push({ type: 'io', path: entryPath, message: '回收候选目录内检测到非常规文件' });
+            safe = false;
+            continue;
+        }
+        let names;
+        try {
+            names = fs.readdirSync(entryPath);
+        } catch (error) {
+            blockers.push({ type: 'io', path: entryPath, message: error.message });
+            safe = false;
+            continue;
+        }
+        names.sort().reverse().forEach(name => stack.push(path.join(entryPath, name)));
+    }
+    return { bytes, files, maxMtimeMs, safe };
+}
+
+function computeSubtreeMaxMtimeMs(dirPath, initialMtimeMs = -Infinity) {
+    let maxMtimeMs = Number.isFinite(initialMtimeMs) ? initialMtimeMs : -Infinity;
+    const stack = [path.resolve(dirPath)];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        let entries;
+        try {
+            entries = fs.readdirSync(current, { withFileTypes: true });
+        } catch (_) {
+            continue;
+        }
+        for (const entry of entries) {
+            const full = path.join(current, entry.name);
+            let stat;
+            try {
+                stat = fs.lstatSync(full);
+            } catch (_) {
+                continue;
+            }
+            if (stat.isSymbolicLink()) continue;
+            if (Number.isFinite(stat.mtimeMs) && stat.mtimeMs > maxMtimeMs) {
+                maxMtimeMs = stat.mtimeMs;
+            }
+            if (stat.isDirectory()) stack.push(full);
+        }
+    }
+    return maxMtimeMs;
+}
+
+function readOptionalDirectoryEntries(dirPath, blockers, label) {
+    let stat;
+    try {
+        stat = fs.lstatSync(dirPath);
+    } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        blockers.push({ type: 'io', path: dirPath, message: error.message });
+        return null;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        blockers.push({
+            type: stat.isSymbolicLink() ? 'symlink' : 'io',
+            path: dirPath,
+            message: `${label || dirPath} 必须是普通目录（禁止符号链接）`
+        });
+        return null;
+    }
+    try {
+        return fs.readdirSync(dirPath).sort();
+    } catch (error) {
+        blockers.push({ type: 'io', path: dirPath, message: error.message });
+        return null;
+    }
+}
+
+function collectConferenceProcessStates(layout, blockers) {
+    const processesRoot = path.join(layout.runtime, 'conference-processes');
+    const topLevelStates = new Map();
+    const allStates = [];
+    const allPaperIds = new Set();
+    const entries = readOptionalDirectoryEntries(processesRoot, blockers, 'conference-processes');
+    if (!entries) return { topLevelStates, allStates, allPaperIds };
+
+    const recordStateItems = state => {
+        if (!state || typeof state !== 'object') return;
+        const items = Array.isArray(state.items)
+            ? state.items
+            : (state.items && typeof state.items === 'object' ? Object.entries(state.items) : []);
+        for (const entry of items) {
+            if (Array.isArray(entry)) {
+                const [key, item] = entry;
+                if (typeof key === 'string' && key) allPaperIds.add(key);
+                if (item && typeof item === 'object' && typeof item.paperId === 'string' && item.paperId) {
+                    allPaperIds.add(item.paperId);
+                }
+            } else if (entry && typeof entry === 'object' && typeof entry.paperId === 'string' && entry.paperId) {
+                allPaperIds.add(entry.paperId);
+            }
+        }
+    };
+
+    for (const procName of entries) {
+        if (procName === '.DS_Store') continue;
+        const procPath = path.join(processesRoot, procName);
+        let procStat;
+        try {
+            procStat = fs.lstatSync(procPath);
+        } catch (error) {
+            blockers.push({ type: 'io', path: procPath, message: error.message });
+            continue;
+        }
+        if (procStat.isSymbolicLink()) {
+            blockers.push({ type: 'symlink', path: procPath, message: 'conference-processes 子目录不能是符号链接' });
+            continue;
+        }
+        if (!procStat.isDirectory()) continue;
+
+        const statePath = path.join(procPath, 'state.json');
+        let stateStat = null;
+        try {
+            stateStat = fs.lstatSync(statePath);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: statePath, message: error.message });
+        }
+        if (stateStat) {
+            const parsed = readSafeLifecycleJson(statePath, blockers);
+            if (parsed && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+                const procId = typeof parsed.value.processId === 'string' && parsed.value.processId.trim()
+                    ? parsed.value.processId.trim()
+                    : procName;
+                topLevelStates.set(procName, { path: statePath, value: parsed.value, text: parsed.text });
+                topLevelStates.set(procId, { path: statePath, value: parsed.value, text: parsed.text });
+                allStates.push({ processId: procId, path: statePath, value: parsed.value, text: parsed.text });
+                recordStateItems(parsed.value);
+            } else if (parsed) {
+                blockers.push({ type: 'invalid_json', path: statePath, message: 'conference process state.json 必须是 JSON 对象' });
+            }
+        }
+
+        // 同时纳入 source-upgrade-*/state.json 防止误删进行中或已记录的升级引用。
+        let subNames;
+        try {
+            subNames = fs.readdirSync(procPath).sort();
+        } catch (error) {
+            blockers.push({ type: 'io', path: procPath, message: error.message });
+            continue;
+        }
+        for (const subName of subNames) {
+            if (!subName.startsWith('source-upgrade-')) continue;
+            const subPath = path.join(procPath, subName);
+            let subStat;
+            try {
+                subStat = fs.lstatSync(subPath);
+            } catch (error) {
+                blockers.push({ type: 'io', path: subPath, message: error.message });
+                continue;
+            }
+            if (subStat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: subPath, message: 'source-upgrade 子目录不能是符号链接' });
+                continue;
+            }
+            if (!subStat.isDirectory()) continue;
+            const nestedStatePath = path.join(subPath, 'state.json');
+            let nestedStat = null;
+            try {
+                nestedStat = fs.lstatSync(nestedStatePath);
+            } catch (error) {
+                if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: nestedStatePath, message: error.message });
+            }
+            if (!nestedStat) continue;
+            const parsedNested = readSafeLifecycleJson(nestedStatePath, blockers);
+            if (parsedNested && parsedNested.value && typeof parsedNested.value === 'object' && !Array.isArray(parsedNested.value)) {
+                allStates.push({ processId: procName, path: nestedStatePath, value: parsedNested.value, text: parsedNested.text });
+                recordStateItems(parsedNested.value);
+            } else if (parsedNested) {
+                blockers.push({ type: 'invalid_json', path: nestedStatePath, message: 'source-upgrade state.json 必须是 JSON 对象' });
+            }
+        }
+    }
+
+    return { topLevelStates, allStates, allPaperIds };
+}
+
+function collectStagingRefsFromValue(rootValue, recordManifestSha, recordSourcePath) {
+    const stack = [{ value: rootValue, key: '' }];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        const val = current.value;
+        if (typeof val === 'string') {
+            if (val.includes('conference-page-staging')) {
+                recordSourcePath(val);
+            }
+            if (current.key && /(?:^|_)manifestsha256$|manifestsha256$/i.test(current.key)) {
+                recordManifestSha(val);
+            }
+            continue;
+        }
+        if (Array.isArray(val)) {
+            for (const item of val) stack.push({ value: item, key: current.key });
+            continue;
+        }
+        if (val && typeof val === 'object') {
+            for (const [k, v] of Object.entries(val)) {
+                stack.push({ value: v, key: k });
+            }
+        }
+    }
+}
+
+function collectStagingRefsFromRawText(text, recordManifestSha, recordSourcePath) {
+    if (typeof text !== 'string' || text.length === 0) return;
+    if (text.includes('conference-page-staging')) {
+        const tripleRe = /conference-page-staging\/([^/"'\\\s]+)\/([^/"'\\\s]+)\/([^/"'\\\s]+)/g;
+        let match;
+        while ((match = tripleRe.exec(text)) !== null) {
+            recordSourcePath(match[0]);
+        }
+    }
+    if (/manifestSha256/i.test(text)) {
+        const shaRe = /"[A-Za-z0-9_]*[Mm]anifestSha256"\s*:\s*"([^"]+)"/g;
+        let match;
+        while ((match = shaRe.exec(text)) !== null) {
+            recordManifestSha(match[1]);
+        }
+    }
+}
+
+function scanLifecycleStaging(layout, nowMs, blockers, candidateMeta, _sharedContext) {
+    const stagingRoot = path.resolve(layout.runtime, 'conference-page-staging');
+    const staleLocksRoot = path.resolve(layout.runtime, 'stale-locks');
+    const referencedTriples = new Set();
+    const referencedManifestShas = new Set();
+
+    const normalizeManifestSha = value => {
+        if (typeof value !== 'string') return null;
+        const trimmed = value.trim();
+        if (!trimmed) return null;
+        return /^[a-f0-9]+$/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+    };
+    const recordManifestSha = value => {
+        const normalized = normalizeManifestSha(value);
+        if (normalized) referencedManifestShas.add(normalized);
+    };
+    const recordSourcePath = value => {
+        const triple = extractStagingTripleFromPath(value);
+        if (triple) referencedTriples.add(triple);
+    };
+
+    const scanJsonTreeForStagingRefs = (rootPath, label) => {
+        if (readOptionalDirectoryEntries(rootPath, blockers, label) === null) return;
+        walk(rootPath, (entryPath, stat) => {
+            if (!stat.isFile() || path.extname(entryPath).toLowerCase() !== '.json') return;
+            if (stat.size <= FAST_JSON_PARSE_MAX_BYTES) {
+                const parsed = readSafeLifecycleJson(entryPath, blockers);
+                if (!parsed) return;
+                collectStagingRefsFromValue(parsed.value, recordManifestSha, recordSourcePath);
+                collectStagingRefsFromRawText(parsed.text, recordManifestSha, recordSourcePath);
+            } else {
+                const read = readSafeLifecycleFileText(entryPath, blockers);
+                if (!read) return;
+                collectStagingRefsFromRawText(read.text, recordManifestSha, recordSourcePath);
+            }
+        }, blockers);
+    };
+
+    // 1) 完整扫描 conference-processes/ 全部 JSON（含 state.json、source-upgrade-*/state.json、
+    //    review-reader-maintenance/**、review-reanalysis-adoption-*.json、completion-receipt*.json）
+    scanJsonTreeForStagingRefs(path.join(layout.runtime, 'conference-processes'), 'conference-processes');
+
+    // 2) 完整扫描 conference-publications/ 全部 JSON（含 generation.json、generation.superseded-*.json、
+    //    review.json、publish.json、figure-crop-derivations/**、figure-crop-manifest-*.json、figure-source-revalidations/**）
+    scanJsonTreeForStagingRefs(path.join(layout.runtime, 'conference-publications'), 'conference-publications');
+
+    // 3) 完整扫描 conference-aggregates/ 全部 JSON（含 */*/manifest.json）
+    scanJsonTreeForStagingRefs(path.join(layout.runtime, 'conference-aggregates'), 'conference-aggregates');
+
+    const candidates = [];
+    const retained = { referenced: 0, recent: 0, other: 0 };
+    let scannedLeaves = 0;
+
+    const uuidEntries = readOptionalDirectoryEntries(stagingRoot, blockers, 'conference-page-staging');
+    if (uuidEntries) {
+        const orphanCutoffMs = nowMs - LIFECYCLE_STAGING_MIN_ORPHAN_AGE_DAYS * DAY_MS;
+        for (const uuid of uuidEntries) {
+            if (uuid === '.DS_Store') continue;
+            const uuidPath = path.join(stagingRoot, uuid);
+            let uuidStat;
+            try { uuidStat = fs.lstatSync(uuidPath); }
+            catch (error) { blockers.push({ type: 'io', path: uuidPath, message: error.message }); continue; }
+            if (uuidStat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: uuidPath, message: 'conference-page-staging UUID 目录不能是符号链接' });
+                continue;
+            }
+            if (!(uuid === '.hugo_build.lock' && uuidStat.isFile()) && isLockOrReclaimEntryName(uuid)) {
+                inspectLockEntry(uuidPath, blockers, { regularFileType: 'active_lock' });
+                continue;
+            }
+            if (!uuidStat.isDirectory()) continue;
+
+            const tagEntries = readOptionalDirectoryEntries(uuidPath, blockers, uuidPath);
+            if (!tagEntries) continue;
+
+            const leaves = [];
+            for (const tagSha of tagEntries) {
+                if (tagSha === '.DS_Store') continue;
+                const tagPath = path.join(uuidPath, tagSha);
+                let tagStat;
+                try { tagStat = fs.lstatSync(tagPath); }
+                catch (error) { blockers.push({ type: 'io', path: tagPath, message: error.message }); continue; }
+                if (tagStat.isSymbolicLink()) {
+                    blockers.push({ type: 'symlink', path: tagPath, message: 'conference-page-staging tagCatalogSha 目录不能是符号链接' });
+                    continue;
+                }
+                if (!(tagSha === '.hugo_build.lock' && tagStat.isFile()) && isLockOrReclaimEntryName(tagSha)) {
+                    inspectLockEntry(tagPath, blockers, { regularFileType: 'active_lock' });
+                    continue;
+                }
+                if (!tagStat.isDirectory()) continue;
+
+                const rendererEntries = readOptionalDirectoryEntries(tagPath, blockers, tagPath);
+                if (!rendererEntries) continue;
+
+                for (const rendererSha of rendererEntries) {
+                    if (rendererSha === '.DS_Store') continue;
+                    const leafPath = path.resolve(tagPath, rendererSha);
+                    let leafStat;
+                    try { leafStat = fs.lstatSync(leafPath); }
+                    catch (error) { blockers.push({ type: 'io', path: leafPath, message: error.message }); continue; }
+                    if (leafStat.isSymbolicLink()) {
+                        blockers.push({ type: 'symlink', path: leafPath, message: 'conference-page-staging rendererSha 目录不能是符号链接' });
+                        continue;
+                    }
+                    if (!(rendererSha === '.hugo_build.lock' && leafStat.isFile()) && isLockOrReclaimEntryName(rendererSha)) {
+                        inspectLockEntry(leafPath, blockers, { regularFileType: 'active_lock' });
+                        continue;
+                    }
+                    if (!leafStat.isDirectory()) continue;
+
+                    scannedLeaves += 1;
+                    const triple = `${uuid}/${tagSha}/${rendererSha}`;
+                    const isTripleRef = referencedTriples.has(triple);
+                    const manifestPath = path.join(leafPath, 'manifest.json');
+                    let manifestStat = null;
+                    try { manifestStat = fs.lstatSync(manifestPath); }
+                    catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: manifestPath, message: error.message }); }
+
+                    let hasManifest = false;
+                    let validManifest = false;
+                    let manifestSha = null;
+                    if (manifestStat) {
+                        hasManifest = true;
+                        if (manifestStat.isSymbolicLink()) {
+                            blockers.push({ type: 'symlink', path: manifestPath, message: 'staging manifest.json 不能是符号链接' });
+                        } else if (!isTripleRef) {
+                            const parsedManifest = readSafeLifecycleJson(manifestPath, blockers);
+                            if (parsedManifest && parsedManifest.value && typeof parsedManifest.value === 'object'
+                                && !Array.isArray(parsedManifest.value)
+                                && typeof parsedManifest.value.manifestSha256 === 'string'
+                                && parsedManifest.value.manifestSha256.trim()) {
+                                validManifest = true;
+                                manifestSha = normalizeManifestSha(parsedManifest.value.manifestSha256);
+                            } else if (parsedManifest) {
+                                blockers.push({
+                                    type: 'invalid_json',
+                                    path: manifestPath,
+                                    message: 'staging manifest.json 缺少合法的 manifestSha256'
+                                });
+                            }
+                        } else {
+                            validManifest = true;
+                        }
+                    }
+
+                    const isReferenced = isTripleRef || (manifestSha !== null && referencedManifestShas.has(manifestSha));
+                    leaves.push({
+                        triple,
+                        leafPath,
+                        leafStat,
+                        isReferenced,
+                        hasManifest,
+                        validManifest,
+                        manifestSha
+                    });
+                }
+            }
+
+            const liveLeaves = leaves.filter(leaf => leaf.isReferenced);
+            const hasLiveSibling = liveLeaves.length > 0;
+            const hasUnreferencedLeaves = leaves.length > liveLeaves.length;
+            const liveMaxMtime = (hasLiveSibling && hasUnreferencedLeaves)
+                ? Math.max(...liveLeaves.map(leaf => computeSubtreeMaxMtimeMs(leaf.leafPath, leaf.leafStat.mtimeMs)))
+                : -Infinity;
+
+            for (const leaf of leaves) {
+                if (leaf.isReferenced) {
+                    retained.referenced += 1;
+                    continue;
+                }
+                if (leaf.hasManifest && !leaf.validManifest) {
+                    retained.other += 1;
+                    continue;
+                }
+                // 递归统计候选叶目录内所有子目录和文件（含 assets/）的最大 mtime，防止刚写入或未提交的 staging 被误删
+                const inspected = inspectDirectoryStatsAndSafety(leaf.leafPath, blockers, staleLocksRoot);
+                if (!inspected.safe) {
+                    retained.other += 1;
+                    continue;
+                }
+                const leafMaxMtimeMs = Number.isFinite(inspected.maxMtimeMs)
+                    ? Math.max(leaf.leafStat.mtimeMs, inspected.maxMtimeMs)
+                    : leaf.leafStat.mtimeMs;
+
+                let reason = null;
+                if (hasLiveSibling) {
+                    if (liveMaxMtime > leafMaxMtimeMs) {
+                        reason = leaf.validManifest
+                            ? 'superseded_staging_generation'
+                            : 'superseded_staging_generation_no_manifest';
+                    } else if (leafMaxMtimeMs <= orphanCutoffMs) {
+                        reason = leaf.validManifest
+                            ? 'unreferenced_staging_generation'
+                            : 'stale_unreferenced_staging_no_manifest';
+                    } else {
+                        retained.recent += 1;
+                        continue;
+                    }
+                } else {
+                    // 无活跃兄弟世代时，无论是否有 manifest.json 一律强制执行 7 天宽限期
+                    if (leafMaxMtimeMs <= orphanCutoffMs) {
+                        reason = leaf.validManifest
+                            ? 'unreferenced_staging_generation'
+                            : 'stale_unreferenced_staging_no_manifest';
+                    } else {
+                        retained.recent += 1;
+                        continue;
+                    }
+                }
+
+                const candidate = {
+                    category: 'staging',
+                    kind: 'directory',
+                    path: leaf.leafPath,
+                    relativePath: path.relative(layout.projectRoot, leaf.leafPath).replace(/\\/g, '/'),
+                    stagingTriple: leaf.triple,
+                    bytes: inspected.bytes,
+                    files: inspected.files,
+                    reason
+                };
+                candidates.push(candidate);
+                candidateMeta.set(leaf.leafPath, {
+                    allowedRoot: stagingRoot,
+                    kind: 'directory',
+                    dev: leaf.leafStat.dev,
+                    ino: leaf.leafStat.ino,
+                    mtimeMs: leaf.leafStat.mtimeMs,
+                    maxMtimeMs: leafMaxMtimeMs,
+                    bytes: inspected.bytes,
+                    files: inspected.files
+                });
+            }
+        }
+    }
+
+    candidates.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+        candidates,
+        retained,
+        stats: {
+            liveTriples: referencedTriples.size,
+            liveManifestShas: referencedManifestShas.size,
+            scannedLeaves
+        }
+    };
+}
+
+function collectSourceImplRefsFromValue(rootValue, fullShas, impl12s) {
+    const stack = [{ value: rootValue, key: '' }];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        const val = current.value;
+        const key = current.key;
+        if (typeof val === 'string') {
+            if (key && (/(?:^|_)implementationsha256$|implementationsha256$/i.test(key)
+                || key === 'sourceGeneration'
+                || key === 'source_generation')) {
+                const stripped = val.trim().replace(/^generation-/i, '');
+                addHexRef(stripped, fullShas, impl12s);
+            }
+            if (val.includes('generation-')) {
+                extractGenerationShasFromText(val, fullShas, impl12s);
+            }
+            continue;
+        }
+        if (Array.isArray(val)) {
+            for (const item of val) stack.push({ value: item, key });
+            continue;
+        }
+        if (val && typeof val === 'object') {
+            if ((key === 'implementation' || key === 'sourceImplementation') && typeof val.sha256 === 'string') {
+                addHexRef(val.sha256, fullShas, impl12s);
+            }
+            for (const [k, v] of Object.entries(val)) {
+                stack.push({ value: v, key: k });
+            }
+        }
+    }
+}
+
+function collectSourceImplRefsFromRawText(text, fullShas, impl12s) {
+    if (typeof text !== 'string' || text.length === 0) return;
+    extractGenerationShasFromText(text, fullShas, impl12s);
+    if (/implementationSha256|sourceGeneration/i.test(text)) {
+        const re = /"(?:[A-Za-z0-9_]*[Ii]mplementationSha256|sourceGeneration|source_generation)"\s*:\s*"(?:generation-)?([a-f0-9]{12}|[a-f0-9]{64})"/gi;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+            addHexRef(match[1], fullShas, impl12s);
+        }
+    }
+}
+
+function scanLifecycleSources(layout, blockers, candidateMeta) {
+    const sourcesRoot = path.resolve(layout.runtime, 'conference-sources');
+    const staleLocksRoot = path.resolve(layout.runtime, 'stale-locks');
+    const referencedFullShas = new Set();
+    const referencedImpl12s = new Set();
+
+    const inspectSourceRefJsonFile = (entryPath, stat) => {
+        if (stat.size <= FAST_JSON_PARSE_MAX_BYTES) {
+            const parsed = readSafeLifecycleJson(entryPath, blockers);
+            if (!parsed) return;
+            collectSourceImplRefsFromValue(parsed.value, referencedFullShas, referencedImpl12s);
+            collectSourceImplRefsFromRawText(parsed.text, referencedFullShas, referencedImpl12s);
+        } else {
+            const read = readSafeLifecycleFileText(entryPath, blockers);
+            if (!read) return;
+            collectSourceImplRefsFromRawText(read.text, referencedFullShas, referencedImpl12s);
+        }
+    };
+
+    // 先扫描 conference-sources 自身目录项，获取待核验 generation-<sha64> 列表
+    const generationEntries = [];
+    const retained = { referenced: 0, nonGeneration: 0 };
+    const sourceEntries = readOptionalDirectoryEntries(sourcesRoot, blockers, 'conference-sources');
+    if (sourceEntries) {
+        for (const name of sourceEntries) {
+            if (name === '.DS_Store') continue;
+            const entryPath = path.resolve(sourcesRoot, name);
+            let stat;
+            try { stat = fs.lstatSync(entryPath); }
+            catch (error) { blockers.push({ type: 'io', path: entryPath, message: error.message }); continue; }
+            if (stat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: entryPath, message: 'conference-sources 子项不能是符号链接' });
+                continue;
+            }
+            if (!(name === '.hugo_build.lock' && stat.isFile()) && isLockOrReclaimEntryName(name)) {
+                inspectLockEntry(entryPath, blockers, { regularFileType: 'active_lock' });
+                continue;
+            }
+            const genMatch = name.match(/^generation-([a-f0-9]{64})$/);
+            if (!stat.isDirectory() || !genMatch) {
+                retained.nonGeneration += 1;
+                continue;
+            }
+            generationEntries.push({
+                name,
+                entryPath,
+                stat,
+                sha: genMatch[1].toLowerCase(),
+                impl12: genMatch[1].toLowerCase().slice(0, 12)
+            });
+        }
+    }
+
+    const scanFlatNamedDirForSourceRefs = (dirName, filenamePatterns) => {
+        const dirPath = path.join(layout.runtime, dirName);
+        const entries = readOptionalDirectoryEntries(dirPath, blockers, dirName);
+        if (!entries) return;
+        for (const name of entries) {
+            if (name === '.DS_Store') continue;
+            const fullPath = path.join(dirPath, name);
+            let stat;
+            try { stat = fs.lstatSync(fullPath); }
+            catch (error) { blockers.push({ type: 'io', path: fullPath, message: error.message }); continue; }
+            if (stat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: fullPath, message: `${dirName} 项不能是符号链接` });
+                continue;
+            }
+            for (const pattern of filenamePatterns) {
+                const m = name.match(pattern);
+                if (m) referencedImpl12s.add(m[1].toLowerCase());
+            }
+            const genMatch = name.match(/generation-([a-f0-9]{64})/i);
+            if (genMatch) addHexRef(genMatch[1], referencedFullShas, referencedImpl12s);
+            if (stat.isFile() && path.extname(name).toLowerCase() === '.json') {
+                inspectSourceRefJsonFile(fullPath, stat);
+            }
+        }
+    };
+
+    // 1) conference-ledgers/
+    scanFlatNamedDirForSourceRefs('conference-ledgers', [/-([a-f0-9]{12})-(?:ledger|plan)(?:\.[^/]+)?\.json$/i]);
+
+    // 2) conference-runs/
+    scanFlatNamedDirForSourceRefs('conference-runs', [/-([a-f0-9]{12})-run(?:\.[^/]+)?\.json$/i]);
+
+    // 3) conference-staging/
+    scanFlatNamedDirForSourceRefs('conference-staging', [/-([a-f0-9]{12})-(?:import|staging-receipt)(?:\.[^/]+)?\.json$/i]);
+
+    // 4) conference-staging-specs/
+    scanFlatNamedDirForSourceRefs('conference-staging-specs', [/-([a-f0-9]{12})-(?:source-seal|spec)(?:\.[^/]+)?\.json$/i]);
+
+    // 5) conference-processes/ (递归)
+    const processesRoot = path.join(layout.runtime, 'conference-processes');
+    if (readOptionalDirectoryEntries(processesRoot, blockers, 'conference-processes') !== null) {
+        walk(processesRoot, (entryPath, stat) => {
+            if (!stat.isFile()) return;
+            const base = path.basename(entryPath);
+            const migMatch = base.match(/^implementation-migration-([a-f0-9]{12})\.json$/i);
+            if (migMatch) referencedImpl12s.add(migMatch[1].toLowerCase());
+            if (path.extname(base).toLowerCase() !== '.json') return;
+            inspectSourceRefJsonFile(entryPath, stat);
+        }, blockers);
+    }
+
+    // 6) conference-publications/ (递归)
+    const pubsRoot = path.join(layout.runtime, 'conference-publications');
+    if (readOptionalDirectoryEntries(pubsRoot, blockers, 'conference-publications') !== null) {
+        walk(pubsRoot, (entryPath, stat) => {
+            if (!stat.isFile() || path.extname(entryPath).toLowerCase() !== '.json') return;
+            inspectSourceRefJsonFile(entryPath, stat);
+        }, blockers);
+    }
+
+    // 7) conference-staging-sources/
+    const stagingSourcesRoot = path.join(layout.runtime, 'conference-staging-sources');
+    const stagingSourceEntries = readOptionalDirectoryEntries(stagingSourcesRoot, blockers, 'conference-staging-sources');
+    if (stagingSourceEntries) {
+        for (const name of stagingSourceEntries) {
+            if (name === '.DS_Store') continue;
+            const fullPath = path.join(stagingSourcesRoot, name);
+            let stat;
+            try { stat = fs.lstatSync(fullPath); }
+            catch (error) { blockers.push({ type: 'io', path: fullPath, message: error.message }); continue; }
+            if (stat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: fullPath, message: 'conference-staging-sources 项不能是符号链接' });
+                continue;
+            }
+            const m = name.match(/^paper-[a-f0-9]+-([a-f0-9]{12})(?:-|\.)/i)
+                || name.match(/-([a-f0-9]{12})-(?:artifacts|extract|extraction-receipt|metadata)\.json$/i)
+                || name.match(/-([a-f0-9]{12})\.pdf$/i);
+            if (m) referencedImpl12s.add(m[1].toLowerCase());
+            const genMatch = name.match(/generation-([a-f0-9]{64})/i);
+            if (genMatch) addHexRef(genMatch[1], referencedFullShas, referencedImpl12s);
+        }
+    }
+
+    // 8) conference-analysis-executions/：始终核验根目录非符号链接；若前 7 类根扫完仍有未匹配 generation，
+    //    再完整扫描 conference-analysis-executions/ 内全部 JSON（含嵌套 implementationSha256 / sourceGeneration）。
+    const analysisExecRoot = path.join(layout.runtime, 'conference-analysis-executions');
+    const hasUnmatchedAfterFastRoots = generationEntries.some(
+        item => !referencedFullShas.has(item.sha) && !referencedImpl12s.has(item.impl12)
+    );
+    if (readOptionalDirectoryEntries(analysisExecRoot, blockers, 'conference-analysis-executions') !== null
+        && hasUnmatchedAfterFastRoots) {
+        walk(analysisExecRoot, (entryPath, stat) => {
+            if (!stat.isFile() || path.extname(entryPath).toLowerCase() !== '.json') return;
+            inspectSourceRefJsonFile(entryPath, stat);
+        }, blockers);
+    }
+
+    const candidates = [];
+    for (const item of generationEntries) {
+        if (referencedFullShas.has(item.sha) || referencedImpl12s.has(item.impl12)) {
+            retained.referenced += 1;
+            continue;
+        }
+        const inspected = inspectDirectoryStatsAndSafety(item.entryPath, blockers, staleLocksRoot);
+        if (!inspected.safe) continue;
+        candidates.push({
+            category: 'sources',
+            kind: 'directory',
+            path: item.entryPath,
+            relativePath: path.relative(layout.projectRoot, item.entryPath).replace(/\\/g, '/'),
+            generation: item.name,
+            implementationSha256: item.sha,
+            bytes: inspected.bytes,
+            files: inspected.files,
+            reason: 'unreferenced_conference_source_generation'
+        });
+        candidateMeta.set(item.entryPath, {
+            allowedRoot: sourcesRoot,
+            kind: 'directory',
+            dev: item.stat.dev,
+            ino: item.stat.ino,
+            mtimeMs: item.stat.mtimeMs,
+            bytes: inspected.bytes,
+            files: inspected.files
+        });
+    }
+
+    candidates.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+        candidates,
+        retained,
+        stats: {
+            referencedFullShas: referencedFullShas.size,
+            referencedImpl12s: referencedImpl12s.size,
+            scannedGenerations: generationEntries.length
+        }
+    };
+}
+
+function scanLifecycleScratch(layout, blockers, candidateMeta) {
+    const staleLocksRoot = path.resolve(layout.runtime, 'stale-locks');
+    const protectedNames = new Set(layout.protectedRuntime.map(item => path.basename(item.root)));
+    const matched = [];
+
+    const runtimeEntries = readOptionalDirectoryEntries(layout.runtime, blockers, 'data/runtime');
+    if (runtimeEntries) {
+        for (const name of runtimeEntries) {
+            if (name === '.DS_Store' || protectedNames.has(name)) continue;
+            if (!LIFECYCLE_SCRATCH_DIR_PATTERNS.some(pattern => pattern.test(name))) continue;
+            const entryPath = path.resolve(layout.runtime, name);
+            let stat;
+            try { stat = fs.lstatSync(entryPath); }
+            catch (error) { blockers.push({ type: 'io', path: entryPath, message: error.message }); continue; }
+            if (stat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: entryPath, message: '临时目录候选不能是符号链接' });
+                continue;
+            }
+            if (!stat.isDirectory()) continue;
+            matched.push({
+                path: entryPath,
+                allowedRoot: path.resolve(layout.runtime),
+                stat,
+                matchKey: name,
+                matchTokens: [name],
+                reason: 'unreferenced_scratch_dir'
+            });
+        }
+    }
+
+    const fetchedRoot = path.resolve(layout.runtime, 'fetched-arxiv-sources');
+    const filterScopeV1Path = path.resolve(fetchedRoot, 'filter-scope-v1');
+    let fetchedStat = null;
+    try { fetchedStat = fs.lstatSync(fetchedRoot); }
+    catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: fetchedRoot, message: error.message }); }
+    if (fetchedStat) {
+        if (fetchedStat.isSymbolicLink() || !fetchedStat.isDirectory()) {
+            blockers.push({
+                type: fetchedStat.isSymbolicLink() ? 'symlink' : 'io',
+                path: fetchedRoot,
+                message: 'fetched-arxiv-sources 必须是普通目录'
+            });
+        } else {
+            let v1Stat = null;
+            try { v1Stat = fs.lstatSync(filterScopeV1Path); }
+            catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: filterScopeV1Path, message: error.message }); }
+            if (v1Stat) {
+                if (v1Stat.isSymbolicLink()) {
+                    blockers.push({ type: 'symlink', path: filterScopeV1Path, message: 'fetched-arxiv-sources/filter-scope-v1 不能是符号链接' });
+                } else if (v1Stat.isDirectory()) {
+                    // 凡 data/current 或 data/archive 等记录中仍存在 official-modality-scope-v1 或 filter-scope-v1，
+                    // 一律视为受保护的历史筛选证据目录，绝不自动回收。
+                    matched.push({
+                        path: filterScopeV1Path,
+                        allowedRoot: fetchedRoot,
+                        stat: v1Stat,
+                        matchKey: 'filter-scope-v1',
+                        matchTokens: ['filter-scope-v1', 'official-modality-scope-v1'],
+                        reason: 'retired_filter_scope_v1'
+                    });
+                }
+            }
+        }
+    }
+
+    const referencedKeys = new Map();
+    let scannedReferenceJsonFiles = 0;
+
+    if (matched.length > 0) {
+        const isControlled = filePath => layout.controlled.some(item => isInside(filePath, item.root));
+        const scanRefRoot = (rootPath, skipControlled, strictJson = true) => {
+            if (readOptionalDirectoryEntries(rootPath, blockers, rootPath) === null) return;
+            walk(rootPath, (entryPath, stat) => {
+                if (!stat.isFile() || path.extname(entryPath).toLowerCase() !== '.json') return;
+                if (skipControlled && isControlled(entryPath)) return;
+                scannedReferenceJsonFiles += 1;
+                let text;
+                if (strictJson && stat.size <= FAST_JSON_PARSE_MAX_BYTES) {
+                    const parsed = readSafeLifecycleJson(entryPath, blockers);
+                    if (!parsed) return;
+                    text = parsed.text;
+                } else {
+                    // 超大非清单 JSON（如 papers.json / 100MiB+ 归档批次）或历史验收日志目录中的 .json
+                    // 走安全 O_NOFOLLOW 原始 UTF-8 子串检索，既不漏检命令行输出中的引用，也避免无谓解析开销。
+                    const read = readSafeLifecycleFileText(entryPath, blockers);
+                    if (!read) return;
+                    text = read.text;
+                }
+                for (const item of matched) {
+                    if (item.matchTokens.some(token => text.includes(token))) {
+                        if (!referencedKeys.has(item.matchKey)) referencedKeys.set(item.matchKey, []);
+                        const refs = referencedKeys.get(item.matchKey);
+                        if (refs.length < 5) refs.push(path.relative(layout.projectRoot, entryPath).replace(/\\/g, '/'));
+                    }
+                }
+            }, blockers);
+        };
+
+        scanRefRoot(layout.current, true, true);
+        scanRefRoot(layout.archive, false, false);
+        scanRefRoot(path.join(layout.runtime, 'conference-publications'), false, true);
+        scanRefRoot(path.join(layout.runtime, 'daily-publication-inputs'), false, false);
+        scanRefRoot(path.join(layout.runtime, 'daily-acceptance'), false, false);
+        scanRefRoot(path.join(layout.runtime, 'blog-republication-archives'), false, false);
+    }
+
+    const candidates = [];
+    const retained = { referenced: 0 };
+
+    for (const item of matched) {
+        if (referencedKeys.has(item.matchKey)) {
+            retained.referenced += 1;
+            continue;
+        }
+        const inspected = inspectDirectoryStatsAndSafety(item.path, blockers, staleLocksRoot);
+        if (!inspected.safe) continue;
+        candidates.push({
+            category: 'scratch',
+            kind: 'directory',
+            path: item.path,
+            relativePath: path.relative(layout.projectRoot, item.path).replace(/\\/g, '/'),
+            bytes: inspected.bytes,
+            files: inspected.files,
+            reason: item.reason
+        });
+        candidateMeta.set(item.path, {
+            allowedRoot: item.allowedRoot,
+            kind: 'directory',
+            dev: item.stat.dev,
+            ino: item.stat.ino,
+            mtimeMs: item.stat.mtimeMs,
+            bytes: inspected.bytes,
+            files: inspected.files
+        });
+    }
+
+    candidates.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+        candidates,
+        retained,
+        stats: {
+            scannedReferenceJsonFiles,
+            matchedCandidates: matched.length
+        }
+    };
+}
+
+function scanLifecycleRejectedEvidence(layout, blockers, candidateMeta, sharedContext) {
+    const pubsRoot = path.join(layout.runtime, 'conference-publications');
+    const filtersRoot = path.join(layout.runtime, 'conference-filters');
+    const evidenceRoot = path.resolve(layout.runtime, 'conference-filter-evidence-runs');
+
+    // 1) 识别已完成发布且 urlAcceptance.status === 'passed' 的会议发布记录
+    const verifiedPublications = [];
+    const verifiedConferenceIds = new Set();
+    let unpublishedConferences = 0;
+
+    const confEntries = readOptionalDirectoryEntries(pubsRoot, blockers, 'conference-publications');
+    if (confEntries) {
+        for (const confName of confEntries) {
+            if (confName === '.DS_Store') continue;
+            const confPath = path.join(pubsRoot, confName);
+            let confStat;
+            try { confStat = fs.lstatSync(confPath); }
+            catch (error) { blockers.push({ type: 'io', path: confPath, message: error.message }); continue; }
+            if (confStat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: confPath, message: 'conference-publications 会议目录不能是符号链接' });
+                continue;
+            }
+            if (!confStat.isDirectory()) continue;
+            const procEntries = readOptionalDirectoryEntries(confPath, blockers, confPath);
+            if (!procEntries) continue;
+
+            let confHasVerified = false;
+            for (const procName of procEntries) {
+                if (procName === '.DS_Store') continue;
+                const procPath = path.join(confPath, procName);
+                let procStat;
+                try { procStat = fs.lstatSync(procPath); }
+                catch (error) { blockers.push({ type: 'io', path: procPath, message: error.message }); continue; }
+                if (procStat.isSymbolicLink()) {
+                    blockers.push({ type: 'symlink', path: procPath, message: 'conference-publications 流程目录不能是符号链接' });
+                    continue;
+                }
+                if (!procStat.isDirectory()) continue;
+
+                const publishPath = path.join(procPath, 'publish.json');
+                let pubStat = null;
+                try { pubStat = fs.lstatSync(publishPath); }
+                catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: publishPath, message: error.message }); }
+                if (!pubStat) continue;
+
+                const parsedPub = readSafeLifecycleJson(publishPath, blockers);
+                if (!parsedPub) continue;
+                if (!parsedPub.value || typeof parsedPub.value !== 'object' || Array.isArray(parsedPub.value)) {
+                    blockers.push({ type: 'invalid_json', path: publishPath, message: 'publish.json 必须是 JSON 对象' });
+                    continue;
+                }
+                const pub = parsedPub.value;
+                if (pub.urlAcceptance && typeof pub.urlAcceptance === 'object' && pub.urlAcceptance.status === 'passed') {
+                    const conferenceId = typeof pub.conferenceId === 'string' && pub.conferenceId.trim()
+                        ? pub.conferenceId.trim()
+                        : confName;
+                    const processId = typeof pub.processId === 'string' && pub.processId.trim()
+                        ? pub.processId.trim()
+                        : procName;
+                    verifiedPublications.push({ conferenceId, processId, publishPath });
+                    verifiedConferenceIds.add(conferenceId);
+                    confHasVerified = true;
+                }
+            }
+            if (!confHasVerified) unpublishedConferences += 1;
+        }
+    }
+
+    // 2) 加载全部 conference-filters，保护跨 filter 共享 evidenceRun 的所有入选论文
+    const filterById = new Map();
+    const filtersByEvidenceRun = new Map();
+    const filterEntries = readOptionalDirectoryEntries(filtersRoot, blockers, 'conference-filters');
+    if (filterEntries) {
+        for (const filterName of filterEntries) {
+            if (filterName === '.DS_Store') continue;
+            const filterPath = path.join(filtersRoot, filterName);
+            let fStat;
+            try { fStat = fs.lstatSync(filterPath); }
+            catch (error) { blockers.push({ type: 'io', path: filterPath, message: error.message }); continue; }
+            if (fStat.isSymbolicLink()) {
+                blockers.push({ type: 'symlink', path: filterPath, message: 'conference-filters 子目录不能是符号链接' });
+                continue;
+            }
+            if (!fStat.isDirectory()) continue;
+
+            const statePath = path.join(filterPath, 'state.json');
+            let stateStat = null;
+            try { stateStat = fs.lstatSync(statePath); }
+            catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: statePath, message: error.message }); }
+            if (!stateStat) continue;
+
+            const parsedState = readSafeLifecycleJson(statePath, blockers);
+            if (!parsedState || !parsedState.value || typeof parsedState.value !== 'object' || Array.isArray(parsedState.value)) {
+                if (parsedState) blockers.push({ type: 'invalid_json', path: statePath, message: 'conference filter state.json 必须是 JSON 对象' });
+                continue;
+            }
+            const state = parsedState.value;
+
+            let selectionReceipt = null;
+            const selPath = path.join(filterPath, 'selection-receipt.json');
+            let selStat = null;
+            try { selStat = fs.lstatSync(selPath); }
+            catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: selPath, message: error.message }); }
+            if (selStat) {
+                const parsedSel = readSafeLifecycleJson(selPath, blockers);
+                if (parsedSel && parsedSel.value && typeof parsedSel.value === 'object' && !Array.isArray(parsedSel.value)) {
+                    selectionReceipt = parsedSel.value;
+                } else if (parsedSel) {
+                    blockers.push({ type: 'invalid_json', path: selPath, message: 'selection-receipt.json 必须是 JSON 对象' });
+                }
+            }
+
+            const filterId = typeof state.filterId === 'string' && state.filterId.trim() ? state.filterId.trim() : filterName;
+            const conferenceId = typeof state.input?.conferenceId === 'string' ? state.input.conferenceId.trim() : null;
+            const evidenceRunId = typeof state.input?.evidence?.runId === 'string' ? state.input.evidence.runId.trim() : null;
+            const record = { filterId, conferenceId, evidenceRunId, state, selectionReceipt, statePath, selPath };
+            filterById.set(filterName, record);
+            filterById.set(filterId, record);
+            if (evidenceRunId) {
+                if (!filtersByEvidenceRun.has(evidenceRunId)) filtersByEvidenceRun.set(evidenceRunId, []);
+                filtersByEvidenceRun.get(evidenceRunId).push(record);
+            }
+        }
+    }
+
+    // 3) 经由已发布且验活通过的 conference-process 关联到 conference-filter 与 evidenceRunId
+    const processStates = sharedContext.getProcessStates();
+    const eligibleEvidenceRuns = new Map();
+    for (const pub of verifiedPublications) {
+        const procEntry = processStates.topLevelStates.get(pub.processId);
+        if (!procEntry) continue;
+        const filterId = typeof procEntry.value.authority?.filterId === 'string'
+            ? procEntry.value.authority.filterId.trim()
+            : '';
+        if (!filterId) continue;
+        const filterRec = filterById.get(filterId);
+        if (!filterRec || !filterRec.state || !filterRec.selectionReceipt) continue;
+        const evidenceRunId = filterRec.evidenceRunId;
+        if (!isSafeSingleSegment(evidenceRunId)) continue;
+        if (!eligibleEvidenceRuns.has(evidenceRunId)) {
+            eligibleEvidenceRuns.set(evidenceRunId, []);
+        }
+        eligibleEvidenceRuns.get(evidenceRunId).push({
+            conferenceId: pub.conferenceId,
+            processId: pub.processId,
+            filterId,
+            filterRec
+        });
+    }
+
+    const candidates = [];
+    const retained = { selectedPapers: 0, unpublishedConferences };
+    let eligibleRunCount = 0;
+    let rejectedPaperCount = 0;
+    let artifactsFiles = 0;
+    let artifactsBytes = 0;
+    let pdfFiles = 0;
+    let pdfBytes = 0;
+
+    // 校验 evidenceRoot 自身非符号链接（不存在时直接返回）
+    const evidenceRootEntries = readOptionalDirectoryEntries(evidenceRoot, blockers, 'conference-filter-evidence-runs');
+    if (evidenceRootEntries) {
+        for (const [evidenceRunId, boundEntries] of [...eligibleEvidenceRuns.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+            // 严苛门禁：引用同一 evidenceRun 的全部 filter run（含同会议兄弟 filter 与跨会议 filter）
+            // 均须满足 completion.status === 'complete' 且自身已绑定 urlAcceptance.status === 'passed' 的发布记录，否则整批跳过。
+            const allFiltersForRun = filtersByEvidenceRun.get(evidenceRunId) || [];
+            const verifiedFilterIds = new Set(boundEntries.map(item => item.filterId));
+            const hasIncompleteOrUnverifiedFilter = allFiltersForRun.some(rec => (
+                rec.state?.completion?.status !== 'complete'
+                || !verifiedFilterIds.has(rec.filterId)
+            )) || boundEntries.some(entry => entry.filterRec.state?.completion?.status !== 'complete');
+            if (hasIncompleteOrUnverifiedFilter) continue;
+
+            const evRunDir = path.resolve(evidenceRoot, evidenceRunId);
+            if (!isInside(evRunDir, evidenceRoot) || evRunDir === evidenceRoot) continue;
+            let evRunStat;
+            try { evRunStat = fs.lstatSync(evRunDir); }
+            catch (error) {
+                if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: evRunDir, message: error.message });
+                continue;
+            }
+            if (evRunStat.isSymbolicLink() || !evRunStat.isDirectory()) {
+                blockers.push({
+                    type: evRunStat.isSymbolicLink() ? 'symlink' : 'io',
+                    path: evRunDir,
+                    message: 'evidence run 目录必须是普通目录'
+                });
+                continue;
+            }
+
+            const evStatePath = path.join(evRunDir, 'state.json');
+            let evStateStat = null;
+            try { evStateStat = fs.lstatSync(evStatePath); }
+            catch (error) { if (error?.code !== 'ENOENT') blockers.push({ type: 'io', path: evStatePath, message: error.message }); }
+            if (!evStateStat) continue;
+
+            const parsedEvState = readSafeLifecycleJson(evStatePath, blockers);
+            if (!parsedEvState || !parsedEvState.value || typeof parsedEvState.value !== 'object' || Array.isArray(parsedEvState.value)) {
+                if (parsedEvState) blockers.push({ type: 'invalid_json', path: evStatePath, message: 'evidence run state.json 必须是 JSON 对象' });
+                continue;
+            }
+
+            const itemsDir = path.join(evRunDir, 'items');
+            if (readOptionalDirectoryEntries(itemsDir, blockers, itemsDir) === null) continue;
+
+            // 构建严格保护集合：所有 selection-receipt.included、任意 filter 的全部非 excluded 决策、以及任意 conference-process 的 items
+            const protectedPaperIds = new Set(processStates.allPaperIds);
+            const excludedPaperIds = new Set();
+
+            const addIncludedFromReceipt = receipt => {
+                if (!receipt || typeof receipt !== 'object') return;
+                if (Array.isArray(receipt.included)) {
+                    for (const row of receipt.included) {
+                        if (typeof row === 'string' && row) protectedPaperIds.add(row);
+                        else if (row && typeof row === 'object' && typeof row.paperId === 'string' && row.paperId) {
+                            protectedPaperIds.add(row.paperId);
+                        }
+                    }
+                }
+                if (Array.isArray(receipt.selectedPaperIds)) {
+                    for (const pid of receipt.selectedPaperIds) {
+                        if (typeof pid === 'string' && pid) protectedPaperIds.add(pid);
+                    }
+                }
+            };
+
+            for (const entry of boundEntries) {
+                addIncludedFromReceipt(entry.filterRec.selectionReceipt);
+                const decisions = entry.filterRec.state.decisions;
+                if (decisions && typeof decisions === 'object' && !Array.isArray(decisions)) {
+                    for (const [paperId, decision] of Object.entries(decisions)) {
+                        if (decision && typeof decision === 'object' && decision.status === 'excluded') {
+                            excludedPaperIds.add(paperId);
+                        } else {
+                            protectedPaperIds.add(paperId);
+                        }
+                    }
+                }
+            }
+            for (const other of allFiltersForRun) {
+                addIncludedFromReceipt(other.selectionReceipt);
+                const decisions = other.state?.decisions;
+                if (decisions && typeof decisions === 'object' && !Array.isArray(decisions)) {
+                    for (const [paperId, decision] of Object.entries(decisions)) {
+                        if (!decision || typeof decision !== 'object' || decision.status !== 'excluded') {
+                            protectedPaperIds.add(paperId);
+                        }
+                    }
+                }
+            }
+
+            eligibleRunCount += 1;
+            const primaryBinding = boundEntries[0];
+            const rawMembers = parsedEvState.value.members;
+            const members = Array.isArray(rawMembers)
+                ? rawMembers
+                : (rawMembers && typeof rawMembers === 'object' ? Object.values(rawMembers) : []);
+
+            for (const member of members) {
+                if (!member || typeof member !== 'object') continue;
+                const paperId = typeof member.paperId === 'string' ? member.paperId.trim() : '';
+                const itemName = typeof member.itemName === 'string' ? member.itemName.trim() : '';
+                if (!paperId || !isSafeSingleSegment(itemName)) continue;
+                if (protectedPaperIds.has(paperId) || !excludedPaperIds.has(paperId)) {
+                    retained.selectedPapers += 1;
+                    continue;
+                }
+
+                const itemDir = path.resolve(itemsDir, itemName);
+                if (!isInside(itemDir, itemsDir) || itemDir === itemsDir) continue;
+                let itemStat;
+                try { itemStat = fs.lstatSync(itemDir); }
+                catch (error) {
+                    if (error?.code === 'ENOENT') continue;
+                    blockers.push({ type: 'io', path: itemDir, message: error.message });
+                    continue;
+                }
+                if (itemStat.isSymbolicLink() || !itemStat.isDirectory()) {
+                    blockers.push({
+                        type: itemStat.isSymbolicLink() ? 'symlink' : 'io',
+                        path: itemDir,
+                        message: 'evidence item 目录必须是普通目录'
+                    });
+                    continue;
+                }
+
+                let foundAnyBulk = false;
+                // 硬编码白名单：仅允许回收被拒论文的大体积 artifacts.json 与 paper.pdf；
+                // 绝不触碰 state.json / evidence-catalog.json / evidence-report.json / evidence-receipt.json /
+                // extraction-receipt.json / metadata.json / text.txt / request.json。
+                for (const fileName of ['artifacts.json', 'paper.pdf']) {
+                    const targetPath = path.resolve(itemDir, fileName);
+                    let fStat;
+                    try { fStat = fs.lstatSync(targetPath); }
+                    catch (error) {
+                        if (error?.code === 'ENOENT') continue;
+                        blockers.push({ type: 'io', path: targetPath, message: error.message });
+                        continue;
+                    }
+                    if (fStat.isSymbolicLink()) {
+                        blockers.push({ type: 'symlink', path: targetPath, message: '被拒证据目标文件不能是符号链接' });
+                        continue;
+                    }
+                    if (!fStat.isFile() || (process.platform !== 'win32' && fStat.nlink !== 1)) {
+                        blockers.push({ type: 'unsafe_file', path: targetPath, message: '被拒证据目标文件必须是单硬链接普通文件' });
+                        continue;
+                    }
+                    foundAnyBulk = true;
+                    if (fileName === 'artifacts.json') {
+                        artifactsFiles += 1;
+                        artifactsBytes += fStat.size;
+                    } else {
+                        pdfFiles += 1;
+                        pdfBytes += fStat.size;
+                    }
+                    candidates.push({
+                        category: 'rejected-evidence',
+                        kind: 'file',
+                        path: targetPath,
+                        relativePath: path.relative(layout.projectRoot, targetPath).replace(/\\/g, '/'),
+                        conferenceId: primaryBinding.conferenceId,
+                        processId: primaryBinding.processId,
+                        filterId: primaryBinding.filterId,
+                        evidenceRunId,
+                        paperId,
+                        itemName,
+                        fileName,
+                        bytes: fStat.size,
+                        files: 1,
+                        reason: 'published_conference_rejected_bulk'
+                    });
+                    candidateMeta.set(targetPath, {
+                        allowedRoot: evidenceRoot,
+                        kind: 'file',
+                        itemDir,
+                        fileName,
+                        dev: fStat.dev,
+                        ino: fStat.ino,
+                        mtimeMs: fStat.mtimeMs,
+                        ctimeMs: fStat.ctimeMs,
+                        mode: fStat.mode,
+                        bytes: fStat.size,
+                        files: 1
+                    });
+                }
+                if (foundAnyBulk) rejectedPaperCount += 1;
+            }
+        }
+    }
+
+    candidates.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+        candidates,
+        retained,
+        stats: {
+            verifiedPublishedConferences: verifiedConferenceIds.size,
+            eligibleEvidenceRuns: eligibleRunCount,
+            rejectedPapers: rejectedPaperCount,
+            artifactsFiles,
+            artifactsBytes,
+            pdfFiles,
+            pdfBytes
+        }
+    };
+}
+
+function emptyCategorySummary(enabled = false) {
+    return {
+        enabled,
+        candidateCount: 0,
+        reclaimableFiles: 0,
+        reclaimableBytes: 0,
+        reclaimedCount: 0,
+        reclaimedFiles: 0,
+        reclaimedBytes: 0,
+        retained: {},
+        stats: {}
+    };
+}
+
+function collectLifecycleGcState(options = {}) {
+    const layout = getLayout(options.projectRoot);
+    const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const { scope, selectedCategories } = resolveLifecycleScopes(options.scope || 'all');
+    const selectedSet = new Set(selectedCategories);
+    const rawBlockers = [];
+    const candidateMeta = new Map();
+
+    // 祖先目录与真实路径检查
+    const projectRootStat = checkAncestorDirectory(layout.projectRoot, rawBlockers, { label: 'projectRoot' });
+    const dataDir = path.join(layout.projectRoot, 'data');
+    const dataStat = checkAncestorDirectory(dataDir, rawBlockers, { optional: true, label: 'data' });
+    if (dataStat) {
+        checkAncestorDirectory(layout.current, rawBlockers, { optional: true, label: 'data/current' });
+    }
+
+    // 活跃锁检查（复用现有 current 锁、共享博客锁，并增加 runtime 运行锁检查）
+    rawBlockers.push(...activeRuntimeLockBlockers(layout));
+    rawBlockers.push(...sharedBlogLockBlockers(layout, { envFile: options.envFile, spawnSync: options.spawnSync }));
+
+    let projectRootReal = null;
+    let runtimeReal = null;
+    if (projectRootStat) {
+        try {
+            projectRootReal = fs.realpathSync(layout.projectRoot);
+        } catch (error) {
+            rawBlockers.push({ type: 'io', path: layout.projectRoot, message: error.message });
+        }
+    }
+    const runtimeStat = dataStat
+        ? checkAncestorDirectory(layout.runtime, rawBlockers, { optional: true, label: 'data/runtime' })
+        : null;
+    if (runtimeStat && projectRootReal !== null) {
+        try {
+            const candidateRuntimeReal = fs.realpathSync(layout.runtime);
+            const expectedRuntimeReal = path.join(projectRootReal, 'data', 'runtime');
+            if (candidateRuntimeReal !== expectedRuntimeReal) {
+                rawBlockers.push({
+                    type: 'symlink',
+                    path: layout.runtime,
+                    message: 'data/runtime 真实路径与项目根路径不一致（祖先目录存在符号链接）'
+                });
+            } else {
+                runtimeReal = candidateRuntimeReal;
+            }
+        } catch (error) {
+            rawBlockers.push({ type: 'io', path: layout.runtime, message: error.message });
+        }
+    }
+
+    if (runtimeReal !== null) {
+        scanRuntimeActiveLocksForLifecycle(layout, rawBlockers);
+    }
+
+    let cachedProcessStates = null;
+    const sharedContext = {
+        getProcessStates() {
+            if (!cachedProcessStates) {
+                cachedProcessStates = collectConferenceProcessStates(layout, rawBlockers);
+            }
+            return cachedProcessStates;
+        }
+    };
+
+    const categories = {
+        staging: emptyCategorySummary(selectedSet.has('staging')),
+        sources: emptyCategorySummary(selectedSet.has('sources')),
+        scratch: emptyCategorySummary(selectedSet.has('scratch')),
+        'rejected-evidence': {
+            ...emptyCategorySummary(selectedSet.has('rejected-evidence')),
+            advisoryOnly: true,
+            applyBlockedReason: LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON
+        }
+    };
+    const allCandidates = [];
+
+    if (runtimeReal !== null) {
+        const scanners = {
+            staging: () => scanLifecycleStaging(layout, nowMs, rawBlockers, candidateMeta, sharedContext),
+            sources: () => scanLifecycleSources(layout, rawBlockers, candidateMeta),
+            scratch: () => scanLifecycleScratch(layout, rawBlockers, candidateMeta),
+            'rejected-evidence': () => scanLifecycleRejectedEvidence(layout, rawBlockers, candidateMeta, sharedContext)
+        };
+        for (const category of selectedCategories) {
+            const result = scanners[category]();
+            const reclaimableBytes = result.candidates.reduce((sum, item) => sum + item.bytes, 0);
+            const reclaimableFiles = result.candidates.reduce((sum, item) => sum + item.files, 0);
+            categories[category] = {
+                enabled: true,
+                ...(category === 'rejected-evidence'
+                    ? { advisoryOnly: true, applyBlockedReason: LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON }
+                    : {}),
+                candidateCount: result.candidates.length,
+                reclaimableFiles,
+                reclaimableBytes,
+                reclaimedCount: 0,
+                reclaimedFiles: 0,
+                reclaimedBytes: 0,
+                retained: result.retained,
+                stats: result.stats
+            };
+            allCandidates.push(...result.candidates);
+        }
+    }
+
+    const blockers = dedupeBlockerList(rawBlockers);
+    const totalCandidateCount = allCandidates.length;
+    const totalReclaimableFiles = allCandidates.reduce((sum, item) => sum + item.files, 0);
+    const totalReclaimableBytes = allCandidates.reduce((sum, item) => sum + item.bytes, 0);
+    const isAdvisoryOnly = selectedSet.has('rejected-evidence');
+
+    const plan = {
+        contract: LIFECYCLE_GC_CONTRACT,
+        version: 1,
+        mode: 'dry-run',
+        scope,
+        selectedCategories,
+        advisoryOnly: isAdvisoryOnly,
+        ...(isAdvisoryOnly ? { applyBlockedReason: LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON } : {}),
+        projectRoot: layout.projectRoot,
+        generatedAt: new Date(nowMs).toISOString(),
+        totalCandidateCount,
+        totalReclaimableFiles,
+        totalReclaimableBytes,
+        reclaimedCount: 0,
+        reclaimedFiles: 0,
+        reclaimedBytes: 0,
+        receiptsWritten: 0,
+        categories,
+        candidates: allCandidates,
+        blockers
+    };
+
+    return { layout, runtimeReal, candidateMeta, plan };
+}
+
+function buildLifecycleGcPlan(options = {}) {
+    return collectLifecycleGcState(options).plan;
+}
+
+function summarizeLifecycleGcPlan(plan) {
+    const categories = {};
+    for (const category of LIFECYCLE_GC_CATEGORIES) {
+        const info = plan?.categories?.[category] || emptyCategorySummary(false);
+        categories[category] = {
+            enabled: Boolean(info.enabled),
+            ...(info.advisoryOnly ? { advisoryOnly: true, applyBlockedReason: info.applyBlockedReason || LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON } : {}),
+            candidateCount: info.candidateCount || 0,
+            reclaimableFiles: info.reclaimableFiles || 0,
+            reclaimableBytes: info.reclaimableBytes || 0
+        };
+    }
+    return {
+        contract: plan?.contract || LIFECYCLE_GC_CONTRACT,
+        scope: plan?.scope || 'all',
+        advisoryOnly: Boolean(plan?.advisoryOnly),
+        generatedAt: plan?.generatedAt || new Date().toISOString(),
+        totalCandidateCount: plan?.totalCandidateCount || 0,
+        totalReclaimableFiles: plan?.totalReclaimableFiles || 0,
+        totalReclaimableBytes: plan?.totalReclaimableBytes || 0,
+        blockerCount: Array.isArray(plan?.blockers) ? plan.blockers.length : 0,
+        categories
+    };
+}
+
+function lifecycleGcStateIdentity(state) {
+    const payload = {
+        scope: state.plan.scope,
+        candidates: state.plan.candidates.map(item => {
+            const meta = state.candidateMeta.get(item.path);
+            return [
+                item.category,
+                item.kind,
+                item.path,
+                item.bytes,
+                item.files,
+                item.reason,
+                meta ? meta.dev : null,
+                meta ? meta.ino : null,
+                meta ? meta.mtimeMs : null
+            ];
+        })
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function lifecycleGcBlockedError(plan, blockers, cause) {
+    const mergedBlockers = dedupeBlockerList(blockers);
+    const detail = mergedBlockers[0]?.message ? `（${mergedBlockers[0].message}）` : '';
+    const error = new Error(`生命周期存储回收已停止：发现 ${mergedBlockers.length} 个安全阻断项${detail}`);
+    error.code = 'STORAGE_LIFECYCLE_GC_BLOCKED';
+    error.plan = { ...plan, blockers: mergedBlockers };
+    if (cause !== undefined) {
+        error.cause = cause;
+        if (cause?.code) error.causeCode = cause.code;
+    }
+    return error;
+}
+
+function verifyLifecycleTargetInsideAllowedRoot(targetPath, allowedRoot, runtimeRoot, runtimeReal, expectedKind) {
+    const resolvedTarget = path.resolve(targetPath);
+    const resolvedAllowed = path.resolve(allowedRoot);
+    const resolvedRuntime = path.resolve(runtimeRoot);
+    if (!isInside(resolvedTarget, resolvedRuntime) || resolvedTarget === resolvedRuntime) {
+        const error = new Error('回收目标路径不在 data/runtime 内');
+        error.blockerType = 'path_escape';
+        throw error;
+    }
+    if (!isInside(resolvedTarget, resolvedAllowed) || resolvedTarget === resolvedAllowed) {
+        const error = new Error('回收目标路径超出类别允许根目录');
+        error.blockerType = 'path_escape';
+        throw error;
+    }
+    // 沿祖先链逐层 lstat 确认无符号链接
+    let cursor = path.dirname(resolvedTarget);
+    for (;;) {
+        const dirStat = fs.lstatSync(cursor);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+            const error = new Error(`父目录不是普通目录: ${cursor}`);
+            error.blockerType = dirStat.isSymbolicLink() ? 'symlink' : 'io';
+            throw error;
+        }
+        if (cursor === resolvedRuntime) break;
+        const next = path.dirname(cursor);
+        if (next === cursor) {
+            const error = new Error('父目录回溯超出 data/runtime');
+            error.blockerType = 'path_escape';
+            throw error;
+        }
+        cursor = next;
+    }
+    const targetStat = fs.lstatSync(resolvedTarget);
+    if (targetStat.isSymbolicLink()) {
+        const error = new Error('回收目标路径是符号链接');
+        error.blockerType = 'symlink';
+        throw error;
+    }
+    if (expectedKind === 'directory' && !targetStat.isDirectory()) {
+        const error = new Error('回收目录目标已不是普通目录');
+        error.blockerType = 'changed';
+        throw error;
+    }
+    if (expectedKind === 'file' && (!targetStat.isFile() || (process.platform !== 'win32' && targetStat.nlink !== 1))) {
+        const error = new Error('回收文件目标必须是单硬链接普通文件');
+        error.blockerType = 'unsafe_file';
+        throw error;
+    }
+    const targetReal = fs.realpathSync(resolvedTarget);
+    if (!isInside(targetReal, runtimeReal)
+        || path.relative(runtimeReal, targetReal) !== path.relative(resolvedRuntime, resolvedTarget)) {
+        const error = new Error('回收目标真实路径逃逸 data/runtime 或经过符号链接');
+        error.blockerType = 'path_escape';
+        throw error;
+    }
+    return targetStat;
+}
+
+function preflightLifecycleCandidates(state) {
+    const blockers = [];
+    if (state.runtimeReal === null) {
+        blockers.push({ type: 'io', path: state.layout.runtime, message: '无法核验 data/runtime 真实路径' });
+        return blockers;
+    }
+    for (const candidate of state.plan.candidates) {
+        const meta = state.candidateMeta.get(candidate.path);
+        if (!meta) {
+            blockers.push({ type: 'changed', path: candidate.path, message: '缺少候选预检元数据' });
+            continue;
+        }
+        if (candidate.category === 'rejected-evidence'
+            && candidate.fileName !== 'artifacts.json'
+            && candidate.fileName !== 'paper.pdf') {
+            blockers.push({ type: 'path_escape', path: candidate.path, message: '被拒证据回收仅允许 artifacts.json 与 paper.pdf' });
+            continue;
+        }
+        try {
+            const stat = verifyLifecycleTargetInsideAllowedRoot(
+                candidate.path, meta.allowedRoot, state.layout.runtime, state.runtimeReal, candidate.kind
+            );
+            if (stat.dev !== meta.dev || stat.ino !== meta.ino || stat.mtimeMs !== meta.mtimeMs) {
+                blockers.push({ type: 'changed', path: candidate.path, message: '候选目标在预检期间已变化' });
+                continue;
+            }
+            if (candidate.kind === 'file' && stat.size !== meta.bytes) {
+                blockers.push({ type: 'changed', path: candidate.path, message: '候选文件大小在预检期间已变化' });
+            }
+        } catch (error) {
+            blockers.push({ type: error.blockerType || 'io', path: candidate.path, message: error.message });
+        }
+    }
+    return blockers;
+}
+
+function hashRegularFileCold(filePath, expectedMeta) {
+    const hash = crypto.createHash('sha256');
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW || 0));
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    const matches = stat => stat.isFile()
+        && !stat.isSymbolicLink()
+        && (process.platform === 'win32' || stat.nlink === 1)
+        && stat.dev === expectedMeta.dev
+        && stat.ino === expectedMeta.ino
+        && stat.size === expectedMeta.bytes
+        && stat.mtimeMs === expectedMeta.mtimeMs;
+    try {
+        if (!matches(fs.fstatSync(fd))) {
+            throw new Error('目标文件在读取哈希前已变化');
+        }
+        let total = 0;
+        let count;
+        do {
+            count = fs.readSync(fd, buf, 0, buf.length, null);
+            if (count > 0) {
+                hash.update(buf.subarray(0, count));
+                total += count;
+            }
+        } while (count > 0);
+        if (total !== expectedMeta.bytes || !matches(fs.fstatSync(fd)) || !matches(fs.lstatSync(filePath))) {
+            throw new Error('目标文件在计算 SHA-256 期间已变化');
+        }
+        return hash.digest('hex');
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function writeAtomicJsonFile(targetPath, payload) {
+    const dir = path.dirname(targetPath);
+    const tempPath = path.join(dir, `.lifecycle-gc-${process.pid}-${crypto.randomUUID()}.tmp`);
+    const content = `${JSON.stringify(payload, null, 2)}\n`;
+    let fd;
+    let renamed = false;
+    try {
+        fd = fs.openSync(tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
+        fs.writeFileSync(fd, content, 'utf8');
+        fs.closeSync(fd);
+        fd = undefined;
+        fs.renameSync(tempPath, targetPath);
+        renamed = true;
+    } finally {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch (_) {}
+        }
+        if (!renamed) {
+            try { fs.unlinkSync(tempPath); } catch (_) {}
+        }
+    }
+}
+
+function removeEmptyParentDirIfSafe(dirPath, stopRoot) {
+    const resolved = path.resolve(dirPath);
+    const resolvedStop = path.resolve(stopRoot);
+    if (resolved === resolvedStop || !isInside(resolved, resolvedStop)) return;
+    try {
+        const stat = fs.lstatSync(resolved);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+        const remaining = fs.readdirSync(resolved);
+        if (remaining.length === 0) fs.rmdirSync(resolved);
+    } catch (_) {
+        // 清理空父目录是尽力而为的整理操作，不影响主结果。
+    }
+}
+
+function runLifecycleGc(options = {}) {
+    const apply = options.apply === true;
+    const { selectedCategories } = resolveLifecycleScopes(options.scope || 'all');
+    if (apply && selectedCategories.includes('rejected-evidence')) {
+        const preview = collectLifecycleGcState(options).plan;
+        const advisoryBlocker = {
+            type: 'advisory_only',
+            code: LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON,
+            path: path.resolve(preview.projectRoot, 'data', 'runtime', 'conference-filter-evidence-runs'),
+            message: 'rejected-evidence 仅支持只读预览（advisoryOnly）：conference-filter-evidence.js（verifyCompletedMember / loadEvidenceHandle）尚不支持经由 .reclaimed-rejected-bulk.json 进行冷重放核验，禁止 --apply 删除 paper.pdf 或 artifacts.json'
+        };
+        const error = new Error(`生命周期存储回收拒绝执行 --apply：${advisoryBlocker.message}`);
+        error.code = 'STORAGE_LIFECYCLE_GC_UNSUPPORTED_APPLY';
+        error.plan = {
+            ...preview,
+            mode: 'apply',
+            advisoryOnly: true,
+            applyBlockedReason: LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON,
+            blockers: dedupeBlockerList([...preview.blockers, advisoryBlocker])
+        };
+        throw error;
+    }
+
+    const initial = collectLifecycleGcState(options);
+    if (!apply) return initial.plan;
+
+    if (initial.plan.blockers.length > 0) {
+        throw lifecycleGcBlockedError(
+            { ...initial.plan, mode: 'apply' },
+            initial.plan.blockers
+        );
+    }
+
+    if (typeof options.beforeApply === 'function') {
+        options.beforeApply(initial.plan);
+    }
+
+    // 执行删除前完整重扫并核对候选身份与目标文件元数据，确保无并发改动/新锁/新符号链接
+    const verified = collectLifecycleGcState(options);
+    const verificationBlockers = [...verified.plan.blockers];
+    if (lifecycleGcStateIdentity(initial) !== lifecycleGcStateIdentity(verified)) {
+        verificationBlockers.push({
+            type: 'changed',
+            path: verified.layout.runtime,
+            message: '引用关系或回收候选在扫描后至 apply 前发生变化'
+        });
+    }
+    verificationBlockers.push(...preflightLifecycleCandidates(verified));
+    if (verificationBlockers.length > 0) {
+        throw lifecycleGcBlockedError(
+            { ...verified.plan, mode: 'apply' },
+            verificationBlockers
+        );
+    }
+
+    const categories = {};
+    for (const category of LIFECYCLE_GC_CATEGORIES) {
+        categories[category] = {
+            ...verified.plan.categories[category],
+            reclaimedCount: 0,
+            reclaimedFiles: 0,
+            reclaimedBytes: 0
+        };
+    }
+
+    const reclaimedAt = new Date(Number.isFinite(options.nowMs) ? options.nowMs : Date.now()).toISOString();
+    const reclaimedItems = [];
+    const receiptsWrittenPaths = [];
+    const stagingRoot = path.resolve(verified.layout.runtime, 'conference-page-staging');
+
+    // 1) 目录类候选（staging / sources / scratch）
+    for (const candidate of verified.plan.candidates) {
+        if (candidate.kind !== 'directory') continue;
+        const meta = verified.candidateMeta.get(candidate.path);
+        const currentStat = verifyLifecycleTargetInsideAllowedRoot(
+            candidate.path, meta.allowedRoot, verified.layout.runtime, verified.runtimeReal, 'directory'
+        );
+        if (currentStat.dev !== meta.dev || currentStat.ino !== meta.ino || currentStat.mtimeMs !== meta.mtimeMs) {
+            throw lifecycleGcBlockedError(
+                { ...verified.plan, mode: 'apply', categories },
+                [{ type: 'changed', path: candidate.path, message: '目录候选在删除前已变化' }]
+            );
+        }
+        fs.rmSync(candidate.path, { recursive: true, force: false });
+        if (candidate.category === 'staging') {
+            const tagDir = path.dirname(candidate.path);
+            const uuidDir = path.dirname(tagDir);
+            removeEmptyParentDirIfSafe(tagDir, stagingRoot);
+            removeEmptyParentDirIfSafe(uuidDir, stagingRoot);
+        }
+        categories[candidate.category].reclaimedCount += 1;
+        categories[candidate.category].reclaimedFiles += candidate.files;
+        categories[candidate.category].reclaimedBytes += candidate.bytes;
+        reclaimedItems.push(candidate);
+    }
+
+    // 2) 被拒证据大文件候选（rejected-evidence）：按 itemDir 聚合，先落审计凭证 .reclaimed-rejected-bulk.json，再删除 artifacts.json / paper.pdf
+    const rejectedByItemDir = new Map();
+    for (const candidate of verified.plan.candidates) {
+        if (candidate.category !== 'rejected-evidence') continue;
+        const meta = verified.candidateMeta.get(candidate.path);
+        const list = rejectedByItemDir.get(meta.itemDir) || [];
+        list.push({ candidate, meta });
+        rejectedByItemDir.set(meta.itemDir, list);
+    }
+
+    for (const [itemDir, group] of rejectedByItemDir.entries()) {
+        const receiptPath = path.join(itemDir, RECLAIMED_REJECTED_BULK_FILENAME);
+        let existingFiles = {};
+        let receiptStat = null;
+        try { receiptStat = fs.lstatSync(receiptPath); }
+        catch (error) {
+            if (error?.code !== 'ENOENT') {
+                throw lifecycleGcBlockedError(
+                    { ...verified.plan, mode: 'apply', categories },
+                    [{ type: 'io', path: receiptPath, message: error.message }],
+                    error
+                );
+            }
+        }
+        if (receiptStat) {
+            const readBlockers = [];
+            const existing = readSafeLifecycleJson(receiptPath, readBlockers, MAX_RECEIPT_BYTES);
+            if (readBlockers.length > 0 || !existing?.value || existing.value.contract !== RECLAIMED_REJECTED_BULK_CONTRACT) {
+                throw lifecycleGcBlockedError(
+                    { ...verified.plan, mode: 'apply', categories },
+                    readBlockers.length > 0
+                        ? readBlockers
+                        : [{ type: 'invalid_receipt', path: receiptPath, message: '已有 .reclaimed-rejected-bulk.json 契约非法' }]
+                );
+            }
+            if (existing.value.files && typeof existing.value.files === 'object') {
+                existingFiles = { ...existing.value.files };
+            }
+        }
+
+        const hashedFiles = { ...existingFiles };
+        for (const { candidate, meta } of group) {
+            if (candidate.fileName !== 'artifacts.json' && candidate.fileName !== 'paper.pdf') {
+                throw lifecycleGcBlockedError(
+                    { ...verified.plan, mode: 'apply', categories },
+                    [{ type: 'path_escape', path: candidate.path, message: '拒绝删除非白名单文件' }]
+                );
+            }
+            verifyLifecycleTargetInsideAllowedRoot(
+                candidate.path, meta.allowedRoot, verified.layout.runtime, verified.runtimeReal, 'file'
+            );
+            const sha256 = hashRegularFileCold(candidate.path, meta);
+            hashedFiles[candidate.fileName] = {
+                sha256,
+                bytes: candidate.bytes,
+                reclaimedAt
+            };
+        }
+
+        const first = group[0].candidate;
+        const receiptPayload = {
+            contract: RECLAIMED_REJECTED_BULK_CONTRACT,
+            version: 1,
+            reclaimedAt,
+            conferenceId: first.conferenceId,
+            processId: first.processId,
+            filterId: first.filterId,
+            evidenceRunId: first.evidenceRunId,
+            paperId: first.paperId,
+            itemName: first.itemName,
+            reason: first.reason,
+            files: hashedFiles
+        };
+        // 先原子落盘审计凭证再删除大文件，确保中途中断也不丢失原始 SHA-256 与字节大小记录
+        writeAtomicJsonFile(receiptPath, receiptPayload);
+        receiptsWrittenPaths.push(path.relative(verified.layout.projectRoot, receiptPath).replace(/\\/g, '/'));
+
+        for (const { candidate } of group) {
+            fs.unlinkSync(candidate.path);
+            categories['rejected-evidence'].reclaimedCount += 1;
+            categories['rejected-evidence'].reclaimedFiles += 1;
+            categories['rejected-evidence'].reclaimedBytes += candidate.bytes;
+            reclaimedItems.push(candidate);
+        }
+    }
+
+    const reclaimedCount = reclaimedItems.length;
+    const reclaimedFiles = reclaimedItems.reduce((sum, item) => sum + item.files, 0);
+    const reclaimedBytes = reclaimedItems.reduce((sum, item) => sum + item.bytes, 0);
+
+    return {
+        ...verified.plan,
+        mode: 'apply',
+        categories,
+        reclaimedCount,
+        reclaimedFiles,
+        reclaimedBytes,
+        receiptsWritten: receiptsWrittenPaths.length,
+        receiptPaths: receiptsWrittenPaths,
+        reclaimedItems
+    };
+}
+
 function formatBytes(bytes) {
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
     let value = Number(bytes) || 0;
@@ -2316,11 +4590,132 @@ function formatBytes(bytes) {
     return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-function printStatus(status) {
+function formatLifecycleGcSummaryLines(summary) {
+    if (!summary || typeof summary !== 'object') return [];
+    const lines = [
+        `生命周期可回收预览（lifecycle-gc dry-run）：候选 ${summary.totalCandidateCount || 0} 项（${summary.totalReclaimableFiles || 0} 个文件），可回收 ${formatBytes(summary.totalReclaimableBytes || 0)}`
+    ];
+    for (const category of LIFECYCLE_GC_CATEGORIES) {
+        const info = summary.categories?.[category];
+        if (!info || !info.enabled) continue;
+        lines.push(`  ${category.padEnd(20)} ${formatBytes(info.reclaimableBytes).padStart(10)}  ${String(info.candidateCount).padStart(6)} 项（${info.reclaimableFiles} 个文件）`);
+    }
+    if ((summary.blockerCount || 0) > 0) {
+        lines.push(`  安全阻断项：${summary.blockerCount} 项（需先解除阻断再执行 --apply）`);
+    }
+    return lines;
+}
+
+function printLifecycleGcSummary(summary) {
+    for (const line of formatLifecycleGcSummaryLines(summary)) console.log(line);
+}
+
+function printLifecycleGcResult(result, options = {}) {
+    console.log(`生命周期存储回收（${result.mode === 'apply' ? '执行' : '预览'}；scope=${result.scope}）：候选 ${result.totalCandidateCount} 项（${result.totalReclaimableFiles} 个文件），可回收 ${formatBytes(result.totalReclaimableBytes)}`);
+    for (const category of result.selectedCategories || LIFECYCLE_GC_CATEGORIES) {
+        const info = result.categories?.[category];
+        if (!info) continue;
+        const advisoryNote = info.advisoryOnly ? ' [只读预览 advisoryOnly，暂不支持 --apply]' : '';
+        const appliedNote = result.mode === 'apply'
+            ? `；已回收 ${info.reclaimedCount} 项（${formatBytes(info.reclaimedBytes)}）`
+            : '';
+        console.log(`  [${category}] 候选 ${info.candidateCount} 项（${info.reclaimableFiles} 个文件，${formatBytes(info.reclaimableBytes)}）${advisoryNote}${appliedNote}`);
+    }
+    const visible = options.verbose ? result.candidates : result.candidates.slice(0, 20);
+    for (const item of visible) {
+        console.log(`- [${item.category}] ${item.relativePath} (${formatBytes(item.bytes)}; ${item.files} 文件; ${item.reason})`);
+    }
+    if (!options.verbose && result.candidates.length > visible.length) {
+        console.log(`... 省略 ${result.candidates.length - visible.length} 项；传 --verbose 查看完整清单`);
+    }
+    if (result.blockers.length > 0) {
+        console.log(`阻止回收的问题：${result.blockers.length} 项`);
+        for (const blocker of result.blockers) {
+            console.log(`! ${blocker.type}: ${blocker.path}${blocker.message ? `（${blocker.message}）` : ''}`);
+        }
+    }
+    if (result.mode === 'apply') {
+        if (result.blockers.length > 0) {
+            console.log(`生命周期回收已中止：已回收 ${result.reclaimedCount} 项（${formatBytes(result.reclaimedBytes)}），发现 ${result.blockers.length} 个阻断项。`);
+        } else {
+            const receiptNote = result.receiptsWritten > 0 ? `，写入审计凭证 ${result.receiptsWritten} 份` : '';
+            console.log(`已完成回收 ${result.reclaimedCount} 项（${result.reclaimedFiles} 个文件，释放 ${formatBytes(result.reclaimedBytes)}${receiptNote}）。`);
+        }
+    } else if (result.advisoryOnly) {
+        console.log('本次为只读预览（advisoryOnly）：当前 scope 尚不支持冷重放回执，禁止执行 --apply。');
+    } else {
+        console.log('本次只预览（严格只读）；确认无活跃任务且无阻断后，加 --apply 才会执行回收。');
+    }
+}
+
+function parseLifecycleGcArgs(flags) {
+    let apply = false;
+    let dryRun = false;
+    let json = false;
+    let verbose = false;
+    let scope = 'all';
+    let scopeSeen = false;
+    const seen = new Set();
+
+    for (let i = 0; i < flags.length; i += 1) {
+        const arg = flags[i];
+        if (arg === '--apply') {
+            if (seen.has('--apply')) throw new Error('lifecycle-gc 重复参数: --apply');
+            seen.add('--apply');
+            apply = true;
+            continue;
+        }
+        if (arg === '--dry-run') {
+            if (seen.has('--dry-run')) throw new Error('lifecycle-gc 重复参数: --dry-run');
+            seen.add('--dry-run');
+            dryRun = true;
+            continue;
+        }
+        if (arg === '--json') {
+            if (seen.has('--json')) throw new Error('lifecycle-gc 重复参数: --json');
+            seen.add('--json');
+            json = true;
+            continue;
+        }
+        if (arg === '--verbose') {
+            if (seen.has('--verbose')) throw new Error('lifecycle-gc 重复参数: --verbose');
+            seen.add('--verbose');
+            verbose = true;
+            continue;
+        }
+        if (arg === '--scope' || arg.startsWith('--scope=')) {
+            if (scopeSeen) throw new Error('lifecycle-gc 重复参数: --scope');
+            scopeSeen = true;
+            let rawValue;
+            if (arg === '--scope') {
+                if (i + 1 >= flags.length || flags[i + 1].startsWith('-')) {
+                    throw new Error('lifecycle-gc --scope 缺少参数值');
+                }
+                i += 1;
+                rawValue = flags[i];
+            } else {
+                rawValue = arg.slice('--scope='.length);
+            }
+            scope = resolveLifecycleScopes(rawValue).scope;
+            continue;
+        }
+        throw new Error(`lifecycle-gc 未知参数: ${arg}`);
+    }
+    if (apply && dryRun) {
+        throw new Error('lifecycle-gc 不能同时传递 --dry-run 与 --apply');
+    }
+    return { apply, dryRun, json, verbose, scope };
+}
+
+function printStatus(status, options = {}) {
     console.log(`运行存储状态：${status.projectRoot}`);
     for (const target of status.targets) {
         console.log(`${target.key.padEnd(30)} ${formatBytes(target.bytes).padStart(10)}  ${String(target.files).padStart(7)} 个文件`);
         for (const error of target.errors) console.error(`读取失败：${error.path}（${error.message}）`);
+    }
+    if (status.lifecycleGc && !options.suppressLifecyclePrint) {
+        console.log('');
+        printLifecycleGcSummary(status.lifecycleGc);
     }
 }
 
@@ -2388,9 +4783,21 @@ function main(argv = process.argv.slice(2), options = {}) {
     requireExternalRuntime('runtime-storage.js');
     const command = argv[0] || 'status';
     if (command === 'status') {
-        if (argv.length > 1) throw new Error(`status 命令不接受参数: ${argv.slice(1).join(' ')}`);
-        const status = getStorageStatus({ projectRoot: options.projectRoot, nowMs: options.nowMs });
-        printStatus(status);
+        const flags = argv.slice(1);
+        const allowed = new Set(['--with-lifecycle-gc']);
+        const unknown = flags.filter(flag => !allowed.has(flag));
+        const duplicates = flags.filter((flag, index) => flags.indexOf(flag) !== index);
+        if (unknown.length > 0) throw new Error(`status 命令不接受参数: ${unknown.join(' ')}`);
+        if (duplicates.length > 0) throw new Error(`status 命令重复参数: ${[...new Set(duplicates)].join(', ')}`);
+        const includeLifecycleSummary = options.includeLifecycleSummary === true || flags.includes('--with-lifecycle-gc');
+        const status = getStorageStatus({
+            projectRoot: options.projectRoot,
+            nowMs: options.nowMs,
+            envFile: options.envFile,
+            spawnSync: options.spawnSync,
+            includeLifecycleSummary
+        });
+        if (!options.silent) printStatus(status, { suppressLifecyclePrint: options.suppressLifecyclePrint === true });
         if (status.targets.some(target => target.errors.length > 0)) process.exitCode = 1;
         return status;
     }
@@ -2446,12 +4853,39 @@ function main(argv = process.argv.slice(2), options = {}) {
         else printPdfDedupeResult(result, { verbose });
         return result;
     }
-    throw new Error(`未知命令: ${command}（仅支持 status / prune / pdf-duplicates / pdf-dedupe）`);
+    if (command === 'lifecycle-gc') {
+        const parsed = parseLifecycleGcArgs(argv.slice(1));
+        const result = runLifecycleGc({
+            apply: parsed.apply,
+            scope: parsed.scope,
+            projectRoot: options.projectRoot,
+            nowMs: options.nowMs,
+            envFile: options.envFile,
+            spawnSync: options.spawnSync,
+            beforeApply: options.beforeApply
+        });
+        if (!options.silent) {
+            if (parsed.json) console.log(JSON.stringify(result, null, 2));
+            else printLifecycleGcResult(result, { verbose: parsed.verbose });
+        }
+        return result;
+    }
+    throw new Error(`未知命令: ${command}（仅支持 status / prune / pdf-duplicates / pdf-dedupe / lifecycle-gc）`);
 }
 
 module.exports = {
     DEFAULT_RETENTION_DAYS,
     LEGACY_DEBUG_DIRS,
+    LIFECYCLE_GC_CONTRACT,
+    LIFECYCLE_GC_DEFAULT_CATEGORIES,
+    LIFECYCLE_GC_CATEGORIES,
+    LIFECYCLE_GC_SCOPES,
+    LIFECYCLE_SCRATCH_DIR_PATTERNS,
+    LIFECYCLE_STAGING_MIN_ORPHAN_AGE_DAYS,
+    LIFECYCLE_REJECTED_EVIDENCE_UNSUPPORTED_REASON,
+    RECLAIMED_REJECTED_BULK_CONTRACT,
+    RECLAIMED_REJECTED_BULK_FILENAME,
+    writeAtomicJsonFile,
     getLayout,
     getStorageStatus,
     treeStats,
@@ -2463,6 +4897,12 @@ module.exports = {
     printPdfDedupeResult,
     buildPrunePlan,
     pruneStorage,
+    buildLifecycleGcPlan,
+    summarizeLifecycleGcPlan,
+    runLifecycleGc,
+    formatLifecycleGcSummaryLines,
+    printLifecycleGcSummary,
+    printLifecycleGcResult,
     activeRuntimeLockBlockers,
     sharedBlogLockBlockers,
     formatBytes,
@@ -2477,6 +4917,9 @@ if (require.main === module) {
         if (error.code === 'STORAGE_PDF_DEDUPE_BLOCKED' && error.plan) {
             if (process.argv.includes('--json')) console.log(JSON.stringify(error.plan, null, 2));
             else printPdfDedupeResult(error.plan, { verbose: process.argv.includes('--verbose') });
+        } else if ((error.code === 'STORAGE_LIFECYCLE_GC_BLOCKED' || error.code === 'STORAGE_LIFECYCLE_GC_UNSUPPORTED_APPLY') && error.plan) {
+            if (process.argv.includes('--json')) console.log(JSON.stringify(error.plan, null, 2));
+            else printLifecycleGcResult(error.plan, { verbose: process.argv.includes('--verbose') });
         } else if (error.plan) {
             printPlan(error.plan, { verbose: process.argv.includes('--verbose') });
         }

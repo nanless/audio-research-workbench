@@ -9,6 +9,7 @@ from markdown_hugo_gate import (
     format_gate_is_current_api_reader,
     markdown_table_count,
     mask_rendered_symbolic_table_cells,
+    mask_source_bound_escaped_prose_dollars,
     math_and_emphasis_issues,
     validate_hugo_rendered_html_gate,
 )
@@ -36,11 +37,13 @@ class MarkdownCurrencyGateTest(unittest.TestCase):
         from publish_common import clean_author_affiliation_display
         self.assertEqual(clean_author_affiliation_display('Sony Group Corporation[4pt] Project page:'),
                          'Sony Group Corporation')
-        # 正常机构与含普通方括号的机构保持原样。
+        # 正常机构与含普通方括号或尾逗号的机构保持原样（无匹配替换时不 strip）。
         self.assertEqual(clean_author_affiliation_display('The University of Texas at Dallas'),
                          'The University of Texas at Dallas')
         self.assertEqual(clean_author_affiliation_display('Institute [AI] Lab'), 'Institute [AI] Lab')
         self.assertEqual(clean_author_affiliation_display('Meta {FAIR}'), 'Meta {FAIR}')
+        self.assertEqual(clean_author_affiliation_display('University of Bristol{alice, bob, carol,'),
+                         'University of Bristol{alice, bob, carol,')
 
     def test_bare_markup_angles_are_escaped_only_in_prose(self):
         from publish_common import escape_bare_markup_angles
@@ -56,32 +59,243 @@ class MarkdownCurrencyGateTest(unittest.TestCase):
         self.assertEqual(escape_bare_markup_angles('公式 \\(x<y\\) 保持'), '公式 \\(x<y\\) 保持')
 
     def test_rendered_html_table_cell_dollars_are_verified_by_table_sources(self):
-        # 表格单元格文本由表格来源核验逐格负责，渲染闸不把单元格里的 $ 当正文公式。
-        for html_text in ('<table><tr><td>$0.39</td><td>$0.28 ↓0.11</td></tr></table>',
-                          '<table><tr><th>Efficiency, KV-Cache &amp; API Cost Cost ($)↓</th></tr></table>'):
+        # 合法的单一货币格与货币单位表头（含 &amp; 实体）在真实 <table><tr><td>/<th> 中放行。
+        for html_text in (
+            '<table><tr><td>$0.39</td><td>$0.28 ↓0.11</td></tr></table>',
+            '<table><tr><th>Efficiency, KV-Cache &amp; API Cost Cost ($)↓</th></tr></table>',
+            '<article><p>价格见表。</p><table><thead><tr><th>$0.2</th><th>成本</th></tr></thead>'
+            '<tbody><tr><td> $0.2 </td><td>\n$1.0/1000\n</td></tr></tbody></table></article>',
+        ):
             self.assertEqual(math_and_emphasis_issues(html_text, '样本', rendered_html=True), [])
-        # 正文里的裸 $ 仍然拒绝；成对数学仍要求 \(...\)。
-        for html_text in ('<p>$0.2</p>', '<p>$x_i$</p>',
-                          '<table><tr><td><span>$5</span></td></tr></table>'):
-            self.assertNotEqual(math_and_emphasis_issues(html_text, '样本', rendered_html=True), [])
+        # 非货币格、成对公式、嵌套标签、注释与脱离 <table><tr> 的 td/th 一律拒绝。
+        for html_text in (
+            '<p>$0.2</p>',
+            '<p>$x_i$</p>',
+            '<table><tr><td><span>$5</span></td></tr></table>',
+            '<table><tr><td>$5$</td></tr></table>',
+            '<table><tr><td>$5+2$</td></tr></table>',
+            '<table><tr><td>$5x</td></tr></table>',
+            '<table><tr><td>$0.2 and $1.0</td></tr></table>',
+            '<table><tr><td>$0.2<!-- note --></td></tr></table>',
+            '<table><tr><td>$0.2 &amp; $1.0</td></tr></table>',
+            '<td>$0.2</td>',
+            '<table><td>$0.2</td></table>',
+            '<!-- <table><tr><td>$0.2</td></tr></table> -->',
+        ):
+            with self.subTest(html_text=html_text):
+                self.assertNotEqual(math_and_emphasis_issues(html_text, '样本', rendered_html=True), [])
 
     def test_residual_prose_dollars_are_escaped_and_pass_the_hugo_gate(self):
-        # 正文货币统一写成 USD 文本：Markdown 与渲染后 HTML 都不含裸 $，显示不含歧义。
-        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('US$12,000 覆盖')), 'USD 12,000 覆盖')
-        self.assertEqual(escape_residual_prose_dollars('共 $5 与 $12,000'), '共 USD 5 与 USD 12,000')
-        self.assertEqual(escape_residual_prose_dollars('Cost ($) 为 0.28 美元'), 'Cost (USD) 为 0.28 美元')
-        # 正确配对的公式仍按现有规则转成 \(...\)，不会被转义破坏。
-        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('$x_i$ 公式')), '\\(x_i\\) 公式')
-        # 已转义的美元符号同样改成 USD；代码段保持原样。
-        self.assertEqual(escape_residual_prose_dollars('已转义 \\$5'), '已转义 USD 5')
-        self.assertEqual(escape_residual_prose_dollars('`code $x$` 与 US$3'), '`code $x$` 与 USD 3')
+        # 残余非公式 $ 转义成 \$，保留原语义（绝不盲目替换成 USD），已转义 \$ 与代码/URL/表格/frontmatter/合法公式不变。
+        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('US$12,000 覆盖')), r'US\$12,000 覆盖')
+        self.assertEqual(escape_residual_prose_dollars('共 $5 与 $12,000'), r'共 \$5 与 \$12,000')
+        self.assertEqual(escape_residual_prose_dollars('Cost ($) 为 0.28 美元'), r'Cost (\$) 为 0.28 美元')
+        # 正确配对的公式保持原样（直调或经 fix_latex_delimiters 都不被破坏）。
+        self.assertEqual(escape_residual_prose_dollars(fix_latex_delimiters('$x_i$ 公式')), r'\(x_i\) 公式')
+        self.assertEqual(escape_residual_prose_dollars('$x_i$ 公式'), '$x_i$ 公式')
+        self.assertEqual(escape_residual_prose_dollars('$$E=mc^2$$ 与 $5'), r'$$E=mc^2$$ 与 \$5')
+        self.assertEqual(escape_residual_prose_dollars('价格 $5 与 $x_i$ 公式'), r'价格 \$5 与 $x_i$ 公式')
+        # 已转义 \$ 原样保留；双反斜杠 \\$ 按反斜杠奇偶转义为 \\\$；幂等。
+        self.assertEqual(escape_residual_prose_dollars(r'已转义 \$5'), r'已转义 \$5')
+        self.assertEqual(escape_residual_prose_dollars(r'双反斜杠 \\$5'), r'双反斜杠 \\\$5')
+        self.assertEqual(escape_residual_prose_dollars(r'三反斜杠 \\\$5'), r'三反斜杠 \\\$5')
+        # frontmatter、行内代码、围栏代码块、URL 与表格行保持原样。
+        self.assertEqual(escape_residual_prose_dollars('`code $x$` 与 US$3'), r'`code $x$` 与 US\$3')
+        self.assertEqual(escape_residual_prose_dollars('https://example.org/p?x=$5 与 $9'),
+                         r'https://example.org/p?x=$5 与 \$9')
+        self.assertEqual(escape_residual_prose_dollars('```text\nUS$12,000\n```\nUS$5'),
+                         '```text\nUS$12,000\n```\nUS\\$5')
+        self.assertEqual(escape_residual_prose_dollars('| $0.2 | Cost ($) |\n| --- | --- |\n| 1 | 2 |'),
+                         '| $0.2 | Cost ($) |\n| --- | --- |\n| 1 | 2 |')
+        with_fm = '---\npaper_digest_original_title: "$S^3$-Bench"\n---\nUS$12,000 与 \\$5\n'
+        self.assertEqual(escape_residual_prose_dollars(with_fm),
+                         '---\npaper_digest_original_title: "$S^3$-Bench"\n---\nUS\\$12,000 与 \\$5\n')
         for case in ['构建此次评测共花费约 US$12,000，覆盖任务设计与标注。',
                      '正确性由 `$C_{\\tau}(\\hat{y})$`$ 判定。']:
             self.assertNotEqual(math_and_emphasis_issues(case, '样本'), [])
             fixed = escape_residual_prose_dollars(fix_latex_delimiters(case))
+            self.assertNotIn('USD', fixed)
+            self.assertEqual(escape_residual_prose_dollars(fixed), fixed)
             self.assertEqual(math_and_emphasis_issues(fixed, '样本'), [])
-            rendered = '<p>' + re.sub(r'`([^`\n]*)`', r'<code>\1</code>', fixed) + '</p>'
-            self.assertEqual(math_and_emphasis_issues(rendered, '样本', rendered_html=True), [])
+
+        # CommonMark：反引号围栏的 info string 不能含反引号，```$x$``` 是行内代码而非未闭合围栏。
+        self.assertEqual(
+            escape_residual_prose_dollars('```$x$```\nUS$5 与 $10'),
+            '```$x$```\nUS\\$5 与 \\$10',
+        )
+        # 中文连词与范围符号紧贴数字金额时不得误把 $5与$ 吃成行内公式，保留后续 $x$；真公式 $5-2$/$5-x$ 不变。
+        for raw, expected in (
+            ('定价 $5与$x$', r'定价 \$5与$x$'),
+            ('价格 $5和$x$', r'价格 \$5和$x$'),
+            ('成本 $5至$x$', r'成本 \$5至$x$'),
+            ('成本 $5到$x$', r'成本 \$5到$x$'),
+            ('成本 $5-$x$', r'成本 \$5-$x$'),
+            ('成本 $5–$x$', r'成本 \$5–$x$'),
+            ('成本 $5~$x$', r'成本 \$5~$x$'),
+            ('成本 $5-10与$x$', r'成本 \$5-10与$x$'),
+            ('公式 $5-2$ 与 $5-x$', '公式 $5-2$ 与 $5-x$'),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(escape_residual_prose_dollars(raw), expected)
+
+    def test_review_and_fix_post_escapes_standalone_residual_dollars_without_mutating_frontmatter(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_publish_to_blog import publish_to_blog as publisher
+
+        for body_raw, body_expected in (
+            ('构建此次评测共花费约 US$12,000，覆盖任务设计与标注。\n',
+             '构建此次评测共花费约 US\\$12,000，覆盖任务设计与标注。\n'),
+            ('正确性由 `$C_{\\tau}(\\hat{y})$`$ 判定。\n',
+             '正确性由 `$C_{\\tau}(\\hat{y})$`\\$ 判定。\n'),
+        ):
+            md = '---\npaper_digest_original_title: "$S^3$-Bench"\n---\n' + body_raw
+            with tempfile.TemporaryDirectory(prefix='pd-review-dollar-') as tmp:
+                post_path = Path(tmp) / 'post.md'
+                post_path.write_text(md, encoding='utf-8')
+                fixed, issues = publisher.review_and_fix_post(str(post_path))
+                reviewed = post_path.read_text(encoding='utf-8')
+                self.assertTrue(fixed, (body_raw, issues))
+                self.assertTrue(any('美元' in item for item in issues), issues)
+                self.assertIn('paper_digest_original_title: "$S^3$-Bench"', reviewed)
+                self.assertIn(body_expected, reviewed)
+                # 第二遍必须幂等，不重复修改。
+                fixed_again, issues_again = publisher.review_and_fix_post(str(post_path))
+                self.assertFalse(fixed_again)
+                self.assertEqual(issues_again, [])
+
+    def test_source_bound_escaped_prose_dollar_mask_rejects_unescaped_spoofed_and_duplicated(self):
+        # 显式转义 \$ 授权精确一对一文本节点。
+        src_us = '构建此次评测共花费约 US\\$12,000，覆盖任务设计与标注。\n'
+        html_us = '<p>构建此次评测共花费约 US$12,000，覆盖任务设计与标注。</p>'
+        masked = mask_source_bound_escaped_prose_dollars(html_us, {'body': src_us})
+        self.assertEqual(math_and_emphasis_issues(masked, 'HTML', rendered_html=True), [])
+
+        # 代码段紧邻游离 \$ 必须绑定对应 <code> 内容。
+        src_code = '正确性由 `$C_{\\tau}(\\hat{y})$`\\$ 判定。\n'
+        html_code = '<p>正确性由 <code>$C_{\\tau}(\\hat{y})$</code>$ 判定。</p>'
+        masked_code = mask_source_bound_escaped_prose_dollars(html_code, {'body': src_code})
+        self.assertEqual(math_and_emphasis_issues(masked_code, 'HTML', rendered_html=True), [])
+        # 脱离 <code> 的伪造 <p>$ 判定。</p> 不得放行。
+        spoof_after_code = '<p>$ 判定。</p>'
+        self.assertEqual(mask_source_bound_escaped_prose_dollars(spoof_after_code, {'body': src_code}), spoof_after_code)
+        self.assertTrue(math_and_emphasis_issues(spoof_after_code, 'HTML', rendered_html=True))
+
+        # 负面用例：未转义 $、偶数反斜杠 \\$、混入未转义 $、重复注入、隐藏/代码/注释/表格来源均拒绝。
+        for bad_source, bad_html in (
+            ('构建此次评测共花费约 US$12,000，覆盖任务设计与标注。\n', html_us),
+            ('构建此次评测共花费约 US\\\\$12,000，覆盖任务设计与标注。\n', html_us),
+            ('构建此次评测共花费约 US\\$12,000 与 $5。\n', '<p>构建此次评测共花费约 US$12,000 与 $5。</p>'),
+            ('```text\n' + src_us + '```\n', html_us),
+            ('<!-- ' + src_us.strip() + ' -->\n', html_us),
+            ('<div hidden>\n' + src_us + '</div>\n', html_us),
+            ('| ' + src_us.strip() + ' |\n| --- |\n| 1 |\n', html_us),
+            (src_us, html_us + html_us),
+            (src_us, '<p>构建此次评测共花费约 US$12,000，覆盖任务设计与标注。</p><p>$x$</p>'),
+            (src_us, '<table><tr><td>构建此次评测共花费约 US$12,000，覆盖任务设计与标注。</td></tr></table>'),
+        ):
+            with self.subTest(bad_source=bad_source[:40], bad_html=bad_html[:40]):
+                result = mask_source_bound_escaped_prose_dollars(bad_html, {'body': bad_source})
+                self.assertTrue(math_and_emphasis_issues(result, 'HTML', rendered_html=True))
+
+    def test_real_hugo_escaped_residual_prose_dollars_pass_and_unescaped_fails(self):
+        import shutil
+        import subprocess
+        if not shutil.which('hugo'):
+            self.skipTest('Hugo not installed')
+        raw_body = (
+            '构建此次评测共花费约 US$12,000，覆盖任务设计与标注。\n\n'
+            '正确性由 `$C_{\\tau}(\\hat{y})$`$ 判定。\n\n'
+            '- 预算约 **US$5,000**，公式为 $x_i$。\n'
+        )
+        sanitized_body = sanitize_markdown_for_publish(raw_body)
+        self.assertIn(r'US\$12,000', sanitized_body)
+        self.assertIn(r'`$C_{\tau}(\hat{y})$`\$', sanitized_body)
+        self.assertIn(r'**US\$5,000**', sanitized_body)
+        self.assertIn(r'\(x_i\)', sanitized_body)
+        self.assertNotIn('USD', sanitized_body)
+        self.assertEqual(math_and_emphasis_issues(sanitized_body, 'Markdown'), [])
+
+        with tempfile.TemporaryDirectory(prefix='pd-hugo-prose-dollar-') as tmp:
+            root = Path(tmp)
+            (root / 'content/posts').mkdir(parents=True)
+            (root / 'layouts/_default').mkdir(parents=True)
+            (root / 'hugo.toml').write_text(
+                'baseURL = "https://example.invalid/"\n'
+                '[markup.goldmark.extensions.passthrough]\n'
+                'enable = true\n'
+                '[markup.goldmark.extensions.passthrough.delimiters]\n'
+                'inline = [["\\\\(", "\\\\)"]]\n'
+                'block = [["\\\\[", "\\\\]"]]\n',
+                encoding='utf-8',
+            )
+            (root / 'layouts/_default/single.html').write_text(
+                '<!doctype html><html><head><title>{{ .Title }}</title></head>'
+                '<body><article><div class="post-content">{{ .Content }}</div></article></body></html>',
+                encoding='utf-8',
+            )
+            (root / 'content/posts/escaped-prose.md').write_text(
+                '---\ntitle: "Escaped Prose Dollars"\ndate: 2026-12-09\n---\n\n' + sanitized_body,
+                encoding='utf-8',
+            )
+            unescaped_body = '构建此次评测共花费约 US$12,000，未转义正文美元。\n'
+            (root / 'content/posts/unescaped-prose.md').write_text(
+                '---\ntitle: "Unescaped Prose Dollars"\ndate: 2026-12-09\n---\n\n' + unescaped_body,
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['hugo', '--source', str(root), '--destination', str(root / 'public'), '--quiet'],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            escaped_html = (root / 'public/posts/escaped-prose/index.html').read_text(encoding='utf-8')
+            self.assertIn('US$12,000', escaped_html)
+            self.assertIn('<code>$C_{\\tau}(\\hat{y})$</code>$ 判定。', escaped_html)
+            self.assertIn('<strong>US$5,000</strong>', escaped_html)
+            escaped_artifact = {
+                'path': 'posts/escaped-prose.md',
+                'frontmatter': {
+                    'title': 'Escaped Prose Dollars',
+                    'date': '2026-12-09',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_body,
+            }
+            self.assertEqual(validate_hugo_rendered_html_gate(root / 'public', [escaped_artifact]), [])
+
+            # 未在源码中转义的裸正文 $ 经真实 Hugo 渲染后必须被 HTML 门禁拦截。
+            unescaped_artifact = {
+                'path': 'posts/unescaped-prose.md',
+                'frontmatter': {
+                    'title': 'Unescaped Prose Dollars',
+                    'date': '2026-12-09',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': unescaped_body,
+            }
+            unescaped_issues = validate_hugo_rendered_html_gate(root / 'public', [unescaped_artifact])
+            self.assertTrue(any('裸 $' in item for item in unescaped_issues), unescaped_issues)
+
+    def test_real_04173_separate_currency_cells_pass_without_byte_changes(self):
+        table = ('| 尝试次数 | 1000 例翻译成本 | 1000 例验证成本 | 单接受例成本 | 平均规则数 |\n'
+                 '| --- | --- | --- | --- | --- |\n'
+                 '| 10 | $0.2 | $1.0/1000 | $0.003344 /trace | 1.9 |')
+        self.assertEqual([table[a:b] for a, b in publish_table_currency_spans(table)],
+                         ['$0.2', '$1.0/1000', '$0.003344 /trace'])
+        self.assertEqual(sanitize_markdown_for_publish(table), table)
+        self.assertEqual(math_and_emphasis_issues(table, 'Reader'), [])
+
+    def test_prose_usd_and_chinese_currency_rules_remain_intact(self):
+        self.assertEqual(
+            sanitize_markdown_for_publish('官方方案价格为 $100-200 USD，普通手柄价格为 $60–80 USD。'),
+            '官方方案价格为 100–200 美元，普通手柄价格为 60–80 美元。',
+        )
+        self.assertEqual(
+            sanitize_markdown_for_publish('均值项目成本为$113.54，高于中位数成本$93.80。'),
+            '均值项目成本为113.54 美元，高于中位数成本93.80 美元。',
+        )
+        self.assertEqual(
+            sanitize_markdown_for_publish('而树莓派 5 4 GB 裸板即标价 $110 且仍需另配这些部件。'),
+            '而树莓派 5 4 GB 裸板即标价 110 美元且仍需另配这些部件。',
+        )
 
     def test_html_currency_waiver_does_not_leak_into_neighboring_prose_or_math(self):
         table = '<table><tr><td>$0.2</td><td>$1.0/1000</td></tr></table>'

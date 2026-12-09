@@ -11,8 +11,27 @@ const response = { statusCode: 200, headers: { 'x-private': 'DO_NOT_ARCHIVE_HEAD
 const context = { paperId: '2610.90001', stage: 'scoringAudit', contentAttempt: 1, transportAttempt: 1 };
 const temporary = t => { const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-failure-')));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; };
-const rows = dir => fs.readdirSync(dir).filter(name => name.endsWith('.json'))
-    .map(name => JSON.parse(fs.readFileSync(path.join(dir, name))));
+const rows = dir => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isFile() && entry.name.endsWith('.json')) {
+            out.push(JSON.parse(fs.readFileSync(full, 'utf8')));
+        } else if (entry.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(entry.name)) {
+            for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+                if (sub.isFile() && sub.name.endsWith('.json')) {
+                    out.push(JSON.parse(fs.readFileSync(path.join(full, sub.name), 'utf8')));
+                }
+            }
+        }
+    }
+    return out;
+};
+const isLedgerWritePath = (from, dir) => {
+    const parent = path.dirname(from);
+    if (parent === dir) return true;
+    return parent.startsWith(dir + path.sep) && /^\d{4}-\d{2}-\d{2}$/.test(path.relative(dir, parent));
+};
 function request(dir, transport, extra = {}) {
     return utils.requestLlmJson(endpoint + '/chat/completions', endpoint, 'test',
         { messages: [{ role: 'user', content: 'PRIVATE_REQUEST_PROMPT' }] }, { Authorization: 'Bearer PRIVATE_API_KEY' },
@@ -22,7 +41,7 @@ function request(dir, transport, extra = {}) {
 test('terminal EIO preserves actual HTTP200 response and same pending ID, and stops without retry', async t => {
     const dir = temporary(t), rename = fs.renameSync; let calls = 0;
     fs.renameSync = function (from, to) {
-        if (path.dirname(from) === dir && JSON.parse(fs.readFileSync(from)).kind === 'request') {
+        if (isLedgerWritePath(from, dir) && JSON.parse(fs.readFileSync(from)).kind === 'request') {
             throw Object.assign(new Error('injected ledger EIO'), { code: 'EIO' });
         }
         return rename.apply(this, arguments);
@@ -69,7 +88,7 @@ test('HTTP200 malformed JSON retains actual raw response if its terminal ledger 
         return request;
     };
     fs.renameSync = function (from) {
-        if (path.dirname(from) === dir && JSON.parse(fs.readFileSync(from)).kind === 'request') {
+        if (isLedgerWritePath(from, dir) && JSON.parse(fs.readFileSync(from)).kind === 'request') {
             throw Object.assign(new Error('terminal EIO'), { code: 'EIO' });
         }
         return rename.apply(this, arguments);
@@ -128,7 +147,7 @@ test('Python pending events retain runtime identity and pair with the exact orig
 test('fully unavailable disk reports recovery failure and retains non-enumerable actual response', async t => {
     const dir = temporary(t), rename = fs.renameSync, open = fs.openSync;
     fs.renameSync = function (from) {
-        if (path.dirname(from) === dir && JSON.parse(fs.readFileSync(from)).kind === 'request') {
+        if (isLedgerWritePath(from, dir) && JSON.parse(fs.readFileSync(from)).kind === 'request') {
             fs.openSync = () => { throw Object.assign(new Error('no disk space'), { code: 'ENOSPC' }); };
             throw Object.assign(new Error('ledger EIO'), { code: 'EIO' });
         }
@@ -148,7 +167,7 @@ test('fully unavailable disk reports recovery failure and retains non-enumerable
 test('adoption ledger failure cannot fabricate rejection or discard the actual response', t => {
     const dir = temporary(t), rename = fs.renameSync;
     fs.renameSync = function (from) {
-        if (path.dirname(from) === dir) throw Object.assign(new Error('disposition EIO'), { code: 'EIO' });
+        if (isLedgerWritePath(from, dir)) throw Object.assign(new Error('disposition EIO'), { code: 'EIO' });
         return rename.apply(this, arguments);
     };
     t.after(() => { fs.renameSync = rename; });
@@ -162,10 +181,24 @@ test('adoption ledger failure cannot fabricate rejection or discard the actual r
 });
 
 test('successful requests keep paired original events without response-archive IO', async t => {
-    const dir = temporary(t); const actual = await request(dir, async () => response);
-    assert.equal(actual, response); assert.equal(rows(dir).length, 2);
-    assert.equal(usage.summarizeLlmUsage(rows(dir)).pendingUnknownRequestCount, 0);
-    assert.equal(fs.existsSync(path.join(dir, 'response-recovery')), false);
+    const prevShard = process.env.PD_LLM_USAGE_SHARD_BY_DATE;
+    t.after(() => {
+        if (prevShard === undefined) delete process.env.PD_LLM_USAGE_SHARD_BY_DATE;
+        else process.env.PD_LLM_USAGE_SHARD_BY_DATE = prevShard;
+    });
+    for (const shardValue of ['0', '1']) {
+        process.env.PD_LLM_USAGE_SHARD_BY_DATE = shardValue;
+        const dir = temporary(t); const actual = await request(dir, async () => response);
+        assert.equal(actual, response); assert.equal(rows(dir).length, 2);
+        assert.equal(usage.summarizeLlmUsage(rows(dir)).pendingUnknownRequestCount, 0);
+        assert.equal(fs.existsSync(path.join(dir, 'response-recovery')), false);
+        const topEntries = fs.readdirSync(dir, { withFileTypes: true });
+        if (shardValue === '1') {
+            assert.ok(topEntries.some(e => e.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(e.name)));
+        } else {
+            assert.ok(topEntries.some(e => e.isFile() && e.name.endsWith('.json')));
+        }
+    }
 });
 
 test('first-use concurrent ledger-directory creation tolerates EEXIST but still rejects a raced symlink', t => {

@@ -51,7 +51,7 @@ test('Reader旧v4路径保留，正文使用v11、局部修复使用v13而不改
   const frozenHashes={article:'d96df82739d1f384a04d13e4c1c92e039678c2933215a459c200bb320d5f52fb',repair:'2146434c1712f6062dc017a6ab4799b678f957cadcf2e92908710c9e8adba9f5'};
   assert.equal(require('node:crypto').createHash('sha256').update(oldBytes).digest('hex'),frozenHashes[kind]);
   assert.notEqual(deep.runtimePromptTemplateSha256(old),deep.runtimePromptTemplateSha256(current));
-  assert.doesNotMatch(oldBytes,/rows=16 表示合法行索引/);assert.match(newBytes,/rows=16 表示合法行索引0\.\.15/);
+  assert.doesNotMatch(oldBytes,/rows=16 (?:表示)?合法行索引/);assert.match(newBytes,/rows=16 合法行索引为 0\.\.15/);
   assert.equal(registry.currentPromptTextContract(stage), 'analysis-prompt-text');
  }
 });

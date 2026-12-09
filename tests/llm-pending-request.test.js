@@ -10,7 +10,22 @@ const input = { messages: [{ role:'user', content:'SECRET_PROMPT' }], model:'tes
 const context = { paperId:'2610.06949v1', stage:'apiReaderRepair', contentAttempt:1, transportAttempt:1 };
 const endpoint = 'https://example.invalid/v1';
 function temp(t) { const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'pending-request-')));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir; }
-function records(dir) { return fs.readdirSync(dir).filter(n=>n.endsWith('.json')).map(n=>JSON.parse(fs.readFileSync(path.join(dir,n)))); }
+function records(dir) {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isFile() && entry.name.endsWith('.json')) {
+            out.push(JSON.parse(fs.readFileSync(full, 'utf8')));
+        } else if (entry.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(entry.name)) {
+            for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+                if (sub.isFile() && sub.name.endsWith('.json')) {
+                    out.push(JSON.parse(fs.readFileSync(path.join(full, sub.name), 'utf8')));
+                }
+            }
+        }
+    }
+    return out;
+}
 function request(dir, transport, extra={}) { return utils.requestLlmJson(endpoint+'/chat/completions',endpoint,'test',input,{Authorization:'Bearer SECRET_KEY'},{usageDirectory:dir,usageContext:context,transportRequestFn:transport,...extra}); }
 test('公共入口在真实传输调用前先持久保存，不泄漏正文与凭据', async t=>{
  const dir=temp(t);await request(dir,async()=>{const rows=records(dir);assert.equal(rows.length,1);assert.equal(rows[0].kind,'request_started');assert.equal(rows[0].chargeState,'unknown');assert.ok(!JSON.stringify(rows).includes('SECRET'));return {statusCode:200,body:{choices:[{message:{content:'ok'}}],usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5}}};});
@@ -52,4 +67,46 @@ test('实际会议usageSink只收到一条终态，起始与终态在同目录�
 });
 test('会议真实实现哈希仍包含utils，不伪装旧实现身份',()=>{
  const api=require('../scripts/lib/conference-process');assert.ok(api.currentImplementationFiles().includes('scripts/utils.js'));const read=filename=>filename.endsWith(path.sep+'utils.js')?'old request logging':fs.readFileSync(filename);const before=api.implementationSha256({readFileSync:read});const after=api.implementationSha256({readFileSync:filename=>filename.endsWith(path.sep+'utils.js')?'new request logging':fs.readFileSync(filename)});assert.notEqual(before,after);
+});
+test('PD_TEST_ISOLATE_ENV=1 隔离工作区 .env，显式路径与分片开关保持确定性', async t => {
+ const envLoader = require('../scripts/env-loader');
+ const childCode = `
+   const envLoader = require(${JSON.stringify(path.resolve(__dirname, '../scripts/env-loader'))});
+   const parsed = envLoader.loadProjectEnv();
+   process.stdout.write(JSON.stringify({ parsed, shard: process.env.PD_LLM_USAGE_SHARD_BY_DATE ?? null, isolate: process.env.PD_TEST_ISOLATE_ENV ?? null }));
+ `;
+ const isolatedEnv = { ...process.env, PD_TEST_ISOLATE_ENV: '1' };
+ delete isolatedEnv.PD_LLM_USAGE_SHARD_BY_DATE;
+ const isolated = spawnSync(process.execPath, ['-e', childCode], {
+   encoding: 'utf8',
+   env: isolatedEnv
+ });
+ assert.equal(isolated.status, 0, isolated.stderr);
+ const result = JSON.parse(isolated.stdout);
+ assert.deepEqual(result.parsed, {});
+ assert.equal(result.shard, null);
+ assert.equal(result.isolate, '1');
+ const tempEnvDir = temp(t);
+ const explicitEnvFile = path.join(tempEnvDir, 'explicit.env');
+ fs.writeFileSync(explicitEnvFile, 'PD_LLM_USAGE_SHARD_BY_DATE=0\n', { mode: 0o600 });
+ const prevIsolate = process.env.PD_TEST_ISOLATE_ENV;
+ const prevShard = process.env.PD_LLM_USAGE_SHARD_BY_DATE;
+ t.after(() => {
+   if (prevIsolate === undefined) delete process.env.PD_TEST_ISOLATE_ENV;
+   else process.env.PD_TEST_ISOLATE_ENV = prevIsolate;
+   if (prevShard === undefined) delete process.env.PD_LLM_USAGE_SHARD_BY_DATE;
+   else process.env.PD_LLM_USAGE_SHARD_BY_DATE = prevShard;
+ });
+ process.env.PD_TEST_ISOLATE_ENV = '1';
+ assert.deepEqual(envLoader.parseEnvFile(), {});
+ assert.equal(envLoader.parseEnvFile(explicitEnvFile).PD_LLM_USAGE_SHARD_BY_DATE, '0');
+ for (const shardMode of ['0', '1']) {
+   process.env.PD_LLM_USAGE_SHARD_BY_DATE = shardMode;
+   const dir = temp(t);
+   await request(dir, async () => ({ statusCode: 200, body: { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } } }));
+   const rows = records(dir);
+   assert.equal(rows.length, 2);
+   assert.equal(rows[0].eventId, rows[1].eventId);
+   assert.equal(usage.summarizeLlmUsage(rows).pendingUnknownRequestCount, 0);
+ }
 });

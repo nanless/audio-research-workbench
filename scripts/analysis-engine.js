@@ -1437,8 +1437,8 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
                                 ? require('./lib/reader-table-pdf-evidence').savedCellMatches(binding, cell, text)
                                 : normalize(text) === normalize(cell.sourceText)
                                     || normalize(textUnescaped) === normalize(cell.sourceText)
-                                    || normalize(text) === normalize(require('./lib/reader-source-display').projectReaderCellTexDisplay(cell.sourceText))
-                                    || normalize(textUnescaped) === normalize(require('./lib/reader-source-display').projectReaderCellTexDisplay(cell.sourceText))
+                                    || normalize(text) === normalize(require('./lib/reader-source-display').projectReaderCellTexDisplay(cell.sourceText, { requireExplicitTexEvidence: true }))
+                                    || normalize(textUnescaped) === normalize(require('./lib/reader-source-display').projectReaderCellTexDisplay(cell.sourceText, { requireExplicitTexEvidence: true }))
                                     || require('./lib/reader-pdf-cell-evidence').savedMergedCellMatches(paper, binding, cell, text)
                                     || require('./lib/reader-dom-span-projection').savedCellMatches(paper, binding, cell, text, renderedTables[index])
                                     || require('./lib/source-cell-math-display').strictSourceCellMathDisplay(cell.sourceText)?.displayText === text);

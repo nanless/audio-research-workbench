@@ -35,12 +35,19 @@ test('explicit exact quotes preserve real parenthetical counts and normal scalar
 
 test('real paid VST full normal parser keeps missing 8/2 source evidence blocked with automatic quote repair enabled', () => {
     const before = JSON.stringify(paid);
-    assert.throws(() => deep.parseApiReaderArticleResult(JSON.stringify(paid.draft), {
+    const baseOptions = {
         arxivId: paid.paperId, availableFigureOrdinals: [1, 2], requireIntegratedTables: true,
         minimumIntegratedTables: 2, requiredVersion: 3, requireSourceBindings: true,
         allowDeterministicQuoteRepair: true, allowDeterministicUnsupportedClaimPruning: true,
         enforceResourceAvailabilityClaims: true, verifiedResourceIdentity: paid.resourceIdentity,
         structuredArtifacts: paid.structuredArtifacts, sourceText: paid.sourceText
+    };
+    // 现行自然中文数词规则保留“两次”，但未绑定的“八个 -> 8”仍阻断。
+    assert.throws(() => deep.parseApiReaderArticleResult(JSON.stringify(paid.draft), baseOptions),
+        /tableBindings\[2\].*关键数字缺少 exact quote\/cell 证据: 8(?!,\s*2)/);
+    // 历史冷重放（legacyNarrativeNumeralReplay: true）仍将“两次”转回“2 次”并同时阻断 8 与 2。
+    assert.throws(() => deep.parseApiReaderArticleResult(JSON.stringify(paid.draft), {
+        ...baseOptions, legacyNarrativeNumeralReplay: true
     }), /tableBindings\[2\].*关键数字缺少 exact quote\/cell 证据: 8, 2/);
     assert.equal(JSON.stringify(paid), before);
 });

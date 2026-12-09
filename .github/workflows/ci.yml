@@ -73,9 +73,19 @@ jobs:
           cache: 'pip'
 
       - name: 安装 Python 测试依赖
+        if: matrix.partition.suite != 'static'
         run: |
           python3 -m pip install --disable-pip-version-check -r requirements.txt
           bash scripts/python-runtime.sh -m pip check
+
+      - name: 缓存论文图渲染所需浏览器
+        if: matrix.partition.suite == 'python'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
 
       - name: 安装论文图渲染所需浏览器
         if: matrix.partition.suite == 'python'
@@ -131,6 +141,7 @@ jobs:
         env:
           VERIFY_SUITE: ${{ matrix.partition.suite }}
           VERIFY_SHARD: ${{ matrix.partition.shard }}
+          PD_TEST_ISOLATE_ENV: '1'
           NODE_OPTIONS: ${{ matrix.node-version == '24.x' && '--test-reporter=tap' || '' }}
         run: |
           set -euo pipefail

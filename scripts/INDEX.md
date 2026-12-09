@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**498** 个运行时文件（顶层 Node 93 · 顶层 Python 107 · `lib/` 内部库 298）。
+总计：**501** 个运行时文件（顶层 Node 94 · 顶层 Python 108 · `lib/` 内部库 299）。
 
-## 顶层 Node 入口与共享模块（93）
+## 顶层 Node 入口与共享模块（94）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -66,7 +66,7 @@
 | `historical-tag-checkpoint-export.js` | Node 流程入口或共享模块 |
 | `history-conflict-identity.js` | Node 流程入口或共享模块 |
 | `history-resume.js` | 旧运行的唯一恢复入口。只读取已保存运行，不创建新来源或重置尝试预算。 |
-| `impact.js` | 静态反向依赖图、协议/渲染指纹闭包识别与受影响单测执行器（默认只读；--run-tests 串行跑受影响单测）。 |
+| `impact.js` | 静态反向依赖图、协议/渲染指纹闭包识别与受影响单测执行器（默认只读；--run-tests 按受控并发跑受影响单测）。 |
 | `llm-account-pool.js` | OpenCode Go 账号池的共享状态实现。 |
 | `llm-accounts-quota.js` | OpenCode Go 多账号月/周/5小时额度与到期日管理 CLI。 |
 | `llm-accounts-report.js` | 只读区分当前配置与历史观察；不发请求、不刷新额度、不改状态。 |
@@ -87,9 +87,10 @@
 | `recover.js` | 只读恢复决策：读当前失败集，按错误码给出唯一建议入口与可复制命令。 |
 | `refresh-api-reader.js` | Node 流程入口或共享模块 |
 | `review-overrides-cli.js` | 只读核对审查误报记录：校验 schema、匹配失败页 SHA 与逐字 claim，报告可降级数量；不修改审查结果。 |
+| `run-js-tests.js` | 受控并发的 JavaScript 单元测试执行器：自动将共享路径/高并发敏感测试拆入串行桶， |
 | `runtime-storage.js` | Node 流程入口或共享模块 |
 | `source-probe.js` | 只读探测 arXiv Atom/官方 OAI/RSS 三个入口，不抓取、不写 data/current。 |
-| `storage-report.js` | 存储保留建议：只读。显示 storage:status 概览，并按类别给出“必须保留/可压缩/可删”的建议。 |
+| `storage-report.js` | 存储保留建议：只读。显示 storage:status 概览、lifecycle-gc 各类别可回收预览，并按类别给出“必须保留/可压缩/可删”的建议。 |
 | `table-check.js` | 离线表格预检：输入草稿 JSON（含 sections[].body）或 Markdown 文件，报告粘连复写、 |
 | `tag-check-inventory.js` | 更新词表前，读取会议、日更分析和历史分类文件中的标签阶段记录，并按词表 SHA 分组。 |
 | `tag-record-update.js` | 词表更新后，检查已有标签阶段记录能否继续沿用，并计算或写入更新结果。 |
@@ -103,7 +104,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（107）
+## 顶层 Python 入口与共享模块（108）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -203,6 +204,7 @@
 | `reader_sealed_pdf_quote_evidence.py` | Exact continuous PDF quotations, with a separate origin from HTML text. |
 | `reader_sealed_pdf_table_evidence.py` | Generic exact PDF grid evidence; PDF display values retain their own origin. |
 | `review-blog.py` | 严格审查已生成的博客清单，并保存哈希核验记录。 |
+| `run_python_tests.py` | Stdlib-only parallel Python unittest runner with per-module process isolation. |
 | `runtime_guard.py` | 需要宿主机联网的命令共用的运行时前置检查。 |
 | `scoring_record_format.py` | 读取评分记录原有或现用的完整格式头；不代替来源、正文和费用核验。 |
 | `scoring_rubric.py` | Shared Python engine for the unified type-aware scoring rubric. |
@@ -215,7 +217,7 @@
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 
-## 内部支撑库（`scripts/lib/`）（298）
+## 内部支撑库（`scripts/lib/`）（299）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -512,6 +514,7 @@
 | `lib/tag-record-update.js` | 只更新或核验标签阶段记录，不重新生成 Reader、评分或图片，也不调用模型。 |
 | `lib/tag-rules.js` | Node 内部共享支撑模块 |
 | `lib/tag-stage-record.js` | Node 内部共享支撑模块 |
+| `lib/test-runner-helpers.js` | Node 内部共享支撑模块 |
 | `lib/workflow-error-policy.js` | Shared classification only; workflow receipts, queues and retry budgets stay with their owners. |
 | `lib/workflow-implementation-files-cli.js` | Read-only bridge for callers that need the same implementation closure the |
 | `lib/workflow-implementation-files.js` | Build a conservative local dependency closure without executing any module. |

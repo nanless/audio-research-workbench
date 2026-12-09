@@ -14,9 +14,9 @@ const {
 test('完整计划让每个套件恰好覆盖一次，绝不默认允许空数据', () => {
     const plan = buildVerificationPlan(parseOptions([]), { javascript: ['a.js'], python: ['b.py'], shell: ['c.sh'] });
     assert.deepEqual(plan.filter(step => step.command === 'npm').map(step => step.args), [['test']]);
-    const unittestSteps = plan.filter(step => step.args.includes('unittest'));
-    assert.equal(unittestSteps.length, 3);
-    assert.equal(unittestSteps.some(step => step.args.includes('reader_pdf_*_test.py')), true);
+    const pythonSteps = plan.filter(step => step.args.includes('scripts/run_python_tests.py'));
+    assert.equal(pythonSteps.length, 3);
+    assert.equal(pythonSteps.some(step => step.args.includes('reader_pdf_*_test.py')), true);
     assert.equal(plan.some(step => step.args.includes('scripts/docs-consistency.js')), true);
     assert.deepEqual(plan.at(-1).args, ['scripts/validate-data-files.js']);
     assert.deepEqual(plan.at(-1).env, { VERIFY_PROJECT_DISABLE_FILE_LOGS: '1' });
@@ -26,7 +26,7 @@ test('完整计划让每个套件恰好覆盖一次，绝不默认允许空数�
 test('快速计划是显式的语法与数据子集；非法参数直接失败', () => {
     const plan = buildVerificationPlan(parseOptions(['--quick', '--allow-empty']), { javascript: ['a.js'], python: ['b.py'], shell: ['c.sh'] });
     assert.equal(plan.length, 5);
-    assert.equal(plan.some(step => step.command === 'npm' || step.args.includes('unittest')), false);
+    assert.equal(plan.some(step => step.command === 'npm' || step.args.includes('scripts/run_python_tests.py')), false);
     assert.equal(plan.some(step => step.args.includes('scripts/docs-consistency.js')), true);
     assert.deepEqual(plan.at(-1).args, ['scripts/validate-data-files.js', '--allow-empty']);
     assert.deepEqual(plan.at(-1).env, { VERIFY_PROJECT_DISABLE_FILE_LOGS: '1' });
@@ -250,6 +250,14 @@ test('真实Node分片执行恰好覆盖npm test全部普通与兼容文件，�
             seen.push(...[...run.stdout.matchAll(/FILE:([a-z])/g)].map(match => match[1]));
         }
         assert.deepEqual(seen.sort(), ids);
+        pkg.scripts.test = 'PD_TEST_ISOLATE_ENV=1 PAPER_ANALYZER_ENDPOINT=https://example.invalid/v1 node --test --test-concurrency=4 tests/*.test.js manual/tests/*.test.js';
+        fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg));
+        const parallelArgs = javascriptShardArguments('1/4', root, { concurrency: 3 });
+        assert.equal(parallelArgs.includes('--test-concurrency=3'), true);
+        // Real repo package.json must also parse cleanly for CI sharding
+        const realArgs = javascriptShardArguments('1/4');
+        assert.ok(realArgs.includes('--test-shard=1/4'));
+        assert.ok(realArgs.some(arg => /^--test-concurrency=[1-9]\d*$/.test(arg)));
         pkg.scripts.test += ' && echo skipped'; fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg));
         assert.throws(() => javascriptShardArguments('1/4', root), /不支持的分片模式/);
         pkg.scripts.test = 'node --test tests/*.test.js'; fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg));

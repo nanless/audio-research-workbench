@@ -5178,51 +5178,157 @@ def normalize_markdown_table_inr_currency(text):
 
 
 def escape_residual_prose_dollars(text):
-    """把正文中残余的、未配对的美元符号转义成字面美元（渲染结果不变）。
+    r"""把正文中残余的、非公式的未转义美元符号转义成 \$（渲染结果不变）。
 
-    公式对已经在 fix_latex_delimiters 里转换成 \\(...\\)；这里只处理剩下的非公式 $，
-    例如 US$12,000、$5 这类货币写法。代码块、行内代码、URL、表格行（单元格文本须与
-    来源逐字一致）与已转义的 \\$ 一律保持原样。这是发布前 Markdown 格式门禁所需的
-    转义，不改变任何文字、数值或表格单元格。
+    公式对在 fix_latex_delimiters 里转换成 \(...\)；这里只处理剩下的非公式裸 $，
+    例如 US$12,000、$5 与代码段后的游离 $。YAML frontmatter、围栏代码块、行内代码、
+    URL、Markdown 表格行（单元格文本须与来源逐字一致）、已转义的 \$ 以及有效成对公式
+    （$...$ / $$...$$ / \(...\) / \[...\]）一律保持原样，不把美元符号替换成 USD。
     """
     value = str(text or '')
     if '$' not in value:
         return value
-    output = []
+    opening, frontmatter, sep, closing, body = _split_starting_frontmatter(value)
+    prefix = opening + frontmatter + sep + closing
+    if '$' not in body:
+        return value
+
+    # 1. 按 CommonMark 围栏规则把正文切成 (is_fence, segment)，围栏内原样保留。
+    chunks = []
     fence = None
-    for line in value.splitlines(keepends=True):
-        stripped = line.lstrip()
-        fence_match = re.match(r'(`{3,}|~{3,})', stripped)
-        if fence is None and fence_match:
-            fence = fence_match.group(1)[0]
-            output.append(line)
-            continue
-        if fence is not None:
-            if fence_match and fence_match.group(1)[0] == fence:
-                fence = None
-            output.append(line)
-            continue
-        if stripped.startswith('|'):
-            # 表格单元格必须与来源逐字一致，不能转义。
-            output.append(line)
-            continue
-        if '`' not in line and 'http' not in line:
-            # 渲染后的 HTML 不允许裸 $：正文货币写成 USD 文本，表格行不参与
-            # （单元格文本必须与来源逐字一致）。
-            line = re.sub(r'US(?:\\\$|\$)(?=\d)', 'USD ', line)
-            line = re.sub(r'(?:\\\$|\$)(?=\d)', 'USD ', line)
-            line = re.sub(r'\\\$|\$', 'USD', line)
+    buf = []
+    for line in body.splitlines(keepends=True):
+        marker = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)', line)
+        if fence is None:
+            if marker and not (marker.group(1)[0] == '`' and '`' in marker.group(2)):
+                if buf:
+                    chunks.append((False, ''.join(buf)))
+                    buf = []
+                token = marker.group(1)
+                fence = (token[0], len(token))
+                buf = [line]
+            else:
+                buf.append(line)
         else:
-            # 行内代码与 URL 里的 $ 保持原样，只转义代码段之外的 $。
-            pieces = re.split(r'(`[^`\n]*`|https?://[^\s<>()]+)', line)
-            line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
-                           else re.sub(r'US(?:\\\$|\$)(?=\d)', 'USD ', piece)
-                           .replace('\\$', 'USD').replace('$', 'USD')
-                           if not piece.startswith('`') and not piece.startswith('http')
-                           else piece
-                           for piece in pieces)
-        output.append(line)
-    return ''.join(output)
+            buf.append(line)
+            if (
+                marker
+                and marker.group(1)[0] == fence[0]
+                and len(marker.group(1)) >= fence[1]
+                and not marker.group(2).strip()
+            ):
+                chunks.append((True, ''.join(buf)))
+                fence = None
+                buf = []
+    if buf:
+        chunks.append((fence is not None, ''.join(buf)))
+
+    url_or_converted_math = re.compile(
+        r'https?://[^\s<>()]+'
+        r'|(?<!\\)(?:\\\\)*\\\[[\s\S]*?(?<!\\)(?:\\\\)*\\\]'
+        r'|(?<!\\)(?:\\\\)*\\\([^\n]*?(?<!\\)(?:\\\\)*\\\)'
+        r'|(?<!\\)(?:\\\\)*\$\$(?:(?!\$\$).)+?(?<!\\)(?:\\\\)*\$\$',
+        re.DOTALL,
+    )
+    inline_math_re = re.compile(
+        r'(?<!\\)(?:\\\\)*(?<!\$)\$(?!\$)([^\s$\n](?:[^$\n]*?[^\s$\n])?)(?<!\\)(?:\\\\)*\$(?![\d$])'
+    )
+    spaced_tex_math_re = re.compile(
+        r'(?<!\\)(?:\\\\)*(?<!\$)\$(?!\$)([ \t]*[^$\n\u3400-\u9fff]+?[ \t]*)(?<!\\)(?:\\\\)*\$(?![\d$])'
+    )
+    currency_start = re.compile(
+        r'^\d[\d,]*(?:\.\d+)?(?:\s*(?:[KkMmBb]|美元|元|万|亿))?'
+        r'(?:\s+|[,.;，。；/]|与|和|到|至|[–~]|-(?:$|\s|\d[\d,]*(?:\.\d+)?(?:\s+|[,.;，。；/]|与|和|到|至)))'
+    )
+    unescaped_dollar = re.compile(r'(?<!\\)((?:\\\\)*)\$')
+
+    def _merge_spans(spans):
+        if not spans:
+            return []
+        ordered = sorted(spans)
+        merged = [ordered[0]]
+        for start, end in ordered[1:]:
+            prev_start, prev_end = merged[-1]
+            if start <= prev_end:
+                if end > prev_end:
+                    merged[-1] = (prev_start, end)
+            else:
+                merged.append((start, end))
+        return merged
+
+    def _escape_unprotected_prose(prose):
+        if '$' not in prose:
+            return prose
+        protected = [(m.start(), m.end()) for m in url_or_converted_math.finditer(prose)]
+        protected = _merge_spans(protected)
+        # 在 URL / 已转换公式 / $$...$$ 之外识别有效单行 $...$ 公式对并保留。
+        math_spans = []
+        sub_cursor = 0
+        for p_start, p_end in protected + [(len(prose), len(prose))]:
+            if sub_cursor < p_start:
+                sub = prose[sub_cursor:p_start]
+                pos = 0
+                while pos < len(sub):
+                    m = inline_math_re.search(sub, pos)
+                    ms = spaced_tex_math_re.search(sub, pos)
+                    if m and (ms is None or m.start() <= ms.start()):
+                        inner = m.group(1)
+                        if currency_start.match(inner):
+                            dollar_pos = sub.find('$', m.start())
+                            pos = (dollar_pos + 1) if dollar_pos >= 0 else (m.start() + 1)
+                            continue
+                        math_spans.append((sub_cursor + m.start(), sub_cursor + m.end()))
+                        pos = m.end()
+                        continue
+                    if ms:
+                        raw_inner = ms.group(1)
+                        trimmed = raw_inner.strip()
+                        if (trimmed and raw_inner != trimmed
+                                and not re.match(r'^\d', trimmed)
+                                and re.search(r'\\[A-Za-z]+|[A-Za-z][_^](?:\{[^}]+\}|[A-Za-z0-9])', trimmed)):
+                            math_spans.append((sub_cursor + ms.start(), sub_cursor + ms.end()))
+                            pos = ms.end()
+                            continue
+                        dollar_pos = sub.find('$', ms.start())
+                        pos = (dollar_pos + 1) if dollar_pos >= 0 else (ms.start() + 1)
+                        continue
+                    break
+            sub_cursor = p_end
+
+        all_protected = _merge_spans(protected + math_spans)
+        rebuilt = []
+        cursor = 0
+        for p_start, p_end in all_protected:
+            if cursor < p_start:
+                rebuilt.append(unescaped_dollar.sub(r'\1\\$', prose[cursor:p_start]))
+            rebuilt.append(prose[p_start:p_end])
+            cursor = p_end
+        if cursor < len(prose):
+            rebuilt.append(unescaped_dollar.sub(r'\1\\$', prose[cursor:]))
+        return ''.join(rebuilt)
+
+    output = []
+    for is_fence, segment in chunks:
+        if is_fence or '$' not in segment:
+            output.append(segment)
+            continue
+        # 保护行内代码 span 与 Markdown 表格行（单元格须与来源逐字一致）。
+        protected = list(markdown_inline_code_ranges(segment))
+        offset = 0
+        for line in segment.splitlines(keepends=True):
+            if line.lstrip().startswith('|'):
+                protected.append((offset, offset + len(line)))
+            offset += len(line)
+        merged = _merge_spans(protected)
+        cursor = 0
+        for p_start, p_end in merged:
+            if cursor < p_start:
+                output.append(_escape_unprotected_prose(segment[cursor:p_start]))
+            output.append(segment[p_start:p_end])
+            cursor = p_end
+        if cursor < len(segment):
+            output.append(_escape_unprotected_prose(segment[cursor:]))
+    return prefix + ''.join(output)
 
 
 
@@ -5250,23 +5356,42 @@ def clean_author_affiliation_display(value):
         return value
     text = _AUTHOR_AFFILIATION_LATEX_SPACING.sub('', value)
     text = re.sub(r'(?:\s|,)+Project\s+page\s*:\s*$', '', text, flags=re.IGNORECASE)
-    text = text.strip(' ,;\t')
+    if text != value:
+        text = text.strip(' ,;\t')
     return text or value
 
 def escape_bare_markup_angles(text):
     r"""把正文里会被 Hugo 当 HTML 标签吞掉的裸 < 转成 &lt;（显示仍是 <）。
 
-    只处理“< 紧跟字母/数字、能构成伪标签”的位置；允许的 Markdown 内联标签
-    （<br>、<sub>、<sup> 等）、数学段、代码 spans、URL 与表格行（单元格文本
+    只处理“< 紧跟字母、能构成伪标签”的位置；允许的 Markdown 内联标签
+    （<br>、<sub>、<sup> 等）、数学段、围栏/行内代码、URL 与表格行（单元格文本
     必须与来源逐字一致）一律保持原样。渲染后的可见文字不变，只改 Markdown 层。
     """
     if not text or '<' not in text:
         return text
     pattern = re.compile(r'</?([A-Za-z][A-Za-z0-9_-]{0,24})(?:\s[^<>]*)?/?>')
     output = []
-    for line in re.split(r'(?<=\n)', text):
+    fence = None
+    for line in str(text).splitlines(keepends=True):
+        marker = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)', line)
+        if fence is None:
+            if marker and not (marker.group(1)[0] == '`' and '`' in marker.group(2)):
+                token = marker.group(1)
+                fence = (token[0], len(token))
+                output.append(line)
+                continue
+        else:
+            output.append(line)
+            if (
+                marker
+                and marker.group(1)[0] == fence[0]
+                and len(marker.group(1)) >= fence[1]
+                and not marker.group(2).strip()
+            ):
+                fence = None
+            continue
         stripped = line.lstrip()
-        if not line.strip() or stripped.startswith('|') or stripped.startswith('```'):
+        if not line.strip() or stripped.startswith('|'):
             output.append(line)
             continue
 
@@ -6361,17 +6486,16 @@ def normalize_cjk_latin_spacing(text):
             out.append(line)
             continue
         pieces = re.split(r'(`[^`\n]*`|https?://[^\s)]+)', line)
-        line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
-                       else re.sub(r'(?<=[\u4e00-\u9fff])(?=[A-Za-z])', ' ', piece)
-                       .replace('', '')
-                       if not piece.startswith('`') and not piece.startswith('http')
-                       else piece
-                       for piece in pieces)
-        line = ''.join(piece if (piece.startswith('`') or piece.startswith('http'))
-                       else re.sub(r'(?<=[A-Za-z0-9])(?=[\u4e00-\u9fff])', ' ', piece)
-                       if not piece.startswith('`') and not piece.startswith('http')
-                       else piece
-                       for piece in re.split(r'(`[^`\n]*`|https?://[^\s)]+)', line))
+        line = ''.join(
+            piece if (piece.startswith('`') or piece.startswith('http'))
+            else re.sub(r'(?<=[\u4e00-\u9fff])(?=[A-Za-z])', ' ', piece)
+            for piece in pieces
+        )
+        line = ''.join(
+            piece if (piece.startswith('`') or piece.startswith('http'))
+            else re.sub(r'(?<=[A-Za-z0-9])(?=[\u4e00-\u9fff])', ' ', piece)
+            for piece in re.split(r'(`[^`\n]*`|https?://[^\s)]+)', line)
+        )
         out.append(line)
     return ''.join(out)
 
@@ -6423,13 +6547,37 @@ def sanitize_markdown_for_publish(text):
         r'(?:\([^)]*\))?\{[^{}]*\}?',
         '', latex_body)
     # 独立三星号（如注视点 *** 提示）会被 Markdown 当粗斜体起点，Hugo HTML
-    # 里还会留下 ** 残片；显示层改为数学星号 ∗∗∗，既保留视觉又不触发加粗门禁。
-    latex_body = re.sub(r'(?<!\\)\*\*\*(?=\s)', '∗∗∗', latex_body)
+    # 里还会留下 ** 残片；仅在围栏代码块、行内代码与表格行之外，对两侧带边界的
+    # 独立三星号改为数学星号 ∗∗∗，不干扰表格序列符号或显著性星号。
+    if '***' in latex_body:
+        _star_lines = []
+        _star_fence = None
+        for _line in latex_body.splitlines(keepends=True):
+            _marker = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)', _line)
+            if _star_fence is None:
+                if _marker and not (_marker.group(1)[0] == '`' and '`' in _marker.group(2)):
+                    _star_fence = (_marker.group(1)[0], len(_marker.group(1)))
+                    _star_lines.append(_line)
+                    continue
+            else:
+                _star_lines.append(_line)
+                if (_marker and _marker.group(1)[0] == _star_fence[0]
+                        and len(_marker.group(1)) >= _star_fence[1]
+                        and not _marker.group(2).strip()):
+                    _star_fence = None
+                continue
+            if _line.lstrip().startswith('|') or '***' not in _line:
+                _star_lines.append(_line)
+                continue
+            _pieces = re.split(r'(`[^`\n]*`)', _line)
+            _star_lines.append(''.join(
+                _p if _p.startswith('`') else re.sub(r'(?<=[ \t（(「“‘])\*\*\*(?=[ \t])', '∗∗∗', _p)
+                for _p in _pieces
+            ))
+        latex_body = ''.join(_star_lines)
     latex_body = fix_latex_delimiters(latex_body)
     # 残余的非公式美元符号（如 US$12,000、$5）转义为字面美元，满足 Hugo 格式闸。
     latex_body = escape_residual_prose_dollars(latex_body)
-    # 正文里 "<t 为其前缀" 这类伪标签会被 Hugo 当作 HTML 吞掉；按显示等价转义。
-    latex_body = escape_bare_markup_angles(latex_body)
     # 嵌套 TeX 花括号里的论文控制记号可能看起来像 Hugo shortcode（如
     # \text{{<tts_start>}}）。Hugo 的字面 shortcode 转义会在 Markdown/公式
     # 渲染之前还原原始字节。
@@ -6459,10 +6607,11 @@ def sanitize_markdown_for_publish(text):
         r'平均意见分平均意见分（Mean Opinion Score, MOS）',
         r'\1平均意见分（Mean Opinion Score, MOS）', latex_body,
     )
-    # 先剥离裸行内样式标签（b/i/u），再转义剩余尖括号控制记号，且仅作用于正文，
-    # 避免 frontmatter 被误改或 <u>x</u> 被先套反引号后剥离成空反引号。
+    # 先剥离裸行内样式标签（b/i/u），再转义剩余尖括号控制记号，最后转义未闭合伪标签（如 <t），
+    # 避免 frontmatter 被误改、<b>/<s> 在剥离/反引号包裹前被提前实体化，或代码块内被误改。
     latex_body = strip_raw_inline_html(latex_body)
     latex_body = escape_html_like_tags(latex_body)
+    latex_body = escape_bare_markup_angles(latex_body)
     text = latex_prefix + latex_body
     text = fix_extraction_diacritic_damage(text)
     text = fix_image_markdown(text)

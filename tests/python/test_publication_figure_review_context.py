@@ -10,10 +10,13 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 ROOT=next(p for p in Path(__file__).resolve().parents if (p/'package.json').is_file())
+if str(ROOT/'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT/'scripts'))
 O=next((p for p in Path(__file__).resolve().parents if (p/'proposed/scripts/publish-to-blog.py').is_file()),None)
 filename=O/'proposed/scripts/publish-to-blog.py' if O else ROOT/'scripts/publish-to-blog.py'
 tree=ast.parse(filename.read_text())

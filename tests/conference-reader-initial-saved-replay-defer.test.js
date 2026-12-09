@@ -33,7 +33,7 @@ function fixture(t,changes={}) {
  const verifyPlanAuthority=(p,plan,sourceRoot)=>{events.push('source');assert.equal(p.run.executionId==='parent'||p.run.executionId==='child',true);assert.equal(plan,shared.planHandle);assert.equal(sourceRoot,'fixture-source-root');if(sourceError)throw Error('source rejected');return {syntheticPdf:true}};
  const context={withConferenceAnalysisSource:(value,fn)=>{assert.ok(value.readerPdfSourceHandle);events.push('source-context');return fn()}};
  const stop={withModelRequestsForbidden:fn=>fn(),assertMayStartRequest:()=>{},requestAnalysisStop:()=>{}};
- const maintenance={bindCompletedParent:()=>{events.push('feedback');return {locator:feedback}},inspectSavedMaintenanceReaderCompletion:async()=>null,assertReaderOutput:()=>events.push('feedback-output')};
+ const maintenance={bindCompletedParent:()=>{events.push('feedback');return {locator:feedback}},inspectSavedMaintenanceReaderCompletion:async()=>null,rejectedReaderRetryInput:()=>null,assertReaderOutput:()=>events.push('feedback-output')};
  const postprocess={readOriginalTagProof:()=>{events.push('tag-rules');if(tagError)throw Error('tag rejected');return {rules:'original-rules'}}};
  const requireFake=id=>{
   if(id==='./analysis-stop-control')return stop;
@@ -44,6 +44,7 @@ function fixture(t,changes={}) {
   if(id==='./conference-process-recovery')return {classifyFailure:e=>({retryable:e.retryable!==false,systemic:false,message:e.message})};
   if(id==='./analysis-failure-rounds')return {runFailureRounds:async(input,opts)=>{opts.onRoundStart({inputIds:input.map(m=>m.paperId)});for(const m of input)await opts.runItem(m);opts.onRoundDone({});}};
   if(id==='./analysis-stage-request-guard')return {AUXILIARY_STAGES:[]};
+  if(id==='./llm-usage.js')return {withLlmUsageContext:(_ctx,fn)=>fn()};
   if(id==='node:path')return path;
   throw Error('unexpected require '+id);
  };

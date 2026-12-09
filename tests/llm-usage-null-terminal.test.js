@@ -17,27 +17,34 @@ const cases = [
 
 for (const item of cases) {
     test(`${item.protocol} 用量记录拒绝 null 终态，保留缺字段兼容和全部服务商用量`, async () => {
+        const previousHttpsProxy = process.env.HTTPS_PROXY;
+        process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
         const events = [];
-        for (const terminal of [null, undefined, item.success, item.truncated]) {
-            const usage = item.protocol === 'openai_chat'
-                ? { prompt_tokens: 13, completion_tokens: 7, total_tokens: 20 }
-                : { input_tokens: 13, output_tokens: 7, total_tokens: 20 };
-            const body = item.protocol === 'openai_chat'
-                ? { choices: [{ message: { content: '响应正文' } }], usage }
-                : item.protocol === 'anthropic' ? { content: [{ type: 'text', text: '响应正文' }], usage }
-                    : { output_text: '响应正文', usage };
-            if (terminal !== undefined) {
-                const owner = item.protocol === 'openai_chat' ? body.choices[0] : body;
-                owner[item.field] = terminal;
+        try {
+            for (const terminal of [null, undefined, item.success, item.truncated]) {
+                const usage = item.protocol === 'openai_chat'
+                    ? { prompt_tokens: 13, completion_tokens: 7, total_tokens: 20 }
+                    : { input_tokens: 13, output_tokens: 7, total_tokens: 20 };
+                const body = item.protocol === 'openai_chat'
+                    ? { choices: [{ message: { content: '响应正文' } }], usage }
+                    : item.protocol === 'anthropic' ? { content: [{ type: 'text', text: '响应正文' }], usage }
+                        : { output_text: '响应正文', usage };
+                if (terminal !== undefined) {
+                    const owner = item.protocol === 'openai_chat' ? body.choices[0] : body;
+                    owner[item.field] = terminal;
+                }
+                const response = await requestLlmJson(buildApiUrl(item.protocol, item.endpoint), item.endpoint, item.model,
+                    { messages: [] }, {}, {
+                        transportRequestFn: async () => ({ statusCode: 200, body }),
+                        usageSink: event => events.push(event)
+                    });
+                assert.equal(response.body, body);
+                const error = getModelOutputTerminationError(item.protocol, body, 100);
+                assert.equal(Boolean(error), terminal === null || terminal === item.truncated);
             }
-            const response = await requestLlmJson(buildApiUrl(item.protocol, item.endpoint), item.endpoint, item.model,
-                { messages: [] }, {}, {
-                    transportRequestFn: async () => ({ statusCode: 200, body }),
-                    usageSink: event => events.push(event)
-                });
-            assert.equal(response.body, body);
-            const error = getModelOutputTerminationError(item.protocol, body, 100);
-            assert.equal(Boolean(error), terminal === null || terminal === item.truncated);
+        } finally {
+            if (previousHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+            else process.env.HTTPS_PROXY = previousHttpsProxy;
         }
         assert.deepEqual(events.map(event => event.outcome), ['provider_error', 'completed', 'completed', 'incomplete']);
         for (const event of events) {

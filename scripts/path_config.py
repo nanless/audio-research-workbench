@@ -394,7 +394,7 @@ def _lock_read_owner(directory_fd):
         after = os.fstat(fd)
         named = os.stat('owner.json', dir_fd=directory_fd, follow_symlinks=False)
         signature = lambda info: (_lock_identity(info), info.st_size, info.st_mtime_ns,
-                                  info.st_ctime_ns, info.st_nlink)
+                                  info.st_nlink)
         if len(data) > 16384 or after.st_size > 16384 or named.st_size > 16384:
             raise RuntimeError('文件锁持有人记录超过大小上限')
         for info in (after, named):
@@ -417,7 +417,7 @@ def _lock_read_owner(directory_fd):
         if signature(after) != signature(named):
             raise _LockSnapshotChanged('解析文件锁持有人记录时，同一文件的内容正在更新')
         return {'identity': _lock_identity(opened), 'mtime': opened.st_mtime_ns,
-                'ctime': opened.st_ctime_ns, 'bytes': bytes(data),
+                'bytes': bytes(data),
                 'record': record if isinstance(record, dict) else None}
     finally:
         os.close(fd)
@@ -480,11 +480,82 @@ def _lock_reclaimable(lock_path, stale_seconds):
         return True
 
 
-def _lock_remove(snapshot):
+def _lock_owner_token(owner):
+    record = owner.get('record') if isinstance(owner, dict) else None
+    token = record.get('token') if isinstance(record, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _lock_owner_same_holder(actual_owner, expected_owner):
+    """核对同一持有人 inode 与 token（不依赖易变的 st_ctime_ns/st_mtime_ns）。"""
+    if not isinstance(actual_owner, dict) or not isinstance(expected_owner, dict):
+        return False
+    if actual_owner.get('identity') != expected_owner.get('identity'):
+        return False
+    expected_token = _lock_owner_token(expected_owner)
+    if expected_token is not None:
+        actual_record = actual_owner.get('record')
+        expected_record = expected_owner.get('record')
+        return (
+            isinstance(actual_record, dict)
+            and actual_record.get('token') == expected_token
+            and actual_record.get('pid') == expected_record.get('pid')
+            and actual_record.get('hostname') == expected_record.get('hostname')
+        )
+    return actual_owner.get('bytes') == expected_owner.get('bytes')
+
+
+def _lock_snapshot_same_holder(actual, expected):
+    if (actual.get('path') != expected.get('path')
+            or actual.get('identity') != expected.get('identity')
+            or actual.get('entries') != expected.get('entries')):
+        return False
+    if expected.get('owner') is None:
+        return actual.get('owner') is None
+    return _lock_owner_same_holder(actual.get('owner'), expected.get('owner'))
+
+
+def _lock_ownership_diffs(expected, actual, *, expected_bytes=None):
+    diffs = []
+    if actual.get('identity') != expected.get('identity'):
+        diffs.append(f"dir_identity expected={expected.get('identity')} actual={actual.get('identity')}")
+    if actual.get('entries') != expected.get('entries'):
+        diffs.append(f"entries expected={expected.get('entries')} actual={actual.get('entries')}")
+    exp_owner = expected.get('owner')
+    act_owner = actual.get('owner')
+    if exp_owner is None:
+        if act_owner is not None:
+            diffs.append('owner expected=None actual=present')
+        return diffs
+    if act_owner is None:
+        diffs.append('owner expected=present actual=None')
+        return diffs
+    if act_owner.get('identity') != exp_owner.get('identity'):
+        diffs.append(
+            f"owner_identity expected={exp_owner.get('identity')} actual={act_owner.get('identity')}"
+        )
+    exp_bytes = exp_owner.get('bytes') if expected_bytes is None else expected_bytes
+    if act_owner.get('bytes') != exp_bytes:
+        exp_token = _lock_owner_token(exp_owner)
+        act_token = _lock_owner_token(act_owner)
+        if exp_token != act_token:
+            diffs.append(f"owner_token expected={exp_token!r} actual={act_token!r}")
+        else:
+            diffs.append(
+                f"owner_bytes_len expected={len(exp_bytes or b'')} "
+                f"actual={len(act_owner.get('bytes') or b'')}"
+            )
+    return diffs
+
+
+def _lock_remove(snapshot, *, own_lock=False):
     """只删除同一目录和同一持有人记录；替换文件、额外文件都保留。"""
     path = snapshot['path']
     try:
-        if _lock_snapshot(path) != snapshot:
+        current = _lock_snapshot(path)
+        matches = (_lock_snapshot_same_holder(current, snapshot)
+                   if own_lock else current == snapshot)
+        if not matches:
             return False
         fd = _lock_open_directory(path)
     except FileNotFoundError:
@@ -499,8 +570,11 @@ def _lock_remove(snapshot):
             try:
                 # 续租与最终回收共用原持有人 inode 的进程锁，防止检查后心跳更新。
                 fcntl.flock(owner_fd, fcntl.LOCK_EX)
+                live_owner = _lock_read_owner(fd)
+                owner_matches = (_lock_owner_same_holder(live_owner, snapshot['owner'])
+                                 if own_lock else live_owner == snapshot['owner'])
                 if _lock_identity(os.fstat(owner_fd)) != snapshot['owner']['identity'] \
-                        or _lock_read_owner(fd) != snapshot['owner']:
+                        or not owner_matches:
                     return False
                 os.unlink('owner.json', dir_fd=fd)
             finally:
@@ -583,22 +657,125 @@ def _lock_create(lock_path, stale_seconds):
 
 def _lock_renew(snapshot):
     path = snapshot['path']
-    if _lock_snapshot(path) != snapshot:
-        raise RuntimeError(f'文件锁续租前已失去所有权：{path}')
-    directory_fd = _lock_open_directory(path)
+    expected_owner = snapshot['owner']
+    if expected_owner is None:
+        raise RuntimeError(f'文件锁续租前缺少持有人记录：{path}')
+    expected_uid = os.getuid()
     try:
-        if _lock_identity(os.fstat(directory_fd)) != snapshot['identity']:
-            raise RuntimeError(f'文件锁续租前目录被替换：{path}')
-        fd = os.open('owner.json', os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-                     | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory_fd)
+        directory_fd = _lock_open_directory(path)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f'文件锁续租前目录已不存在：{path}') from exc
+    try:
+        dir_identity = _lock_identity(os.fstat(directory_fd))
+        if dir_identity != snapshot['identity']:
+            raise RuntimeError(
+                f'文件锁续租前目录被替换：{path}'
+                f'（差异：dir_identity expected={snapshot["identity"]} actual={dir_identity}）'
+            )
+        entries = sorted(os.listdir(directory_fd))
+        if entries != ['owner.json']:
+            raise RuntimeError(
+                f'文件锁续租前目录条目异常：{path}'
+                f"（差异：entries expected=['owner.json'] actual={entries}）"
+            )
+        try:
+            fd = os.open('owner.json', os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+                         | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory_fd)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f'文件锁续租前持有人记录已不存在：{path}') from exc
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            if _lock_identity(os.fstat(fd)) != snapshot['owner']['identity'] \
-                    or _lock_read_owner(directory_fd) != snapshot['owner']:
-                raise RuntimeError(f'文件锁续租前持有人记录被替换：{path}')
-            record = dict(snapshot['owner']['record'])
+            opened = os.fstat(fd)
+            try:
+                named = os.stat('owner.json', dir_fd=directory_fd, follow_symlinks=False)
+                dir_named = path.lstat()
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    f'文件锁续租前持有人记录已被移除：{path}'
+                    f'（差异：opened_nlink={opened.st_nlink}）'
+                ) from exc
+            dir_after = os.fstat(directory_fd)
+            live_entries = sorted(os.listdir(directory_fd))
+            diffs = []
+            if _lock_identity(dir_after) != snapshot['identity']:
+                diffs.append(
+                    f'dir_fd_identity expected={snapshot["identity"]} actual={_lock_identity(dir_after)}'
+                )
+            if not stat.S_ISDIR(dir_named.st_mode) or dir_named.st_uid != expected_uid \
+                    or _lock_identity(dir_named) != snapshot['identity']:
+                diffs.append(
+                    f'dir_path_identity expected={snapshot["identity"]} actual={_lock_identity(dir_named)}'
+                )
+            if live_entries != ['owner.json']:
+                diffs.append(f"entries expected=['owner.json'] actual={live_entries}")
+            if not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode):
+                diffs.append(f'owner_mode opened={oct(opened.st_mode)} named={oct(named.st_mode)}')
+            if opened.st_nlink != 1 or named.st_nlink != 1:
+                diffs.append(f'owner_nlink expected=1 opened={opened.st_nlink} named={named.st_nlink}')
+            if opened.st_uid != expected_uid or named.st_uid != expected_uid:
+                diffs.append(
+                    f'owner_uid expected={expected_uid} opened={opened.st_uid} named={named.st_uid}'
+                )
+            if _lock_identity(opened) != expected_owner['identity']:
+                diffs.append(
+                    f'owner_fd_identity expected={expected_owner["identity"]} actual={_lock_identity(opened)}'
+                )
+            if _lock_identity(named) != expected_owner['identity']:
+                diffs.append(
+                    f'owner_path_identity expected={expected_owner["identity"]} actual={_lock_identity(named)}'
+                )
+            if diffs:
+                raise RuntimeError(
+                    f'文件锁续租前持有人记录被替换：{path}（差异：{"; ".join(diffs)}）'
+                )
+            # 直接在持有的 flock fd 上读取并校验原字节与 token，避免 st_ctime_ns 扰动。
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = bytearray()
+            while len(raw) <= 16384:
+                chunk = os.read(fd, min(4096, 16385 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            if len(raw) > 16384:
+                raise RuntimeError(f'文件锁续租前持有人记录超过大小上限：{path}')
+            current_bytes = bytes(raw)
+            try:
+                current_record = json.loads(current_bytes)
+            except (ValueError, UnicodeError):
+                current_record = None
+            try:
+                named_after = os.stat('owner.json', dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError(f'文件锁续租校验期间持有人记录已被移除：{path}') from exc
+            if not stat.S_ISREG(named_after.st_mode) or named_after.st_nlink != 1 \
+                    or named_after.st_uid != expected_uid \
+                    or _lock_identity(named_after) != expected_owner['identity']:
+                raise RuntimeError(
+                    f'文件锁续租校验期间持有人记录被替换：{path}'
+                    f'（差异：owner_path_identity expected={expected_owner["identity"]} '
+                    f'actual={_lock_identity(named_after)}, nlink={named_after.st_nlink}）'
+                )
+            content_diffs = []
+            expected_token = _lock_owner_token(expected_owner)
+            actual_token = (
+                current_record.get('token')
+                if isinstance(current_record, dict) and isinstance(current_record.get('token'), str)
+                else None
+            )
+            if actual_token != expected_token:
+                content_diffs.append(f'owner_token expected={expected_token!r} actual={actual_token!r}')
+            if current_bytes != expected_owner['bytes']:
+                content_diffs.append(
+                    f'owner_bytes_len expected={len(expected_owner["bytes"])} actual={len(current_bytes)}'
+                )
+            if content_diffs:
+                raise RuntimeError(
+                    f'文件锁续租前已失去所有权：{path}（差异：{"; ".join(content_diffs)}）'
+                )
+            record = dict(expected_owner['record'])
             record['heartbeatAt'] = datetime_now_iso()
             data = (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            os.lseek(fd, 0, os.SEEK_SET)
             _lock_write_all(fd, data)
             os.ftruncate(fd, len(data))
             os.fsync(fd)
@@ -608,9 +785,11 @@ def _lock_renew(snapshot):
         os.close(directory_fd)
     renewed = _lock_snapshot(path)
     if renewed['identity'] != snapshot['identity'] \
-            or renewed['owner']['identity'] != snapshot['owner']['identity'] \
+            or renewed['owner'] is None \
+            or renewed['owner']['identity'] != expected_owner['identity'] \
             or renewed['owner']['bytes'] != data:
-        raise RuntimeError(f'文件锁续租期间已失去所有权：{path}')
+        diffs = _lock_ownership_diffs(snapshot, renewed, expected_bytes=data)
+        raise RuntimeError(f'文件锁续租期间已失去所有权：{path}（差异：{"; ".join(diffs)}）')
     return renewed
 
 
@@ -681,7 +860,7 @@ def file_lock(path, *, timeout_seconds=30, stale_seconds=2 * 60 * 60):
     finally:
         stop.set()
         thread.join()
-        _lock_remove(state['snapshot'])
+        _lock_remove(state['snapshot'], own_lock=True)
     if state['error'] is not None:
         raise RuntimeError(f'文件锁续租失败：{lock_path}') from state['error']
 

@@ -7,7 +7,7 @@ const Config = require('./config.js');
 const discovery = require('./lib/conference-discovery.js');
 const evidence = require('./lib/conference-filter-evidence.js');
 
-const USAGE = 'Use plan|apply|status|verify --catalog NAME.json --report NAME.json --run UUID [--limit 1..500 | --all --expected-total N] [apply: --concurrency 1..6]';
+const USAGE = 'Use plan|apply|status|verify --catalog NAME.json --report NAME.json --run UUID [--limit 1..500 | --all --expected-total N] [apply: --concurrency 1..6] [apply: --evidence-mode text-only|full]';
 
 function parseArgs(argv) {
     const [command, ...rest] = argv;
@@ -20,7 +20,7 @@ function parseArgs(argv) {
             values[flag] = true; index += 1; continue;
         }
         const value = rest[index + 1];
-        if (!['--catalog', '--report', '--run', '--limit', '--expected-total', '--concurrency'].includes(flag)
+        if (!['--catalog', '--report', '--run', '--limit', '--expected-total', '--concurrency', '--evidence-mode'].includes(flag)
             || value === undefined || Object.hasOwn(values, flag)) throw new Error(USAGE);
         values[flag] = value; index += 2;
     }
@@ -42,12 +42,14 @@ function parseArgs(argv) {
     }
     if (command === 'status' && values['--limit'] !== undefined) throw new Error('status 不接受 --limit');
     if (command !== 'apply' && values['--concurrency'] !== undefined) throw new Error('只有 apply 接受 --concurrency');
+    if (command !== 'apply' && values['--evidence-mode'] !== undefined) throw new Error('只有 apply 接受 --evidence-mode');
     const concurrency = values['--concurrency'] === undefined ? 1 : Number(values['--concurrency']);
     if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > evidence.MAX_CONCURRENCY) {
         throw new Error(`--concurrency 必须在 1..${evidence.MAX_CONCURRENCY} 之间`);
     }
+    const evidenceMode = evidence.normalizeEvidenceMode(values['--evidence-mode']);
     return { command, catalog: values['--catalog'], report: values['--report'], runId: values['--run'],
-        limit, all, expectedTotal, concurrency };
+        limit, all, expectedTotal, concurrency, evidenceMode };
 }
 function requireFiles(files) {
     for (const field of ['conferenceDiscoveryCatalogDir', 'conferenceDiscoveryReportDir', 'conferenceFilterEvidenceRunsDir']) {
@@ -90,7 +92,8 @@ function main(argv = process.argv.slice(2), dependencies = {}) {
     else if (options.command === 'apply') {
         const applyOptions = { evidenceRunsRoot: files.conferenceFilterEvidenceRunsDir,
             runId: options.runId, discoveryHandle: handle, apply: true, limit: options.limit,
-            all: options.all, expectedTotal: options.expectedTotal, concurrency: options.concurrency };
+            all: options.all, expectedTotal: options.expectedTotal, concurrency: options.concurrency,
+            evidenceMode: options.evidenceMode };
         if (options.concurrency > 1) return applyConcurrent(applyOptions).then(printResult);
         result = evidence.prepareEvidence(applyOptions);
     }

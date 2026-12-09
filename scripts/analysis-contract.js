@@ -2442,13 +2442,17 @@ function validateCoreSummarySemanticContract(analysis, options = {}) {
     const executiveExplicitBoundary = useExecutiveAbstract && !executiveNoLimitDisclaimer
         && boundaryParagraphs.some((paragraph, paragraphIndex) => {
             const isLastParagraph = paragraphIndex === boundaryParagraphs.length - 1;
+            const paragraphNegatesBoundary = /(?:并非不覆盖|不是不覆盖|并非不涵盖|不是不涵盖|无需再做[^。！？!?\n]{0,40}验证)/u.test(paragraph);
             return paragraph.split(/[。！？!?\n]/u).some(sentence => {
                 const trimmedSentence = sentence.trim();
                 if (!trimmedSentence) return false;
-                if (/(?:并非仅在|不是仅在|并非仅见|不限于|不会漏检|不易漏检|不存在域差异)/u.test(trimmedSentence)) {
+                if (/(?:并非仅在|不是仅在|并非仅见|不限于|不会漏检|不易漏检|不存在域差异|并非不覆盖|不是不覆盖|并非不涵盖|不是不涵盖|无需再做[^。！？!?\n]{0,40}验证)/u.test(trimmedSentence)) {
                     return false;
                 }
-                if (/(?:成立于|成立依赖|成立前提|域差异|易漏检|依赖[^。！？!?\n]{0,12}前提)/u.test(trimmedSentence)) {
+                if (/(?:成立依赖|成立前提|域差异|易漏检|依赖[^。！？!?\n]{0,12}前提)/u.test(trimmedSentence)) {
+                    return true;
+                }
+                if (/成立于/u.test(trimmedSentence) && !paragraphNegatesBoundary) {
                     return true;
                 }
                 const inBoundaryContext = isLastParagraph || conclusionFramedPattern.test(trimmedSentence);

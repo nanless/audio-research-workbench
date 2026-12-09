@@ -144,7 +144,9 @@ test('原清单只能配对原来源条目；新核心清单声明独立的准�
     assert.deepEqual(fs.readFileSync(f.options.manifestPath), manifestBytes);
     assert.deepEqual(fs.readFileSync(f.manifest.records[0].file), recordBytes);
     const coreFormats = correctionFormat.sourceFormatsForBatch(codec.recordHeader(api.CORE_BATCH, api.CORE_BATCH), api.CORE_CONTRACT);
-    assert.deepEqual(coreFormats.coreSummaryFormat, require('../scripts/lib/core-summary-format').currentHeader());
+    const coreSummaryFormat = require('../scripts/lib/core-summary-format');
+    assert.equal(coreFormats.coreSummaryFormat.contract, 'core-summary');
+    assert.equal(coreSummaryFormat.isExecutiveAbstractHeader(coreFormats.coreSummaryFormat), true);
     assert.notEqual(coreFormats.coreStageProvenanceFormat.contract, coreFormats.provenanceFormat.contract);
 });
 

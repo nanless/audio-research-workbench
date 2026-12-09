@@ -7,6 +7,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync, spawn } = require('node:child_process');
 const { requireExternalRuntime } = require('./env-loader.js');
+const {
+    SERIAL_JS_TEST_FILES,
+    splitJsTestFiles,
+    resolveJsTestConcurrency,
+    buildIsolatedTestEnv
+} = require('./lib/test-runner-helpers.js');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const HUGO_VERSION = '0.160.1';
@@ -50,16 +56,68 @@ function parseOptions(args) {
     return options;
 }
 
-function javascriptShardArguments(shard, root = PROJECT_ROOT) {
+function javascriptShardArguments(shard, root = PROJECT_ROOT, options = {}) {
     // npm test remains authoritative; command changes must never silently
     // reduce the files covered by CI's independently isolated runners.
     const script = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts?.test;
     const tokens = String(script || '').trim().split(/\s+/);
-    if (tokens.slice(0, 3).join(' ') !== 'node --test --test-concurrency=1' || tokens.length < 4) {
-        throw new Error('无法按当前 npm test 命令建立完整 JavaScript 分片');
+    let cursor = 0;
+    while (cursor < tokens.length && /^[A-Z][A-Z0-9_]*=[A-Za-z0-9_.:/-]+$/.test(tokens[cursor])) {
+        cursor += 1;
     }
+    const cmdTokens = tokens.slice(cursor);
+    let runnerMode = null;
+    let pkgConcurrency = null;
+    let patternStartIndex = 0;
+
+    if (cmdTokens[0] === 'node' && cmdTokens[1] === 'scripts/run-js-tests.js') {
+        runnerMode = 'run-js-tests';
+        let idx = 2;
+        while (idx < cmdTokens.length && cmdTokens[idx].startsWith('-')) {
+            const token = cmdTokens[idx];
+            const eqMatch = /^--(?:test-)?concurrency=([1-9]\d*)$/.exec(token);
+            if (eqMatch) {
+                pkgConcurrency = Number(eqMatch[1]);
+                idx += 1;
+            } else if ((token === '--concurrency' || token === '--test-concurrency') && /^[1-9]\d*$/.test(cmdTokens[idx + 1] || '')) {
+                pkgConcurrency = Number(cmdTokens[idx + 1]);
+                idx += 2;
+            } else {
+                throw new Error('无法按当前 npm test 命令建立完整 JavaScript 分片');
+            }
+        }
+        if (idx >= cmdTokens.length) {
+            throw new Error('无法按当前 npm test 命令建立完整 JavaScript 分片');
+        }
+        patternStartIndex = idx;
+    } else {
+        const concurrencyMatch = /^--test-concurrency=([1-9]\d*)$/.exec(cmdTokens[2] || '');
+        if (cmdTokens[0] !== 'node' || cmdTokens[1] !== '--test' || !concurrencyMatch || cmdTokens.length < 4) {
+            throw new Error('无法按当前 npm test 命令建立完整 JavaScript 分片');
+        }
+        runnerMode = 'node-test';
+        pkgConcurrency = Number(concurrencyMatch[1]);
+        patternStartIndex = 3;
+    }
+
+    const hasExplicitConcurrency = options.concurrency !== undefined
+        || (process.env.PD_TEST_CONCURRENCY !== undefined && String(process.env.PD_TEST_CONCURRENCY).trim() !== '');
+    const resolvedConcurrency = options.concurrency !== undefined
+        ? resolveJsTestConcurrency({ concurrency: options.concurrency })
+        : resolveJsTestConcurrency(process.env);
+    let effectiveConcurrency;
+    if (hasExplicitConcurrency) {
+        effectiveConcurrency = resolvedConcurrency;
+    } else if (pkgConcurrency === 1) {
+        effectiveConcurrency = 1;
+    } else if (pkgConcurrency !== null) {
+        effectiveConcurrency = Math.max(1, Math.min(pkgConcurrency, resolvedConcurrency));
+    } else {
+        effectiveConcurrency = resolvedConcurrency;
+    }
+
     const testFiles = [];
-    for (const pattern of tokens.slice(3)) {
+    for (const pattern of cmdTokens.slice(patternStartIndex)) {
         if (!/^[\w/-]+\/\*\.test\.js$/.test(pattern) || pattern.split('/').includes('..')) {
             throw new Error(`npm test 含不支持的分片模式: ${pattern}`);
         }
@@ -72,7 +130,8 @@ function javascriptShardArguments(shard, root = PROJECT_ROOT) {
         testFiles.push(...entries.map(entry => `${directory}/${entry.name}`));
     }
     if (new Set(testFiles).size !== testFiles.length) throw new Error('npm test 分片模式重复覆盖测试文件');
-    return ['--test', '--test-concurrency=1', `--test-shard=${shard}`, ...testFiles];
+    const runnerEntry = runnerMode === 'run-js-tests' ? 'scripts/run-js-tests.js' : '--test';
+    return [runnerEntry, `--test-concurrency=${effectiveConcurrency}`, `--test-shard=${shard}`, ...testFiles];
 }
 
 function collectSourceFiles(root = PROJECT_ROOT) {
@@ -116,12 +175,12 @@ function buildVerificationPlan(options, files) {
             : { group: '三流程与旧记录兼容的全部 JavaScript 测试', command: 'npm', args: ['test'] });
         for (const directory of suite === 'all' || suite === 'python' ? ['tests/python', 'manual/tests/python'] : []) {
             plan.push({ group: `Python 测试：${directory}`, command: 'bash', args: [
-                'scripts/python-runtime.sh', '-m', 'unittest', 'discover', '-s', directory, '-p', 'test_*.py'
+                'scripts/python-runtime.sh', 'scripts/run_python_tests.py', '--discover', directory, 'test_*.py'
             ] });
         }
         if (suite === 'all' || suite === 'python') {
             plan.push({ group: 'Python 测试：tests/reader_pdf_*_test.py', command: 'bash', args: [
-                'scripts/python-runtime.sh', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'reader_pdf_*_test.py'
+                'scripts/python-runtime.sh', 'scripts/run_python_tests.py', '--discover', 'tests', 'reader_pdf_*_test.py'
             ] });
         }
     }
@@ -242,7 +301,7 @@ async function main(args = process.argv.slice(2)) {
     requireExternalRuntime('verify-project.js');
     const options = parseOptions(args);
     if (options.help) {
-        console.log('用法: npm run verify -- [--allow-empty] [--quick] [--suite all|javascript|python|static] [--shard I/N]\n默认: 固定 Hugo + 全仓语法 + 全套 JS/Python 测试 + 只读数据验证。\n--suite: CI独立runner分套件；单套件或单分片不是完整验收。\n--shard: 仅JavaScript套件，按npm test完整文件集划分，片内仍串行。\n--allow-empty: 仅 CI 或没有运行数据的干净检出目录可显式允许空数据。\n--quick: 仅语法与只读数据验证；不是完整验收，不运行单元测试或 Hugo。');
+        console.log('用法: npm run verify -- [--allow-empty] [--quick] [--suite all|javascript|python|static] [--shard I/N]\n默认: 固定 Hugo + 全仓语法 + 全套 JS/Python 测试 + 只读数据验证。\n--suite: CI独立runner分套件；单套件或单分片不是完整验收。\n--shard: 仅JavaScript套件，按npm test完整文件集划分，片内按受控并发执行（PD_TEST_CONCURRENCY 可覆写）。\n--allow-empty: 仅 CI 或没有运行数据的干净检出目录可显式允许空数据。\n--quick: 仅语法与只读数据验证；不是完整验收，不运行单元测试或 Hugo。');
         return;
     }
     const partial = options.suite !== 'all';
@@ -256,8 +315,10 @@ async function main(args = process.argv.slice(2)) {
     const plan = buildVerificationPlan(options, files);
     const cacheDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-digest-verify-pycache-'));
     try {
-        const env = { ...process.env, PYTHONPYCACHEPREFIX: cacheDirectory,
-            ...(needHugo ? { REQUIRE_HUGO_INTEGRATION_TESTS: '1' } : {}) };
+        const env = buildIsolatedTestEnv(process.env, PROJECT_ROOT, {
+            PYTHONPYCACHEPREFIX: cacheDirectory,
+            ...(needHugo ? { REQUIRE_HUGO_INTEGRATION_TESTS: '1' } : {})
+        });
         let index = 0;
         let previousGroup = null;
         while (index < plan.length) {
@@ -288,4 +349,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { HUGO_VERSION, parseOptions, collectSourceFiles, buildVerificationPlan, requiresPinnedHugo, executeCommand, executeSyntaxStepsParallel, assertPinnedHugo, javascriptShardArguments };
+module.exports = { HUGO_VERSION, SERIAL_JS_TEST_FILES, parseOptions, collectSourceFiles, buildVerificationPlan, requiresPinnedHugo, executeCommand, executeSyntaxStepsParallel, assertPinnedHugo, splitJsTestFiles, resolveJsTestConcurrency, buildIsolatedTestEnv, javascriptShardArguments };

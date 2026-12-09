@@ -59,6 +59,8 @@ function runConfigCheckJson(args) {
 function withIsolatedConfigEnv(extraLines, fn) {
     const projectRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'r1-w1-cfg-'));
     const scriptsDir = path.join(projectRoot, 'scripts');
+    const prevIsolate = process.env.PD_TEST_ISOLATE_ENV;
+    delete process.env.PD_TEST_ISOLATE_ENV;
     try {
         fs.mkdirSync(path.join(scriptsDir, 'lib'), { recursive: true });
         fs.copyFileSync(path.join(ROOT, 'scripts', 'config.js'), path.join(scriptsDir, 'config.js'));
@@ -71,6 +73,8 @@ function withIsolatedConfigEnv(extraLines, fn) {
         const tempConfigPath = path.join(scriptsDir, 'config.js');
         return fn(require(tempConfigPath));
     } finally {
+        if (prevIsolate === undefined) delete process.env.PD_TEST_ISOLATE_ENV;
+        else process.env.PD_TEST_ISOLATE_ENV = prevIsolate;
         fs.rmSync(projectRoot, { recursive: true, force: true });
     }
 }

@@ -546,6 +546,111 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
         )
         self.assertLess(time.monotonic() - t1, 2.0)
 
+    def test_math_fallback_ci_gate_blocks_pages_on_or_after_2026_11_26_and_preserves_legacy(self):
+        import datetime
+
+        inline_fb = '<p>行内降级 <code class="math-fallback">\\upphi</code>。</p>'
+        block_fb = '<div><code class="math-fallback">k^* = 1.\\vskip-5.0pt</code></div>'
+        valid_only = f'<p>正常 {KATEX_INLINE_DOLLAR}</p>{KATEX_DISPLAY_DOLLAR_AND_SVG}'
+        escaped_literal = '<p><code>&lt;code class="math-fallback"&gt;x&lt;/code&gt;</code></p>'
+
+        # allow_math_fallback=False must reject block math-fallback while keeping katex-display.
+        self.assertEqual(
+            gate.extract_rendered_display_formulas(KATEX_DISPLAY_DOLLAR_AND_SVG + block_fb, allow_math_fallback=False),
+            [r'\frac{\text{\$50}}{x^{**}}'],
+        )
+        self.assertEqual(
+            gate.extract_rendered_display_formulas(block_fb, allow_math_fallback=False),
+            [],
+        )
+
+        def run_with_date(body_html, *, fm_date=None, source_path='katex-reader.md',
+                          head_extra='', is_reader=True):
+            page = (
+                f'<!doctype html><html><head><title>KaTeX Reader</title>{head_extra}</head>'
+                f'<body><article><div class="post-content">{body_html}</div></article></body></html>'
+            )
+            with tempfile.TemporaryDirectory(prefix='pd-katex-date-gate-') as tmp:
+                output = Path(tmp)
+                stem = Path(source_path).stem
+                target = output / 'posts' / stem / 'index.html'
+                target.parent.mkdir(parents=True)
+                target.write_text(page, encoding='utf-8')
+                fm = {'title': 'KaTeX Reader'}
+                if is_reader:
+                    fm['paper_digest_api_reader_contract'] = 'beginner-researcher-v3'
+                if fm_date is not None:
+                    fm['date'] = fm_date
+                artifact = {'path': source_path, 'frontmatter': fm, 'body': '正文说明。'}
+                return gate.validate_hugo_rendered_html_gate(output, [artifact])
+
+        # date >= 2026-11-26 (string, ISO-8601, datetime.date, filename slug, HTML meta) -> BLOCKED
+        for label, kwargs in (
+            ('fm-2026-11-26-inline', {'fm_date': '2026-11-26'}),
+            ('fm-2026-11-26-iso8601', {'fm_date': '2026-11-26T08:00:00+08:00'}),
+            ('fm-2026-11-26-quoted-iso8601', {'fm_date': '"2026-11-26T08:00:00+08:00"'}),
+            ('fm-2026-12-09-date-obj', {'fm_date': datetime.date(2026, 12, 9)}),
+            ('slug-2026-11-26', {'source_path': 'posts/2026-11-26-paper.md'}),
+            ('meta-published-time', {'head_extra': '<meta property="article:published_time" content="2026-11-26T08:00:00+08:00">'}),
+            ('index-page-2026-12-01', {'fm_date': '2026-12-01', 'source_path': 'posts/2026-12-01.md', 'is_reader': False}),
+            ('index-page-meta-only', {
+                'source_path': 'posts/daily-summary.md',
+                'head_extra': '<meta property="article:published_time" content="2026-11-26T08:00:00+08:00">',
+                'is_reader': False,
+            }),
+        ):
+            for snippet in (inline_fb, block_fb):
+                with self.subTest(label=label, snippet=snippet[:30]):
+                    issues = run_with_date(snippet, **kwargs)
+                    self.assertTrue(any('math-fallback' in item for item in issues), (label, issues))
+
+        # Valid KaTeX SSR and escaped literal text pass on date >= 2026-11-26.
+        self.assertEqual(run_with_date(valid_only, fm_date='2026-12-09'), [])
+        self.assertEqual(run_with_date(escaped_literal, fm_date='2026-12-09'), [])
+
+        # Legacy pages (< 2026-11-26, including ISO-8601) and undated cold-replay fixtures still pass.
+        for legacy_kw in (
+            {'fm_date': '2026-11-25'},
+            {'fm_date': '2026-11-25T23:59:59+08:00'},
+            {'source_path': 'posts/2026-10-15-old.md'},
+            {},
+        ):
+            for snippet in (inline_fb, block_fb):
+                with self.subTest(legacy=legacy_kw, snippet=snippet[:30]):
+                    self.assertEqual(run_with_date(snippet, **legacy_kw), [])
+
+        # publish-to-blog.py v4 display-formula wrapper also rejects math-fallback on date >= 2026-11-26.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_publish_to_blog import publish_to_blog as publisher
+        tex_fb = r'k^* = 1.\vskip-5.0pt'
+        for date_val, expect_blocked in (('2026-11-25', False), ('2026-11-26', True)):
+            with tempfile.TemporaryDirectory(prefix='pd-katex-v4-date-') as tmp:
+                output = Path(tmp)
+                target = output / 'posts' / 'v4-fallback-check' / 'index.html'
+                target.parent.mkdir(parents=True)
+                target.write_text(
+                    f'<html><body><div class="post-content"><h2>深度解读</h2>'
+                    f'<code class="math-fallback">{tex_fb}</code></div></body></html>',
+                    encoding='utf-8',
+                )
+                artifact = {
+                    'path': '/tmp/v4-fallback-check.md',
+                    'frontmatter': {
+                        'title': 'V4 Fallback Date Check',
+                        'date': date_val,
+                        'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                        'paper_digest_api_reader_source_binding_contract': 'api-reader-source-bindings-v4',
+                        'paper_digest_api_reader_source_formula_count': 1,
+                    },
+                    'body': f'## 深度解读\n\n\\[{tex_fb}\\]\n',
+                }
+                v4_issues = publisher.validate_hugo_rendered_html_gate(output, [artifact])
+                if expect_blocked:
+                    self.assertTrue(any('math-fallback' in item for item in v4_issues), v4_issues)
+                    self.assertTrue(any('第 1 个展示公式' in item for item in v4_issues), v4_issues)
+                else:
+                    self.assertEqual(v4_issues, [])
+
 
 if __name__ == '__main__':
     unittest.main()

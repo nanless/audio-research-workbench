@@ -140,7 +140,8 @@ test('reader.json registers historical fingerprints and cohesive-functional-v4 /
         requiredProfile: format.INTEGRATED,
         compileCurrent: true,
         editorialProfile: format.STRUCTURED_V5_EDITORIAL,
-        compiledPlanHeader: v5Plan
+        compiledPlanHeader: v5Plan,
+        legacyNarrativeNumeralReplay: true
     });
     assert.deepEqual(format.draftHeaderForSavedPlan(v5Plan), v5Draft);
 
@@ -163,14 +164,16 @@ test('reader.json registers historical fingerprints and cohesive-functional-v4 /
         requiredProfile: format.INTEGRATED,
         compileCurrent: true,
         editorialProfile: format.LEGACY_INTEGRATED,
-        compiledPlanHeader: oldPlan
+        compiledPlanHeader: oldPlan,
+        legacyNarrativeNumeralReplay: true
     });
     assert.deepEqual(format.draftHeaderForSavedPlan(oldPlan), oldDraft);
     assert.deepEqual(format.compilationOptionsForSavedPlan(v4Plan), {
         requiredProfile: format.INTEGRATED,
         compileCurrent: true,
         editorialProfile: format.COHESIVE_EDITORIAL,
-        compiledPlanHeader: v4Plan
+        compiledPlanHeader: v4Plan,
+        legacyNarrativeNumeralReplay: true
     });
     assert.deepEqual(format.draftHeaderForSavedPlan(v4Plan), v4Draft);
     assert.deepEqual(format.compilationOptionsForSavedPlan(currentPlan), {

@@ -110,7 +110,7 @@ from publish_common import (
     parse_markdown_images,
     extract_all_tags, score_emoji, format_medal, build_paper_meta,
     fix_latex_delimiters, escape_residual_prose_dollars, escape_html_like_tags, fix_image_markdown,
-    clean_author_affiliation_display, normalize_cjk_latin_spacing,
+    clean_author_affiliation_display,
     truncate_base64_datauri, fix_yaml_double_commas, strip_raw_inline_html,
     fix_empty_markdown_links, dedupe_image_alts, fix_yaml_unbalanced_quotes,
     _split_starting_frontmatter,
@@ -197,6 +197,7 @@ from markdown_hugo_gate import (
     rendered_page_candidates as _rendered_page_candidates,
     rendered_article_fragment as _rendered_article_fragment,
     extract_rendered_display_formulas as _extract_rendered_display_formulas,
+    math_fallback_forbidden_for_page as _math_fallback_forbidden_for_page,
 )
 
 
@@ -1235,6 +1236,43 @@ def has_unconverted_dollar_math(content):
             if currency_start.match(inner):
                 continue
             return True
+    return False
+
+
+def _has_residual_stray_prose_dollars(content):
+    """检测不含成对公式但仍存在残余非公式裸 $（如 US$12,000、代码段后游离 $、单个 $5）。
+
+    排除 YAML frontmatter、围栏/行内代码、URL、已转换公式、表格行，以及
+    has_unconverted_dollar_math 已豁免的成对中文纯金额区间（如“预算约 $100 至 $200 美元”）。
+    """
+    if not content or '$' not in content:
+        return False
+    _, _, _, _, body = _split_starting_frontmatter(str(content))
+    if '$' not in body:
+        return False
+    scannable, _ = _strip_code_for_review_scan(body)
+    scannable = re.sub(
+        r'(?<!\\)\\\([\s\S]*?\\\)|(?<!\\)\\\[[\s\S]*?\\\]|https?://[^\s<>()]+',
+        ' ',
+        scannable,
+    )
+    dollar_re = re.compile(r'(?<!\\)((?:\\\\)*)(?<!\$)\$(?!\$)')
+    for line in scannable.splitlines():
+        if line.lstrip().startswith('|'):
+            continue
+        dollars = list(dollar_re.finditer(line))
+        if not dollars:
+            continue
+        if len(dollars) % 2 == 1:
+            return True
+        for match in dollars:
+            dollar_pos = match.end() - 1
+            prev_ch = line[dollar_pos - 1] if dollar_pos > 0 else ''
+            next_ch = line[dollar_pos + 1] if dollar_pos + 1 < len(line) else ''
+            if prev_ch.isascii() and prev_ch.isalpha():
+                return True
+            if not (next_ch.isascii() and next_ch.isdigit()):
+                return True
     return False
 
 
@@ -5857,10 +5895,9 @@ def _build_api_reader_display_fields(paper, payload=None, *, source_text=None):
         paper, plan=payload['plan'],
         resources=payload['resourceIdentityProof']['resources'], parsed=parsed, source_text=source_text,
     )
-    # 汇总页展示投影：中英文技术词边界补空格后，页面与核验共用同一字符串。
     return {
-        'summary': normalize_cjk_latin_spacing(decision['summary']),
-        'opensource': normalize_cjk_latin_spacing(decision['resourceBlock']),
+        'summary': decision['summary'],
+        'opensource': decision['resourceBlock'],
         'scoringReason': decision['scoringBlock'],
     }
 
@@ -6073,20 +6110,7 @@ def _index_figure_preview(paper, reader_article, api_reader=None):
 
     ordered_candidates = sorted(candidates_in_article, key=_hero_sort_key)
     for _order_idx, source_url, figure in ordered_candidates:
-        # 汇总页的 alt 用图注首句作真实说明；无图注才退回通用占位。
-        figure_caption = re.sub(r'\s+', ' ', str((figure or {}).get('caption') or '')).strip() \
-            if isinstance(figure, dict) else ''
-        figure_label = re.sub(r'\s+', ' ', str((figure or {}).get('label') or '')).strip() \
-            if isinstance(figure, dict) else ''
-        if figure_caption:
-            caption_body = figure_caption
-            if figure_label and caption_body.startswith(figure_label):
-                caption_body = caption_body[len(figure_label):].lstrip()
-            alt_text = f'原论文{figure_label or "配图"}：{caption_body[:80]}'
-            alt_text = alt_text.replace('[', '（').replace(']', '）')
-            neutral_image = f'![{alt_text}]({source_url})'
-        else:
-            neutral_image = f'![原论文配图（完整图注与解读见独立文章）]({source_url})'
+        neutral_image = f'![原论文配图（完整图注与解读见独立文章）]({source_url})'
         if isinstance(figure, dict) and (
                 'inlineSvgSourceSha256' in figure or 'inlineSvgRenderContract' in figure
                 or bool(urlparse(source_url).fragment)
@@ -6099,16 +6123,6 @@ def _index_figure_preview(paper, reader_article, api_reader=None):
             if len(candidates) != 1:
                 raise PublishDataValidationError('汇总内联图必须对应唯一已验证的像素资产。')
             asset = candidates[0]
-            explicit_page = ((asset.get('derivedAssetProof') or {}).get('explicitPdfPage')
-                             if isinstance(asset.get('derivedAssetProof'), dict) else None)
-            if isinstance(explicit_page, dict) and explicit_page.get('printedNumberMismatch'):
-                pdf_number = explicit_page.get('pdfPrintedFigureNumber')
-                caption_body = re.sub(
-                    r'^(?:Figure|Fig\.?)\s+(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*\s*[:.]\s*',
-                    '', figure_caption).strip()
-                alt_text = f'原论文 Figure {pdf_number}：{caption_body[:80]}'
-                alt_text = alt_text.replace('[', '（').replace(']', '）')
-                neutral_image = f'![{alt_text}]({source_url})'
             pixel_sha = figure.get('assetSha256')
             if asset.get('derivedAssetProof') is not None:
                 # Recompute from the original source/Reader rather than trusting
@@ -6737,8 +6751,7 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
         md += "---\n\n"
 
     return sanitize_markdown_for_publish(
-        normalize_cjk_latin_spacing(
-            normalize_digest_index_preserving_decision_blocks(md))
+        normalize_digest_index_preserving_decision_blocks(md)
     )
 
 
@@ -9624,9 +9637,15 @@ def review_and_fix_post(file_path, paper=None, *, dry_run=False, source_content=
         latex_prefix = opening + frontmatter + sep + closing
         issues.append("发现未转换的 LaTeX 行内公式")
         content = latex_prefix + fix_latex_delimiters(latex_body)
-    # 两种残余美元符号不是公式定界符：币种前缀（US$12,000）与代码段后的游离 $。
-    # 转义成字面美元符号，渲染结果不变，也满足 Hugo 格式闸对裸 $ 的要求。
-    content = escape_residual_prose_dollars(content)
+    # 独立于成对公式检查：处理单独出现的残余非公式 $（如 US$12,000、代码段后的游离 $），
+    # 先分离 YAML frontmatter 防止改写元数据，仅在正文确实发生转义时记录修改。
+    if _has_residual_stray_prose_dollars(content):
+        opening, frontmatter, sep, closing, latex_body = _split_starting_frontmatter(content)
+        latex_prefix = opening + frontmatter + sep + closing
+        escaped_body = escape_residual_prose_dollars(latex_body)
+        if escaped_body != latex_body:
+            issues.append("发现未转义的残余美元符号，已转义")
+            content = latex_prefix + escaped_body
 
     # Hugo 数学分隔符本身已经负责渲染；外围反引号会把公式重新变成代码。
     backticked_math = re.compile(
@@ -11645,7 +11664,14 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             continue  # 共用的 Hugo 页面检查会报告无法找到唯一渲染页面的问题。
         raw_article_html = _rendered_article_fragment(candidates[0][1])
         rendered_fragment = html.unescape(raw_article_html)
-        rendered_display_formulas = _extract_rendered_display_formulas(raw_article_html)
+        forbid_math_fallback = _math_fallback_forbidden_for_page(
+            frontmatter, artifact.get('path'), candidates[0][1],
+        )
+        rendered_display_formulas = (
+            _extract_rendered_display_formulas(raw_article_html, allow_math_fallback=False)
+            if forbid_math_fallback
+            else _extract_rendered_display_formulas(raw_article_html)
+        )
         if rendered_display_formulas is None:
             issues.append(f'{label} Hugo HTML 展示公式节点解析失败')
             continue
@@ -11686,7 +11712,8 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             # 就不会把尖括号运算符当成原始 HTML。原始 MathJax 透传模式
             # 下 Hugo 输出解码后的字面 `\[...\]`；KaTeX SSR 模式下
             # Goldmark passthrough 原样传递 `.Inner` 到 `<annotation
-            # encoding="application/x-tex">` 或块级 `<code class="math-fallback">`。
+            # encoding="application/x-tex">`（仅 `date < 2026-11-26` 的历史页面
+            # 冷重放允许块级 `<code class="math-fallback">`；新页面与门户 CI 对齐禁止降级）。
             # 两种模式合计计数必须恰好为 1，防止丢失或重复渲染。
             rendered_block = html.unescape(unescaped_shortcode_block)
             raw_count = rendered_fragment.count(rendered_block)
@@ -13138,6 +13165,10 @@ def _javascript_json_utf8(value):
     serialized = json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
     )
+    try:
+        return serialized.encode('utf-8')
+    except UnicodeEncodeError:
+        pass
     normalized = []
     index = 0
     while index < len(serialized):
@@ -13162,6 +13193,10 @@ def _javascript_json_utf8(value):
 
 def _javascript_string_utf8(value):
     """按 Node 的 Buffer.from(value, 'utf8') 来编码 Python 字符串。"""
+    try:
+        return value.encode('utf-8')
+    except UnicodeEncodeError:
+        pass
     normalized = []
     index = 0
     while index < len(value):

@@ -718,6 +718,67 @@ class FileLockHeartbeatProcessRaceTest(unittest.TestCase):
                 self.assertTrue(path_config._lock_snapshot_reclaimable(snapshot, 600))
             self.assertTrue(path_config._lock_remove(snapshot))
 
+    def test_ctime_metadata_touch_does_not_break_renew_or_release_while_replacement_fails_closed(self):
+        import time
+        import path_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'transaction'
+            lock_path = Path(f'{target}.lock')
+            owner_file = lock_path / 'owner.json'
+
+            # 1) Direct _lock_renew survives st_ctime_ns change (chmod) and mtime touch.
+            snapshot = path_config._lock_create(lock_path, 60)
+            before_stat = owner_file.lstat()
+            time.sleep(0.01)
+            os.chmod(owner_file, 0o640)
+            os.chmod(owner_file, 0o600)
+            after_chmod = owner_file.lstat()
+            self.assertGreater(after_chmod.st_ctime_ns, before_stat.st_ctime_ns)
+            self.assertEqual(after_chmod.st_mtime_ns, before_stat.st_mtime_ns)
+            renewed = path_config._lock_renew(snapshot)
+            self.assertEqual(renewed['identity'], snapshot['identity'])
+            self.assertEqual(renewed['owner']['identity'], snapshot['owner']['identity'])
+            self.assertEqual(renewed['owner']['record']['token'], snapshot['owner']['record']['token'])
+            self.assertNotEqual(renewed['owner']['record']['heartbeatAt'],
+                                snapshot['owner']['record']['heartbeatAt'])
+
+            # 2) Same-inode genuine tampering (different token/bytes) MUST still fail closed with field diff.
+            tampered = dict(renewed['owner']['record'], token='tampered-token')
+            owner_file.write_text(json.dumps(tampered, indent=2) + '\n', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'owner_token'):
+                path_config._lock_renew(renewed)
+            # Restoration of exact original bytes still fails if replaced by a new inode.
+            tmp_replacement = Path(tmp) / 'replacement-owner.json'
+            tmp_replacement.write_bytes(renewed['owner']['bytes'])
+            os.replace(tmp_replacement, owner_file)
+            with self.assertRaisesRegex(RuntimeError, 'owner_.*identity'):
+                path_config._lock_renew(renewed)
+            # _lock_remove(own_lock=True) must NOT delete the replaced inode!
+            self.assertFalse(path_config._lock_remove(renewed, own_lock=True))
+            self.assertTrue(lock_path.exists())
+            shutil.rmtree(lock_path)
+
+            # 3) Full file_lock heartbeat survives ctime touch and cleans up lock on exit without error.
+            with file_lock(target, timeout_seconds=1, stale_seconds=0.15):
+                self.assertTrue(owner_file.is_file())
+                os.chmod(owner_file, 0o640)
+                os.chmod(owner_file, 0o600)
+                time.sleep(0.15)
+            self.assertFalse(lock_path.exists())
+
+            # 4) Hard-linked owner.json (st_nlink == 2) MUST fail closed during _lock_renew.
+            snapshot2 = path_config._lock_create(lock_path, 60)
+            hardlink = Path(tmp) / 'hardlinked-owner.json'
+            os.link(owner_file, hardlink)
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'owner_nlink'):
+                    path_config._lock_renew(snapshot2)
+            finally:
+                hardlink.unlink(missing_ok=True)
+            self.assertTrue(path_config._lock_remove(snapshot2, own_lock=True))
+            self.assertFalse(lock_path.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

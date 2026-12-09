@@ -54,6 +54,7 @@ require('../../scripts/fetch-huggingface-papers').fetchHuggingFacePapers = async
     result._sourceHealth = health(options.boundary, true);
     return result;
 };
+require('../../scripts/fetch-huggingface-papers').enrichPapersWithHuggingFaceDetails = async selected => selected;
 
 const events = [];
 const daily = require('../../scripts/lib/daily-fresh-source-plan');

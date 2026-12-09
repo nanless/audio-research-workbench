@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const PROJECT_ROOT = path.join(__dirname, '..');
@@ -212,9 +213,64 @@ function readEnvFileStrict(envFile, { enforcePermissions = false } = {}) {
     }
 }
 
+function realpathOrResolve(targetPath) {
+    const resolved = path.resolve(String(targetPath || ''));
+    try {
+        return fs.realpathSync(resolved);
+    } catch {
+        try {
+            return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+        } catch {
+            return resolved;
+        }
+    }
+}
+
+function isInsideDirectory(candidatePath, directoryPath) {
+    const rel = path.relative(directoryPath, candidatePath);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function shouldIsolateEnvFile(origEnvFile, resolvedEnvFile) {
+    if (process.env.PD_TEST_ISOLATE_ENV !== '1') return false;
+    const normalizedTarget = realpathOrResolve(resolvedEnvFile);
+    const isolateFile = String(process.env.PD_TEST_ISOLATE_ENV_FILE || '').trim();
+    if (isolateFile) {
+        return normalizedTarget === realpathOrResolve(isolateFile);
+    }
+    if (origEnvFile) return false;
+    const tmpRoot = realpathOrResolve(os.tmpdir());
+    if (isInsideDirectory(normalizedTarget, tmpRoot)) return false;
+    if (process.platform === 'darwin' && isInsideDirectory(normalizedTarget, realpathOrResolve('/tmp'))) {
+        return false;
+    }
+    return true;
+}
+
+const ISOLATED_TEST_PRESERVED_KEYS = Object.freeze([
+    'PD_TEST_ISOLATE_ENV',
+    'PD_TEST_ISOLATE_ENV_FILE',
+    'PAPER_ANALYZER_ENDPOINT',
+    'PAPER_ANALYZER_API_KEY',
+    'PAPER_ANALYZER_MODEL',
+    'PAPER_ANALYZER_SECONDARY_ENDPOINT',
+    'PAPER_ANALYZER_SECONDARY_API_KEY',
+    'PAPER_ANALYZER_SECONDARY_MODEL'
+]);
+
+const ISOLATED_TEST_FALLBACK_PLACEHOLDERS = Object.freeze({
+    PAPER_ANALYZER_ENDPOINT: 'https://example.invalid/v1',
+    PAPER_ANALYZER_API_KEY: 'test-placeholder-not-a-secret',
+    PAPER_ANALYZER_MODEL: 'muse-spark-1.3-contributor'
+});
+
 function parseEnvFile(envFile) {
-    envFile = resolveEnvFile(envFile);
-    const envContent = readEnvFileStrict(envFile, { enforcePermissions: true });
+    const origEnvFile = envFile;
+    const resolved = resolveEnvFile(envFile);
+    if (shouldIsolateEnvFile(origEnvFile, resolved)) {
+        return {};
+    }
+    const envContent = readEnvFileStrict(resolved, { enforcePermissions: true });
     if (envContent === null) return {};
     return parseEnvContent(envContent);
 }
@@ -232,7 +288,15 @@ function loadProjectEnv(envFile) {
     for (const key of PROCESS_INPUT_KEYS) {
         if (process.env[key] !== undefined) processInputs[key] = process.env[key];
     }
-    const parsed = parseEnvFile(envFile);
+    const resolved = resolveEnvFile(envFile);
+    const isolated = shouldIsolateEnvFile(envFile, resolved);
+    const preservedIsolated = {};
+    if (isolated) {
+        for (const key of ISOLATED_TEST_PRESERVED_KEYS) {
+            if (process.env[key] !== undefined) preservedIsolated[key] = process.env[key];
+        }
+    }
+    const parsed = isolated ? {} : parseEnvFile(envFile);
 
     for (const key of Object.keys(process.env)) {
         if (isProjectEnvKey(key)) {
@@ -242,6 +306,16 @@ function loadProjectEnv(envFile) {
 
     for (const [key, val] of Object.entries(parsed)) {
         process.env[key] = val;
+    }
+    if (isolated) {
+        for (const [key, val] of Object.entries(preservedIsolated)) {
+            process.env[key] = val;
+        }
+        if (process.env.NODE_TEST_CONTEXT) {
+            for (const [key, val] of Object.entries(ISOLATED_TEST_FALLBACK_PLACEHOLDERS)) {
+                if (!process.env[key]) process.env[key] = val;
+            }
+        }
     }
     for (const [key, val] of Object.entries(processInputs)) {
         process.env[key] = val;

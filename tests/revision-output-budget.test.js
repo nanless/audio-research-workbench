@@ -19,7 +19,7 @@ describe('完整分析审校的输出容量', () => {
         assert.equal(calls.length, 1);
         assert.equal(calls[0].budget, Config.ANALYSIS_CONFIG.revisionMaxTokens);
         assert.equal(calls[0].options.usageContext.stage, 'revision');
-        assert.match(calls[0].messages[0].content, /以下 13 个一级章节/);
+        assert.match(calls[0].messages[0].content, /按顺序各输出一次 13 个一级章节/);
         assert.match(calls[0].messages[0].content, /本次证据/);
         assert.equal(deep.classifyModelRequestError(failure).retryable, false);
     });

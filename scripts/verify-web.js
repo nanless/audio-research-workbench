@@ -82,16 +82,56 @@ const MAX_REDIRECTS = 5;
 const DEFAULT_VERIFY_CONCURRENCY = 8;
 const DEFAULT_WAIT_SECONDS = 1200;
 const CORRUPTED_TITLE_RE = /\{\{|\}\}|\\\(|\\\)|\\\[|\\\]|\\"/;
+const MATH_FALLBACK_ZERO_SINCE = '2026-11-26';
+const MATH_FALLBACK_RE = /<code\b[^>]*\bclass\s*=\s*(?:"[^"]*\bmath-fallback\b[^"]*"|'[^']*\bmath-fallback\b[^']*'|math-fallback\b)/i;
+const HTML_PUBLISHED_DATE_PATTERNS = [
+    /<meta\b[^>]*\bproperty\s*=\s*["']article:published_time["'][^>]*\bcontent\s*=\s*["'](\d{4}-\d{2}-\d{2})/i,
+    /<meta\b[^>]*\bcontent\s*=\s*["'](\d{4}-\d{2}-\d{2})[^"']*["'][^>]*\bproperty\s*=\s*["']article:published_time["']/i,
+    /<meta\b[^>]*\bname\s*=\s*["']date["'][^>]*\bcontent\s*=\s*["'](\d{4}-\d{2}-\d{2})/i,
+    /<meta\b[^>]*\bcontent\s*=\s*["'](\d{4}-\d{2}-\d{2})[^"']*["'][^>]*\bname\s*=\s*["']date["']/i,
+    /<time\b[^>]*\bdatetime\s*=\s*["'](\d{4}-\d{2}-\d{2})/i
+];
+const NON_RETRYABLE_FETCH_ERROR_CODES = new Set([
+    'VERIFY_POLICY_DENIED',
+    'VERIFY_REDIRECT_LIMIT_EXCEEDED',
+    'VERIFY_RESPONSE_TOO_LARGE',
+    'VERIFY_ABORTED'
+]);
+
+function createVerifyError(message, code) {
+    const error = new Error(message);
+    if (code) error.code = code;
+    return error;
+}
+
+function htmlHasMathFallback(html) {
+    return MATH_FALLBACK_RE.test(String(html || ''));
+}
+
+function publishedDateFromHtml(html) {
+    const text = String(html || '');
+    for (const pattern of HTML_PUBLISHED_DATE_PATTERNS) {
+        const match = pattern.exec(text);
+        if (match) return match[1];
+    }
+    return null;
+}
+
+function requiresZeroMathFallback(pageDate) {
+    return typeof pageDate === 'string'
+        && /^\d{4}-\d{2}-\d{2}$/.test(pageDate)
+        && pageDate >= MATH_FALLBACK_ZERO_SINCE;
+}
 
 function assertSafeVerifyUrl(rawUrl, options = {}) {
     let parsed;
     try {
         parsed = new URL(String(rawUrl || ''));
     } catch {
-        throw new Error(`网页核验 URL 不合法：${rawUrl}`);
+        throw createVerifyError(`网页核验 URL 不合法：${rawUrl}`, 'VERIFY_POLICY_DENIED');
     }
     if (parsed.username || parsed.password) {
-        throw new Error(`网页核验 URL 禁止携带凭据：${rawUrl}`);
+        throw createVerifyError(`网页核验 URL 禁止携带凭据：${rawUrl}`, 'VERIFY_POLICY_DENIED');
     }
     const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const isTestLoopback = Boolean(options.allowLoopbackHttp)
@@ -99,12 +139,12 @@ function assertSafeVerifyUrl(rawUrl, options = {}) {
         && (host === '127.0.0.1' || host === '::1');
     if (isTestLoopback) return parsed;
     if (parsed.protocol !== 'https:') {
-        throw new Error(`网页核验仅允许 HTTPS URL：${rawUrl}`);
+        throw createVerifyError(`网页核验仅允许 HTTPS URL：${rawUrl}`, 'VERIFY_POLICY_DENIED');
     }
     const policy = require('./lib/public-network-policy');
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')
         || (policy.isIpLiteral(host) && !policy.isGloballyRoutableIp(host))) {
-        throw new Error(`网页核验拒绝私网或保留主机地址：${host}`);
+        throw createVerifyError(`网页核验拒绝私网或保留主机地址：${host}`, 'VERIFY_POLICY_DENIED');
     }
     return parsed;
 }
@@ -176,7 +216,7 @@ async function readBoundedResponseText(response, maxBytes = MAX_PAGE_BYTES) {
         ? Number.parseInt(String(response.headers.get('content-length') || ''), 10)
         : NaN;
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-        throw new Error(`网页响应体超过大小上限 (${maxBytes} bytes): ${contentLength}`);
+        throw createVerifyError(`网页响应体超过大小上限 (${maxBytes} bytes): ${contentLength}`, 'VERIFY_RESPONSE_TOO_LARGE');
     }
     if (response.body && typeof response.body.getReader === 'function') {
         const reader = response.body.getReader();
@@ -190,7 +230,7 @@ async function readBoundedResponseText(response, maxBytes = MAX_PAGE_BYTES) {
                     total += value.byteLength;
                     if (total > maxBytes) {
                         try { await reader.cancel(); } catch { /* ignore */ }
-                        throw new Error(`网页响应体超过大小上限 (${maxBytes} bytes)`);
+                        throw createVerifyError(`网页响应体超过大小上限 (${maxBytes} bytes)`, 'VERIFY_RESPONSE_TOO_LARGE');
                     }
                     chunks.push(Buffer.from(value));
                 }
@@ -202,7 +242,7 @@ async function readBoundedResponseText(response, maxBytes = MAX_PAGE_BYTES) {
     }
     const html = await response.text();
     if (Buffer.byteLength(String(html || ''), 'utf8') > maxBytes) {
-        throw new Error(`网页响应体超过大小上限 (${maxBytes} bytes)`);
+        throw createVerifyError(`网页响应体超过大小上限 (${maxBytes} bytes)`, 'VERIFY_RESPONSE_TOO_LARGE');
     }
     return html;
 }
@@ -224,7 +264,7 @@ async function resolvePinnedVerifyTarget(parsedUrl, options = {}) {
     const proxyEnabled = Boolean(proxyUrl);
     if (net.isIP(hostname) || publicNetworkPolicy.isIpLiteral(hostname)) {
         if (!publicNetworkPolicy.isGloballyRoutableIp(hostname)) {
-            throw new Error(`网页核验拒绝私网或保留主机地址：${hostname}`);
+            throw createVerifyError(`网页核验拒绝私网或保留主机地址：${hostname}`, 'VERIFY_POLICY_DENIED');
         }
         const address = publicNetworkPolicy.canonicalizeIp(hostname);
         return { hostname, address, family: net.isIPv6(address) ? 6 : 4, proxyUrl };
@@ -234,7 +274,14 @@ async function resolvePinnedVerifyTarget(parsedUrl, options = {}) {
     const addresses = Array.isArray(records)
         ? records.map(item => (typeof item === 'string' ? item : item?.address))
         : [];
-    const selected = publicNetworkPolicy.selectValidatedPublicIp(addresses, { proxyEnabled });
+    let selected;
+    try {
+        selected = publicNetworkPolicy.selectValidatedPublicIp(addresses, { proxyEnabled });
+    } catch (error) {
+        const policyError = createVerifyError(error?.message || `网页核验拒绝非公网目标：${hostname}`, 'VERIFY_POLICY_DENIED');
+        policyError.cause = error;
+        throw policyError;
+    }
     const address = selected.address;
     return { hostname, address, family: net.isIPv6(address) ? 6 : 4, proxyUrl };
 }
@@ -247,7 +294,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
     const port = Number.parseInt(parsedUrl.port, 10) || 443;
 
     if (signal && signal.aborted) {
-        return Promise.reject(signal.reason || new Error('网页核验请求已中止'));
+        return Promise.reject(signal.reason || createVerifyError('网页核验请求已中止', 'VERIFY_ABORTED'));
     }
 
     let proxyAgent = null;
@@ -285,7 +332,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
         let req = null;
         let timer = null;
         const onAbort = () => {
-            const error = signal?.reason || new Error('网页核验请求已中止');
+            const error = signal?.reason || createVerifyError('网页核验请求已中止', 'VERIFY_ABORTED');
             if (req && !req.destroyed) req.destroy(error);
             finish(reject, error);
         };
@@ -301,7 +348,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
         };
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
         timer = setTimeout(() => {
-            const error = new Error(`网页核验请求超时 (${timeoutMs}ms): ${parsedUrl.toString()}`);
+            const error = createVerifyError(`网页核验请求超时 (${timeoutMs}ms): ${parsedUrl.toString()}`, 'VERIFY_REQUEST_TIMEOUT');
             if (req && !req.destroyed) req.destroy(error);
             finish(reject, error);
         }, timeoutMs);
@@ -312,7 +359,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
                 const headers = nodeHeadersView(res.headers || {});
                 const contentLength = Number.parseInt(String(headers.get('content-length') || ''), 10);
                 if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-                    const error = new Error(`网页响应体超过大小上限 (${maxBytes} bytes): ${contentLength}`);
+                    const error = createVerifyError(`网页响应体超过大小上限 (${maxBytes} bytes): ${contentLength}`, 'VERIFY_RESPONSE_TOO_LARGE');
                     res.destroy(error);
                     if (req && !req.destroyed) req.destroy(error);
                     finish(reject, error);
@@ -336,7 +383,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
                     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                     total += buf.length;
                     if (total > maxBytes) {
-                        const error = new Error(`网页响应体超过大小上限 (${maxBytes} bytes)`);
+                        const error = createVerifyError(`网页响应体超过大小上限 (${maxBytes} bytes)`, 'VERIFY_RESPONSE_TOO_LARGE');
                         res.destroy(error);
                         if (req && !req.destroyed) req.destroy(error);
                         finish(reject, error);
@@ -357,7 +404,7 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
                 res.on('error', error => finish(reject, error));
                 res.on('close', () => {
                     if (!ended && !settled) {
-                        finish(reject, new Error('网页核验连接在完整读取前关闭'));
+                        finish(reject, createVerifyError('网页核验连接在完整读取前关闭', 'VERIFY_PREMATURE_CLOSE'));
                     }
                 });
             });
@@ -369,18 +416,21 @@ function requestPinnedHttpsPage(parsedUrl, target, options = {}) {
     });
 }
 
-const TRANSIENT_FETCH_STATUSES = new Set([502, 503, 504]);
-const DEFAULT_FETCH_PAGE_RETRIES = 2;
+const TRANSIENT_FETCH_STATUSES = new Set([404, 429, 502, 503, 504]);
+const DEFAULT_FETCH_PAGE_RETRIES = 3;
 const DEFAULT_FETCH_PAGE_RETRY_BASE_MS = 250;
 
 function isRetryableFetchPageError(error) {
     if (!error) return false;
-    if (error.name === 'AbortError' || error.name === 'TimeoutError') return false;
+    if (error.name === 'AbortError' || error.name === 'PublicNetworkPolicyError') return false;
+    if (error.code && NON_RETRYABLE_FETCH_ERROR_CODES.has(error.code)) return false;
+    if (error.code === 'VERIFY_REQUEST_TIMEOUT' || error.code === 'VERIFY_PREMATURE_CLOSE') return true;
+    if (error.name === 'TimeoutError') return true;
     const message = String(error.message || '');
-    if (message.includes('网页核验') || message.includes('拒绝') || message.includes('私网')
+    if (message.includes('拒绝') || message.includes('私网')
         || message.includes('非公网') || message.includes('保留') || message.includes('禁止')
-        || message.includes('超出上限') || message.includes('超过上限') || message.includes('仅允许')
-        || message.includes('主机名') || message.includes('URL')) {
+        || message.includes('超出上限') || message.includes('超过上限') || message.includes('超过大小上限')
+        || message.includes('仅允许') || message.includes('主机名')) {
         return false;
     }
     return true;
@@ -411,7 +461,7 @@ async function fetchPageOnce(url, options = {}) {
                 response = await requestPinnedHttpsPage(parsed, target, {
                     timeoutMs,
                     maxBytes,
-                    signal,
+                    signal: options.signal,
                     httpsRequestImpl: options.httpsRequestImpl,
                     createProxyAgentImpl: options.createProxyAgentImpl
                 });
@@ -425,10 +475,16 @@ async function fetchPageOnce(url, options = {}) {
             : null;
         if (isDefaultFetch && status >= 300 && status < 400 && location) {
             if (hop === MAX_REDIRECTS) {
-                throw new Error(`网页核验重定向超过上限 (${MAX_REDIRECTS}): ${currentUrl}`);
+                throw createVerifyError(`网页核验重定向超过上限 (${MAX_REDIRECTS}): ${currentUrl}`, 'VERIFY_REDIRECT_LIMIT_EXCEEDED');
             }
             try { await response.body?.cancel?.(); } catch { /* ignore */ }
-            currentUrl = assertSafeVerifyUrl(new URL(location, currentUrl).toString(), options).toString();
+            let nextUrl;
+            try {
+                nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+                throw createVerifyError(`网页核验重定向目标 URL 不合法：${location}`, 'VERIFY_POLICY_DENIED');
+            }
+            currentUrl = assertSafeVerifyUrl(nextUrl, options).toString();
             continue;
         }
         break;
@@ -436,11 +492,29 @@ async function fetchPageOnce(url, options = {}) {
     const status = Number(response?.status || 0);
     if (TRANSIENT_FETCH_STATUSES.has(status)) {
         try { await response.body?.cancel?.(); } catch { /* ignore */ }
-        return { status, title: null, finalUrl: response.url || (isDefaultFetch && currentUrl !== String(url) ? currentUrl : null), transient: true };
+        return { status, title: null, finalUrl: response.url || (isDefaultFetch && currentUrl !== String(url) ? currentUrl : null), hasMathFallback: false, publishedDate: null, transient: true };
     }
     const html = await readBoundedResponseText(response, maxBytes);
     const finalUrl = response.url || (isDefaultFetch && currentUrl !== String(url) ? currentUrl : null);
-    return { status: response.status, title: titleOf(html), finalUrl, transient: false };
+    const hasMathFallback = htmlHasMathFallback(html);
+    return {
+        status: response.status,
+        title: titleOf(html),
+        finalUrl,
+        hasMathFallback,
+        publishedDate: hasMathFallback ? publishedDateFromHtml(html) : null,
+        transient: false
+    };
+}
+
+function formatFetchedPageOutcome(outcome) {
+    return {
+        status: outcome.status,
+        title: outcome.title,
+        finalUrl: outcome.finalUrl,
+        ...(outcome.hasMathFallback ? { hasMathFallback: true } : {}),
+        ...(outcome.hasMathFallback && outcome.publishedDate ? { publishedDate: outcome.publishedDate } : {})
+    };
 }
 
 async function fetchPage(url, options = {}) {
@@ -457,7 +531,7 @@ async function fetchPage(url, options = {}) {
         try {
             const outcome = await fetchPageOnce(url, options);
             if (!outcome.transient || attempt >= maxRetries || options.signal?.aborted) {
-                return { status: outcome.status, title: outcome.title, finalUrl: outcome.finalUrl };
+                return formatFetchedPageOutcome(outcome);
             }
         } catch (error) {
             if (attempt >= maxRetries || options.signal?.aborted || !isRetryableFetchPageError(error)) {
@@ -467,7 +541,7 @@ async function fetchPage(url, options = {}) {
         const delayMs = Math.round(baseDelayMs * (2 ** attempt) * (0.75 + 0.5 * randomFn()));
         if (delayMs > 0) await sleep(delayMs);
     }
-    return fetchPageOnce(url, options).then(({ status, title, finalUrl }) => ({ status, title, finalUrl }));
+    return fetchPageOnce(url, options).then(formatFetchedPageOutcome);
 }
 
 function atomicWriteJson(targetPath, value) {
@@ -553,7 +627,15 @@ async function verify(date, options = {}) {
                     && (isSummary
                         ? (dateInTitle || topicSummaryTitle)
                         : stripSiteTitleMarker(fetched.title, marker).length > 4);
-                results[idx] = { ...page, ...fetched, titleOk, redirectOk, ok: titleOk && redirectOk };
+                const mathFallback = Boolean(fetched.hasMathFallback) && requiresZeroMathFallback(date);
+                results[idx] = {
+                    ...page,
+                    ...fetched,
+                    titleOk,
+                    redirectOk,
+                    ...(mathFallback ? { mathFallback: true, error: `页面 HTML 包含未渲染的公式降级标记 <code class="math-fallback">（自 ${MATH_FALLBACK_ZERO_SINCE} 起禁止）` } : {}),
+                    ok: titleOk && redirectOk && !mathFallback
+                };
             } catch (error) {
                 results[idx] = { ...page, status: null, title: null, titleOk: false, ok: false, error: error.message };
             }
@@ -1388,7 +1470,16 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
                     && (dateSlugMatch
                         ? (String(fetched.title || '').includes(dateSlugMatch[1]) || stripped.length > 2)
                         : stripped.length > 2);
-                results[idx] = { ...page, ...fetched, titleOk, redirectOk, ok: titleOk && redirectOk };
+                const pageDate = /^(\d{4}-\d{2}-\d{2})(?:$|-)/.exec(slug)?.[1] || fetched.publishedDate || null;
+                const mathFallback = Boolean(fetched.hasMathFallback) && requiresZeroMathFallback(pageDate);
+                results[idx] = {
+                    ...page,
+                    ...fetched,
+                    titleOk,
+                    redirectOk,
+                    ...(mathFallback ? { mathFallback: true, error: `页面 HTML 包含未渲染的公式降级标记 <code class="math-fallback">（自 ${MATH_FALLBACK_ZERO_SINCE} 起禁止）` } : {}),
+                    ok: titleOk && redirectOk && !mathFallback
+                };
             } catch (error) {
                 results[idx] = { ...page, status: null, title: null, titleOk: false, redirectOk: false, ok: false, error: error.message };
             }
@@ -1773,9 +1864,15 @@ module.exports = {
     readEnv,
     buildGhChildEnv,
     assertValidRepository,
+    MATH_FALLBACK_ZERO_SINCE,
+    NON_RETRYABLE_FETCH_ERROR_CODES,
     assertSafeVerifyUrl,
     stripSiteTitleMarker,
     titleHasCorruptionArtifacts,
+    htmlHasMathFallback,
+    publishedDateFromHtml,
+    requiresZeroMathFallback,
+    isRetryableFetchPageError,
     pageUrls,
     titleOf,
     titleMatches,

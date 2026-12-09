@@ -302,7 +302,8 @@ function stripLeadingBooktabsRuleCellPrefix(value) {
     return text.replace(LEADING_BOOKTABS_RULE_CELL_PREFIX_RE, '');
 }
 
-function projectReaderCellTexDisplayBody(value) {
+function projectReaderCellTexDisplayBody(value, options = {}) {
+    const requireExplicitTexEvidence = options?.requireExplicitTexEvidence === true;
     let output = String(value ?? '');
     // LaTeXML 脚注残留：n/a11footnotemark: 1 → n/a（在任何提前返回之前处理）。
     output = output.replace(/(\S*?)\s*11footnotemark:\s*\d+(?![\d.])/g, '$1');
@@ -310,20 +311,28 @@ function projectReaderCellTexDisplayBody(value) {
     // 页面渲染会把单元格里的 < > 转成 HTML 实体，比较前先还原成字面尖括号。
     output = output.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
     if (output.includes('\\anon[')) output = projectReaderAnonMacro(output);
-    // 符号重复：++0.0、−-19.6、+-3.2 只留一个符号（后面必须紧跟数字）。
-    output = output.replace(/([+−])(?:[+−-])(?=[\d.])/g, '$1');
+    // 符号重复：++0.0、−-19.6、+-3.2 只留一个符号（后面必须紧跟数字）；
+    // 严格核验路径要求显式 TeX/MathML 证据，不得凭裸符号折叠改写原格。
+    if (!requireExplicitTexEvidence) {
+        output = output.replace(/([+−])(?:[+−-])(?=[\d.])/g, '$1');
+    }
     // 带括号的有符号标量双写：(−1.4)(-1.4) → (−1.4)、(+0.2)(+0.2) → (+0.2)。
     output = collapseParenthesizedSignedDoubleWrite(output);
     // 行内公式的定界符 \( \) 只是排版包裹，单元格比较时去掉。
     output = output.split('\\(').join('').split('\\)').join('');
     // 千位分隔的 TeX 写法与紧邻重复：55{,}00855{,}008 → 55,008。
+    const hasExplicitTexComma = output.includes('{,}');
     output = output.replace(/{,}/g, ',');
-    output = output.replace(/(\d{1,3}(?:,\d{3})+)\1(?![\d,])/g, '$1');
+    if (!requireExplicitTexEvidence || hasExplicitTexComma) {
+        output = output.replace(/(\d{1,3}(?:,\d{3})+)\1(?![\d,])/g, '$1');
+    }
     // 同一个整数写两遍：3232 → 32。小数点、千位分隔符与比例冒号两侧不算同一段数字
     // （0.7070.707 里的 7070 是 0.707 的尾数接下一份的首位，396:3737:243:293 里的 3737 是比例项，都不是重复），
-    // 四位年份 2020 与一位数 55/99 也不能折叠。
-    output = output.replace(/(?<![A-Za-z0-9_,.:])(\d{2,})\1(?![\d,.:])/g,
-        (whole) => (/^(?:19|20)\d{2}$/.test(whole) ? whole : whole.slice(0, whole.length / 2)));
+    // 四位年份 2020 与一位数 55/99 也不能折叠；严格核验路径禁止无 TeX 证据的裸整数折半。
+    if (!requireExplicitTexEvidence) {
+        output = output.replace(/(?<![A-Za-z0-9_,.:])(\d{2,})\1(?![\d,.:])/g,
+            (whole) => (/^(?:19|20)\d{2}$/.test(whole) ? whole : whole.slice(0, whole.length / 2)));
+    }
     if (!output.includes('\\') && !/[_^]\{/.test(output)
         && !/([^|\n=]{1,12}=[0-9]+(?:\.[0-9]+)?)\1(?![0-9.])/.test(output)) return output;
     output = output.replace(/\\[,;:]/g, '');
@@ -359,7 +368,7 @@ function projectReaderCellTexDisplayBody(value) {
     // 一个单元格里可能有多组「可见值 + TeX 副本」，用分号隔开；先分段折叠再拼回，
     // 否则第一组后面的全部内容会被当成同一个副本而不匹配。
     if (/[;；]/.test(output) && /\\/.test(output)) {
-        output = output.split(/([;；])/u).map(part => (/[;；]/u.test(part) ? part : projectReaderCellTexDisplayBody(part))).join('');
+        output = output.split(/([;；])/u).map(part => (/[;；]/u.test(part) ? part : projectReaderCellTexDisplayBody(part, options))).join('');
     }
     for (let round = 0; round < 6 && (output.includes('\\') || /[_^]\{/.test(output)); round++) {
         const folded = foldReaderTexCellDuplicate(output);
@@ -403,7 +412,7 @@ function projectReaderCellTexDisplayBody(value) {
     return output;
 }
 
-function projectReaderCellTexDisplay(value) {
+function projectReaderCellTexDisplay(value, options = {}) {
     let output = String(value ?? '');
     output = output.replace(/(\S*?)\s*11footnotemark:\s*\d+(?![\d.])/g, '$1');
     output = output.replace(/\s*\(\s*\)/g, '');
@@ -413,9 +422,9 @@ function projectReaderCellTexDisplay(value) {
     if (STANDALONE_BOOKTABS_RULE_CELL_RE.test(output)) return '';
     const strippedBooktabs = output.replace(LEADING_BOOKTABS_RULE_CELL_PREFIX_RE, '');
     if (strippedBooktabs !== output) {
-        const projected = projectReaderCellTexDisplayBody(strippedBooktabs);
+        const projected = projectReaderCellTexDisplayBody(strippedBooktabs, options);
         if (/[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(projected)
-            && projectReaderCellTexDisplay(projected) === projected) {
+            && projectReaderCellTexDisplay(projected, options) === projected) {
             return projected;
         }
         return output;
@@ -424,16 +433,16 @@ function projectReaderCellTexDisplay(value) {
     // 仅剥离整格开头后跟横向空白与非空可见正文的单个 [][] 前缀；若剥离后不剩可见字符或非不动点则回退保留 [][]。
     const stripped = stripLeadingEmptyReferenceLinkCellPrefix(output);
     if (stripped !== output) {
-        const projected = projectReaderCellTexDisplayBody(stripped);
+        const projected = projectReaderCellTexDisplayBody(stripped, options);
         if (/[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(projected)
-            && projectReaderCellTexDisplay(projected) === projected) {
+            && projectReaderCellTexDisplay(projected, options) === projected) {
             return projected;
         }
-        const fallback = projectReaderCellTexDisplayBody(output);
+        const fallback = projectReaderCellTexDisplayBody(output, options);
         const fallbackCleaned = fallback.replace(/\s*\(\s*\)/g, '');
         return /[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(fallbackCleaned) ? fallbackCleaned : fallback;
     }
-    return projectReaderCellTexDisplayBody(output);
+    return projectReaderCellTexDisplayBody(output, options);
 }
 
 function normalizeReaderSourceDisplayArtifacts(value) {

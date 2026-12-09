@@ -107,6 +107,7 @@ function cliFixture(t, env, state) {
     for (const filename of ['scripts/llm-accounts-report.js', 'scripts/llm-account-pool.js', 'scripts/env-loader.js',
         'scripts/utils.js', 'scripts/config.js', 'scripts/lib/active-time-budget.js',
         'scripts/lib/analysis-section-titles.js', 'scripts/lib/filter-decision.js',
+        'scripts/lib/public-network-policy.js',
         'scripts/lib/tag-rules.js', 'scripts/lib/tag-catalog.js', 'scripts/lib/protocol-codec.js',
         'scripts/lib/strict-json.js', 'scripts/lib/git-file-bytes.js', 'scripts/lib/scoring-rubric.js',
         'config/tag-catalog.json', 'config/scoring-rubric.json']) {

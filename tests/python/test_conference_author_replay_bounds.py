@@ -1,6 +1,7 @@
 """Transport limits only; synthetic JSON is not an author/source qualification."""
 import importlib.util
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
+SOURCE_FILE_SHA256 = {'state': 'a' * 64, 'completion': 'b' * 64}
 
 
 class ConferenceAuthorReplayBoundsTest(unittest.TestCase):
@@ -30,7 +32,12 @@ class ConferenceAuthorReplayBoundsTest(unittest.TestCase):
             self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'))
             self.assertEqual(kwargs['timeout_seconds'], 3600)
             self.assertEqual(kwargs['max_output_bytes'], 2 * 1024 * 1024)
-            self.assertGreaterEqual(kwargs['pass_fds'][0], 3)
+            fd = kwargs['pass_fds'][0]
+            self.assertGreaterEqual(fd, 3)
+            with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as captured:
+                inputs = json.load(captured)
+            os.lseek(fd, 0, os.SEEK_SET)
+            self.assertEqual(inputs['sourceFileSha256'], SOURCE_FILE_SHA256)
             # Replace only the author's semantic program with explicit synthetic
             # output; exercise the real process runner, FD and output limit.
             result = self.real_subprocess([sys.executable, '-c', code], **kwargs)
@@ -40,7 +47,8 @@ class ConferenceAuthorReplayBoundsTest(unittest.TestCase):
         runner = type('TransportRunner', (), {'_run_bounded_subprocess': staticmethod(actual_bounded_child)})()
         with mock.patch.object(self.publisher, 'load_publish_to_blog', return_value=runner):
             result = self.publisher.verify_process_author_sources(
-                {'items': {'synthetic-transport-only': {}}}, {})
+                {'items': {'synthetic-transport-only': {}}}, {},
+                source_file_sha256=SOURCE_FILE_SHA256)
         return result, observed['result']
 
     def test_actual_1354_output_size_exceeding_old_one_mib_fits_new_two_mib(self):

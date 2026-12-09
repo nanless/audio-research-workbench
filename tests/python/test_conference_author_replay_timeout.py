@@ -1,8 +1,9 @@
 """Mock author transport only; never supplies author/source authority."""
-import json,sys,types,unittest
+import json,os,sys,types,unittest
 from pathlib import Path
 from unittest import mock
 ROOT=Path.cwd();sys.path.insert(0,str(ROOT/'scripts'))
+SOURCE_FILE_SHA256={'state':'a'*64,'completion':'b'*64}
 formal=ROOT/'scripts/publish-conference.py'
 publisher=types.ModuleType('publication_author_timeout_draft');publisher.__file__=str(formal)
 exec(compile(formal.read_text(),str(formal),'exec'),publisher.__dict__)
@@ -11,10 +12,12 @@ class AuthorTimeoutTests(unittest.TestCase):
  def call(self,result,papers=None):
   seen={}
   def replay(command,**kwargs):
-   seen.update(kwargs);self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'));self.assertEqual(kwargs['timeout_seconds'],3600);self.assertEqual(kwargs['max_output_bytes'],2*1024*1024);self.assertGreaterEqual(kwargs['pass_fds'][0],3)
+   seen.update(kwargs);self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'));self.assertEqual(kwargs['timeout_seconds'],3600);self.assertEqual(kwargs['max_output_bytes'],2*1024*1024);fd=kwargs['pass_fds'][0];self.assertGreaterEqual(fd,3)
+   with os.fdopen(os.dup(fd),'r',encoding='utf-8') as captured: inputs=json.load(captured)
+   os.lseek(fd,0,os.SEEK_SET);self.assertEqual(inputs['sourceFileSha256'],SOURCE_FILE_SHA256)
    self.assertNotIn('NODE_OPTIONS',kwargs['env']);self.assertNotIn('NODE_PATH',kwargs['env']);return result
   runner=types.SimpleNamespace(_run_bounded_subprocess=replay)
-  with mock.patch.object(publisher,'load_publish_to_blog',return_value=runner):return publisher.verify_process_author_sources({'items':papers or {'p':{}}},{})
+  with mock.patch.object(publisher,'load_publish_to_blog',return_value=runner):return publisher.verify_process_author_sources({'items':papers or {'p':{}}},{},source_file_sha256=SOURCE_FILE_SHA256)
  def result(self,**changes):
   fields=dict(returncode=0,timed_out=False,output_truncated=False,stdout=json.dumps({'verified':True,'papers':[{'paperId':'p'}]}),stderr='');fields.update(changes);return types.SimpleNamespace(**fields)
  def test_success_keeps_normal_exact_proof_and_set_validation(self):

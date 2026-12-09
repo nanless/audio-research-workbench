@@ -10,6 +10,7 @@ import errno
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from public_network_policy import is_valid_http_connect_proxy_url
@@ -66,9 +67,57 @@ def is_project_env_key(key):
     return key in PROJECT_ENV_KEYS or any(key.startswith(prefix) for prefix in PROJECT_ENV_PREFIXES)
 
 
+_ISOLATED_TEST_PRESERVED_KEYS = (
+    "PD_TEST_ISOLATE_ENV",
+    "PD_TEST_ISOLATE_ENV_FILE",
+    "PAPER_ANALYZER_ENDPOINT",
+    "PAPER_ANALYZER_API_KEY",
+    "PAPER_ANALYZER_MODEL",
+    "PAPER_ANALYZER_SECONDARY_ENDPOINT",
+    "PAPER_ANALYZER_SECONDARY_API_KEY",
+    "PAPER_ANALYZER_SECONDARY_MODEL",
+)
+
+
+def _realpath_or_resolve(target_path):
+    resolved = Path(os.path.abspath(str(target_path)))
+    try:
+        return Path(os.path.realpath(str(resolved)))
+    except OSError:
+        return resolved
+
+
+def _is_inside_directory(candidate: Path, directory: Path) -> bool:
+    try:
+        candidate.relative_to(directory)
+        return True
+    except ValueError:
+        return False
+
+
+def _should_isolate_env_file(orig_env_file, resolved_env_file) -> bool:
+    if os.environ.get("PD_TEST_ISOLATE_ENV") != "1":
+        return False
+    normalized_target = _realpath_or_resolve(resolved_env_file)
+    isolate_file = os.environ.get("PD_TEST_ISOLATE_ENV_FILE", "").strip()
+    if isolate_file:
+        return normalized_target == _realpath_or_resolve(isolate_file)
+    if orig_env_file is not None:
+        return False
+    tmp_root = _realpath_or_resolve(tempfile.gettempdir())
+    if _is_inside_directory(normalized_target, tmp_root):
+        return False
+    if sys.platform == "darwin" and _is_inside_directory(normalized_target, _realpath_or_resolve("/tmp")):
+        return False
+    return True
+
+
 def parse_env_file(env_file=None):
     parsed = {}
+    orig_env_file = env_file
     env_file = resolve_env_file(env_file)
+    if _should_isolate_env_file(orig_env_file, env_file):
+        return parsed
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(env_file, flags)
@@ -131,13 +180,22 @@ def parse_env_file(env_file=None):
 
 def load_project_env(env_file=None):
     process_inputs = {key: os.environ[key] for key in PROCESS_INPUT_KEYS if key in os.environ}
-    parsed = parse_env_file(env_file)
+    resolved = resolve_env_file(env_file)
+    isolated = _should_isolate_env_file(env_file, resolved)
+    preserved_isolated = (
+        {key: os.environ[key] for key in _ISOLATED_TEST_PRESERVED_KEYS if key in os.environ}
+        if isolated
+        else {}
+    )
+    parsed = {} if isolated else parse_env_file(env_file)
 
     for key in list(os.environ.keys()):
         if is_project_env_key(key):
             os.environ.pop(key, None)
 
     os.environ.update(parsed)
+    if isolated:
+        os.environ.update(preserved_isolated)
     os.environ.update(process_inputs)
     return parsed
 

@@ -108,13 +108,15 @@ it('engine retries failed set after first full pass, preserves paid state, rerea
         preparePaperLocked: paper => { reads.push(paper.arxivId); return { paper: canonical.get(paper.arxivId) || paper }; },
         analyzeFn: async paper => {
             calls.push(paper.arxivId);
-            if (paper.arxivId === input[0].arxivId && !paper.readerPaidCandidate) {
+            if (paper.arxivId === input[0].arxivId && !paper.analysisStageCheckpoints?.apiReaderArticle) {
                 return { analysis: null, error: 'Reader rejected', analysisCheckpoint: 'paid checkpoint',
-                    readerPaidCandidate: { attempts: 2, cost: 0.7, epoch: 0 }, analysisManifest: { stages: {} } };
+                    analysisStageCheckpoints: { apiReaderArticle: { attempts: 2, cost: 0.7, epoch: 0 } },
+                    analysisManifest: { stages: { primaryAnalysis: { status: 'complete' } } } };
             }
             if (paper.arxivId === input[0].arxivId) {
                 assert.equal(paper.analysisCheckpoint, 'paid checkpoint');
-                assert.deepEqual(paper.readerPaidCandidate, { attempts: 2, cost: 0.7, epoch: 0 });
+                assert.deepEqual(paper.analysisStageCheckpoints, { apiReaderArticle: { attempts: 2, cost: 0.7, epoch: 0 } });
+                assert.deepEqual(paper.analysisManifest, { stages: { primaryAnalysis: { status: 'complete' } } });
             }
             return analyzed();
         }, onPaperResultLocked: (_paper, outcome) => canonical.set(_paper.arxivId, outcome.result),
