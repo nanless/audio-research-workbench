@@ -11,6 +11,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from blog_entry_loader import load_publish_to_blog
 from paper_reader_presentation import build_reader_presentation, normalize_repeated_bold_prefixes
@@ -22,8 +23,34 @@ from publication_local_replay import (publication_replay_scope, render_process_g
 
 DIRECT_PUBLICATION_SOURCE_CONTRACT = 'historical-direct-publication-source-v1'
 DIRECT_PUBLICATION_METADATA_CONTRACT = 'historical-arxiv-publication-metadata-v1'
+DIRECT_PUBLICATION_METADATA_V2_CONTRACT = 'historical-arxiv-publication-metadata-v2'
+MAX_BATCH_ATOM_BYTES = 16 * 1024 * 1024
 SHA256_RE = re.compile(r'^[a-f0-9]{64}$')
 MAX_PACKET_BYTES = 64 * 1024 * 1024
+MAX_WORKER_LINE_BYTES = MAX_PACKET_BYTES + 4096
+
+
+def _valid_v2_batch_source_name(source_name, query_source_id):
+    if not isinstance(source_name, str) or not source_name.startswith('https://export.arxiv.org/api/query?'):
+        return False
+    parsed = urlparse(source_name)
+    if parsed.scheme != 'https' or parsed.netloc != 'export.arxiv.org' or parsed.path != '/api/query':
+        return False
+    params = parse_qs(parsed.query, strict_parsing=True)
+    if set(params) != {'id_list', 'max_results'}:
+        return False
+    id_list_values = params.get('id_list') or []
+    max_results_values = params.get('max_results') or []
+    if len(id_list_values) != 1 or len(max_results_values) != 1:
+        return False
+    ids = [part.strip() for part in id_list_values[0].split(',') if part.strip()]
+    if not ids or query_source_id not in ids:
+        return False
+    try:
+        max_results = int(max_results_values[0])
+    except ValueError:
+        return False
+    return max_results == len(ids) and 1 <= max_results <= 100
 
 
 def canonical_iso_z(value):
@@ -80,7 +107,9 @@ def inject_direct_publication_source(projected, publication_source):
         raise ValueError('历史 arXiv 发布来源缺少元数据记录。')
     if has_metadata_sidecar:
         sidecar = publication_source.get('metadataSidecar')
-        sidecar_fields = {
+        is_v2_sidecar = isinstance(sidecar, dict) \
+            and sidecar.get('contract') == DIRECT_PUBLICATION_METADATA_V2_CONTRACT
+        v1_sidecar_fields = {
             'contract', 'paperId', 'manifestSha256', 'atomResponseSha256',
             'metadataRecordSha256', 'abstractSha256', 'sourceName', 'querySourceId',
             'sourceManifestSha256', 'sourceSnapshotSha256',
@@ -89,12 +118,48 @@ def inject_direct_publication_source(projected, publication_source):
             'sourceLatestCapturedAt',
             'generation',
         }
+        v2_sidecar_fields = v1_sidecar_fields | {
+            'version', 'batchResponseSha256', 'batchResponseBytes',
+            'entrySha256', 'entryBytes', 'entryByteStart', 'entryByteEnd',
+        }
+        expected_fields = v2_sidecar_fields if is_v2_sidecar else v1_sidecar_fields
         expected_source_name = (
             'https://export.arxiv.org/api/query?'
             f'id_list={sidecar.get("querySourceId")}&max_results=1'
+        ) if isinstance(sidecar, dict) else ''
+        source_name_ok = (
+            _valid_v2_batch_source_name(sidecar.get('sourceName'), sidecar.get('querySourceId'))
+            if is_v2_sidecar
+            else (isinstance(sidecar, dict) and sidecar.get('sourceName') == expected_source_name)
         )
-        if not isinstance(sidecar, dict) or set(sidecar) != sidecar_fields \
-                or sidecar.get('contract') != DIRECT_PUBLICATION_METADATA_CONTRACT \
+        v2_extra_ok = True
+        if is_v2_sidecar:
+            batch_bytes = sidecar.get('batchResponseBytes')
+            entry_bytes = sidecar.get('entryBytes')
+            entry_start = sidecar.get('entryByteStart')
+            entry_end = sidecar.get('entryByteEnd')
+            v2_extra_ok = (
+                sidecar.get('version') == 2
+                and not isinstance(sidecar.get('version'), bool)
+                and SHA256_RE.fullmatch(str(sidecar.get('batchResponseSha256') or '')) is not None
+                and sidecar.get('atomResponseSha256') == sidecar.get('batchResponseSha256')
+                and SHA256_RE.fullmatch(str(sidecar.get('entrySha256') or '')) is not None
+                and isinstance(batch_bytes, int) and not isinstance(batch_bytes, bool)
+                and 1 <= batch_bytes <= MAX_BATCH_ATOM_BYTES
+                and isinstance(entry_bytes, int) and not isinstance(entry_bytes, bool)
+                and entry_bytes > 0
+                and isinstance(entry_start, int) and not isinstance(entry_start, bool)
+                and entry_start >= 0
+                and isinstance(entry_end, int) and not isinstance(entry_end, bool)
+                and entry_end <= batch_bytes
+                and (entry_end - entry_start) == entry_bytes
+            )
+        if not isinstance(sidecar, dict) or set(sidecar) != expected_fields \
+                or sidecar.get('contract') not in (
+                    DIRECT_PUBLICATION_METADATA_CONTRACT,
+                    DIRECT_PUBLICATION_METADATA_V2_CONTRACT,
+                ) \
+                or not v2_extra_ok \
                 or sidecar.get('paperId') != publication_source.get('paperId') \
                 or not isinstance(sidecar.get('entryVersion'), int) \
                 or isinstance(sidecar.get('entryVersion'), bool) \
@@ -133,7 +198,7 @@ def inject_direct_publication_source(projected, publication_source):
                     < sidecar.get('sourceLatestCapturedAt')) \
                 or sidecar.get('querySourceId') != sidecar.get('sourceId') \
                 or sidecar.get('generation') != fresh_source_details.get('sourceGeneration') \
-                or sidecar.get('sourceName') != expected_source_name:
+                or not source_name_ok:
             raise ValueError('历史 arXiv 元数据记录的格式、日期顺序、来源版本或 SHA 对应关系不符合要求。')
     if projected.get('abstract') not in (None, abstract):
         raise ValueError('历史 arXiv 发布来源中的摘要与分析记录中的摘要不一致。')
@@ -256,7 +321,7 @@ def render_packet(packet):
         conf_key = scope_key if scope_type == 'conference' and scope_key else (
             f'{conf_match.group(1)}-{conf_match.group(2)}' if conf_match else ''
         )
-        is_conference_scope = scope_type == 'conference' or bool(aggregate_url)
+        is_conference_scope = scope_type == 'conference' or (scope_type != 'daily' and bool(aggregate_url))
         categories = [f'{conf_key} 论文'] if (is_conference_scope and conf_key) else ['论文速递']
 
         frontmatter = [
@@ -270,6 +335,8 @@ def render_packet(packet):
             f'categories: {json.dumps(categories, ensure_ascii=False)}',
             'paper_digest_pipeline_owned: true',
             'paper_digest_page_type: paper',
+            'paper_digest_source_kind: conference',
+            *([f'paper_digest_conference_id: {json.dumps(conf_key, ensure_ascii=False)}'] if conf_key else []),
             f'paper_digest_paper_id: {json.dumps(projected["directPaperId"], ensure_ascii=False)}',
             f'paper_digest_direct_paper_id: {json.dumps(projected["directPaperId"], ensure_ascii=False)}',
             f'paper_digest_tags_contract: {json.dumps(tag_metadata["contract"])}',
@@ -380,8 +447,11 @@ def render_packet(packet):
         if presentation['scoringBlock']:
             frontmatter.extend(['## ⚖️ 评分明细', '', presentation['scoringBlock'], ''])
         if aggregate_url:
-            back_label = f'{conf_key} 论文汇总' if conf_key else '论文汇总'
-            back_link = f'[← 返回 {back_label}]({aggregate_url})'
+            if scope_type == 'daily':
+                back_link = f'[← 返回 {date} 音频研究日报]({aggregate_url})'
+            else:
+                back_label = f'{conf_key} 论文汇总' if conf_key else '论文汇总'
+                back_link = f'[← 返回 {back_label}]({aggregate_url})'
         elif scope_type == 'conference' and conf_key:
             back_link = f'[← 返回 {conf_key} 论文汇总]({publisher.BASE_PATH}/posts/{conf_key}/)'
         else:
@@ -424,22 +494,29 @@ def render_packet(packet):
     return {'markdown': markdown, 'assets': assets}
 
 
+def _read_regular_input_file(input_path):
+    filename = Path(input_path)
+    if not filename.is_absolute():
+        raise ValueError('页面生成输入文件必须使用绝对路径。')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    descriptor = os.open(filename, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError('页面生成输入必须是普通文件。')
+        with os.fdopen(descriptor, 'rb', closefd=False) as handle:
+            raw = handle.read(MAX_PACKET_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    if len(raw) > MAX_PACKET_BYTES:
+        raise ValueError('页面生成输入大小超过允许上限。')
+    return raw
+
+
 def read_packet_bytes(argv):
     if len(argv) == 1:
         raw = sys.stdin.buffer.read(MAX_PACKET_BYTES + 1)
     elif len(argv) == 3 and argv[1] == '--input-file':
-        filename = Path(argv[2])
-        if not filename.is_absolute():
-            raise ValueError('页面生成输入文件必须使用绝对路径。')
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-        descriptor = os.open(filename, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ValueError('页面生成输入必须是普通文件。')
-            with os.fdopen(descriptor, 'rb', closefd=False) as handle:
-                raw = handle.read(MAX_PACKET_BYTES + 1)
-        finally:
-            os.close(descriptor)
+        raw = _read_regular_input_file(argv[2])
     else:
         raise ValueError('请通过标准输入提供页面生成数据，或使用 --input-file 指定 JSON 文件的绝对路径。')
     if len(raw) > MAX_PACKET_BYTES:
@@ -447,8 +524,82 @@ def read_packet_bytes(argv):
     return raw
 
 
+def run_batch_worker(stdin_buf=None, stdout=None, *, max_line_bytes=None, preload=True):
+    """常驻 NDJSON 渲染 Worker：一次导入 publish-to-blog，按行处理多篇渲染请求并保持逐字节一致。"""
+    if preload:
+        load_publish_to_blog()
+    stdin_buf = sys.stdin.buffer if stdin_buf is None else stdin_buf
+    stdout = sys.stdout if stdout is None else stdout
+    line_limit = MAX_WORKER_LINE_BYTES if max_line_bytes is None else int(max_line_bytes)
+    while True:
+        raw_line = stdin_buf.readline(line_limit + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > line_limit:
+            if not raw_line.endswith(b'\n'):
+                while True:
+                    discard = stdin_buf.readline(65536)
+                    if not discard or discard.endswith(b'\n'):
+                        break
+            stdout.write(json.dumps({
+                'id': None,
+                'ok': False,
+                'error': '页面生成输入大小超过允许上限。',
+                'errorType': 'ValueError',
+            }, ensure_ascii=False) + '\n')
+            stdout.flush()
+            continue
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        req_id = None
+        try:
+            message = json.loads(stripped.decode('utf-8'))
+            if not isinstance(message, dict):
+                raise ValueError('batch worker 请求必须为 JSON 对象。')
+            if message.get('cmd') == 'shutdown':
+                stdout.write(json.dumps({'id': message.get('id'), 'ok': True, 'shutdown': True}, ensure_ascii=False) + '\n')
+                stdout.flush()
+                break
+            req_id = message.get('id')
+            if 'inputFile' in message:
+                raw_packet = _read_regular_input_file(message['inputFile'])
+                packet = json.loads(raw_packet.decode('utf-8'))
+            elif 'packet' in message:
+                packet = message['packet']
+            else:
+                raise ValueError('batch worker 请求必须包含 packet 或 inputFile。')
+            with render_process_guard(render_budget_seconds(packet, 'history'), renderer=__file__):
+                rendered = render_packet(packet)
+            stdout.write(json.dumps({
+                'id': req_id,
+                'ok': True,
+                'result': rendered,
+            }, ensure_ascii=False) + '\n')
+            stdout.flush()
+        except (LocalReplayFailure, RenderDeadlineExceeded) as error:
+            stdout.write(json.dumps({
+                'id': req_id,
+                'ok': False,
+                'error': str(error),
+                'errorType': type(error).__name__,
+            }, ensure_ascii=False) + '\n')
+            stdout.flush()
+        except Exception as error:
+            stdout.write(json.dumps({
+                'id': req_id,
+                'ok': False,
+                'error': str(error),
+                'errorType': type(error).__name__,
+            }, ensure_ascii=False) + '\n')
+            stdout.flush()
+
+
 def main():
     require_external_runtime('historical-page-render.py')
+    if len(sys.argv) == 2 and sys.argv[1] == '--batch-worker':
+        run_batch_worker()
+        return
     raw = read_packet_bytes(sys.argv)
     packet = json.loads(raw.decode('utf-8'))
     try:

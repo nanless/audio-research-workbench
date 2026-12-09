@@ -8,6 +8,11 @@ thresholds and diagnostics stay 100% consistent without duplicated logic.
 
 from __future__ import annotations
 
+if __name__ == '__main__':
+    from runtime_guard import require_external_runtime
+    require_external_runtime('figure_crop_quality_gate.py')
+    raise SystemExit('此模块只供图片裁切与发布审查脚本导入。')
+
 import io
 import math
 from typing import Any

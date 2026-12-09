@@ -11,11 +11,18 @@ const path = require('node:path');
 const freshSource = require('./fresh-arxiv-rewrite-source.js');
 const freshRun = require('./fresh-rewrite-run.js');
 const metadataApi = require('./arxiv-metadata-source.js');
+const { sharedArxivOriginGate } = require('./arxiv-origin-gate.js');
+const { detectHttpConnectProxyUrl } = require('../utils.js');
 const codec = require('./protocol-codec');
 const { recordHeaderFor: readRecordHeader } = require('./workflow-record-format');
 
 const CONTRACT = codec.contract('historical-arxiv-publication-metadata');
 const MANIFEST_CONTRACT = codec.contract('historical-arxiv-publication-metadata-manifest');
+const METADATA_V2_CONTRACT = 'historical-arxiv-publication-metadata-v2';
+const MANIFEST_V2_CONTRACT = 'historical-arxiv-publication-metadata-manifest-v2';
+const DEFAULT_BATCH_SIZE = 75;
+const MAX_BATCH_SIZE = 100;
+const MAX_BATCH_ATOM_BYTES = 16 * 1024 * 1024;
 const MANIFEST_NAME = 'metadata-manifest.json';
 const METADATA_NAME = 'metadata.json';
 const ATOM_NAME = 'metadata.atom.xml';
@@ -54,9 +61,230 @@ const exactKeys = (value, keys, label) => {
         || Object.keys(value).sort().join('\0') !== keys.slice().sort().join('\0')) fail(`${label} 的字段结构无效`);
 };
 function arxivId(value) {
-    const id = String(value || '').trim().replace(/v\d+$/i, '');
+    const id = String(value || '').trim().replace(/^arxiv:/i, '').replace(/v\d+$/i, '');
     if (!ID_RE.test(id)) fail('arXiv ID 无效：移除版本号后，点号前须为四位数字，点号后须为四位或五位数字');
     return id;
+}
+
+function normalizeQuerySourceId(rawId, explicitQuerySourceId = null) {
+    const id = arxivId(rawId);
+    const rawQuery = explicitQuerySourceId !== null && explicitQuerySourceId !== undefined
+        ? String(explicitQuerySourceId).trim().replace(/^arxiv:/i, '')
+        : String(rawId || '').trim().replace(/^arxiv:/i, '');
+    const match = rawQuery.match(/^(\d{4}\.\d{4,5})(?:v([1-9]\d*))?$/i);
+    if (!match || match[1] !== id) {
+        fail('Atom 查询的来源 ID 必须与请求的不带版本号的论文 ID 对应');
+    }
+    return match[2] ? `${match[1]}v${match[2]}` : match[1];
+}
+
+function wrapSingleEntryAtom(entryXml) {
+    const text = String(entryXml || '');
+    if (!/^<entry(?:\s[^>]*)?>[\s\S]*<\/entry>$/.test(text)) {
+        fail('metadata-v2 的 Atom 切片必须是完整的单个 <entry>...</entry> 元素');
+    }
+    return '<?xml version="1.0" encoding="UTF-8"?>'
+        + '<feed xmlns="http://www.w3.org/2005/Atom" '
+        + 'xmlns:arxiv="http://arxiv.org/schemas/atom" '
+        + 'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">'
+        + '<opensearch:totalResults>1</opensearch:totalResults>'
+        + '<opensearch:startIndex>0</opensearch:startIndex>'
+        + '<opensearch:itemsPerPage>1</opensearch:itemsPerPage>'
+        + text
+        + '</feed>';
+}
+
+function buildBatchQueryUrl(queryIds) {
+    return `https://export.arxiv.org/api/query?id_list=${queryIds.map(id => encodeURIComponent(id)).join(',')}&max_results=${queryIds.length}`;
+}
+
+function isMetadataV2Result(result) {
+    return result?.proof?.contract === METADATA_V2_CONTRACT;
+}
+
+function parseOfficialArxivBatchMetadataResponse(requests, responseData, dependencies = {}) {
+    if (!Array.isArray(requests) || requests.length < 1 || requests.length > MAX_BATCH_SIZE) {
+        fail(`批量 Atom 查询必须包含 1 到 ${MAX_BATCH_SIZE} 篇论文`);
+    }
+    if (typeof responseData !== 'string') fail('批量 Atom 响应正文必须是字符串');
+    const batchBytes = Buffer.from(responseData, 'utf8');
+    if (batchBytes.length < 1 || batchBytes.length > MAX_BATCH_ATOM_BYTES) {
+        fail('批量 Atom 响应为空或超过允许的字节数');
+    }
+    const fetchPapers = dependencies.fetchPapers || require('../fetch-papers.js');
+    if (!(dependencies.hasSignature || fetchPapers.hasApiResponseSignature)(responseData)) {
+        fail('批量 Atom 响应缺少用于识别 API 响应的格式标记');
+    }
+    const normalizedRequests = [];
+    const seenIds = new Set();
+    for (const item of requests) {
+        const rawId = typeof item === 'string' ? item : item?.arxivId ?? item?.paperId;
+        const explicitQuery = typeof item === 'object' && item !== null ? item.querySourceId : null;
+        const id = arxivId(rawId);
+        if (seenIds.has(id)) fail(`批量 Atom 查询包含重复的论文 ID：${id}`);
+        seenIds.add(id);
+        normalizedRequests.push({ arxivId: id, querySourceId: normalizeQuerySourceId(rawId, explicitQuery) });
+    }
+    const reqById = new Map(normalizedRequests.map(item => [item.arxivId, item]));
+    const batchQueryIds = normalizedRequests.map(item => item.querySourceId);
+    const batchSourceName = buildBatchQueryUrl(batchQueryIds);
+    const batchResponseSha256 = sha256(batchBytes);
+    const observedAt = dependencies.observedAt || (dependencies.now || (() => new Date().toISOString()))();
+    const observedDate = new Date(observedAt);
+    if (typeof observedAt !== 'string' || !Number.isFinite(observedDate.getTime())
+        || observedDate.toISOString() !== observedAt) {
+        fail('批量 Atom 响应的获取时间必须是有效的标准 ISO 时间字符串');
+    }
+    const entriesById = new Map();
+    const entryRe = /<entry(?:\s[^>]*)?>[\s\S]*?<\/entry>/g;
+    let previousCharIndex = 0;
+    let previousByteOffset = 0;
+    for (const match of responseData.matchAll(entryRe)) {
+        const entryXml = match[0];
+        const charStart = match.index;
+        previousByteOffset += Buffer.byteLength(responseData.slice(previousCharIndex, charStart), 'utf8');
+        const entryBytes = Buffer.from(entryXml, 'utf8');
+        const entryByteStart = previousByteOffset;
+        const entryByteEnd = entryByteStart + entryBytes.length;
+        previousCharIndex = charStart + entryXml.length;
+        previousByteOffset = entryByteEnd;
+        if (!batchBytes.subarray(entryByteStart, entryByteEnd).equals(entryBytes)) {
+            fail('批量 Atom 响应的 <entry> 字节切片偏移不一致');
+        }
+        const idMatch = entryXml.match(/<id>\s*(?:https?:\/\/)?arxiv\.org\/abs\/(\d{4}\.\d{4,5})v([1-9]\d*)\s*<\/id>/i);
+        if (!idMatch) fail('批量 Atom 响应包含无法识别论文 ID 的 <entry> 条目');
+        const id = idMatch[1];
+        const req = reqById.get(id);
+        if (!req) fail(`批量 Atom 响应返回了未请求的论文条目：${id}`);
+        if (entriesById.has(id)) fail(`批量 Atom 响应包含重复的论文条目：${id}`);
+        const parsed = metadataApi.parseOfficialArxivMetadataResponse(id, wrapSingleEntryAtom(entryXml), {
+            ...dependencies,
+            querySourceId: req.querySourceId
+        });
+        const entrySha256 = sha256(entryBytes);
+        entriesById.set(id, {
+            metadata: parsed.metadata,
+            rawBytes: entryBytes,
+            proof: {
+                contract: METADATA_V2_CONTRACT,
+                paperId: `arxiv:${id}`,
+                sourceName: batchSourceName,
+                querySourceId: req.querySourceId,
+                fileSha256: batchResponseSha256,
+                batchResponseSha256,
+                batchResponseBytes: batchBytes.length,
+                batchQueryIds: batchQueryIds.slice(),
+                entrySha256,
+                entryBytes: entryBytes.length,
+                entryByteStart,
+                entryByteEnd,
+                recordSha256: parsed.proof.recordSha256,
+                entryVersion: parsed.proof.entryVersion,
+                entryUpdatedAt: parsed.proof.entryUpdatedAt,
+                publishedAt: parsed.proof.publishedAt,
+                observedAt
+            }
+        });
+    }
+    const missingIds = normalizedRequests.map(item => item.arxivId).filter(id => !entriesById.has(id));
+    if (missingIds.length && dependencies.allowPartial !== true) {
+        fail(`批量 Atom 响应缺少以下请求的论文条目：${missingIds.join(', ')}`);
+    }
+    return {
+        batchSourceName,
+        batchQueryIds,
+        batchResponseBytes: batchBytes.length,
+        batchResponseSha256,
+        observedAt,
+        entriesById,
+        missingIds
+    };
+}
+
+async function fetchOfficialArxivMetadataBatch(requests, dependencies = {}) {
+    if (!Array.isArray(requests) || requests.length === 0) {
+        fail('批量 Atom 查询的论文列表不能为空');
+    }
+    const batchSize = dependencies.batchSize ?? DEFAULT_BATCH_SIZE;
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH_SIZE) {
+        fail(`批量 Atom 查询的批次大小必须在 1 到 ${MAX_BATCH_SIZE} 之间`);
+    }
+    const proxyUrl = (dependencies.detectProxy || detectHttpConnectProxyUrl)();
+    if (!proxyUrl) fail('必须通过 HTTPS_PROXY 或 HTTP_PROXY 配置 HTTP CONNECT 代理');
+    const fetchPapers = dependencies.fetchPapers || require('../fetch-papers.js');
+    const requestFn = dependencies.requestFn || fetchPapers.httpsRequestWithProxy;
+    const arxivOriginGate = dependencies.arxivOriginGate || sharedArxivOriginGate;
+    const normalizedRequests = [];
+    const seenIds = new Set();
+    for (const item of requests) {
+        const rawId = typeof item === 'string' ? item : item?.arxivId ?? item?.paperId;
+        const explicitQuery = typeof item === 'object' && item !== null ? item.querySourceId : null;
+        const id = arxivId(rawId);
+        if (seenIds.has(id)) fail(`批量 Atom 查询包含重复的论文 ID：${id}`);
+        seenIds.add(id);
+        normalizedRequests.push({ arxivId: id, querySourceId: normalizeQuerySourceId(rawId, explicitQuery) });
+    }
+    const byId = new Map();
+    const batches = [];
+    const maxAttempts = metadataApi.MAX_FETCH_ATTEMPTS;
+    for (let offset = 0; offset < normalizedRequests.length; offset += batchSize) {
+        const chunk = normalizedRequests.slice(offset, offset + batchSize);
+        const queryIds = chunk.map(item => item.querySourceId);
+        const url = buildBatchQueryUrl(queryIds);
+        let response;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            try {
+                response = await arxivOriginGate.run(() => requestFn(url, {
+                    'User-Agent': dependencies.userAgent || 'audio-paper-digest historical metadata batch/2.0',
+                    Accept: 'application/atom+xml,application/xml,text/xml;q=0.9'
+                }, proxyUrl, dependencies.timeoutMs || 60000, MAX_BATCH_ATOM_BYTES));
+            } catch (error) {
+                if (!metadataApi.isTransientAtomFetchError(error)) throw error;
+                if (attempt === maxAttempts) {
+                    const wrapped = new Error(`官方 arXiv 批量元数据请求遇到临时传输故障，尝试 ${attempt} 次后仍失败`, { cause: error });
+                    wrapped.code = 'ARXIV_METADATA_NETWORK_TRANSIENT';
+                    wrapped.retryable = true;
+                    wrapped.attempts = attempt;
+                    throw wrapped;
+                }
+                continue;
+            }
+            const status = Number(response?.status);
+            if (status === 429 || status === 403) {
+                arxivOriginGate.recordRateLimitResponse?.(response?.headers);
+            }
+            const transientStatus = [408, 425, 429].includes(status) || status >= 500;
+            if (!transientStatus) break;
+            if (attempt === maxAttempts) {
+                const err = new Error(`官方 arXiv 批量元数据请求尝试 ${attempt} 次后仍返回临时错误 HTTP ${status}`);
+                err.code = 'ARXIV_METADATA_HTTP_TRANSIENT';
+                err.retryable = true;
+                err.httpStatus = status;
+                err.attempts = attempt;
+                throw err;
+            }
+        }
+        if (response?.status !== 200 || typeof response.data !== 'string') {
+            fail(`批量 Atom API 返回 HTTP ${response?.status ?? '未知'}，或响应正文不是字符串`);
+        }
+        const observedAt = (dependencies.now || (() => new Date().toISOString()))();
+        const parsedBatch = parseOfficialArxivBatchMetadataResponse(chunk, response.data, {
+            ...dependencies,
+            observedAt
+        });
+        batches.push({
+            batchSourceName: parsedBatch.batchSourceName,
+            batchQueryIds: parsedBatch.batchQueryIds,
+            batchResponseBytes: parsedBatch.batchResponseBytes,
+            batchResponseSha256: parsedBatch.batchResponseSha256,
+            observedAt: parsedBatch.observedAt,
+            entryCount: parsedBatch.entriesById.size
+        });
+        for (const [id, entryResult] of parsedBatch.entriesById.entries()) {
+            byId.set(id, entryResult);
+        }
+    }
+    return { byId, batches };
 }
 function generationName(value) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 999999999) fail('获取序号 generation 必须是大于零且不超过 999999999 的安全整数');
@@ -115,6 +343,60 @@ function normalizedOfficialResult(id, result) {
     if (rawBytes.length < 1 || rawBytes.length > MAX_ATOM_BYTES) fail('官方 Atom 响应为空或超过允许的字节数');
     const proof = result.proof;
     const querySourceId = proof?.querySourceId;
+    if (isMetadataV2Result(result)) {
+        const entryXml = rawBytes.toString('utf8');
+        const replayed = metadataApi.parseOfficialArxivMetadataResponse(id, wrapSingleEntryAtom(entryXml), { querySourceId });
+        const replayedHash = freshRun.stableHash(replayed.metadata);
+        const resultHash = freshRun.stableHash(result.metadata);
+        const observedAt = proof?.observedAt;
+        const batchQueryIds = Array.isArray(proof.batchQueryIds) ? proof.batchQueryIds : [];
+        const expectedBatchSourceName = batchQueryIds.length ? buildBatchQueryUrl(batchQueryIds) : '';
+        if (proof.paperId !== `arxiv:${id}`
+            || !batchQueryIds.length || batchQueryIds.length > MAX_BATCH_SIZE
+            || !batchQueryIds.includes(replayed.proof.querySourceId)
+            || proof.sourceName !== expectedBatchSourceName
+            || proof.querySourceId !== replayed.proof.querySourceId
+            || !SHA_RE.test(String(proof.batchResponseSha256 || ''))
+            || proof.fileSha256 !== proof.batchResponseSha256
+            || !Number.isSafeInteger(proof.batchResponseBytes) || proof.batchResponseBytes < rawBytes.length
+            || proof.batchResponseBytes > MAX_BATCH_ATOM_BYTES
+            || !Number.isSafeInteger(proof.entryByteStart) || proof.entryByteStart < 0
+            || !Number.isSafeInteger(proof.entryByteEnd) || proof.entryByteEnd > proof.batchResponseBytes
+            || proof.entryByteEnd - proof.entryByteStart !== rawBytes.length
+            || proof.entryBytes !== rawBytes.length
+            || proof.entrySha256 !== sha256(rawBytes)
+            || proof.recordSha256 !== replayedHash || resultHash !== replayedHash
+            || proof.entryVersion !== replayed.proof.entryVersion
+            || proof.entryUpdatedAt !== replayed.proof.entryUpdatedAt
+            || proof.publishedAt !== replayed.proof.publishedAt
+            || typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt))
+            || new Date(observedAt).toISOString() !== observedAt) {
+            fail('官方批量 Atom 提取结果或获取记录无法根据原始 <entry> 切片重新核对');
+        }
+        return {
+            metadata: replayed.metadata,
+            rawBytes,
+            proof: {
+                contract: METADATA_V2_CONTRACT,
+                paperId: `arxiv:${id}`,
+                sourceName: expectedBatchSourceName,
+                querySourceId: replayed.proof.querySourceId,
+                fileSha256: proof.batchResponseSha256,
+                batchResponseSha256: proof.batchResponseSha256,
+                batchResponseBytes: proof.batchResponseBytes,
+                batchQueryIds: batchQueryIds.slice(),
+                entrySha256: sha256(rawBytes),
+                entryBytes: rawBytes.length,
+                entryByteStart: proof.entryByteStart,
+                entryByteEnd: proof.entryByteEnd,
+                recordSha256: replayedHash,
+                entryVersion: replayed.proof.entryVersion,
+                entryUpdatedAt: replayed.proof.entryUpdatedAt,
+                publishedAt: replayed.proof.publishedAt,
+                observedAt
+            }
+        };
+    }
     const replayed = metadataApi.parseOfficialArxivMetadataResponse(id, rawBytes.toString('utf8'), { querySourceId });
     const legacyBase = metadataApi.stripOptionalPublicationMetadata(replayed.metadata);
     const replayedHash = freshRun.stableHash(replayed.metadata);
@@ -187,6 +469,43 @@ function querySourceIdForSource({ sourceRoot, arxivId: value, generation } = {})
 }
 function manifestFor({ id, generation, capturedAt, source, official, metadataBytes }) {
     const abstract = official.metadata.abstract;
+    if (official.proof.contract === METADATA_V2_CONTRACT) {
+        return {
+            contract: MANIFEST_V2_CONTRACT,
+            version: 2,
+            paperId: `arxiv:${id}`,
+            arxivId: id,
+            generation,
+            capturedAt: new Date(capturedAt).toISOString(),
+            source,
+            atom: {
+                contract: METADATA_V2_CONTRACT,
+                filename: ATOM_NAME,
+                sourceName: official.proof.sourceName,
+                querySourceId: official.proof.querySourceId,
+                batchQueryIds: official.proof.batchQueryIds.slice(),
+                batchResponseBytes: official.proof.batchResponseBytes,
+                batchResponseSha256: official.proof.batchResponseSha256,
+                entryByteStart: official.proof.entryByteStart,
+                entryByteEnd: official.proof.entryByteEnd,
+                entryBytes: official.rawBytes.length,
+                entrySha256: official.proof.entrySha256,
+                responseBytes: official.rawBytes.length,
+                responseSha256: official.proof.entrySha256,
+                entryVersion: official.proof.entryVersion,
+                entryUpdatedAt: official.proof.entryUpdatedAt,
+                publishedAt: official.proof.publishedAt,
+                observedAt: official.proof.observedAt
+            },
+            metadata: {
+                filename: METADATA_NAME,
+                responseBytes: metadataBytes.length,
+                responseSha256: sha256(metadataBytes),
+                recordSha256: official.proof.recordSha256,
+                abstractSha256: sha256(Buffer.from(abstract, 'utf8'))
+            }
+        };
+    }
     return { ...codec.recordHeader(MANIFEST_CONTRACT, 'historical-arxiv-publication-metadata-manifest'), paperId: `arxiv:${id}`, arxivId: id, generation,
         capturedAt: new Date(capturedAt).toISOString(), source,
         atom: { contract: metadataApi.CONTRACT, filename: ATOM_NAME, sourceName: official.proof.sourceName,
@@ -197,6 +516,142 @@ function manifestFor({ id, generation, capturedAt, source, official, metadataByt
         metadata: { filename: METADATA_NAME, responseBytes: metadataBytes.length,
             responseSha256: sha256(metadataBytes), recordSha256: official.proof.recordSha256,
             abstractSha256: sha256(Buffer.from(abstract, 'utf8')) } };
+}
+
+function readPublicationMetadataV2({ directory, id, generation, sourceRoot, manifest, manifestBytes, metadata, metadataBytes, atomBytes }) {
+    exactKeys(manifest, ['contract', 'version', 'paperId', 'arxivId', 'generation', 'capturedAt', 'source', 'atom', 'metadata'], '元数据清单 v2');
+    const hasSourceVersion = Object.hasOwn(manifest.source || {}, 'sourceVersionIdentitySha256');
+    const sourceHeader = recordHeaderFor(manifest.source, 'fresh-arxiv-source-manifest');
+    exactKeys(manifest.source, [...Object.keys(sourceHeader), 'generation', 'sourceManifestSha256', 'sourceSnapshotSha256',
+        'sourceTextSha256', 'sourceId', 'sourceCapturedAt', 'textFetchedAt', 'pdfFetchedAt',
+        'sourceEarliestCapturedAt', 'sourceLatestCapturedAt',
+        ...(hasSourceVersion ? ['sourceVersionIdentitySha256'] : [])], '来源对应记录');
+    exactKeys(manifest.atom, ['contract', 'filename', 'sourceName', 'querySourceId', 'batchQueryIds',
+        'batchResponseBytes', 'batchResponseSha256', 'entryByteStart', 'entryByteEnd', 'entryBytes', 'entrySha256',
+        'responseBytes', 'responseSha256', 'entryVersion', 'entryUpdatedAt', 'publishedAt', 'observedAt'], '批量 Atom 对应记录');
+    exactKeys(manifest.metadata, ['filename', 'responseBytes', 'responseSha256', 'recordSha256', 'abstractSha256'], '元数据对应记录');
+    const batchQueryIds = Array.isArray(manifest.atom.batchQueryIds) ? manifest.atom.batchQueryIds : [];
+    const expectedBatchSourceName = batchQueryIds.length ? buildBatchQueryUrl(batchQueryIds) : '';
+    const atomSha = sha256(atomBytes);
+    if (manifest.version !== 2
+        || manifest.paperId !== `arxiv:${id}`
+        || manifest.arxivId !== id || manifest.generation !== generation
+        || !Number.isFinite(Date.parse(manifest.capturedAt)) || new Date(manifest.capturedAt).toISOString() !== manifest.capturedAt
+        || manifest.atom.contract !== METADATA_V2_CONTRACT || manifest.atom.filename !== ATOM_NAME
+        || !batchQueryIds.length || batchQueryIds.length > MAX_BATCH_SIZE
+        || !batchQueryIds.includes(manifest.atom.querySourceId)
+        || manifest.atom.sourceName !== expectedBatchSourceName
+        || !Number.isSafeInteger(manifest.atom.batchResponseBytes) || manifest.atom.batchResponseBytes < atomBytes.length
+        || manifest.atom.batchResponseBytes > MAX_BATCH_ATOM_BYTES
+        || !Number.isSafeInteger(manifest.atom.entryByteStart) || manifest.atom.entryByteStart < 0
+        || !Number.isSafeInteger(manifest.atom.entryByteEnd) || manifest.atom.entryByteEnd > manifest.atom.batchResponseBytes
+        || manifest.atom.entryByteEnd - manifest.atom.entryByteStart !== atomBytes.length
+        || manifest.atom.entryBytes !== atomBytes.length
+        || manifest.atom.responseBytes !== atomBytes.length
+        || manifest.atom.entrySha256 !== atomSha || manifest.atom.responseSha256 !== atomSha
+        || !Number.isSafeInteger(manifest.atom.entryVersion) || manifest.atom.entryVersion < 1
+        || ![manifest.atom.entryUpdatedAt, manifest.atom.publishedAt, manifest.atom.observedAt,
+            manifest.source.sourceCapturedAt, manifest.source.textFetchedAt, manifest.source.pdfFetchedAt,
+            manifest.source.sourceEarliestCapturedAt, manifest.source.sourceLatestCapturedAt]
+            .every(item => typeof item === 'string' && Number.isFinite(Date.parse(item))
+                && new Date(item).toISOString() === item)
+        || manifest.metadata.filename !== METADATA_NAME
+        || ![manifest.source.sourceManifestSha256, manifest.source.sourceSnapshotSha256,
+            manifest.source.sourceTextSha256, manifest.atom.batchResponseSha256, manifest.atom.entrySha256,
+            manifest.atom.responseSha256, manifest.metadata.responseSha256,
+            manifest.metadata.recordSha256, manifest.metadata.abstractSha256].every(item => SHA_RE.test(String(item || '')))
+        || manifest.metadata.responseBytes !== metadataBytes.length || manifest.metadata.responseSha256 !== sha256(metadataBytes)) {
+        fail('发布元数据 v2 清单的字段、论文身份、批量切片偏移或 SHA 与记录不同');
+    }
+    if (Date.parse(manifest.capturedAt) < Date.parse(manifest.atom.observedAt)) {
+        fail('发布元数据的封存时间早于官方 Atom 响应的获取时间');
+    }
+    const official = metadataApi.parseOfficialArxivMetadataResponse(id, wrapSingleEntryAtom(atomBytes.toString('utf8')), {
+        querySourceId: manifest.atom.querySourceId
+    });
+    const officialHash = freshRun.stableHash(official.metadata);
+    const storedHash = freshRun.stableHash(metadata);
+    if (official.proof.querySourceId !== manifest.atom.querySourceId
+        || officialHash !== manifest.metadata.recordSha256 || storedHash !== officialHash
+        || official.proof.entryVersion !== manifest.atom.entryVersion
+        || official.proof.entryUpdatedAt !== manifest.atom.entryUpdatedAt
+        || official.proof.publishedAt !== manifest.atom.publishedAt
+        || sha256(Buffer.from(metadata.abstract, 'utf8')) !== manifest.metadata.abstractSha256) {
+        fail('发布元数据 v2 记录无法根据原始官方 Atom <entry> 切片重新核对');
+    }
+    const bound = sourceBinding(sourceRoot, id, generation).value;
+    if (freshRun.stableHash(bound) !== freshRun.stableHash(manifest.source)) {
+        fail('发布元数据不再对应这组已封存的来源文件');
+    }
+    if (Date.parse(manifest.atom.entryUpdatedAt) > Date.parse(bound.sourceEarliestCapturedAt)) {
+        fail('官方 Atom 条目比本组已封存来源更新；须重新抓取并封存下一获取序号的来源');
+    }
+    if (Date.parse(manifest.atom.publishedAt) > Date.parse(manifest.atom.entryUpdatedAt)) {
+        fail('官方 Atom 的发表时间晚于更新时间');
+    }
+    if (Date.parse(manifest.atom.entryUpdatedAt) > Date.parse(manifest.atom.observedAt)) {
+        fail('官方 Atom 的更新时间晚于记录的获取时间');
+    }
+    const sourceVersion = bound.sourceId.match(/v([1-9]\d*)$/i);
+    if (sourceVersion && Number(sourceVersion[1]) !== manifest.atom.entryVersion) {
+        fail('官方 Atom 条目的版本与已封存来源指定的版本不同');
+    }
+    if (!sourceVersion && Date.parse(manifest.atom.observedAt) < Date.parse(bound.sourceLatestCapturedAt)) {
+        fail('官方 Atom 响应的获取时间早于不带版本号的已封存来源；须重新抓取官方元数据');
+    }
+    if (manifest.atom.querySourceId !== bound.sourceId) {
+        fail('官方 Atom 查询未对应已封存来源的确切来源 ID');
+    }
+    if (!Array.isArray(metadata.authors) || metadata.authors.length === 0
+        || metadata.authors.some(author => typeof author !== 'string' || !author.trim())) {
+        fail('发布元数据中的作者列表为空或含无效姓名');
+    }
+    const authors = metadata.authors.map(author => author.trim());
+    const optionalExtras = {};
+    for (const field of metadataApi.OPTIONAL_METADATA_FIELDS) {
+        const val = official.metadata[field];
+        if (typeof val === 'string' && val.trim()) optionalExtras[field] = val.trim();
+    }
+    return {
+        directory,
+        sourceManifestSha256: manifest.source.sourceManifestSha256,
+        sourceSnapshotSha256: manifest.source.sourceSnapshotSha256,
+        sourceTextSha256: manifest.source.sourceTextSha256,
+        abstract: metadata.abstract,
+        authors,
+        ...optionalExtras,
+        proof: {
+            contract: METADATA_V2_CONTRACT,
+            version: 2,
+            paperId: `arxiv:${id}`,
+            manifestSha256: sha256(manifestBytes),
+            atomResponseSha256: manifest.atom.batchResponseSha256,
+            batchResponseSha256: manifest.atom.batchResponseSha256,
+            batchResponseBytes: manifest.atom.batchResponseBytes,
+            entrySha256: manifest.atom.entrySha256,
+            entryBytes: manifest.atom.entryBytes,
+            entryByteStart: manifest.atom.entryByteStart,
+            entryByteEnd: manifest.atom.entryByteEnd,
+            metadataRecordSha256: manifest.metadata.recordSha256,
+            abstractSha256: manifest.metadata.abstractSha256,
+            entryVersion: manifest.atom.entryVersion,
+            entryUpdatedAt: manifest.atom.entryUpdatedAt,
+            publishedAt: manifest.atom.publishedAt,
+            observedAt: manifest.atom.observedAt,
+            sourceName: manifest.atom.sourceName,
+            querySourceId: manifest.atom.querySourceId,
+            sourceManifestSha256: manifest.source.sourceManifestSha256,
+            sourceSnapshotSha256: manifest.source.sourceSnapshotSha256,
+            sourceTextSha256: manifest.source.sourceTextSha256,
+            sourceId: manifest.source.sourceId,
+            sourceCapturedAt: manifest.source.sourceCapturedAt,
+            sourceEarliestCapturedAt: manifest.source.sourceEarliestCapturedAt,
+            sourceLatestCapturedAt: manifest.source.sourceLatestCapturedAt,
+            generation
+        },
+        manifest,
+        metadata
+    };
 }
 
 function readPublicationMetadata({ rootDir, sourceRoot, arxivId: value, generation } = {}) {
@@ -214,6 +669,11 @@ function readPublicationMetadata({ rootDir, sourceRoot, arxivId: value, generati
     catch (error) { fail(`发布元数据不是有效 JSON：${error.message}`); }
     if (!manifestBytes.equals(Buffer.from(canonicalJson(manifest)))
         || !metadataBytes.equals(Buffer.from(canonicalJson(metadata)))) fail('发布元数据 JSON 必须按固定的字段顺序和保存格式写入');
+    if (manifest?.contract === MANIFEST_V2_CONTRACT) {
+        return readPublicationMetadataV2({
+            directory, id, generation, sourceRoot, manifest, manifestBytes, metadata, metadataBytes, atomBytes
+        });
+    }
     const header = recordHeaderFor(manifest, 'historical-arxiv-publication-metadata-manifest');
     exactKeys(manifest, [...Object.keys(header), 'paperId', 'arxivId', 'generation', 'capturedAt', 'source', 'atom', 'metadata'], '元数据清单');
     const hasSourceVersion = Object.hasOwn(manifest.source || {}, 'sourceVersionIdentitySha256');
@@ -420,8 +880,58 @@ function findReusableOfficialAtom({ freshRewriteRoot, arxivId: value } = {}) {
     return reusableOfficialAtomIndex({ freshRewriteRoot, paperIds: [id] }).get(id) || null;
 }
 
-module.exports = { CONTRACT, MANIFEST_CONTRACT, MANIFEST_NAME, METADATA_NAME, ATOM_NAME,
-    HistoricalArxivPublicationMetadataError, sidecarDirectory, sourceSnapshotSha,
-    readPublicationMetadata, sealPublicationMetadata, validateOfficialCompatibility, querySourceIdForSource,
+async function sealPublicationMetadataBatch({ rootDir, sourceRoot, arxivIds, generation,
+    now = null } = {}, dependencies = {}) {
+    if (!Array.isArray(arxivIds) || !arxivIds.length) fail('批量封存的论文 ID 列表不能为空');
+    const root = safeDirectory(rootDir, true, '发布元数据根目录');
+    const normalizedIds = [];
+    const seen = new Set();
+    for (const value of arxivIds) {
+        const id = arxivId(value);
+        if (seen.has(id)) fail(`批量封存包含重复的论文 ID：${id}`);
+        seen.add(id);
+        normalizedIds.push(id);
+    }
+    const results = new Map();
+    const pendingRequests = [];
+    for (const id of normalizedIds) {
+        const target = sidecarDirectory(root, id, generation);
+        if (fs.existsSync(target)) {
+            results.set(id, {
+                ...readPublicationMetadata({ rootDir: root, sourceRoot, arxivId: id, generation }),
+                status: 'recovered',
+                fetched: false
+            });
+            continue;
+        }
+        const querySourceId = querySourceIdForSource({ sourceRoot, arxivId: id, generation });
+        pendingRequests.push({ arxivId: id, querySourceId });
+    }
+    let batches = [];
+    if (pendingRequests.length > 0) {
+        const fetched = await (dependencies.fetchOfficialArxivMetadataBatch || fetchOfficialArxivMetadataBatch)(
+            pendingRequests, dependencies
+        );
+        batches = fetched.batches || [];
+        const sealedNow = now || (dependencies.now || (() => new Date().toISOString()))();
+        for (const req of pendingRequests) {
+            const officialResult = fetched.byId.get(req.arxivId);
+            if (!officialResult) fail(`批量 Atom 响应缺少论文 ${req.arxivId} 的元数据`);
+            results.set(req.arxivId, sealPublicationMetadata({
+                rootDir: root, sourceRoot, arxivId: req.arxivId, generation,
+                officialResult, now: sealedNow
+            }));
+        }
+    }
+    return { results, batches };
+}
+
+module.exports = { CONTRACT, MANIFEST_CONTRACT, METADATA_V2_CONTRACT, MANIFEST_V2_CONTRACT,
+    DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE, MAX_BATCH_ATOM_BYTES,
+    MANIFEST_NAME, METADATA_NAME, ATOM_NAME,
+    HistoricalArxivPublicationMetadataError, arxivId, sidecarDirectory, sourceSnapshotSha,
+    buildBatchQueryUrl, parseOfficialArxivBatchMetadataResponse, fetchOfficialArxivMetadataBatch,
+    readPublicationMetadata, sealPublicationMetadata, sealPublicationMetadataBatch,
+    validateOfficialCompatibility, querySourceIdForSource,
     reusableOfficialAtomIndex,
     findReusableOfficialAtom };

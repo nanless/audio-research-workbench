@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const childProcess = require('node:child_process');
 const YAML = require('yaml');
 const publicationFiles = require('./publication-file-primitives.js');
 const planApi = require('./historical-direct-rewrite-plan.js');
@@ -40,10 +40,22 @@ const GIT_OID_RE = /^[a-f0-9]{40,64}$/;
 const SAFE_ARTIFACT_RE = /^(?:content\/posts\/[A-Za-z0-9._/-]+\.md|static\/(?:images|data)\/papers\/[A-Za-z0-9._/-]+)$/;
 const CLIENT_WORKBENCH_ARTIFACT_RE = /^static\/client\/papers\/\d{4}-\d{2}-\d{2}\/(?:conference-[a-f0-9]{24}|\d{4}-\d{4,5}(?:v[1-9]\d*)?)\/(?:citation\.(?:bib|json|ris)|rethink-context\.json)(?![\s\S])/u;
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024;
-const PRIOR_PREPRINT_PAPER_ID = 'conference:icml:2026:openreview-forum-id:n1mAjfRDZ6';
+const PRIOR_PREPRINT_PAPER_ID = require('./historical-icml-alternate-pdf-source').AUTHORIZED_PRIOR_PREPRINT_PAPER_ID;
 const HISTORICAL_VERSION_NOTICE_MARKER = '来源版本说明（当前稿不可用）';
 const STANDING_NO_VISUALS_POLICY_CREATED_AT = '2026-11-02T00:00:00.000Z';
 const STANDING_NO_VISUALS_POLICY_REASON = '依据用户 2026-11-02 持续授权政策（以后均不再生图），本历史发布事务自动豁免论文长图与汇总封面生成；论文原图获取、核验、展示与审查照常执行。';
+const DEFAULT_HISTORY_REVIEW_CONCURRENCY = 16;
+const MAX_HISTORY_REVIEW_CONCURRENCY = 32;
+const SHARED_REVIEW_CHECKPOINTS_DIRNAME = 'historical-direct-review-checkpoints';
+const CACHE_PROOFS_CONTRACT = `${SEMANTIC_REVIEW}-cache-proofs`;
+const BASELINE_REBASE_CONTRACT = 'historical-direct-publication-baseline-rebase';
+const GIT_BLOBS_BATCH_CHUNK_SIZE = 500;
+const MAX_BLOG_LOCK_TIMEOUT_MS = 3_600_000;
+const PUBLICATION_FIGURE_DISPLAY_MODES = new Set([
+    'source-pdf-full-page',
+    'source-pdf-figure-crop',
+    'source-pdf-attested-source-page-only'
+]);
 
 class HistoricalDirectPublicationError extends Error {
     constructor(message) {
@@ -243,6 +255,340 @@ function buildStandingWaiveVisualDisposition({ plan, scope = 'full-history-publi
     });
 }
 
+function extractPublicationSourceMetadataProof(publicationSource) {
+    if (!publicationSource || typeof publicationSource !== 'object' || Array.isArray(publicationSource)) return null;
+    const isLegacyV1 = publicationSource.contract === 'historical-direct-publication-source-v1'
+        && publicationSource.version === 1
+        && publicationSource.schemaFingerprint === undefined;
+    const isRegistered = protocols.hasValidHeader(publicationSource, 'historical-direct-publication-source');
+    if (!isLegacyV1 && !isRegistered) return null;
+    if (typeof publicationSource.paperId !== 'string' || !publicationSource.paperId.trim()
+        || !SHA_RE.test(String(publicationSource.sourceSnapshotSha256 || ''))
+        || !SHA_RE.test(String(publicationSource.sourceTextSha256 || ''))
+        || !SHA_RE.test(String(publicationSource.abstractSha256 || ''))) {
+        return null;
+    }
+    if (typeof publicationSource.abstract === 'string' && publicationSource.abstract.length > 0) {
+        if (sha256(Buffer.from(publicationSource.abstract, 'utf8')) !== publicationSource.abstractSha256) {
+            return null;
+        }
+    }
+    const proof = {
+        contract: publicationSource.contract,
+        ...(publicationSource.schemaFingerprint !== undefined ? { schemaFingerprint: publicationSource.schemaFingerprint } : {}),
+        ...(publicationSource.version !== undefined ? { version: publicationSource.version } : {}),
+        paperId: publicationSource.paperId,
+        sourceSnapshotSha256: publicationSource.sourceSnapshotSha256,
+        sourceTextSha256: publicationSource.sourceTextSha256,
+        abstractSha256: publicationSource.abstractSha256
+    };
+    const sidecar = publicationSource.metadataSidecar;
+    if (sidecar && typeof sidecar === 'object' && !Array.isArray(sidecar)
+        && SHA_RE.test(String(sidecar.manifestSha256 || ''))
+        && SHA_RE.test(String(sidecar.atomResponseSha256 || ''))
+        && SHA_RE.test(String(sidecar.metadataRecordSha256 || ''))) {
+        proof.metadataSidecar = {
+            ...(typeof sidecar.contract === 'string' ? { contract: sidecar.contract } : {}),
+            ...(typeof sidecar.schemaFingerprint === 'string' ? { schemaFingerprint: sidecar.schemaFingerprint } : {}),
+            ...(Number.isInteger(sidecar.version) ? { version: sidecar.version } : {}),
+            manifestSha256: sidecar.manifestSha256,
+            atomResponseSha256: sidecar.atomResponseSha256,
+            metadataRecordSha256: sidecar.metadataRecordSha256,
+            abstractSha256: sidecar.abstractSha256 || publicationSource.abstractSha256,
+            ...(SHA_RE.test(String(sidecar.sourceManifestSha256 || '')) ? { sourceManifestSha256: sidecar.sourceManifestSha256 } : {}),
+            ...(typeof sidecar.sourceId === 'string' && sidecar.sourceId ? { sourceId: sidecar.sourceId } : {}),
+            ...(typeof sidecar.querySourceId === 'string' && sidecar.querySourceId ? { querySourceId: sidecar.querySourceId } : {}),
+            ...(Number.isSafeInteger(sidecar.entryVersion) && sidecar.entryVersion >= 1 ? { entryVersion: sidecar.entryVersion } : {}),
+            ...(typeof sidecar.publishedAt === 'string' && sidecar.publishedAt ? { publishedAt: sidecar.publishedAt } : {}),
+            ...(typeof sidecar.entryUpdatedAt === 'string' && sidecar.entryUpdatedAt ? { entryUpdatedAt: sidecar.entryUpdatedAt } : {}),
+            ...(typeof sidecar.observedAt === 'string' && sidecar.observedAt ? { observedAt: sidecar.observedAt } : {}),
+            ...(Number.isSafeInteger(sidecar.generation) ? { generation: sidecar.generation } : {})
+        };
+    }
+    if (Array.isArray(publicationSource.authors) && publicationSource.authors.length > 0
+        && publicationSource.authors.every(a => typeof a === 'string' && a.trim())) {
+        proof.authors = publicationSource.authors.map(a => a.trim());
+    }
+    for (const field of ['comment', 'journalRef', 'doi', 'venueBadge']) {
+        const val = typeof publicationSource[field] === 'string' ? publicationSource[field].trim()
+            : (typeof sidecar?.[field] === 'string' ? sidecar[field].trim() : '');
+        if (val) proof[field] = val;
+    }
+    return proof;
+}
+
+function expectedPublicationFigureSourceNote(displayMode, pdfPage, figNum) {
+    if (displayMode === 'source-pdf-attested-source-page-only') {
+        return `原论文 PDF 第 ${pdfPage} 页，本文讨论 Figure ${figNum}（完整原页；图注未完整抽取，以原页为准）`;
+    }
+    if (displayMode === 'source-pdf-full-page') {
+        return `原论文 PDF 第 ${pdfPage} 页，本文讨论 Figure ${figNum}（完整原页）`;
+    }
+    if (displayMode === 'source-pdf-figure-crop') {
+        return `原论文 PDF 第 ${pdfPage} 页 Figure ${figNum}（出版显示裁切）`;
+    }
+    return null;
+}
+
+function validateConferenceFigureContextItem(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (typeof item.paperId !== 'string' || !item.paperId.startsWith('conference:')) return null;
+    if (!SHA_RE.test(String(item.imageSha256 || ''))) return null;
+    const target = item.reviewTarget;
+    if (!target || typeof target !== 'object' || Array.isArray(target)) return null;
+    const displayMode = target.displayMode;
+    if (!PUBLICATION_FIGURE_DISPLAY_MODES.has(displayMode)) return null;
+    const pdfPage = target.pdfPage;
+    const figNum = target.targetPrintedFigureNumber;
+    if (!Number.isSafeInteger(pdfPage) || pdfPage < 1 || !Number.isSafeInteger(figNum) || figNum < 1) return null;
+    if (!SHA_RE.test(String(target.originalPdfSha256 || ''))) return null;
+    const limited = displayMode === 'source-pdf-attested-source-page-only';
+    const normalizedTarget = {
+        displayMode,
+        pdfPage,
+        targetPrintedFigureNumber: figNum,
+        originalPdfSha256: target.originalPdfSha256,
+        completeTargetCaption: null
+    };
+    if (limited) {
+        if (target.completeTargetCaption !== null && target.completeTargetCaption !== undefined) return null;
+        if (!['unavailable', 'partial'].includes(target.captionExtractionStatus)) return null;
+        normalizedTarget.captionExtractionStatus = target.captionExtractionStatus;
+    } else {
+        if (typeof target.completeTargetCaption !== 'string' || !target.completeTargetCaption.trim()
+            || target.completeTargetCaption.length > 16000) return null;
+        normalizedTarget.completeTargetCaption = target.completeTargetCaption.trim();
+    }
+    const sourceNote = expectedPublicationFigureSourceNote(displayMode, pdfPage, figNum);
+    if (!sourceNote) return null;
+    if (typeof item.sourceNote === 'string' && item.sourceNote && item.sourceNote !== sourceNote) return null;
+    return {
+        paperId: item.paperId,
+        imageSha256: item.imageSha256,
+        sourceNote,
+        reviewTarget: normalizedTarget
+    };
+}
+
+function extractMarkdownImageUrls(markdown) {
+    if (typeof markdown !== 'string' || !markdown) return new Set();
+    const urls = new Set();
+    for (const match of markdown.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g)) {
+        const url = match[1].trim();
+        if (url) urls.add(url);
+    }
+    return urls;
+}
+
+function matchAssetShaForImageUrl(url, assets) {
+    if (typeof url !== 'string' || !url || !Array.isArray(assets) || !assets.length) return null;
+    let pathname = url;
+    try {
+        if (/^https?:\/\//i.test(url)) pathname = new URL(url).pathname;
+    } catch (_) {}
+    const cleanPath = decodeURIComponent(pathname.split('?')[0].split('#')[0]).replace(/^\/+/, '');
+    for (const asset of assets) {
+        if (!asset || typeof asset.path !== 'string' || !SHA_RE.test(String(asset.sha256 || ''))) continue;
+        const staticRel = asset.path.replace(/^static\//, '');
+        if (cleanPath === asset.path || cleanPath === staticRel || cleanPath.endsWith(`/${staticRel}`)) {
+            return asset.sha256;
+        }
+    }
+    return null;
+}
+
+function buildConferencePublicationFigureContexts({ paperId, markdown = null, figures = null,
+    assets = null, originalPdfSha256 = null, explicitContexts = null } = {}) {
+    const presentUrls = markdown ? extractMarkdownImageUrls(markdown) : null;
+    const out = {};
+    if (explicitContexts && typeof explicitContexts === 'object' && !Array.isArray(explicitContexts)) {
+        for (const [url, item] of Object.entries(explicitContexts)) {
+            if (!url || (presentUrls && presentUrls.size > 0 && !presentUrls.has(url))) continue;
+            const validated = validateConferenceFigureContextItem(item);
+            if (validated) out[url] = validated;
+        }
+    }
+    if (typeof paperId !== 'string' || !paperId.startsWith('conference:') || !Array.isArray(figures) || !figures.length) {
+        return Object.keys(out).length ? out : null;
+    }
+    for (const fig of figures) {
+        if (!fig || typeof fig !== 'object' || Array.isArray(fig)) continue;
+        const url = typeof fig.url === 'string' && fig.url.trim() ? fig.url.trim()
+            : (typeof fig.newUrl === 'string' && fig.newUrl.trim() ? fig.newUrl.trim() : '');
+        if (!url || Object.hasOwn(out, url)) continue;
+        if (presentUrls && !presentUrls.has(url)) continue;
+        const pdfSha = [fig.originalPdfSha256, fig.reviewTarget?.originalPdfSha256, fig.pdfSha256, originalPdfSha256]
+            .find(v => typeof v === 'string' && SHA_RE.test(v)) || null;
+        if (!pdfSha) continue;
+        const imageSha = [fig.imageSha256, fig.sha256, matchAssetShaForImageUrl(url, assets)]
+            .find(v => typeof v === 'string' && SHA_RE.test(v)) || null;
+        if (!imageSha) continue;
+        const rawPage = fig.reviewTarget?.pdfPage ?? fig.pdfPage ?? fig.sourcePage ?? fig.pageNumber ?? fig.sourceRef?.page ?? fig.page;
+        const pdfPage = Number.isSafeInteger(rawPage) && rawPage >= 1 ? rawPage : null;
+        if (!pdfPage) continue;
+        let figNum = fig.reviewTarget?.targetPrintedFigureNumber ?? fig.targetPrintedFigureNumber
+            ?? fig.figureNumber ?? fig.printedFigureNumber ?? null;
+        if (!Number.isSafeInteger(figNum) || figNum < 1) {
+            const labelMatch = String(fig.label || '').match(/figure\s*(\d+)/i);
+            figNum = labelMatch ? Number.parseInt(labelMatch[1], 10) : (Number.isSafeInteger(fig.ordinal) && fig.ordinal >= 1 ? fig.ordinal : null);
+        }
+        if (!Number.isSafeInteger(figNum) || figNum < 1) continue;
+        const rawCaption = typeof fig.reviewTarget?.completeTargetCaption === 'string'
+            ? fig.reviewTarget.completeTargetCaption.trim()
+            : (typeof fig.completeTargetCaption === 'string' ? fig.completeTargetCaption.trim()
+                : (typeof fig.caption === 'string' ? fig.caption.trim() : ''));
+        const hasCompleteCaption = Boolean(rawCaption) && rawCaption.length <= 16000;
+        let displayMode = fig.reviewTarget?.displayMode || fig.displayMode || null;
+        if (!PUBLICATION_FIGURE_DISPLAY_MODES.has(displayMode)) {
+            if (fig.kind === 'pdf_crop' || fig.pdfCropContract || fig.cropContract) {
+                displayMode = hasCompleteCaption ? 'source-pdf-figure-crop' : 'source-pdf-attested-source-page-only';
+            } else {
+                displayMode = hasCompleteCaption ? 'source-pdf-full-page' : 'source-pdf-attested-source-page-only';
+            }
+        }
+        if (displayMode !== 'source-pdf-attested-source-page-only' && !hasCompleteCaption) {
+            displayMode = 'source-pdf-attested-source-page-only';
+        }
+        const reviewTarget = displayMode === 'source-pdf-attested-source-page-only'
+            ? {
+                displayMode,
+                pdfPage,
+                targetPrintedFigureNumber: figNum,
+                originalPdfSha256: pdfSha,
+                completeTargetCaption: null,
+                captionExtractionStatus: fig.captionExtractionStatus === 'partial'
+                    || fig.reviewTarget?.captionExtractionStatus === 'partial'
+                    ? 'partial' : 'unavailable'
+            }
+            : {
+                displayMode,
+                pdfPage,
+                targetPrintedFigureNumber: figNum,
+                originalPdfSha256: pdfSha,
+                completeTargetCaption: rawCaption
+            };
+        const candidate = validateConferenceFigureContextItem({
+            paperId,
+            imageSha256: imageSha,
+            sourceNote: expectedPublicationFigureSourceNote(displayMode, pdfPage, figNum),
+            reviewTarget
+        });
+        if (candidate) out[url] = candidate;
+    }
+    return Object.keys(out).length ? out : null;
+}
+
+function sanitizePaperFiguresForReview(figures) {
+    if (!Array.isArray(figures) || !figures.length) return null;
+    const sanitized = [];
+    for (const fig of figures) {
+        if (!fig || typeof fig !== 'object' || Array.isArray(fig)) continue;
+        const entry = {};
+        if (Number.isSafeInteger(fig.ordinal)) entry.ordinal = fig.ordinal;
+        for (const field of ['label', 'url', 'kind', 'pdfCropContract', 'inlineSvgRenderContract', 'cropContract']) {
+            if (typeof fig[field] === 'string' && fig[field].trim()) entry[field] = fig[field].trim();
+        }
+        const pdfPage = fig.pdfPage ?? fig.sourcePage ?? fig.pageNumber;
+        if (Number.isSafeInteger(pdfPage) && pdfPage >= 1) entry.pdfPage = pdfPage;
+        if (Object.keys(entry).length > 0) sanitized.push(entry);
+    }
+    return sanitized.length ? sanitized : null;
+}
+
+function buildSanitizedReviewPaper({ item = null, paperId = null, manifest = null, analysis = null,
+    publicationSource = null, markdown = null } = {}) {
+    const resolvedPaperId = (typeof paperId === 'string' && paperId.trim())
+        ? paperId.trim()
+        : (typeof item?.paperId === 'string' && item.paperId.trim() ? item.paperId.trim() : null);
+    if (!resolvedPaperId || resolvedPaperId.startsWith('index:')) return null;
+    const isConference = resolvedPaperId.startsWith('conference:') || item?.route?.kind === 'conference-local-pdf';
+    const isArxiv = resolvedPaperId.startsWith('arxiv:') || item?.route?.kind === 'arxiv-fresh-fetch';
+    const paper = {
+        paperId: resolvedPaperId,
+        directPaperId: resolvedPaperId,
+        sourceKind: isConference ? 'conference' : (isArxiv ? 'arxiv' : 'historical')
+    };
+    if (typeof item?.route?.kind === 'string' && item.route.kind) paper.route = item.route.kind;
+    if (isArxiv) {
+        const arxivId = (typeof item?.route?.arxivId === 'string' && item.route.arxivId.trim())
+            ? item.route.arxivId.trim()
+            : (resolvedPaperId.startsWith('arxiv:') ? resolvedPaperId.slice('arxiv:'.length) : null);
+        if (arxivId) paper.arxivId = arxivId;
+    } else if (isConference) {
+        paper.id = resolvedPaperId;
+        const confMatch = resolvedPaperId.match(/^conference:([a-z0-9-]+):(\d{4}):/);
+        if (confMatch) paper.conferenceKey = `${confMatch[1]}-${confMatch[2]}`;
+    }
+    let title = typeof analysis?.title === 'string' && analysis.title.trim() ? analysis.title.trim() : '';
+    if (!title && typeof markdown === 'string') {
+        const match = markdown.match(/^title:\s*["']?(.*?)["']?\s*$/m);
+        if (match && match[1].trim()) title = match[1].trim();
+    }
+    if (title) paper.title = title;
+    const rawAuthors = Array.isArray(analysis?.apiReaderAuthors?.authors)
+        ? analysis.apiReaderAuthors.authors.map(a => (typeof a === 'string' ? a : a?.name)).filter(v => typeof v === 'string' && v.trim())
+        : (Array.isArray(analysis?.authors) ? analysis.authors.filter(v => typeof v === 'string' && v.trim()) : []);
+    if (rawAuthors.length > 0) paper.authors = rawAuthors.map(a => a.trim());
+    const sanitizedFigures = sanitizePaperFiguresForReview(analysis?.apiReaderFigures);
+    if (sanitizedFigures) paper.apiReaderFigures = sanitizedFigures;
+    const source = manifest?.source;
+    if (source && typeof source === 'object') {
+        if (SHA_RE.test(String(source.sourceSnapshotSha256 || ''))) paper.sourceSnapshotSha256 = source.sourceSnapshotSha256;
+        if (SHA_RE.test(String(source.sourceManifestSha256 || ''))) paper.sourceManifestSha256 = source.sourceManifestSha256;
+        if (SHA_RE.test(String(source.pdfSha256 || ''))) paper.pdfSha256 = source.pdfSha256;
+    }
+    const pubSourceProof = extractPublicationSourceMetadataProof(publicationSource || manifest?.publicationSource || null);
+    if (pubSourceProof) {
+        paper.publicationSourceProof = pubSourceProof;
+        for (const field of ['comment', 'journalRef', 'doi', 'venueBadge']) {
+            if (typeof pubSourceProof[field] === 'string' && pubSourceProof[field]) {
+                paper[field] = pubSourceProof[field];
+            }
+        }
+    }
+    return paper;
+}
+
+function loadStagedReviewContextForItem({ item, active, manifest, stagingDirectory, executionRoot }) {
+    let analysis = null;
+    let publicationSource = manifest?.publicationSource || null;
+    try {
+        const stagingInputPath = path.join(stagingDirectory, 'staging-input.json');
+        if (fs.existsSync(stagingInputPath)) {
+            const stagingInput = strictJsonFile(stagingInputPath, `${item.paperId} staging-input`).value;
+            if (!publicationSource && stagingInput?.publicationSource) {
+                publicationSource = stagingInput.publicationSource;
+            }
+        }
+    } catch (_) {}
+    try {
+        if (typeof executionRoot === 'string' && path.isAbsolute(executionRoot) && active?.source) {
+            const routeSegment = item.route?.kind === 'arxiv-fresh-fetch'
+                ? active.source.sourceRunIdentitySha256
+                : 'conference-local';
+            if (routeSegment) {
+                const analysisPath = path.join(path.resolve(executionRoot), item.runId, routeSegment, 'analysis.json');
+                if (fs.existsSync(analysisPath)) {
+                    analysis = strictJsonFile(analysisPath, `${item.paperId} analysis`).value;
+                }
+            }
+        }
+    } catch (_) {}
+    const originalPdfSha256 = [
+        manifest?.source?.pdfSha256,
+        active?.source?.pdfSha256,
+        analysis?.freshRewriteProvenance?.pdfSha256
+    ].find(v => typeof v === 'string' && SHA_RE.test(v)) || null;
+    return {
+        item,
+        manifest,
+        analysis,
+        publicationSource,
+        originalPdfSha256,
+        assets: Array.isArray(manifest?.assets) ? manifest.assets : []
+    };
+}
+
 function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDispositionFile = null,
     waiveVisuals = false, selectedPaperIds = [],
     stagingRoot, executionRoot, aggregateRoot, freshArxivSourceRoot = null,
@@ -255,7 +601,12 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         if (typeof filename !== 'string' || !path.isAbsolute(filename)) fail(`${label} 必须是绝对文件路径`);
     }
     const planLoaded = strictJsonFile(planFile, '直接重写计划'); const plan = planApi.normalizePlan(planLoaded.value);
-    const registryLoaded = strictJsonFile(registryFile, '直接重写登记表'); const registry = runnerApi.normalizeRegistry(registryLoaded.value, plan);
+    const registryLoaded = strictJsonFile(registryFile, '直接重写登记表');
+    const registryBase = runnerApi.normalizeRegistry(registryLoaded.value, plan);
+    const registryReplayed = typeof runnerApi.replayRegistryJournal === 'function'
+        ? runnerApi.replayRegistryJournal(registryFile, registryBase, plan)
+        : { registry: registryBase, replayedCount: 0, journalFile: null };
+    const registry = registryReplayed.registry;
     if (!Array.isArray(selectedPaperIds) || new Set(selectedPaperIds).size !== selectedPaperIds.length
         || selectedPaperIds.some(id => typeof id !== 'string' || !id.trim())) {
         fail('selectedPaperIds 必须是无重复项的数组，且每项都是非空字符串');
@@ -290,6 +641,8 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         fail('图片任务处理范围与发布范围不同');
     }
     const byEntry = new Map(registry.entries.map(entry => [entry.paperId, entry])); const byPath = new Map(); const stageProofs = [];
+    const reviewContexts = new Map();
+    const conferenceMemberFigureContexts = new Map();
     for (const item of plan.queue.filter(item => !sample || selectedSet.has(item.paperId))) {
         const active = byEntry.get(item.paperId); const manifest = runnerApi.replayDirectPageStaging({ plan, item, active,
             stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
@@ -304,9 +657,68 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         const producer = { kind: 'direct-page-staging', paperId: item.paperId, runId: item.runId,
             manifestSha256: manifest.manifestSha256,
             ...(sourceVersionProof || {}) };
-        for (const page of manifest.pages) absorbArtifact(byPath, { path: page.pagePath, sha256: page.contentSha256,
-            baselineSha256: page.sourcePageContentSha256, producers: [producer],
-            source: { kind: 'direct-page-staging', directory: relativeDirectory, stagedPath: page.stagedPath } });
+        const stagedContext = loadStagedReviewContextForItem({
+            item, active, manifest, stagingDirectory: relocatedStagingDirectory, executionRoot
+        });
+        for (const page of manifest.pages) {
+            absorbArtifact(byPath, { path: page.pagePath, sha256: page.contentSha256,
+                baselineSha256: page.sourcePageContentSha256, producers: [producer],
+                source: { kind: 'direct-page-staging', directory: relativeDirectory, stagedPath: page.stagedPath } });
+            let markdown = null;
+            try {
+                const stagedFile = inside(stagingRoot, path.posix.join(relativeDirectory, page.stagedPath), '直接重写页面来源');
+                markdown = readRegular(stagedFile).bytes.toString('utf8');
+            } catch (_) {}
+            const derivedPaper = buildSanitizedReviewPaper({
+                item,
+                paperId: item.paperId,
+                manifest,
+                analysis: stagedContext.analysis,
+                publicationSource: stagedContext.publicationSource,
+                markdown
+            });
+            const pagePaper = page?.paper && typeof page.paper === 'object' && !Array.isArray(page.paper)
+                ? clone(page.paper)
+                : null;
+            const reviewPaper = pagePaper
+                ? {
+                    ...(derivedPaper || {}),
+                    ...pagePaper,
+                    ...(derivedPaper?.publicationSourceProof && !pagePaper.publicationSourceProof
+                        ? { publicationSourceProof: derivedPaper.publicationSourceProof }
+                        : {})
+                }
+                : derivedPaper;
+            const explicitContexts = [
+                manifest?.publicationFigureContexts,
+                stagedContext.analysis?.publicationFigureContexts,
+                page?.publicationFigureContexts
+            ].reduce((acc, candidate) => {
+                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+                    return { ...(acc || {}), ...candidate };
+                }
+                return acc;
+            }, null);
+            const figureContexts = buildConferencePublicationFigureContexts({
+                paperId: item.paperId,
+                markdown,
+                figures: stagedContext.analysis?.apiReaderFigures || pagePaper?.apiReaderFigures || null,
+                assets: stagedContext.assets,
+                originalPdfSha256: stagedContext.originalPdfSha256 || pagePaper?.pdfSha256 || null,
+                explicitContexts
+            });
+            if (figureContexts) {
+                for (const [url, ctx] of Object.entries(figureContexts)) {
+                    conferenceMemberFigureContexts.set(url, ctx);
+                }
+            }
+            if (reviewPaper || figureContexts) {
+                reviewContexts.set(page.pagePath, {
+                    ...(reviewPaper ? { paper: reviewPaper } : {}),
+                    ...(figureContexts ? { publicationFigureContexts: figureContexts } : {})
+                });
+            }
+        }
         for (const asset of manifest.assets) absorbArtifact(byPath, { path: asset.path, sha256: asset.sha256,
             baselineSha256: null, producers: [producer],
             source: { kind: 'direct-page-asset', directory: relativeDirectory, path: asset.path } });
@@ -317,7 +729,8 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         const loaded = stored.get(aggregateKey(expected));
         if (!loaded || stableHash(loaded.value) !== stableHash(expected)) fail(`${aggregateKey(expected)} 不是按当前来源记录重新生成的汇总结果`);
         const sourcePath = path.join(aggregateRoot, loaded.runId, expected.outputPage.stagedPath);
-        if (readRegular(sourcePath).sha256 !== expected.outputPage.contentSha256) fail(`${aggregateKey(expected)} 的暂存页面内容已变化`);
+        const aggregateFile = readRegular(sourcePath);
+        if (aggregateFile.sha256 !== expected.outputPage.contentSha256) fail(`${aggregateKey(expected)} 的暂存页面内容已变化`);
         const producer = { kind: 'direct-aggregate', scope: expected.scope, key: expected.key,
             runId: loaded.runId, manifestSha256: expected.manifestSha256 };
         absorbArtifact(byPath, { path: expected.outputPage.path, sha256: expected.outputPage.contentSha256,
@@ -325,6 +738,21 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
                 ? expected.outputPage.contentSha256 : expected.outputPage.previousContentSha256,
             producers: [producer], source: { kind: 'direct-aggregate-page', runId: loaded.runId,
                 stagedPath: expected.outputPage.stagedPath } });
+        if (['conference', 'conference-task'].includes(expected.scope) && conferenceMemberFigureContexts.size > 0) {
+            const aggMarkdown = aggregateFile.bytes.toString('utf8');
+            const aggUrls = extractMarkdownImageUrls(aggMarkdown);
+            const matchedContexts = {};
+            for (const url of aggUrls) {
+                if (conferenceMemberFigureContexts.has(url)) {
+                    matchedContexts[url] = clone(conferenceMemberFigureContexts.get(url));
+                }
+            }
+            if (Object.keys(matchedContexts).length > 0) {
+                reviewContexts.set(expected.outputPage.path, {
+                    publicationFigureContexts: matchedContexts
+                });
+            }
+        }
         aggregateProofs.push({ scope: expected.scope, key: expected.key, runId: loaded.runId,
             manifestSha256: expected.manifestSha256, fileSha256: loaded.fileSha256,
             pageSha256: expected.outputPage.contentSha256 });
@@ -361,27 +789,69 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         .sort((a, b) => a.path.localeCompare(b.path));
     const rewrittenPages = artifacts.filter(record => record.path.startsWith('content/posts/') && record.path.endsWith('.md'));
     const pageCoverage = projection.pageCoverage;
-    if (!sample && (rewrittenPages.length + projection.retainedPages.length !== pageCoverage.inventoryPageCount
+    const scopedContract = aggregateApi.SCOPED_PROJECTION_CONTRACT || 'historical-direct-aggregate-projection-scoped-v1';
+    const isScopedProjection = projection.contract === scopedContract;
+    const outOfScopeRetainedPages = isScopedProjection
+        ? (Array.isArray(projection.outOfScopeRetainedPages) ? projection.outOfScopeRetainedPages : [])
+        : [];
+    const allRetainedPages = isScopedProjection
+        ? [...projection.retainedPages, ...outOfScopeRetainedPages].sort((left, right) => left.pageKey.localeCompare(right.pageKey))
+        : projection.retainedPages;
+    if (isScopedProjection) {
+        const seenRetainedKeys = new Set();
+        const seenRetainedPaths = new Set();
+        for (const retained of allRetainedPages) {
+            if (seenRetainedKeys.has(retained.pageKey) || seenRetainedPaths.has(retained.path)) {
+                fail(`汇总记录中的保留页面重复：${retained.path}`);
+            }
+            if (byPath.has(retained.path)) {
+                fail(`范围外保留页面与待重写页面重叠：${retained.path}`);
+            }
+            seenRetainedKeys.add(retained.pageKey);
+            seenRetainedPaths.add(retained.path);
+        }
+        if (!sample && (!Number.isSafeInteger(pageCoverage.outOfScopeRetainedPageCount)
+            || outOfScopeRetainedPages.length !== pageCoverage.outOfScopeRetainedPageCount
+            || projection.retainedPages.length !== pageCoverage.retainedUnchangedPageCount
+            || rewrittenPages.length + projection.retainedPages.length + outOfScopeRetainedPages.length !== pageCoverage.inventoryPageCount
+            || rewrittenPages.length !== pageCoverage.coveredPageCount - pageCoverage.retainedUnchangedPageCount - pageCoverage.outOfScopeRetainedPageCount)) {
+            fail('各来源生成的文件未恰好覆盖范围汇总记录要求的页面集合');
+        }
+    } else if (!sample && (rewrittenPages.length + projection.retainedPages.length !== pageCoverage.inventoryPageCount
         || rewrittenPages.length !== pageCoverage.coveredPageCount - pageCoverage.retainedUnchangedPageCount
         || projection.retainedPages.length !== pageCoverage.retainedUnchangedPageCount)) {
         fail('各来源生成的文件未恰好覆盖汇总记录要求的页面集合');
     }
     const proof = { plan: { fileSha256: planLoaded.fileSha256, planSha256: plan.planSha256 },
-        registry: { fileSha256: registryLoaded.fileSha256, registrySha256: registry.registrySha256 },
+        registry: {
+            fileSha256: registryLoaded.fileSha256,
+            registrySha256: registry.registrySha256,
+            ...(registryReplayed.replayedCount > 0 && registryReplayed.journalFile
+                ? {
+                    journalFileSha256: readRegular(registryReplayed.journalFile).sha256,
+                    journalReplayedCount: registryReplayed.replayedCount
+                }
+                : {})
+        },
         projection: { fileSha256: projectionLoaded.fileSha256, projectionSha256: projection.projectionSha256 },
         stages: stageProofs, stageSetSha256: stableHash(stageProofs), aggregates: aggregateProofs,
         aggregateSetSha256: stableHash(aggregateProofs), retainedDisposition: {
             retainedPageSetSha256: projection.retainedPageSetSha256,
+            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: projection.outOfScopeRetainedPageSetSha256 } : {}),
             pageCoverageSha256: projection.pageCoverageSha256,
             pageCoverage: clone(pageCoverage), retainedCount: projection.retainedPages.length,
+            ...(isScopedProjection ? { outOfScopeRetainedCount: outOfScopeRetainedPages.length } : {}),
             rewrittenPageCount: rewrittenPages.length },
         visualDisposition: { fileSha256: visualLoaded.fileSha256, dispositionSha256: visualDisposition.dispositionSha256,
             mode: visualDisposition.mode, scope: visualDisposition.scope },
         publicationScope: sample ? 'selected-sample' : 'full-history', selectedPaperIds: selectedPaperIds.slice(),
         artifacts, artifactSetSha256: stableHash(artifacts) };
-    return { plan, registry, projection, retainedPages: projection.retainedPages, visualDisposition, artifacts,
+    return { plan, registry, projection, retainedPages: allRetainedPages,
+        ...(isScopedProjection ? { outOfScopeRetainedPages } : {}),
+        visualDisposition, artifacts,
         publicationScope: sample ? 'selected-sample' : 'full-history', selectedPaperIds: selectedPaperIds.slice(),
-        proof: seal(proof, 'proofSha256'), roots: { stagingRoot, aggregateRoot } };
+        proof: seal(proof, 'proofSha256'), roots: { stagingRoot, aggregateRoot },
+        reviewContexts };
 }
 
 function validateBlogState(value, label = '博客状态') {
@@ -428,7 +898,7 @@ function validatePublishedTagCatalogs(blogRepo, records, sourceBytes, dependenci
         catalogs.set(`${registrySha}:${registryVersion}`, { registrySha, registryVersion });
     }
     const validate = dependencies.validatePublishedTagCatalog || ((repo, sha, version) => {
-        const result = spawnSync('bash', [path.resolve(__dirname, '../python-runtime.sh'),
+        const result = childProcess.spawnSync('bash', [path.resolve(__dirname, '../python-runtime.sh'),
             path.resolve(__dirname, '../tag_catalog_publication.py'), '--blog-repo', repo,
             '--registry-sha', sha, '--registry-version', version], {
             cwd: path.resolve(__dirname, '../..'), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024,
@@ -447,14 +917,66 @@ function validatePublishedTagCatalogs(blogRepo, records, sourceBytes, dependenci
     });
     return [...catalogs.values()].map(({ registrySha, registryVersion }) => validate(blogRepo, registrySha, registryVersion));
 }
+function readGitTreeModes(blogRepo, commitOid) {
+    const result = childProcess.spawnSync('git', ['-C', blogRepo, 'ls-tree', '-r', '-z', '--full-tree', commitOid], {
+        encoding: null,
+        maxBuffer: 128 * 1024 * 1024,
+        timeout: 120000,
+        env: buildChildProcessEnv(
+            { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+            VCS_CHILD_ENV_KEYS
+        )
+    });
+    if (result.error || result.status !== 0) {
+        fail(`无法通过 git ls-tree 核验提交 ${commitOid} 的文件树记录`);
+    }
+    const raw = Buffer.isBuffer(result.stdout) ? result.stdout.toString('utf8') : String(result.stdout || '');
+    const out = new Map();
+    for (const entry of raw.split('\0')) {
+        if (!entry) continue;
+        const tab = entry.indexOf('\t');
+        if (tab === -1) fail(`git ls-tree 输出格式非法：${entry.slice(0, 120)}`);
+        const meta = entry.slice(0, tab).split(' ');
+        const filePath = entry.slice(tab + 1);
+        if (meta.length !== 3) fail(`git ls-tree 元数据格式非法：${filePath}`);
+        out.set(filePath, { mode: meta[0], type: meta[1], oid: meta[2] });
+    }
+    return out;
+}
+
+function createBaselineBlobReader(blogRepo, head, targetPaths, dependencies = {}) {
+    if (typeof dependencies.gitBlob === 'function') {
+        return relative => dependencies.gitBlob(blogRepo, head, relative);
+    }
+    const uniquePaths = [...new Set(targetPaths)];
+    const treeModes = readGitTreeModes(blogRepo, head);
+    const presentPaths = [];
+    for (const relative of uniquePaths) {
+        const entry = treeModes.get(relative);
+        if (!entry) continue;
+        if (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
+            fail(`Git 树中的目标不是唯一的普通文件记录，或路径不一致：${relative}`);
+        }
+        presentPaths.push(relative);
+    }
+    const blobs = readGitBlobsBatch(blogRepo, head, presentPaths);
+    return relative => (blobs.has(relative) ? blobs.get(relative) : null);
+}
+
 function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'origin', createdAt = new Date().toISOString() } = {}, dependencies = {}) {
     if (!UUID_RE.test(String(publicationId || '')) || !iso(createdAt)) fail('发布 ID 或创建时间无效');
     const authority = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
     if (!authority?.proof || !Array.isArray(authority.artifacts) || !authority.artifacts.length) fail('直接发布所需的来源证明或文件集合不完整');
     const opening = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '开始规划时的博客状态');
-    const gitBlob = dependencies.gitBlob || defaultGitBlob; const records = [];
+    const gitBlob = createBaselineBlobReader(
+        blogRepo,
+        opening.head,
+        [...authority.artifacts.map(item => item.path), ...authority.retainedPages.map(item => item.path)],
+        dependencies
+    );
+    const records = [];
     for (const artifact of authority.artifacts) {
-        const baseline = gitBlob(blogRepo, opening.head, artifact.path); const baselineSha256 = baseline === null ? null : sha256(baseline);
+        const baseline = gitBlob(artifact.path); const baselineSha256 = baseline === null ? null : sha256(baseline);
         const workingSha256 = (dependencies.worktreeSha || worktreeSha)(blogRepo, artifact.path);
         if (workingSha256 !== baselineSha256) fail(`工作区文件与 baseHead 中的内容不同：${artifact.path}`);
         if (artifact.baselineSha256 !== null && baselineSha256 !== artifact.baselineSha256) fail(`文件与已保存的基线内容不同：${artifact.path}`);
@@ -463,7 +985,7 @@ function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'or
             operation: baselineSha256 === null ? 'create' : baselineSha256 === artifact.sha256 ? 'unchanged' : 'replace' });
     }
     for (const retained of authority.retainedPages) {
-        const baseline = gitBlob(blogRepo, opening.head, retained.path);
+        const baseline = gitBlob(retained.path);
         if (baseline === null || sha256(baseline) !== retained.previousContentSha256
             || (dependencies.worktreeSha || worktreeSha)(blogRepo, retained.path) !== retained.previousContentSha256) {
             fail(`保留的任务页面与原基线内容不同：${retained.path}`);
@@ -474,10 +996,14 @@ function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'or
         artifact => (dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes))(artifact, authority.roots), dependencies);
     const closing = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '完成规划时的博客状态');
     if (stableHash(closing) !== stableHash(opening)) fail('生成计划期间博客状态已变化');
+    const scopedContract = aggregateApi.SCOPED_PROJECTION_CONTRACT || 'historical-direct-aggregate-projection-scoped-v1';
+    const isScopedProjection = authority.projection?.contract === scopedContract
+        || authority.projection?.pageCoverage?.projectionMode === 'scoped-subset';
     const body = { ...currentHeader(PLAN_CONTRACT), publicationId, createdAt,
         authorityProof: authority.proof, authorityProofSha256: authority.proof.proofSha256,
         retainedDisposition: { mode: 'retain-unchanged', count: authority.retainedPages.length,
             retainedPageSetSha256: authority.projection.retainedPageSetSha256,
+            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: authority.projection.outOfScopeRetainedPageSetSha256 } : {}),
             pageCoverageSha256: authority.projection.pageCoverageSha256,
             inventoryPageCount: authority.projection.pageCoverage.inventoryPageCount,
             coveredPageCount: authority.projection.pageCoverage.coveredPageCount,
@@ -515,9 +1041,14 @@ function validatePlan(value, publicationId = value?.publicationId) {
     }
     const producerPlanSha256 = value.authorityProof?.plan?.planSha256;
     normalizeVisualDisposition(value.visualDisposition, { planSha256: producerPlanSha256 });
-    exact(value.retainedDisposition, ['mode', 'count', 'retainedPageSetSha256', 'pageCoverageSha256',
-        'inventoryPageCount', 'coveredPageCount', 'rewrittenPageCount'], '保留页面处理记录');
     const authorityCoverage = value.authorityProof?.retainedDisposition;
+    const isScopedDisposition = authorityCoverage?.pageCoverage?.projectionMode === 'scoped-subset'
+        || Object.hasOwn(value.retainedDisposition || {}, 'outOfScopeRetainedPageSetSha256');
+    exact(value.retainedDisposition, isScopedDisposition
+        ? ['mode', 'count', 'retainedPageSetSha256', 'outOfScopeRetainedPageSetSha256', 'pageCoverageSha256',
+            'inventoryPageCount', 'coveredPageCount', 'rewrittenPageCount']
+        : ['mode', 'count', 'retainedPageSetSha256', 'pageCoverageSha256',
+            'inventoryPageCount', 'coveredPageCount', 'rewrittenPageCount'], '保留页面处理记录');
     if (value.retainedDisposition.mode !== 'retain-unchanged'
         || !SHA_RE.test(producerPlanSha256 || '') || value.visualDisposition.planSha256 !== producerPlanSha256
         || value.retainedDisposition.count !== value.retainedPages.length
@@ -527,7 +1058,18 @@ function validatePlan(value, publicationId = value?.publicationId) {
         || value.retainedDisposition.pageCoverageSha256 !== authorityCoverage?.pageCoverageSha256
         || value.retainedDisposition.retainedPageSetSha256 !== authorityCoverage?.retainedPageSetSha256
         || stableHash(authorityCoverage?.pageCoverage) !== value.retainedDisposition.pageCoverageSha256
-        || authorityCoverage?.rewrittenPageCount !== value.retainedDisposition.rewrittenPageCount) {
+        || authorityCoverage?.rewrittenPageCount !== value.retainedDisposition.rewrittenPageCount
+        || (isScopedDisposition && (
+            authorityCoverage?.pageCoverage?.projectionMode !== 'scoped-subset'
+            || !SHA_RE.test(value.retainedDisposition.outOfScopeRetainedPageSetSha256 || '')
+            || value.retainedDisposition.outOfScopeRetainedPageSetSha256 !== authorityCoverage?.outOfScopeRetainedPageSetSha256
+            || value.retainedDisposition.outOfScopeRetainedPageSetSha256 !== authorityCoverage?.pageCoverage?.outOfScopeRetainedPageSetSha256
+            || !Number.isSafeInteger(authorityCoverage?.retainedCount)
+            || !Number.isSafeInteger(authorityCoverage?.outOfScopeRetainedCount)
+            || authorityCoverage.retainedCount !== authorityCoverage.pageCoverage.retainedUnchangedPageCount
+            || authorityCoverage.outOfScopeRetainedCount !== authorityCoverage.pageCoverage.outOfScopeRetainedPageCount
+            || authorityCoverage.retainedCount + authorityCoverage.outOfScopeRetainedCount !== value.retainedDisposition.count
+        ))) {
         fail('直接发布计划的保留页面或完整页面集合证明已变化');
     }
     const seen = new Set();
@@ -575,6 +1117,248 @@ function loadPlan({ outputRoot, publicationId }) {
     if (!loaded.bytes.equals(prettyBytes(plan))) fail('发布计划文件不是规定的规范 JSON 保存格式');
     return { directory, plan, fileSha256: loaded.fileSha256 };
 }
+
+function changedPathsBetweenCommits(blogRepo, oldHead, newHead) {
+    if (!GIT_OID_RE.test(String(oldHead || '')) || !GIT_OID_RE.test(String(newHead || ''))) {
+        fail('基线变基范围的 Git 提交 OID 无效');
+    }
+    if (oldHead === newHead) return [];
+    const result = childProcess.spawnSync('git', [
+        '-C', blogRepo, 'log', '--format=', '--raw', '--no-abbrev',
+        '--no-renames', '-m', '-z', `${oldHead}..${newHead}`
+    ], {
+        encoding: null,
+        maxBuffer: 128 * 1024 * 1024,
+        timeout: 120000,
+        env: buildChildProcessEnv(
+            { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+            VCS_CHILD_ENV_KEYS
+        )
+    });
+    if (result.error || result.status !== 0) {
+        fail(`无法获取基线迁移区间 ${oldHead}..${newHead} 的 Git 变更路径`);
+    }
+    const tokens = (Buffer.isBuffer(result.stdout) ? result.stdout.toString('utf8') : String(result.stdout || '')).split('\0');
+    const touched = new Set();
+    let idx = 0;
+    while (idx < tokens.length) {
+        const header = tokens[idx].replace(/^\n+|\n+$/g, '');
+        if (!header) {
+            idx += 1;
+            continue;
+        }
+        const fields = header.split(/\s+/);
+        if (fields.length !== 5 || !fields[0].startsWith(':') || idx + 1 >= tokens.length) {
+            fail('基线迁移区间 git log --raw 变更记录格式非法');
+        }
+        const filePath = tokens[idx + 1];
+        if (filePath) touched.add(filePath);
+        idx += 2;
+    }
+    return [...touched].sort();
+}
+
+function replan({ outputRoot, publicationId, newPublicationId = null, blogRepo,
+    remoteName = 'origin', apply = false, createdAt = null } = {}, dependencies = {}) {
+    const loaded = loadPlan({ outputRoot, publicationId });
+    const oldPlan = loaded.plan;
+    const targetPublicationId = newPublicationId || publicationId;
+    if (!UUID_RE.test(String(targetPublicationId || ''))) fail('目标 publicationId 必须是 UUID');
+    const inPlace = targetPublicationId === publicationId;
+    for (const guardRel of ['activation/intent.json', 'activation/receipt.json', 'commit.json', 'publication.json']) {
+        if (fs.existsSync(path.join(loaded.directory, guardRel))) {
+            fail(`已进入安装或发布阶段的事务不能刷新基线：${guardRel}`);
+        }
+    }
+    if (!inPlace) {
+        const targetDir = path.join(safeRoot(outputRoot, '历史直接发布输出目录', false), targetPublicationId);
+        if (fs.existsSync(targetDir)) {
+            for (const guardRel of ['activation/intent.json', 'activation/receipt.json', 'commit.json', 'publication.json']) {
+                if (fs.existsSync(path.join(targetDir, guardRel))) {
+                    fail(`目标发布目录已进入安装或发布阶段，不能作为基线刷新目标：${guardRel}`);
+                }
+            }
+        }
+    }
+    const opening = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '刷新基线时的博客状态');
+    if (opening.remoteName !== oldPlan.blogBaseline.remoteName
+        || !liveRemoteIdentityMatches(
+            { remoteName: opening.remoteName, remoteIdentitySha256: opening.remoteIdentitySha256 },
+            oldPlan.blogBaseline.remoteIdentitySha256,
+            opening.remoteName
+        )) {
+        fail('刷新基线拒绝远端仓库身份已漂移的博客状态');
+    }
+    const oldHead = oldPlan.blogBaseline.head;
+    const newHead = opening.head;
+    if (inPlace && oldHead === newHead && stableHash(opening) === oldPlan.blogBaselineSha256) {
+        return {
+            status: 'up-to-date',
+            rebased: false,
+            publicationId,
+            oldBaseHead: oldHead,
+            newBaseHead: newHead,
+            plan: oldPlan
+        };
+    }
+    if (oldHead !== newHead) {
+        const isAncestor = typeof dependencies.isAncestor === 'function'
+            ? dependencies.isAncestor(blogRepo, oldHead, newHead)
+            : (childProcess.spawnSync('git', ['-C', blogRepo, 'merge-base', '--is-ancestor', oldHead, newHead], {
+                encoding: 'utf8',
+                timeout: 30000,
+                env: buildChildProcessEnv(
+                    { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+                    VCS_CHILD_ENV_KEYS
+                )
+            }).status === 0);
+        if (!isAncestor) {
+            fail(`基线刷新拒绝：旧基线 ${oldHead} 不是当前 main HEAD ${newHead} 的祖先提交`);
+        }
+    }
+    const rawChanged = oldHead === newHead
+        ? []
+        : (dependencies.changedPathsBetween || changedPathsBetweenCommits)(blogRepo, oldHead, newHead);
+    if (!Array.isArray(rawChanged)) fail('基线迁移区间变更路径清单无效');
+    const changedPaths = [...new Set(rawChanged.map(item => String(item)))].sort();
+    const protectedPaths = new Set([
+        ...oldPlan.files.map(record => record.path),
+        ...oldPlan.retainedPages.map(retained => retained.path)
+    ]);
+    const overlappingPaths = changedPaths.filter(filePath => protectedPaths.has(filePath));
+    if (overlappingPaths.length > 0) {
+        fail(`基线刷新拒绝：新提交修改了与本发布计划重叠的路径：${overlappingPaths.slice(0, 10).join(', ')}`);
+    }
+    const gitBlob = createBaselineBlobReader(
+        blogRepo,
+        newHead,
+        [...oldPlan.files.map(record => record.path), ...oldPlan.retainedPages.map(retained => retained.path)],
+        dependencies
+    );
+    const readWorktree = dependencies.worktreeSha || worktreeSha;
+    for (const record of oldPlan.files) {
+        const blob = gitBlob(record.path);
+        const currentBaseSha = blob === null ? null : sha256(blob);
+        if (currentBaseSha !== record.baselineSha256) {
+            fail(`基线刷新核验失败：新基线中目标文件字节已变化：${record.path}`);
+        }
+        if (readWorktree(blogRepo, record.path) !== currentBaseSha) {
+            fail(`基线刷新核验失败：工作区文件与新 baseHead 不一致：${record.path}`);
+        }
+    }
+    for (const retained of oldPlan.retainedPages) {
+        const blob = gitBlob(retained.path);
+        const currentBaseSha = blob === null ? null : sha256(blob);
+        if (currentBaseSha !== retained.baselineSha256 || readWorktree(blogRepo, retained.path) !== retained.baselineSha256) {
+            fail(`基线刷新核验失败：保留页面在新基线中已变化：${retained.path}`);
+        }
+    }
+    const closing = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '完成基线刷新时的博客状态');
+    if (stableHash(closing) !== stableHash(opening)) fail('基线刷新期间博客状态已变化');
+    const body = clone(oldPlan);
+    delete body.planSha256;
+    body.publicationId = targetPublicationId;
+    if (createdAt !== null) {
+        if (!iso(createdAt)) fail('基线刷新指定的创建时间无效');
+        body.createdAt = createdAt;
+    }
+    body.blogBaseline = opening;
+    body.blogBaselineSha256 = stableHash(opening);
+    const rebasedPlan = validatePlan(seal(body, 'planSha256'), targetPublicationId);
+    const rebasedAt = dependencies.now?.() || new Date().toISOString();
+    if (!iso(rebasedAt)) fail('基线刷新时间无效');
+    const rebaseReceipt = seal({
+        contract: BASELINE_REBASE_CONTRACT,
+        version: 1,
+        sourcePublicationId: publicationId,
+        targetPublicationId,
+        oldPlanSha256: oldPlan.planSha256,
+        newPlanSha256: rebasedPlan.planSha256,
+        oldBaseHead: oldHead,
+        newBaseHead: newHead,
+        changedPathsCount: changedPaths.length,
+        changedPathsSha256: stableHash(changedPaths),
+        overlappingPaths: [],
+        rebasedAt
+    }, 'rebaseSha256');
+    if (!apply) {
+        return {
+            status: 'dry-run',
+            rebased: true,
+            publicationId: targetPublicationId,
+            oldBaseHead: oldHead,
+            newBaseHead: newHead,
+            oldPlanSha256: oldPlan.planSha256,
+            newPlanSha256: rebasedPlan.planSha256,
+            changedPathsCount: changedPaths.length,
+            overlappingPaths: [],
+            plan: rebasedPlan,
+            rebaseReceipt
+        };
+    }
+    if (!inPlace) {
+        const written = writePlan({ outputRoot, plan: rebasedPlan });
+        const receiptPath = path.join(written.directory, 'baseline-rebase.json');
+        if (!fs.existsSync(receiptPath)) writeExact(receiptPath, prettyBytes(rebaseReceipt));
+        else if (!readRegular(receiptPath).bytes.equals(prettyBytes(rebaseReceipt))) {
+            fail('目标发布目录已存在内容不同的基线刷新凭证');
+        }
+        return {
+            status: 'replanned',
+            rebased: true,
+            publicationId: targetPublicationId,
+            directory: written.directory,
+            filename: written.filename,
+            oldBaseHead: oldHead,
+            newBaseHead: newHead,
+            oldPlanSha256: oldPlan.planSha256,
+            newPlanSha256: rebasedPlan.planSha256,
+            changedPathsCount: changedPaths.length,
+            plan: rebasedPlan,
+            rebaseReceipt,
+            rebaseReceiptPath: receiptPath
+        };
+    }
+    const archiveDir = safeRoot(path.join(loaded.directory, 'rebased-plans', oldPlan.planSha256), '历史基线归档目录', true);
+    const archiveIfPresent = (sourcePath, archiveName) => {
+        if (!fs.existsSync(sourcePath)) return false;
+        const archiveTarget = path.join(archiveDir, archiveName);
+        const bytes = readRegular(sourcePath).bytes;
+        if (!fs.existsSync(archiveTarget)) writeExact(archiveTarget, bytes);
+        else if (!readRegular(archiveTarget).bytes.equals(bytes)) fail(`历史基线归档冲突：${archiveName}`);
+        return true;
+    };
+    archiveIfPresent(path.join(loaded.directory, 'plan.json'), 'plan.json');
+    const genDir = generationDirectory(loaded.directory);
+    const hadGenIntent = archiveIfPresent(path.join(genDir, 'intent.json'), 'generation-intent.json');
+    const hadGenManifest = archiveIfPresent(path.join(genDir, 'manifest.json'), 'generation-manifest.json');
+    const hadReview = archiveIfPresent(path.join(loaded.directory, 'review.json'), 'review.json');
+    archiveIfPresent(path.join(loaded.directory, 'semantic-review-request.json'), 'semantic-review-request.json');
+    archiveIfPresent(path.join(loaded.directory, 'semantic-review.json'), 'semantic-review.json');
+    archiveIfPresent(path.join(loaded.directory, 'semantic-review-cache-proofs.json'), 'semantic-review-cache-proofs.json');
+    const receiptPath = path.join(loaded.directory, 'rebased-plans', `rebase-${oldPlan.planSha256.slice(0, 12)}-to-${rebasedPlan.planSha256.slice(0, 12)}.json`);
+    if (!fs.existsSync(receiptPath)) writeExact(receiptPath, prettyBytes(rebaseReceipt));
+    atomicReplace(path.join(loaded.directory, 'plan.json'), prettyBytes(rebasedPlan));
+    // 清理已归档的旧基线生成清单与审查外层凭证，完整保留 generation/bundle、本地检查点及共享审查缓存。
+    if (hadGenIntent) fs.unlinkSync(path.join(genDir, 'intent.json'));
+    if (hadGenManifest) fs.unlinkSync(path.join(genDir, 'manifest.json'));
+    if (hadReview) fs.unlinkSync(path.join(loaded.directory, 'review.json'));
+    return {
+        status: 'replanned',
+        rebased: true,
+        publicationId,
+        directory: loaded.directory,
+        filename: path.join(loaded.directory, 'plan.json'),
+        oldBaseHead: oldHead,
+        newBaseHead: newHead,
+        oldPlanSha256: oldPlan.planSha256,
+        newPlanSha256: rebasedPlan.planSha256,
+        changedPathsCount: changedPaths.length,
+        plan: rebasedPlan,
+        rebaseReceipt,
+        rebaseReceiptPath: receiptPath
+    };
+}
 function assertAuthorityCurrent(loadedPlan, authorityOptions, dependencies = {}) {
     const current = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
     if (stableHash(current.proof) !== stableHash(loadedPlan.plan.authorityProof)
@@ -584,33 +1368,83 @@ function assertAuthorityCurrent(loadedPlan, authorityOptions, dependencies = {})
     return current;
 }
 function generationDirectory(directory) { return path.join(directory, 'generation'); }
-function deriveGenerationReviewMetadata(record, bytes = null) {
+function deriveGenerationReviewMetadata(record, bytes = null, reviewContext = null) {
     const producers = Array.isArray(record?.producers) ? record.producers : [];
     const stageProducer = producers.find(p => p?.kind === 'direct-page-staging' && typeof p.paperId === 'string' && p.paperId.trim());
     const aggProducer = producers.find(p => p?.kind === 'direct-aggregate');
+    let aggregatePaperId = null;
+    if (aggProducer && typeof aggProducer.key === 'string' && aggProducer.key.trim()) {
+        const aggKey = aggProducer.key.trim();
+        if (aggProducer.scope === 'daily' && /^\d{4}-\d{2}-\d{2}$/.test(aggKey)) {
+            aggregatePaperId = `index:${aggKey}`;
+        } else if (aggProducer.scope === 'conference' && /^[a-z0-9][a-z0-9-]*$/i.test(aggKey)) {
+            aggregatePaperId = `index:conference:${aggKey}`;
+        } else if (aggProducer.scope === 'conference-task' && /^[a-z0-9][a-z0-9-]*$/i.test(aggKey)) {
+            aggregatePaperId = `index:conference-task:${aggKey}`;
+        }
+    }
     const paperId = (typeof record?.paperId === 'string' && record.paperId.trim())
         ? record.paperId.trim()
         : (stageProducer
             ? stageProducer.paperId.trim()
-            : (aggProducer?.scope === 'daily' && /^\d{4}-\d{2}-\d{2}$/.test(String(aggProducer.key || ''))
-                ? `index:${aggProducer.key}`
-                : null));
+            : aggregatePaperId);
     let sourceFigureNote = typeof record?.sourceFigureNote === 'string' && record.sourceFigureNote.trim()
         ? record.sourceFigureNote.trim()
         : null;
-    const paper = record?.paper && typeof record.paper === 'object' && !Array.isArray(record.paper)
-        ? clone(record.paper)
+    const markdownText = bytes && String(record?.path || '').endsWith('.md')
+        ? Buffer.from(bytes).toString('utf8')
         : null;
-    const publicationFigureContexts = record?.publicationFigureContexts
+    let paper = record?.paper && typeof record.paper === 'object' && !Array.isArray(record.paper)
+        ? clone(record.paper)
+        : (reviewContext?.paper && typeof reviewContext.paper === 'object' && !Array.isArray(reviewContext.paper)
+            ? clone(reviewContext.paper)
+            : null);
+    if (!paper && paperId && !paperId.startsWith('index:') && (record?.publicationSource || stageProducer?.sourceVersion || stageProducer?.sourceManifestSha256)) {
+        paper = buildSanitizedReviewPaper({
+            paperId,
+            manifest: {
+                source: {
+                    ...(stageProducer?.sourceManifestSha256 ? { sourceManifestSha256: stageProducer.sourceManifestSha256 } : {})
+                }
+            },
+            publicationSource: record?.publicationSource || null,
+            markdown: markdownText
+        });
+    } else if (paper && record?.publicationSource && !paper.publicationSourceProof) {
+        const extractedProof = extractPublicationSourceMetadataProof(record.publicationSource);
+        if (extractedProof) {
+            paper.publicationSourceProof = extractedProof;
+            for (const field of ['comment', 'journalRef', 'doi', 'venueBadge']) {
+                if (!paper[field] && typeof extractedProof[field] === 'string' && extractedProof[field]) {
+                    paper[field] = extractedProof[field];
+                }
+            }
+        }
+    }
+    const rawContexts = record?.publicationFigureContexts
         && typeof record.publicationFigureContexts === 'object'
         && !Array.isArray(record.publicationFigureContexts)
         ? clone(record.publicationFigureContexts)
-        : null;
-    if (!sourceFigureNote && bytes && String(record?.path || '').endsWith('.md')) {
-        const text = Buffer.from(bytes).toString('utf8');
-        if (/!\[[^\]]*\]\([^)]+\)/.test(text)) {
+        : (reviewContext?.publicationFigureContexts
+            && typeof reviewContext.publicationFigureContexts === 'object'
+            && !Array.isArray(reviewContext.publicationFigureContexts)
+            ? clone(reviewContext.publicationFigureContexts)
+            : null);
+    let publicationFigureContexts = rawContexts;
+    if (!publicationFigureContexts && paperId?.startsWith('conference:') && Array.isArray(paper?.apiReaderFigures)) {
+        publicationFigureContexts = buildConferencePublicationFigureContexts({
+            paperId,
+            markdown: markdownText,
+            figures: paper.apiReaderFigures,
+            assets: reviewContext?.assets || null,
+            originalPdfSha256: paper.pdfSha256 || null
+        });
+    }
+    if (!sourceFigureNote && markdownText) {
+        if (/!\[[^\]]*\]\([^)]+\)/.test(markdownText)) {
             const isConference = String(paperId || '').startsWith('conference:')
-                || /paper_digest_conference_structure:/.test(text);
+                || String(paperId || '').startsWith('index:conference')
+                || /paper_digest_conference_structure:|paper_digest_conference_id:/.test(markdownText);
             sourceFigureNote = isConference
                 ? '来源图注说明：正文中的插图源自会议论文封存 PDF 页面或结构化附图，请结合原图实际内容与正文图注语义逐项核对，避免把 DOM 顺序号与印刷 Figure 编号混淆。'
                 : '来源图注说明：正文中的插图源自封存论文原图，请结合原图实际内容与正文图注语义核对，区分送审图片序号与论文印刷 Figure 编号。';
@@ -631,6 +1465,10 @@ function generate({ outputRoot, publicationId, authorityOptions, blogRepo, remot
         artifact => sourceBytesReader(artifact, authority.roots), dependencies);
     if (stableHash(state) !== loaded.plan.blogBaselineSha256) fail('博客状态与发布计划的基线不同');
     const artifactByPath = new Map(authority.artifacts.map(item => [item.path, item]));
+    const reviewContexts = authority.reviewContexts;
+    const lookupReviewContext = filePath => (reviewContexts instanceof Map
+        ? reviewContexts.get(filePath)
+        : (reviewContexts && typeof reviewContexts === 'object' ? reviewContexts[filePath] : null)) || null;
     const files = loaded.plan.files.map(record => {
         const artifact = artifactByPath.get(record.path);
         let bytes = null;
@@ -642,7 +1480,7 @@ function generate({ outputRoot, publicationId, authorityOptions, blogRepo, remot
             operation: record.operation,
             baselineSha256: record.baselineSha256,
             sha256: record.sha256,
-            ...deriveGenerationReviewMetadata(record, bytes)
+            ...deriveGenerationReviewMetadata(record, bytes, lookupReviewContext(record.path))
         };
     });
     const originalIntentPath = path.join(generationDirectory(loaded.directory), 'intent.json');
@@ -765,7 +1603,7 @@ function semanticReviewProtocol() {
     return { ...body, protocolSha256: stableHash(body) };
 }
 function defaultHugoVersion() {
-    const result = spawnSync('hugo', ['version'], {
+    const result = childProcess.spawnSync('hugo', ['version'], {
         encoding: 'utf8', timeout: 30_000, env: buildChildProcessEnv({ LANG: 'C', LC_ALL: 'C' })
     });
     if (result.error || result.status !== 0) fail('Hugo 程序无法运行');
@@ -963,7 +1801,7 @@ function runHugoRenderedHtmlGate({ publicDir, sourceDir, modifiedMarkdownPaths }
         '    issues.extend(gate.math_and_emphasis_issues(reader_html, label, rendered_html=True))',
         'sys.stdout.write(json.dumps({"issues": issues}, ensure_ascii=False))'
     ].join('\n');
-    const gateResult = spawnSync('bash', [path.join(scriptsDir, 'python-runtime.sh'), '-c', pythonScript, scriptsDir], {
+    const gateResult = childProcess.spawnSync('bash', [path.join(scriptsDir, 'python-runtime.sh'), '-c', pythonScript, scriptsDir], {
         cwd: path.resolve(scriptsDir, '..'),
         input: JSON.stringify({ publicDir, sourceDir, paths: modifiedMarkdownPaths }),
         encoding: 'utf8',
@@ -978,46 +1816,95 @@ function runHugoRenderedHtmlGate({ publicDir, sourceDir, modifiedMarkdownPaths }
     return Array.isArray(parsed.issues) ? parsed.issues : [];
 }
 
-function defaultHugoGate({ blogRepo, generation }) {
-    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'historical-direct-review-'));
-    try {
-        const source = path.join(temporary, 'site');
-        const publicDir = path.join(temporary, 'public');
-        fs.cpSync(blogRepo, source, { recursive: true, filter: filename => !['.git', 'public', 'resources'].includes(path.basename(filename)) });
-        // Hugo 站点启用了 GitInfo，但临时检查目录不复制真实仓库的 Git 元数据。
-        // 在临时副本里建一个一次性的本地提交，让 Hugo 校验同一套配置和模板，
-        // 不读取生产仓库的 Git 元数据，也不修改生产文件。
-        const git = (args, label) => {
-            const result = spawnSync('git', ['-C', source, ...args], {
-                encoding: 'utf8', timeout: 60_000,
-                env: buildChildProcessEnv({ GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }, VCS_CHILD_ENV_KEYS),
-                maxBuffer: 4 * 1024 * 1024
-            });
-            if (result.error || result.status !== 0) {
-                fail(`临时 Hugo 检查目录的 Git ${label} 操作失败：${String(result.stderr || result.error?.message || '').slice(-1000)}`);
-            }
-        };
-        git(['init', '--quiet'], 'init');
-        git(['config', 'user.email', 'hugo-gate@example.invalid'], 'user.email');
-        git(['config', 'user.name', 'Hugo gate'], 'user.name');
-        git(['add', '--all'], 'add');
-        git(['commit', '--quiet', '--no-gpg-sign', '-m', 'temporary Hugo gate snapshot'], 'commit');
-        const scan = directory => { for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-            const item = path.join(directory, entry.name); if (entry.isSymbolicLink()) fail(`Hugo 暂存目录含符号链接：${item}`); if (entry.isDirectory()) scan(item);
-        } }; scan(source);
-        for (const record of generation.manifest.files) {
-            const target = inside(source, record.path, 'Hugo 暂存目标文件'); fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, readRegular(inside(generation.root, path.posix.join('bundle', record.path), '生成文件集合')).bytes);
+function assertNoSymlinksInDirectory(directory, label) {
+    const rootStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!rootStat) return;
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) fail(`${label} 必须是真实目录，不能是符号链接：${directory}`);
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const item = path.join(directory, entry.name);
+        if (entry.isSymbolicLink()) fail(`${label} 含符号链接：${item}`);
+        if (entry.isDirectory()) assertNoSymlinksInDirectory(item, label);
+    }
+}
+
+function mirrorDirectoryNoFollow(sourceDir, destinationDir, label) {
+    const rootStat = fs.lstatSync(sourceDir, { throwIfNoEntry: false });
+    if (!rootStat) return;
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) fail(`${label} 必须是真实目录，不能是符号链接：${sourceDir}`);
+    fs.mkdirSync(destinationDir, { recursive: true });
+    for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+        const src = path.join(sourceDir, entry.name);
+        const dst = path.join(destinationDir, entry.name);
+        if (entry.isSymbolicLink()) fail(`${label} 含符号链接：${src}`);
+        if (entry.isDirectory()) {
+            mirrorDirectoryNoFollow(src, dst, label);
+        } else if (entry.isFile()) {
+            const bytes = readRegular(src).bytes;
+            fs.writeFileSync(dst, bytes, { mode: 0o444 });
+        } else {
+            fail(`${label} 包含非普通文件：${src}`);
         }
-        const result = spawnSync('hugo', ['--source', source, '--destination', publicDir], {
-            encoding: 'utf8', timeout: 300_000,
-            env: buildChildProcessEnv({ LANG: 'C', LC_ALL: 'C' }), maxBuffer: 32 * 1024 * 1024
+    }
+}
+
+function defaultHugoGate({ blogRepo, generation }) {
+    const resolvedBlogRepo = safeRoot(path.resolve(blogRepo), '博客仓库目录');
+    const configName = ['hugo.yaml', 'hugo.yml', 'hugo.toml', 'hugo.json',
+        'config.yaml', 'config.yml', 'config.toml', 'config.json']
+        .find(name => {
+            const stat = fs.lstatSync(path.join(resolvedBlogRepo, name), { throwIfNoEntry: false });
+            return stat && stat.isFile() && !stat.isSymbolicLink();
         });
-        if (result.error || result.status !== 0) fail(`Hugo 构建检查失败：${String(result.stderr || result.error?.message || '').slice(-2000)}`);
+    if (!configName) fail('博客仓库缺少可用的 Hugo 配置文件');
+    const siteConfigPath = path.join(resolvedBlogRepo, configName);
+    const temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'historical-direct-review-'));
+    try {
+        const contentDir = path.join(temporary, 'content');
+        const staticDir = path.join(temporary, 'static');
+        const publicDir = path.join(temporary, 'public');
+        const cacheDir = path.join(temporary, 'cache');
+        const resourceDir = path.join(temporary, 'resources');
+        const assetDir = path.join(temporary, 'assets');
+        for (const dir of [contentDir, staticDir, publicDir, cacheDir, resourceDir, assetDir]) {
+            fs.mkdirSync(dir, { recursive: true });
+        }
+        // 只镜像轻量的 assets/ 并核验 layouts/ 无符号链接，绝不复制 1.6 GB 全量博客仓库内容。
+        assertNoSymlinksInDirectory(path.join(resolvedBlogRepo, 'layouts'), 'Hugo layouts 目录');
+        mirrorDirectoryNoFollow(path.join(resolvedBlogRepo, 'assets'), assetDir, 'Hugo assets 目录');
+        for (const record of generation.manifest.files) {
+            const loaded = readRegular(inside(generation.root, path.posix.join('bundle', record.path), '生成文件集合'));
+            if (loaded.sha256 !== record.sha256) fail(`Hugo 门禁读取生成包文件 SHA 不符：${record.path}`);
+            const target = inside(temporary, record.path, 'Hugo 增量叠加目标文件');
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, loaded.bytes);
+        }
+        const overlayConfigPath = path.join(temporary, 'hugo-isolated-gate.json');
+        fs.writeFileSync(overlayConfigPath, JSON.stringify({
+            staticDir,
+            resourceDir,
+            assetDir,
+            enableGitInfo: false
+        }, null, 2), 'utf8');
+        const result = childProcess.spawnSync('hugo', [
+            '--source', resolvedBlogRepo,
+            '--config', `${siteConfigPath},${overlayConfigPath}`,
+            '--contentDir', contentDir,
+            '--destination', publicDir,
+            '--cacheDir', cacheDir,
+            '--cleanDestinationDir',
+            '--noBuildLock'
+        ], {
+            cwd: resolvedBlogRepo,
+            encoding: 'utf8',
+            timeout: 300_000,
+            env: buildChildProcessEnv({ LANG: 'C', LC_ALL: 'C' }),
+            maxBuffer: 32 * 1024 * 1024
+        });
+        if (result.error || result.status !== 0) fail(`Hugo 构建检查失败：${String(result.stderr || result.stdout || result.error?.message || '').slice(-2000)}`);
         const modifiedMarkdownPaths = generation.manifest.files
             .filter(record => record.path.startsWith('content/posts/') && record.path.endsWith('.md'))
             .map(record => record.path);
-        const htmlIssues = runHugoRenderedHtmlGate({ publicDir, sourceDir: source, modifiedMarkdownPaths });
+        const htmlIssues = runHugoRenderedHtmlGate({ publicDir, sourceDir: temporary, modifiedMarkdownPaths });
         if (htmlIssues.length > 0) {
             fail(`Hugo 渲染 HTML 门禁失败：${htmlIssues.slice(0, 10).join('；')}`);
         }
@@ -1025,11 +1912,47 @@ function defaultHugoGate({ blogRepo, generation }) {
     } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 function historicalReviewConcurrency() {
-    const raw = String(process.env.PD_HISTORY_REVIEW_CONCURRENCY || '5');
-    if (!/^(?:[1-9]|1[0-6])$/.test(raw)) fail('PD_HISTORY_REVIEW_CONCURRENCY 必须为 1–16');
+    const raw = String(process.env.PD_HISTORY_REVIEW_CONCURRENCY || DEFAULT_HISTORY_REVIEW_CONCURRENCY).trim();
+    if (!/^(?:[1-9]|[12]\d|3[0-2])$/.test(raw)) fail(`PD_HISTORY_REVIEW_CONCURRENCY 必须为 1–${MAX_HISTORY_REVIEW_CONCURRENCY}`);
     return Number(raw);
 }
-function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol }) {
+function sharedReviewCheckpointDir(outputRoot, dependencies = {}) {
+    const explicit = dependencies.sharedCheckpointDir || process.env.PD_HISTORY_SHARED_CHECKPOINT_DIR || null;
+    if (explicit) {
+        if (typeof explicit !== 'string' || !path.isAbsolute(explicit)) {
+            fail('共享历史审查缓存目录必须是绝对路径');
+        }
+        return path.resolve(explicit);
+    }
+    return path.join(path.dirname(path.resolve(outputRoot)), SHARED_REVIEW_CHECKPOINTS_DIRNAME);
+}
+function validateSemanticCacheProofs(proofsPath, expectedSummary, expectedPages, publicationId, generationSha256) {
+    if (!expectedSummary || typeof expectedSummary !== 'object' || Array.isArray(expectedSummary)
+        || expectedSummary.proofsFile !== 'semantic-review-cache-proofs.json'
+        || !SHA_RE.test(String(expectedSummary.cacheProofsSha256 || ''))
+        || !Number.isSafeInteger(expectedSummary.sharedCacheHits) || expectedSummary.sharedCacheHits < 0
+        || !Number.isSafeInteger(expectedSummary.localCheckpointHits) || expectedSummary.localCheckpointHits < 0
+        || !Number.isSafeInteger(expectedSummary.freshReviews) || expectedSummary.freshReviews < 0) {
+        fail('页面内容审查凭证中的共享缓存命中证明摘要无效');
+    }
+    if (!fs.existsSync(proofsPath)) fail('缺少不可变共享审查缓存命中证明文件：semantic-review-cache-proofs.json');
+    const loaded = strictJsonFile(proofsPath, '共享审查缓存命中证明');
+    const value = loaded.value;
+    const body = clone(value); delete body.cacheProofsSha256;
+    if (value.contract !== CACHE_PROOFS_CONTRACT || value.version !== 1
+        || value.publicationId !== publicationId || value.generationSha256 !== generationSha256
+        || !Array.isArray(value.proofs) || value.proofSetSha256 !== stableHash(value.proofs)
+        || value.cacheProofsSha256 !== stableHash(body)
+        || value.cacheProofsSha256 !== expectedSummary.cacheProofsSha256) {
+        fail('共享审查缓存命中证明的字段或自校验 SHA 已变化');
+    }
+    const proofPaths = value.proofs.map(item => item?.path).sort();
+    if (proofPaths.join('\0') !== expectedPages.slice().sort().join('\0')) {
+        fail('共享审查缓存命中证明未恰好覆盖全部待审页面');
+    }
+    return { value, fileSha256: loaded.fileSha256 };
+}
+function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol, dependencies = {} }) {
     const request = { ...currentHeader(SEMANTIC_REQUEST),
         publicationId: loadedPlan.plan.publicationId, generationSha256: generation.manifest.generationSha256,
         reviewProtocolFingerprint: protocol, semanticProtocol: semanticReviewProtocol(), blogRepo: path.resolve(blogRepo),
@@ -1054,12 +1977,21 @@ function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol }) {
     }
     const outputPath = path.join(loadedPlan.directory, 'semantic-review.json');
     const checkpointDir = path.join(loadedPlan.directory, 'semantic-review-checkpoints');
+    const sharedDir = dependencies.disableSharedCheckpointCache === true
+        ? null
+        : sharedReviewCheckpointDir(path.dirname(loadedPlan.directory), dependencies);
     // 批次元数据变化时重新运行审查子进程。它按页面及分块内容查找已有通过检查点；
     // 内容未变且检查点有效时复用结果，生成与本次请求对应的外层审查凭证。
-    const result = spawnSync('bash', [path.resolve(__dirname, '../python-runtime.sh'),
-        path.resolve(__dirname, '../historical-direct-review.py'), '--request', requestPath,
-        '--output', outputPath, '--checkpoint-dir', checkpointDir,
-        '--concurrency', String(historicalReviewConcurrency())], {
+    const reviewArgs = [
+        path.resolve(__dirname, '../python-runtime.sh'),
+        path.resolve(__dirname, '../historical-direct-review.py'),
+        '--request', requestPath,
+        '--output', outputPath,
+        '--checkpoint-dir', checkpointDir,
+        ...(sharedDir ? ['--shared-checkpoint-dir', sharedDir] : []),
+        '--concurrency', String(historicalReviewConcurrency())
+    ];
+    const result = childProcess.spawnSync('bash', reviewArgs, {
         cwd: path.resolve(__dirname, '../..'), encoding: 'utf8', env: { ...process.env },
         maxBuffer: 32 * 1024 * 1024, timeout: 7_200_000
     });
@@ -1077,6 +2009,15 @@ function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol }) {
         || item.sha256 !== request.files.find(file => file.path === item.path)?.sha256
         || item.resultSha256 !== stableHash(Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'resultSha256'))))) {
         fail('页面内容审查存在阻断问题、缺少页面结果，或页面结果已变化');
+    }
+    if (value.cacheProofs !== undefined) {
+        validateSemanticCacheProofs(
+            path.join(loadedPlan.directory, 'semantic-review-cache-proofs.json'),
+            value.cacheProofs,
+            expectedPages,
+            loadedPlan.plan.publicationId,
+            generation.manifest.generationSha256
+        );
     }
     if (value.passed !== true) fail('页面内容审查未通过');
     return { receipt: value, fileSha256: loaded.fileSha256 };
@@ -1108,7 +2049,7 @@ function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', ap
     if (stableHash(closing) !== stableHash(state)) fail('只读审查期间博客状态已变化');
     if (!apply) return { status: 'dry-run', strictReview: false, semanticReviewRequired: true,
         deterministicFiles: files.length, hugoGate };
-    const semantic = (dependencies.semanticReview || defaultSemanticReview)({ loadedPlan: loaded, generation, blogRepo, protocol });
+    const semantic = (dependencies.semanticReview || defaultSemanticReview)({ loadedPlan: loaded, generation, blogRepo, protocol, dependencies });
     if (!semantic?.receipt || semantic.receipt.passed !== true || !SHA_RE.test(semantic.receipt.semanticReviewSha256 || '')) {
         fail('页面文字和图片审查未返回完整的通过凭证');
     }
@@ -1119,7 +2060,8 @@ function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', ap
         reviewMode: reviewMode(currentHeader(REVIEW_CONTRACT)), files, fileSetSha256: stableHash(files), hugoGate,
         semanticReview: { semanticReviewSha256: semantic.receipt.semanticReviewSha256,
             semanticReviewFileSha256: semantic.fileSha256 || null, semanticProtocol: semantic.receipt.semanticProtocol,
-            pageResults: semantic.receipt.results, pageResultSetSha256: semantic.receipt.resultSetSha256 },
+            pageResults: semantic.receipt.results, pageResultSetSha256: semantic.receipt.resultSetSha256,
+            ...(semantic.receipt.cacheProofs ? { cacheProofs: semantic.receipt.cacheProofs } : {}) },
         reviewedAt: dependencies.now?.() || new Date().toISOString() };
     if (!iso(body.reviewedAt)) fail('审查时间无效'); const receipt = seal(body, 'reviewSha256');
     if (fs.existsSync(filename)) {
@@ -1162,6 +2104,15 @@ function loadReview(loadedPlan) {
             || item.resultSha256 !== stableHash(Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'resultSha256'))))) {
         fail('审查凭证的字段或 SHA 已变化');
     }
+    if (semantic.cacheProofs !== undefined) {
+        validateSemanticCacheProofs(
+            path.join(loadedPlan.directory, 'semantic-review-cache-proofs.json'),
+            semantic.cacheProofs,
+            expectedPages,
+            loadedPlan.plan.publicationId,
+            generation.manifest.generationSha256
+        );
+    }
     return { receipt: value, fileSha256: loaded.fileSha256 };
 }
 
@@ -1174,7 +2125,7 @@ function preserveOriginalRecord(filename, family) {
     if (!readRegular(filename).bytes.equals(saved.bytes)) fail('原发布记录在保全后发生变化');
 }
 
-function atomicReplace(filename, bytes, mode = 0o600) {
+function atomicReplace(filename, bytes, mode = 0o600, { sync = true } = {}) {
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     const temporary = `${filename}.${process.pid}.${crypto.randomUUID()}.tmp`;
     let fd;
@@ -1186,7 +2137,7 @@ function atomicReplace(filename, bytes, mode = 0o600) {
         );
         fs.writeFileSync(fd, bytes);
         fs.fchmodSync(fd, mode);
-        fs.fsyncSync(fd);
+        if (sync) fs.fsyncSync(fd);
         fs.closeSync(fd);
         fd = undefined;
         fs.renameSync(temporary, filename);
@@ -1195,6 +2146,53 @@ function atomicReplace(filename, bytes, mode = 0o600) {
             try { fs.closeSync(fd); } catch {}
         }
         try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+}
+
+function writeRollbackFileDeferred(filename, bytes) {
+    const payload = Buffer.from(bytes);
+    if (payload.length > MAX_ARTIFACT_BYTES) fail(`回滚备份文件超过大小限制：${filename}`);
+    fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    let fd;
+    try {
+        fd = fs.openSync(
+            filename,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+            0o600
+        );
+        fs.writeFileSync(fd, payload);
+        fs.fchmodSync(fd, 0o600);
+        fs.closeSync(fd);
+        fd = undefined;
+    } catch (error) {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch {}
+        }
+        if (error.code === 'EEXIST') {
+            if (!readRegular(filename).bytes.equals(payload)) fail(`回滚备份文件内容冲突：${filename}`);
+            return;
+        }
+        fail(`写入回滚备份文件失败：${filename}：${error.message}`);
+    }
+    if (!readRegular(filename).bytes.equals(payload)) fail(`写入后的回滚备份内容不一致：${filename}`);
+}
+
+function fsyncDirectories(directories) {
+    for (const dir of new Set(directories)) {
+        if (!dir || !fs.existsSync(dir)) continue;
+        let dirFd;
+        try {
+            dirFd = fs.openSync(dir, fs.constants.O_RDONLY);
+            fs.fsyncSync(dirFd);
+        } catch (error) {
+            if (!['EINVAL', 'EBADF', 'EPERM', 'EROFS'].includes(error?.code)) {
+                fail(`目录批量 fsync 失败：${dir}：${error.message}`);
+            }
+        } finally {
+            if (dirFd !== undefined) {
+                try { fs.closeSync(dirFd); } catch {}
+            }
+        }
     }
 }
 function defaultValidateActivatedWorktree(blogRepo, deltaPaths) {
@@ -1247,7 +2245,7 @@ function waitForSharedBlogLock(blogRepo, timeoutMs) {
         '    pass'
     ].join('\n');
     const scripts = path.resolve(__dirname, '..');
-    const result = spawnSync('bash', [path.join(scripts, 'python-runtime.sh'), '-c', script,
+    const result = childProcess.spawnSync('bash', [path.join(scripts, 'python-runtime.sh'), '-c', script,
         scripts, blogRepo, String(timeoutMs / 1000)], {
         cwd: path.resolve(scripts, '..'), encoding: 'utf8', env: process.env,
         timeout: timeoutMs + 5000, maxBuffer: 1024 * 1024
@@ -1275,8 +2273,190 @@ function cleanupCreatedBlogLock(lock, lockIdentity, ownerIdentity) {
     if (closing.dev !== lockIdentity.dev || closing.ino !== lockIdentity.ino) fail('清理博客锁时目录被替换，保留现场');
     fs.rmdirSync(lock);
 }
+const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms) {
+    if (ms > 0) Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, ms);
+}
+
+function withManagedBlogPublicationLock(blogRepo, callback, dependencies = {}) {
+    if (dependencies.withBlogPublicationLock) return dependencies.withBlogPublicationLock(callback);
+    const timeoutMs = dependencies.lockTimeoutMs ?? 30000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_BLOG_LOCK_TIMEOUT_MS) {
+        fail(`共享博客锁等待时间必须为 1–${MAX_BLOG_LOCK_TIMEOUT_MS} 毫秒`);
+    }
+    const staleSeconds = dependencies.lockStaleSeconds ?? 7200;
+    if (typeof staleSeconds !== 'number' || !Number.isFinite(staleSeconds) || staleSeconds < 0.05 || staleSeconds > 86400) {
+        fail('共享博客锁租约时间必须为 0.05–86400 秒');
+    }
+    const owner = typeof dependencies.lockOwner === 'string' && dependencies.lockOwner.trim()
+        ? dependencies.lockOwner.trim()
+        : `historical-direct-publication:${process.pid}`;
+    const ipcDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pd-blog-lock-ipc-'));
+    fs.chmodSync(ipcDir, 0o700);
+    const readyFile = path.join(ipcDir, 'ready.json');
+    const doneFile = path.join(ipcDir, 'done.json');
+    const releaseFile = path.join(ipcDir, 'release.trigger');
+    const stdoutLog = path.join(ipcDir, 'stdout.log');
+    const stderrLog = path.join(ipcDir, 'stderr.log');
+    const scriptsDir = path.resolve(__dirname, '..');
+    const args = [
+        path.join(scriptsDir, 'python-runtime.sh'),
+        path.join(scriptsDir, 'blog_repository_lock.py'),
+        '--hold',
+        '--blog-repo', path.resolve(blogRepo),
+        '--owner', owner,
+        '--timeout', String(timeoutMs / 1000),
+        '--stale', String(staleSeconds),
+        '--ready-file', readyFile,
+        '--done-file', doneFile,
+        '--release-file', releaseFile,
+        '--parent-pid', String(process.pid)
+    ];
+    let stdoutFd;
+    let stderrFd;
+    let child = null;
+    const isChildGoneOrZombie = pid => {
+        if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+        if (child && (child.exitCode !== null || child.signalCode !== null)) return true;
+        try { process.kill(pid, 0); }
+        catch (err) { if (err && err.code === 'ESRCH') return true; }
+        if (process.platform !== 'win32' && !dependencies.skipProcessProbe) {
+            const probe = childProcess.spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], {
+                encoding: 'utf8',
+                timeout: 2000,
+                env: buildChildProcessEnv({ LANG: 'C', LC_ALL: 'C' })
+            });
+            if (probe.status !== 0) return true;
+            const statText = String(probe.stdout || '').trim();
+            if (!statText || statText.startsWith('Z')) return true;
+        }
+        return false;
+    };
+    const terminateHelper = () => {
+        if (!child) return;
+        try { child.stdin?.destroy(); } catch {}
+        if (isChildGoneOrZombie(child.pid)) return;
+        try { child.kill('SIGTERM'); } catch {}
+        const killDeadline = Date.now() + 200;
+        while (Date.now() < killDeadline) {
+            if (isChildGoneOrZombie(child.pid)) return;
+            sleepSyncMs(10);
+        }
+        if (!isChildGoneOrZombie(child.pid)) {
+            try { child.kill('SIGKILL'); } catch {}
+        }
+    };
+    try {
+        stdoutFd = fs.openSync(stdoutLog, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+        stderrFd = fs.openSync(stderrLog, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+        child = childProcess.spawn('bash', args, {
+            cwd: path.resolve(scriptsDir, '..'),
+            env: { ...process.env },
+            stdio: ['pipe', stdoutFd, stderrFd]
+        });
+        fs.closeSync(stdoutFd); stdoutFd = undefined;
+        fs.closeSync(stderrFd); stderrFd = undefined;
+
+        const startupGraceMs = Number.isSafeInteger(dependencies.lockStartupGraceMs) && dependencies.lockStartupGraceMs >= 0
+            ? dependencies.lockStartupGraceMs
+            : 30000;
+        const startupDeadline = Date.now() + timeoutMs + startupGraceMs;
+        let ready = null;
+        let earlyExit = false;
+        let lastLivenessCheck = Date.now();
+        while (Date.now() < startupDeadline) {
+            if (fs.existsSync(readyFile)) {
+                ready = strictJsonFile(readyFile, '博客锁托管助手就绪状态').value;
+                break;
+            }
+            if (!Number.isSafeInteger(child.pid) || child.exitCode !== null || child.signalCode !== null || child.killed) {
+                if (fs.existsSync(readyFile)) {
+                    ready = strictJsonFile(readyFile, '博客锁托管助手就绪状态').value;
+                    break;
+                }
+                earlyExit = true;
+                break;
+            }
+            const now = Date.now();
+            if (now - lastLivenessCheck >= 100) {
+                lastLivenessCheck = now;
+                if (isChildGoneOrZombie(child.pid)) {
+                    if (fs.existsSync(readyFile)) {
+                        ready = strictJsonFile(readyFile, '博客锁托管助手就绪状态').value;
+                        break;
+                    }
+                    earlyExit = true;
+                    break;
+                }
+            }
+            sleepSyncMs(10);
+        }
+        if (!ready) {
+            terminateHelper();
+            const stderrText = fs.existsSync(stderrLog) ? fs.readFileSync(stderrLog, 'utf8').trim() : '';
+            if (earlyExit) {
+                fail(`共享博客锁托管助手异常提前退出：${stderrText.slice(-500)}`);
+            }
+            fail(`共享博客锁托管助手启动超时：${stderrText.slice(-500)}`);
+        }
+        if (ready.status !== 'acquired') {
+            terminateHelper();
+            fail(`共享博客锁获取失败：${ready.message || ready.errorType || 'unknown error'}`);
+        }
+
+        let callbackError = null;
+        let callbackResult;
+        try {
+            callbackResult = callback(ready);
+        } catch (err) {
+            callbackError = err;
+        }
+
+        let releaseError = null;
+        try {
+            try { fs.writeFileSync(releaseFile, 'release\n', { mode: 0o600 }); } catch {}
+            try { child.kill('SIGTERM'); } catch {}
+            try { child.stdin?.destroy(); } catch {}
+            const releaseDeadline = Date.now() + 15000;
+            let done = null;
+            while (Date.now() < releaseDeadline) {
+                if (fs.existsSync(doneFile)) {
+                    done = strictJsonFile(doneFile, '博客锁托管助手释放状态').value;
+                    break;
+                }
+                sleepSyncMs(5);
+            }
+            if (!done) {
+                terminateHelper();
+                const stderrText = fs.existsSync(stderrLog) ? fs.readFileSync(stderrLog, 'utf8').trim() : '';
+                fail(`共享博客锁托管助手释放超时：${stderrText.slice(-500)}`);
+            }
+            if (done.status !== 'released') {
+                fail(`共享博客锁在释放前已换主或文件身份发生变化：${done.message || done.errorType || 'unknown error'}`);
+            }
+        } catch (err) {
+            releaseError = err;
+        }
+
+        if (callbackError && releaseError) {
+            throw new AggregateError([callbackError, releaseError], `${callbackError.message}；且释放博客锁失败：${releaseError.message}`);
+        }
+        if (callbackError) throw callbackError;
+        if (releaseError) throw releaseError;
+        return callbackResult;
+    } finally {
+        if (stdoutFd !== undefined) { try { fs.closeSync(stdoutFd); } catch {} }
+        if (stderrFd !== undefined) { try { fs.closeSync(stderrFd); } catch {} }
+        terminateHelper();
+        try { fs.rmSync(ipcDir, { recursive: true, force: true }); } catch {}
+    }
+}
+
 function withBlogPublicationLock(blogRepo, callback, dependencies = {}) {
     if (dependencies.withBlogPublicationLock) return dependencies.withBlogPublicationLock(callback);
+    if (dependencies.managed === true || dependencies.lockBackend === 'python-helper') {
+        return withManagedBlogPublicationLock(blogRepo, callback, dependencies);
+    }
     const common = blogCommonDirectory(blogRepo); const root = path.join(common, '.paper-digest-locks');
     try { fs.mkdirSync(root, { mode: 0o700 }); }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
@@ -1284,7 +2464,7 @@ function withBlogPublicationLock(blogRepo, callback, dependencies = {}) {
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o777) !== 0o700
         || typeof process.getuid === 'function' && rootStat.uid !== process.getuid()) fail('共享博客锁根目录必须是当前用户拥有的非符号链接目录，权限必须为 0700');
     const timeoutMs = dependencies.lockTimeoutMs ?? 30000;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) fail('共享博客锁等待时间必须为 1–30000 毫秒');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_BLOG_LOCK_TIMEOUT_MS) fail(`共享博客锁等待时间必须为 1–${MAX_BLOG_LOCK_TIMEOUT_MS} 毫秒`);
     const lock = path.join(root, 'blog-publication.lock'); const token = crypto.randomUUID(); const started = Date.now();
     while (true) {
         if (!fs.lstatSync(`${lock}.reclaim`, { throwIfNoEntry: false })) {
@@ -1385,19 +2565,40 @@ function activate({ outputRoot, publicationId, blogRepo, remoteName = 'origin', 
     const intentPath = path.join(root, 'intent.json');
     if (!fs.existsSync(intentPath)) writeExact(intentPath, prettyBytes(intent));
     else if (!readRegular(intentPath).bytes.equals(prettyBytes(intent))) fail('准备安装页面的记录已变化');
+    const touchedTargetDirs = new Set();
+    const touchedRollbackDirs = new Set();
+    const customReplace = typeof dependencies.replaceFile === 'function' ? dependencies.replaceFile : null;
+    const pendingApplies = [];
     for (const record of delta) {
         const target = inside(blogRepo, record.path, '待安装页面'); const current = fs.existsSync(target) ? readRegular(target).sha256 : null;
         if (current === record.sha256) continue;
         if (current !== record.baselineSha256) fail(`安装页面前文件内容已不同于原基线：${record.path}`);
         const rollback = inside(root, path.posix.join('rollback', record.path), '安装前备份');
-        if (current !== null && !fs.existsSync(rollback)) writeExact(rollback, readRegular(target).bytes);
-        else if (current === null) {
-            const absent = `${rollback}.absent.json`; if (!fs.existsSync(absent)) writeExact(absent, prettyBytes({ absent: true, path: record.path }));
+        if (current !== null && !fs.existsSync(rollback)) {
+            writeRollbackFileDeferred(rollback, readRegular(target).bytes);
+            touchedRollbackDirs.add(path.dirname(rollback));
+        } else if (current === null) {
+            const absent = `${rollback}.absent.json`;
+            if (!fs.existsSync(absent)) {
+                writeRollbackFileDeferred(absent, prettyBytes({ absent: true, path: record.path }));
+                touchedRollbackDirs.add(path.dirname(absent));
+            }
         }
         const source = inside(generation.root, path.posix.join('bundle', record.path), '生成文件集合');
-        (dependencies.replaceFile || atomicReplace)(target, readRegular(source).bytes, fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o644);
+        const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o644;
+        pendingApplies.push({ record, target, source, mode });
+    }
+    fsyncDirectories(touchedRollbackDirs);
+    for (const { record, target, source, mode } of pendingApplies) {
+        if (customReplace) {
+            customReplace(target, readRegular(source).bytes, mode);
+        } else {
+            atomicReplace(target, readRegular(source).bytes, mode, { sync: false });
+            touchedTargetDirs.add(path.dirname(target));
+        }
         if (readRegular(target).sha256 !== record.sha256) fail(`安装页面后的文件 SHA 检查失败：${record.path}`);
     }
+    fsyncDirectories(touchedTargetDirs);
     (dependencies.validateActivatedWorktree || defaultValidateActivatedWorktree)(blogRepo, delta.map(item => item.path));
     const body = { ...resultHeader, publicationId, intentSha256: intent.intentSha256,
         planSha256: loaded.plan.planSha256, generationSha256: generation.manifest.generationSha256,
@@ -1438,7 +2639,11 @@ function defaultVerifyCommittedDelta({ blogRepo, plan, commit }) {
     if (parents.length !== 2 || parents[1] !== plan.blogBaseline.head) fail('历史发布提交必须只有一个父提交，且该父提交为已保存的基线');
     const changed = runGit(blogRepo, ['diff-tree', '--no-commit-id', '--name-only', '-r', commit]).stdout.split(/\r?\n/).filter(Boolean).sort();
     if (changed.join('\0') !== paths.slice().sort().join('\0')) fail('历史发布提交的改动集合与计划不同');
-    for (const record of delta) if (sha256(runGit(blogRepo, ['show', `${commit}:${record.path}`], { binary: true })) !== record.sha256) fail(`已提交文件内容与计划不同：${record.path}`);
+    const committedBlobs = readGitBlobsBatch(blogRepo, commit, paths);
+    for (const record of delta) {
+        const blob = committedBlobs.get(record.path);
+        if (!blob || sha256(blob) !== record.sha256) fail(`已提交文件内容与计划不同：${record.path}`);
+    }
 }
 function defaultPublishGit({ blogRepo, plan, publicationId, message }) {
     const delta = plan.files.filter(item => item.operation !== 'unchanged'); const paths = delta.map(item => item.path);
@@ -1450,9 +2655,10 @@ function defaultPublishGit({ blogRepo, plan, publicationId, message }) {
         }
         const staged = runGit(blogRepo, ['diff', '--cached', '--name-only', '-z'], { binary: true }).toString('utf8').split('\0').filter(Boolean).sort();
         if (staged.join('\0') !== paths.slice().sort().join('\0')) fail('Git 暂存路径集合与历史发布计划的精确改动集合不同');
+        const stagedBlobs = readGitBlobsBatch(blogRepo, '', paths);
         for (const record of delta) {
-            const blob = runGit(blogRepo, ['show', `:${record.path}`], { binary: true });
-            if (sha256(blob) !== record.sha256) fail(`Git 暂存文件内容与计划不同：${record.path}`);
+            const blob = stagedBlobs.get(record.path);
+            if (!blob || sha256(blob) !== record.sha256) fail(`Git 暂存文件内容与计划不同：${record.path}`);
         }
         runGit(blogRepo, ['commit', '-m', message || `content: 发布全历史重写 ${publicationId}`]);
     }
@@ -1591,7 +2797,7 @@ function publish({ outputRoot, publicationId, blogRepo, remoteName = 'origin', a
 }
 function activateAndPublish(options = {}, dependencies = {}) {
     if (options.apply !== true) return publish({ ...options, apply: false }, dependencies);
-    return withBlogPublicationLock(options.blogRepo, () => {
+    return withManagedBlogPublicationLock(options.blogRepo, () => {
         activate({ ...options, apply: true }, dependencies);
         return publish({ ...options, apply: true }, dependencies);
     }, dependencies);
@@ -1648,37 +2854,52 @@ function liveRemoteIdentityMatches(live, expectedIdentity, remoteName) {
 
 function readGitBlobsBatch(blogRepo, commitOid, filePaths) {
     if (!filePaths.length) return new Map();
-    const input = filePaths.map(filePath => `${commitOid}:${filePath}\n`).join('');
-    const result = spawnSync('git', ['-C', blogRepo, 'cat-file', '--batch'], {
-        input,
-        encoding: null,
-        maxBuffer: 256 * 1024 * 1024,
-        timeout: 60000
-    });
-    if (result.error || result.status !== 0) {
-        fail(`无法通过 git cat-file --batch 核验提交 ${commitOid} 的文件字节`);
-    }
-    const buf = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout || '');
     const out = new Map();
-    let offset = 0;
-    for (const filePath of filePaths) {
-        const nl = buf.indexOf(0x0a, offset);
-        if (nl === -1) fail(`git cat-file --batch 输出提前截断：${filePath}`);
-        const header = buf.subarray(offset, nl).toString('utf8');
-        offset = nl + 1;
-        if (header.endsWith(' missing')) {
-            out.set(filePath, null);
-            continue;
+    const prefix = commitOid === null || commitOid === undefined ? '' : String(commitOid);
+    const label = prefix || 'index';
+    const env = buildChildProcessEnv(
+        { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+        VCS_CHILD_ENV_KEYS
+    );
+    for (let start = 0; start < filePaths.length; start += GIT_BLOBS_BATCH_CHUNK_SIZE) {
+        const chunk = filePaths.slice(start, start + GIT_BLOBS_BATCH_CHUNK_SIZE);
+        for (const filePath of chunk) {
+            if (typeof filePath !== 'string' || !filePath || /[\r\n\0]/.test(filePath)) {
+                fail(`git cat-file --batch 路径无效：${String(filePath)}`);
+            }
         }
-        const parts = header.split(' ');
-        const type = parts[1];
-        const size = Number.parseInt(parts[2], 10);
-        if (type !== 'blob' || !Number.isInteger(size) || size < 0 || offset + size > buf.length) {
-            fail(`git cat-file --batch 返回非法对象头：${filePath}`);
+        const input = chunk.map(filePath => `${prefix}:${filePath}\n`).join('');
+        const result = childProcess.spawnSync('git', ['-C', blogRepo, 'cat-file', '--batch'], {
+            input,
+            encoding: null,
+            maxBuffer: 256 * 1024 * 1024,
+            timeout: 120000,
+            env
+        });
+        if (result.error || result.status !== 0) {
+            fail(`无法通过 git cat-file --batch 核验提交 ${label} 的文件字节`);
         }
-        out.set(filePath, buf.subarray(offset, offset + size));
-        offset += size;
-        if (buf[offset] === 0x0a) offset += 1;
+        const buf = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout || '');
+        let offset = 0;
+        for (const filePath of chunk) {
+            const nl = buf.indexOf(0x0a, offset);
+            if (nl === -1) fail(`git cat-file --batch 输出提前截断：${filePath}`);
+            const header = buf.subarray(offset, nl).toString('utf8');
+            offset = nl + 1;
+            if (header.endsWith(' missing')) {
+                out.set(filePath, null);
+                continue;
+            }
+            const parts = header.split(' ');
+            const type = parts[1];
+            const size = Number.parseInt(parts[2], 10);
+            if (type !== 'blob' || !Number.isInteger(size) || size < 0 || offset + size > buf.length) {
+                fail(`git cat-file --batch 返回非法对象头：${filePath}`);
+            }
+            out.set(filePath, buf.subarray(offset, offset + size));
+            offset += size;
+            if (buf[offset] === 0x0a) offset += 1;
+        }
     }
     return out;
 }
@@ -1705,7 +2926,7 @@ function verifyLiveRemoteAncestryAndBlobs({ blogRepo, remoteName, live, publicat
     }
     const isAncestor = typeof dependencies.isAncestor === 'function'
         ? dependencies.isAncestor(blogRepo, pubOid, liveOid)
-        : (spawnSync('git', ['-C', blogRepo, 'merge-base', '--is-ancestor', pubOid, liveOid], {
+        : (childProcess.spawnSync('git', ['-C', blogRepo, 'merge-base', '--is-ancestor', pubOid, liveOid], {
             encoding: 'utf8',
             timeout: 30000
         }).status === 0);
@@ -1821,15 +3042,23 @@ function status({ outputRoot, publicationId, liveRemote = true, blogRepo = null,
 module.exports = {
     PLAN_CONTRACT, GENERATION_CONTRACT, REVIEW_CONTRACT, ACTIVATION_INTENT_CONTRACT, ACTIVATION_CONTRACT,
     COMMIT_CONTRACT, PUBLICATION_CONTRACT, VISUAL_DISPOSITION_CONTRACT, STATUS_CONTRACT,
+    CACHE_PROOFS_CONTRACT, BASELINE_REBASE_CONTRACT,
+    DEFAULT_HISTORY_REVIEW_CONCURRENCY, MAX_HISTORY_REVIEW_CONCURRENCY, SHARED_REVIEW_CHECKPOINTS_DIRNAME,
     STANDING_NO_VISUALS_POLICY_REASON, STANDING_NO_VISUALS_POLICY_CREATED_AT,
     UUID_RE, HistoricalDirectPublicationError, stableHash, safeRelative, validatePublishedTagCatalogs,
     normalizeVisualDisposition, buildVisualDisposition, buildStandingWaiveVisualDisposition,
-    historicalSourceVersionProof, loadDirectAuthority,
-    buildPlan, validatePlan, writePlan, loadPlan, generate, loadGeneration, reviewProtocolImplementationFiles, reviewProtocolFingerprint,
-    semanticReviewProtocol, historicalReviewConcurrency, defaultSemanticReview,
+    historicalSourceVersionProof, extractPublicationSourceMetadataProof,
+    buildConferencePublicationFigureContexts, buildSanitizedReviewPaper, deriveGenerationReviewMetadata,
+    loadDirectAuthority,
+    buildPlan, validatePlan, writePlan, loadPlan, replan, changedPathsBetweenCommits,
+    generate, loadGeneration, reviewProtocolImplementationFiles, reviewProtocolFingerprint,
+    semanticReviewProtocol, historicalReviewConcurrency, sharedReviewCheckpointDir,
+    defaultHugoGate, defaultSemanticReview,
     deterministicPublishMarkdownIssues, runHugoRenderedHtmlGate,
     deterministicReview, review, loadReview, activate, loadActivation, publish, loadPublication, status,
-    defaultBlogState, defaultGitBlob, defaultValidateActivatedWorktree, defaultValidateActivationRecovery,
-    blogCommonDirectory, withBlogPublicationLock, defaultPrePublishRemote,
-    defaultPublishGit, defaultPushAndVerify, loadCommit, activateAndPublish
+    defaultBlogState, defaultGitBlob, readGitTreeModes, readGitBlobsBatch,
+    defaultValidateActivatedWorktree, defaultValidateActivationRecovery,
+    blogCommonDirectory, withBlogPublicationLock, withManagedBlogPublicationLock,
+    defaultPrePublishRemote, defaultPublishGit, defaultPushAndVerify, defaultVerifyCommittedDelta,
+    loadCommit, activateAndPublish
 };

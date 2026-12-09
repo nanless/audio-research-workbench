@@ -344,7 +344,7 @@ class HistoricalDirectReviewTests(unittest.TestCase):
 
         for field, bad_value in (('maxTokens', 32001), ('timeoutSeconds', 29),
                                  ('timeoutSeconds', 601), ('chunkChars', True),
-                                 ('pageConcurrency', 17)):
+                                 ('pageConcurrency', 33)):
             bad_body = json.loads(json.dumps(base_body))
             bad_body['budgets'][field] = bad_value
             bad = {**bad_body, 'protocolSha256': MODULE.stable(bad_body)}
@@ -374,7 +374,7 @@ class HistoricalDirectReviewTests(unittest.TestCase):
         with mock.patch.object(MODULE, 'require_external_runtime'):
             with self.assertRaises(SystemExit):
                 MODULE.main(['--request', '/tmp/r.json', '--output', '/tmp/o.json',
-                             '--checkpoint-dir', '/tmp/cp', '--concurrency', '17'])
+                             '--checkpoint-dir', '/tmp/cp', '--concurrency', '33'])
 
     def test_text_review_sets_publish_text_stage_low_reasoning_and_prompt_cache_key(self):
         restore_environment_after(self)

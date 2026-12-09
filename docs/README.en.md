@@ -75,7 +75,7 @@ First prepare the environment using [setup](setup.md), then follow the [operatin
 | Task | Instructions |
 |---|---|
 | Today's digest or recovery from a saved stage | [Daily procedure](../SKILL.md#1-日更), [fetch boundaries](daily-fetch-boundary.md), [source checks under locks](locked-source-validation.md) |
-| Official conference acquisition, filtering, analysis, and publication | [Conference workflow](conference-workflow.md), [New conference onboarding guide (2026/2027+)](conference-workflow.md#新会议全流程接入指南20262027) |
+| Official conference acquisition, filtering, analysis, and publication | [Conference workflow](conference-workflow.md), [Conference recovery & migration reference](conference-recovery-reference.md), [New conference onboarding guide (2026/2027+)](conference-workflow.md#新会议全流程接入指南20262027) |
 | Audit and batch-rewrite outdated historical posts while retaining URLs | [Outdated historical blog rewrite guide](history-rewrite.md#过时历史博客批量重写指南), [Historical sources and updates](history-rewrite.md) |
 | Review, publish, and verify completed historical work | [Historical publication](history-direct-publication.md) |
 | Update only the presentation of a complete daily batch | [Republication with unchanged sources and analysis](data-format.md#同来源同分析的日批重发布) |
@@ -102,6 +102,7 @@ Standing paid authorization permits necessary subsequent windows, with original 
 
 | Topic | Guide |
 |---|---|
+| Fast targeted tests, fingerprint closures, frozen-SHA files, and storage maintenance | [Developer quickstart](developer-quickstart.md) |
 | Current commands, entry points, and shared modules | [Script index](../scripts/README.en.md), [workflow map](three-workflows.md) |
 | Changes, validation, Chinese commits, and pushing | [Maintenance](maintenance.md) |
 | Manual acceptance with real paid material | [Manual acceptance checklist](manual-acceptance-checklist.md) |

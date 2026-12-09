@@ -21,6 +21,15 @@ const RETAINED_LOCAL_SOURCE_KIND = 'retained-local-no-network-receipt';
 const OPENREVIEW_SOURCE_KIND = 'authenticated-openreview-forum-pdf';
 const OPENREVIEW_VERSION_RELATION = 'openreview-forum-record-pdf';
 const OPENREVIEW_PROVENANCE_STATEMENT = 'PDF bytes were fetched from the authenticated OpenReview forum PDF endpoint.';
+const MODERN_CONFERENCE_SOURCES_PROVENANCE = 'sealed-conference-sources-bundle';
+const MODERN_CONFERENCE_STAGING_PROVENANCE = 'sealed-conference-staging-sources-bundle';
+const MODERN_CONFERENCE_SOURCE_KIND = 'sealed-conference-local-bundle';
+const MODERN_CONFERENCE_VERSION_RELATION = 'sealed-conference-source-pdf';
+const MODERN_CONFERENCE_PROVENANCE_STATEMENT = 'PDF bytes were sealed from an official conference source bundle.';
+const MODERN_CONFERENCE_STAGING_PROVENANCE_STATEMENT = 'PDF bytes were sealed from an extraction-receipt verified conference staging bundle.';
+const MODERN_GENERATION_DIR_RE = /^generation-[a-f0-9]{64}$/;
+const STAGING_RECEIPT_FILE_RE = /^paper-[a-f0-9]{24}(?:-[a-f0-9]{12})?-extraction-receipt\.json$/;
+const SAFE_BASENAME_RE = /^[A-Za-z0-9._-]{1,255}$/;
 const MAX_METADATA_BYTES = 64 * 1024 * 1024;
 const MAX_PDF_BYTES = 256 * 1024 * 1024;
 const SHA_RE = /^[a-f0-9]{64}$/;
@@ -163,8 +172,296 @@ function readMetadataArray(metadataPath, { sourceSet, shape }) {
     return { absolutePath: loaded.absolute, sha256: loaded.sha256, records };
 }
 function validId(scheme, value) {
-    return scheme === 'icassp-arnumber' ? /^[1-9]\d*$/.test(value)
-        : /^[A-Za-z0-9_-]{6,128}$/.test(value);
+    if (scheme === 'icassp-arnumber') return /^[1-9]\d*$/.test(value);
+    if (scheme === 'conference-paper-id') return /^[A-Za-z0-9._-]{1,200}$/.test(value);
+    return /^[A-Za-z0-9_-]{6,128}$/.test(value);
+}
+function readStrictJsonFile(filename, label, maxBytes = MAX_METADATA_BYTES) {
+    const loaded = readStableFile(filename, label, maxBytes);
+    try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(loaded.bytes);
+        rejectDuplicateJsonKeys(text);
+        return { ...loaded, data: JSON.parse(text) };
+    } catch (error) {
+        if (error instanceof HistoricalConferenceLocalSourcesError) throw error;
+        fail(`${label} 不是严格的 UTF-8 JSON`);
+    }
+}
+function assertNoSymlinkPath(filename, label) {
+    let stat;
+    try { stat = fs.lstatSync(filename); }
+    catch (error) {
+        if (error.code === 'ENOENT') return null;
+        fail(`${label} 无法读取状态`);
+    }
+    if (stat.isSymbolicLink()) fail(`${label} 不允许是符号链接`);
+    return stat;
+}
+function assertSafeBasename(name, label) {
+    if (typeof name !== 'string' || !SAFE_BASENAME_RE.test(name) || name === '.' || name === '..'
+        || name.includes('/') || name.includes('\\')) {
+        fail(`${label} 文件名不安全`);
+    }
+    return name;
+}
+function modernConferenceIdentity(record, label) {
+    if (!plain(record)) fail(`${label} metadata 必须是对象`);
+    const year = Number(record.year);
+    if (!Number.isInteger(year) || year < 1900 || year > 2100) {
+        fail(`${label} metadata 缺少有效的四位年份`);
+    }
+    const rawConfId = typeof record.conferenceId === 'string' ? record.conferenceId.trim().toLowerCase() : '';
+    if (!rawConfId) fail(`${label} metadata 缺少 conferenceId`);
+    let slug = rawConfId;
+    const suffixMatch = rawConfId.match(/^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{4})$/);
+    if (suffixMatch) {
+        if (Number(suffixMatch[2]) !== year) fail(`${label} metadata conferenceId 年份与 year 不一致`);
+        slug = suffixMatch[1];
+    }
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) fail(`${label} metadata conferenceId 非法`);
+    const rawIdentity = plain(record.identity) ? record.identity : null;
+    const rawScheme = rawIdentity ? (rawIdentity.type || rawIdentity.scheme) : null;
+    const rawValue = rawIdentity && rawIdentity.value !== undefined && rawIdentity.value !== null
+        ? String(rawIdentity.value) : null;
+    if (typeof rawScheme !== 'string' || typeof rawValue !== 'string' || !validId(rawScheme, rawValue)) {
+        fail(`${label} metadata identity 非法`);
+    }
+    let externalId;
+    try { externalId = identityApi.validateExternalId({ scheme: rawScheme, value: rawValue }); }
+    catch (error) { fail(`${label} metadata identity 不符合规范：${error.message}`); }
+    const conference = { slug, year };
+    const paperId = identityApi.canonicalConferenceId(conference, externalId);
+    return { conference, externalId, paperId };
+}
+function modernBundleAcquisition(pdf, receiptProof = null) {
+    if (pdf.availability !== 'available') return null;
+    return {
+        receipt: receiptProof ? clone(receiptProof) : null,
+        sourceKind: MODERN_CONFERENCE_SOURCE_KIND,
+        versionRelation: MODERN_CONFERENCE_VERSION_RELATION,
+        sourceTitle: null,
+        sourceAuthors: null,
+        sourceDoi: null,
+        provenanceStatement: receiptProof
+            ? MODERN_CONFERENCE_STAGING_PROVENANCE_STATEMENT
+            : MODERN_CONFERENCE_PROVENANCE_STATEMENT,
+        openreviewResponseBytes: null
+    };
+}
+function readVerifiedStagingReceipt(receiptFile, label) {
+    const loaded = readStrictJsonFile(receiptFile, label);
+    const receipt = loaded.data;
+    if (!plain(receipt) || typeof receipt.paperId !== 'string' || !receipt.paperId
+        || !['ready', 'blocked'].includes(receipt.status)
+        || !SHA_RE.test(String(receipt.receiptSha256 || ''))
+        || !plain(receipt.source) || !plain(receipt.source.metadata) || !plain(receipt.source.pdf)) {
+        fail(`${label} 格式错误`);
+    }
+    const body = clone(receipt);
+    delete body.receiptSha256;
+    if (stableHash(body) !== receipt.receiptSha256) {
+        fail(`${label} receiptSha256 校验失败`);
+    }
+    assertSafeBasename(receipt.source.metadata.file, `${label} source.metadata.file`);
+    assertSafeBasename(receipt.source.pdf.file, `${label} source.pdf.file`);
+    if (!SHA_RE.test(String(receipt.source.metadata.sha256 || ''))
+        || !SHA_RE.test(String(receipt.source.pdf.sha256 || ''))) {
+        fail(`${label} source SHA256 格式错误`);
+    }
+    return {
+        receipt,
+        proof: {
+            absolutePath: loaded.absolute,
+            fileSha256: loaded.sha256,
+            selfSha256: receipt.receiptSha256
+        }
+    };
+}
+function scanModernConferenceSourcesDir(rootDir, hashCache) {
+    const root = safeDirectory(rootDir, 'conferenceSourcesRoot');
+    const paperDirs = [];
+    const scanConfParent = (parentDir, relPrefix) => {
+        const entries = fs.readdirSync(parentDir, { withFileTypes: true })
+            .sort((left, right) => left.name.localeCompare(right.name));
+        for (const entry of entries) {
+            if (entry.name.startsWith('.')) continue;
+            const childPath = path.join(parentDir, entry.name);
+            const childStat = assertNoSymlinkPath(childPath, `conference-sources ${entry.name}`);
+            if (!childStat || !childStat.isDirectory()) continue;
+            if (!relPrefix && MODERN_GENERATION_DIR_RE.test(entry.name)) {
+                scanConfParent(childPath, entry.name);
+                continue;
+            }
+            const subEntries = fs.readdirSync(childPath, { withFileTypes: true })
+                .sort((left, right) => left.name.localeCompare(right.name));
+            for (const sub of subEntries) {
+                if (sub.name.startsWith('.')) continue;
+                const paperDir = path.join(childPath, sub.name);
+                const subStat = assertNoSymlinkPath(paperDir, `conference-sources ${entry.name}/${sub.name}`);
+                if (!subStat || !subStat.isDirectory()) continue;
+                const metaPath = path.join(paperDir, 'metadata.json');
+                const metaStat = assertNoSymlinkPath(metaPath, `conference-sources ${sub.name}/metadata.json`);
+                if (!metaStat) continue;
+                if (!metaStat.isFile()) fail(`conference-sources ${sub.name}/metadata.json 必须是普通文件`);
+                const relKey = [relPrefix, entry.name, sub.name].filter(Boolean).join('/');
+                paperDirs.push({ relKey, paperDir, metaPath });
+            }
+        }
+    };
+    scanConfParent(root, '');
+    paperDirs.sort((left, right) => left.relKey.localeCompare(right.relKey));
+    const selectedByPaperId = new Map();
+    const summariesBySourceSet = new Map();
+    for (const item of paperDirs) {
+        const meta = readStrictJsonFile(item.metaPath, `conference-sources ${item.relKey}/metadata.json`);
+        const { conference, externalId, paperId } = modernConferenceIdentity(meta.data, item.relKey);
+        const pdfPath = path.join(item.paperDir, 'pdf.pdf');
+        const pdfStat = assertNoSymlinkPath(pdfPath, `conference-sources ${item.relKey}/pdf.pdf`);
+        if (pdfStat && !pdfStat.isFile()) fail(`conference-sources ${item.relKey}/pdf.pdf 必须是普通文件`);
+        let pdf = hashCache.get(pdfPath);
+        if (!pdf) { pdf = hashAvailablePdf(pdfPath); hashCache.set(pdfPath, pdf); }
+        const sourceSet = `modern-conference-sources-${conference.slug}-${conference.year}`;
+        const existing = selectedByPaperId.get(paperId);
+        if (existing) {
+            if (existing.pdf.availability === 'available' && pdf.availability === 'available'
+                && (existing.pdf.bytes !== pdf.bytes || existing.pdf.sha256 !== pdf.sha256)) {
+                fail(`conference-sources 存在冲突的 PDF 字节：${paperId}`);
+            }
+            if (existing.pdf.availability === 'available' || pdf.availability !== 'available') {
+                continue;
+            }
+        }
+        selectedByPaperId.set(paperId, {
+            paperId, conference, externalId, sourceSet,
+            metadata: { absolutePath: meta.absolute, sha256: meta.sha256 },
+            pdf: clone(pdf)
+        });
+    }
+    const items = [];
+    for (const entry of [...selectedByPaperId.values()].sort((a, b) => a.paperId.localeCompare(b.paperId))) {
+        const acquisition = modernBundleAcquisition(entry.pdf, null);
+        const source = bindSource({
+            paperId: entry.paperId,
+            provenance: MODERN_CONFERENCE_SOURCES_PROVENANCE,
+            sourceSet: entry.sourceSet,
+            metadataPath: entry.metadata.absolutePath,
+            metadataSha256: entry.metadata.sha256,
+            recordIndex: 0,
+            pdf: entry.pdf,
+            acquisition
+        });
+        items.push({ paperId: entry.paperId, conference: clone(entry.conference), externalId: clone(entry.externalId), source });
+        let summary = summariesBySourceSet.get(entry.sourceSet);
+        if (!summary) {
+            summary = {
+                sourceSet: entry.sourceSet,
+                provenance: MODERN_CONFERENCE_SOURCES_PROVENANCE,
+                conference: clone(entry.conference),
+                metadata: { absolutePath: root, sha256: sha256(root) },
+                records: { total: 0, validIdentity: 0, invalidIdentity: 0, availablePdf: 0, unavailablePdf: 0 }
+            };
+            summariesBySourceSet.set(entry.sourceSet, summary);
+        }
+        summary.records.total += 1;
+        summary.records.validIdentity += 1;
+        if (entry.pdf.availability === 'available') summary.records.availablePdf += 1;
+        else summary.records.unavailablePdf += 1;
+    }
+    return { items, summaries: [...summariesBySourceSet.values()] };
+}
+function scanModernConferenceStagingDir(rootDir, hashCache) {
+    const root = safeDirectory(rootDir, 'conferenceStagingSourcesRoot');
+    const entries = fs.readdirSync(root, { withFileTypes: true })
+        .sort((left, right) => left.name.localeCompare(right.name));
+    const selectedByPaperId = new Map();
+    const summariesBySourceSet = new Map();
+    for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const fullPath = path.join(root, entry.name);
+        if (entry.isSymbolicLink()) fail(`conference-staging-sources ${entry.name} 不允许是符号链接`);
+        if (!STAGING_RECEIPT_FILE_RE.test(entry.name)) continue;
+        const { receipt, proof } = readVerifiedStagingReceipt(fullPath, `conference-staging-sources ${entry.name}`);
+        if (receipt.status !== 'ready') continue;
+        const metaFile = path.resolve(root, receipt.source.metadata.file);
+        if (path.dirname(metaFile) !== root) fail(`conference-staging-sources ${entry.name} metadata 路径越界`);
+        assertNoSymlinkPath(metaFile, `conference-staging-sources ${receipt.source.metadata.file}`);
+        const meta = readStrictJsonFile(metaFile, `conference-staging-sources ${receipt.source.metadata.file}`);
+        if (meta.sha256 !== receipt.source.metadata.sha256) {
+            fail(`conference-staging-sources ${entry.name} metadata SHA256 与 receipt 不一致`);
+        }
+        const { conference, externalId, paperId } = modernConferenceIdentity(meta.data, receipt.source.metadata.file);
+        if (paperId !== receipt.paperId) {
+            fail(`conference-staging-sources ${entry.name} metadata paperId (${paperId}) 与 receipt (${receipt.paperId}) 不一致`);
+        }
+        const pdfFile = path.resolve(root, receipt.source.pdf.file);
+        if (path.dirname(pdfFile) !== root) fail(`conference-staging-sources ${entry.name} PDF 路径越界`);
+        const pdfStat = assertNoSymlinkPath(pdfFile, `conference-staging-sources ${receipt.source.pdf.file}`);
+        if (!pdfStat || !pdfStat.isFile()) fail(`conference-staging-sources ${receipt.source.pdf.file} 缺失或不是普通文件`);
+        let pdf = hashCache.get(pdfFile);
+        if (!pdf) { pdf = hashAvailablePdf(pdfFile); hashCache.set(pdfFile, pdf); }
+        if (pdf.availability !== 'available' || pdf.sha256 !== receipt.source.pdf.sha256) {
+            fail(`conference-staging-sources ${entry.name} PDF 字节与 receipt SHA256 不一致`);
+        }
+        const sourceSet = `modern-conference-staging-${conference.slug}-${conference.year}`;
+        const existing = selectedByPaperId.get(paperId);
+        if (existing) {
+            if (existing.pdf.bytes !== pdf.bytes || existing.pdf.sha256 !== pdf.sha256) {
+                fail(`conference-staging-sources 存在冲突的 PDF 字节：${paperId}`);
+            }
+            continue;
+        }
+        selectedByPaperId.set(paperId, {
+            paperId, conference, externalId, sourceSet,
+            metadata: { absolutePath: meta.absolute, sha256: meta.sha256 },
+            pdf: clone(pdf),
+            receiptProof: proof
+        });
+    }
+    const items = [];
+    for (const entry of [...selectedByPaperId.values()].sort((a, b) => a.paperId.localeCompare(b.paperId))) {
+        const acquisition = modernBundleAcquisition(entry.pdf, entry.receiptProof);
+        const source = bindSource({
+            paperId: entry.paperId,
+            provenance: MODERN_CONFERENCE_STAGING_PROVENANCE,
+            sourceSet: entry.sourceSet,
+            metadataPath: entry.metadata.absolutePath,
+            metadataSha256: entry.metadata.sha256,
+            recordIndex: 0,
+            pdf: entry.pdf,
+            acquisition
+        });
+        items.push({ paperId: entry.paperId, conference: clone(entry.conference), externalId: clone(entry.externalId), source });
+        let summary = summariesBySourceSet.get(entry.sourceSet);
+        if (!summary) {
+            summary = {
+                sourceSet: entry.sourceSet,
+                provenance: MODERN_CONFERENCE_STAGING_PROVENANCE,
+                conference: clone(entry.conference),
+                metadata: { absolutePath: root, sha256: sha256(root) },
+                records: { total: 0, validIdentity: 0, invalidIdentity: 0, availablePdf: 0, unavailablePdf: 0 }
+            };
+            summariesBySourceSet.set(entry.sourceSet, summary);
+        }
+        summary.records.total += 1;
+        summary.records.validIdentity += 1;
+        summary.records.availablePdf += 1;
+    }
+    return { items, summaries: [...summariesBySourceSet.values()] };
+}
+function modernConferenceManifestSources({ conferenceSourcesRoot = null, conferenceStagingSourcesRoot = null } = {}, hashCache = new Map()) {
+    const items = [];
+    const summaries = [];
+    if (conferenceSourcesRoot !== null && conferenceSourcesRoot !== undefined) {
+        const res = scanModernConferenceSourcesDir(conferenceSourcesRoot, hashCache);
+        items.push(...res.items);
+        summaries.push(...res.summaries);
+    }
+    if (conferenceStagingSourcesRoot !== null && conferenceStagingSourcesRoot !== undefined) {
+        const res = scanModernConferenceStagingDir(conferenceStagingSourcesRoot, hashCache);
+        items.push(...res.items);
+        summaries.push(...res.summaries);
+    }
+    return { items, summaries };
 }
 function externalIdFor(record, spec) {
     if (!plain(record)) return null;
@@ -372,6 +669,37 @@ function validateAcquisition(value, paperId, pdf, posterBinding = null, metadata
             || value.openreviewResponseBytes !== null) fail('留存本地 PDF 的获取描述符发生变化');
         return clone(value);
     }
+    if (value.sourceKind === MODERN_CONFERENCE_SOURCE_KIND) {
+        if (posterBinding !== null || value.versionRelation !== MODERN_CONFERENCE_VERSION_RELATION
+            || value.sourceTitle !== null || value.sourceAuthors !== null || value.sourceDoi !== null
+            || value.openreviewResponseBytes !== null) {
+            fail('现代会议本地 PDF 的获取描述符发生变化');
+        }
+        if (value.receipt === null) {
+            if (value.provenanceStatement !== MODERN_CONFERENCE_PROVENANCE_STATEMENT) {
+                fail('现代会议本地 PDF 的 provenanceStatement 发生变化');
+            }
+            return clone(value);
+        }
+        if (value.provenanceStatement !== MODERN_CONFERENCE_STAGING_PROVENANCE_STATEMENT) {
+            fail('现代会议暂存 PDF 的 provenanceStatement 发生变化');
+        }
+        const { receipt, proof } = readVerifiedStagingReceipt(value.receipt.absolutePath, '现代会议暂存获取 receipt');
+        if (proof.absolutePath !== value.receipt.absolutePath || proof.fileSha256 !== value.receipt.fileSha256
+            || proof.selfSha256 !== value.receipt.selfSha256 || receipt.status !== 'ready'
+            || receipt.paperId !== paperId || receipt.source.pdf.sha256 !== pdf.sha256) {
+            fail('现代会议暂存获取 receipt 与 manifest 绑定不一致');
+        }
+        const receiptDir = path.dirname(proof.absolutePath);
+        if (path.resolve(receiptDir, receipt.source.pdf.file) !== pdf.absolutePath) {
+            fail('现代会议暂存获取 receipt 的 PDF 路径与 manifest 不一致');
+        }
+        if (metadata && (receipt.source.metadata.sha256 !== metadata.sha256
+            || path.resolve(receiptDir, receipt.source.metadata.file) !== metadata.absolutePath)) {
+            fail('现代会议暂存获取 receipt 的 metadata 绑定与 manifest 不一致');
+        }
+        return clone(value);
+    }
     if (value.sourceKind === OPENREVIEW_SOURCE_KIND) {
         if (!plain(value.receipt) || value.versionRelation !== OPENREVIEW_VERSION_RELATION
             || value.sourceTitle !== null || value.sourceAuthors !== null || value.sourceDoi !== null
@@ -507,10 +835,14 @@ function addGroupedSource(grouped, paperId, source) {
     variants.push(source); grouped.set(paperId, variants);
 }
 function buildLocalSourcesManifest({ dataRoot, iclrAcceptedRoot, icmlPosterSnapshotFile,
-    icmlPdfRoot, icmlFreshPdfRoot, openreviewReceiptRoot, alternateReceiptRoot, sourceSets = null } = {}) {
+    icmlPdfRoot, icmlFreshPdfRoot, openreviewReceiptRoot, alternateReceiptRoot,
+    sourceSets = null, conferenceSourcesRoot = null, conferenceStagingSourcesRoot = null } = {}) {
+    const hasModernRoots = (conferenceSourcesRoot !== null && conferenceSourcesRoot !== undefined)
+        || (conferenceStagingSourcesRoot !== null && conferenceStagingSourcesRoot !== undefined);
+    const hasLegacyInputs = [dataRoot, iclrAcceptedRoot, sourceSets].some(value => value !== undefined && value !== null);
     const includePosterSource = [icmlPosterSnapshotFile, icmlPdfRoot, icmlFreshPdfRoot,
         openreviewReceiptRoot, alternateReceiptRoot].some(value => value !== undefined);
-    if ((sourceSets === null || includePosterSource)
+    if (((sourceSets === null && (!hasModernRoots || hasLegacyInputs)) || includePosterSource)
         && (typeof icmlPosterSnapshotFile !== 'string' || !path.isAbsolute(icmlPosterSnapshotFile)
             || typeof icmlPdfRoot !== 'string' || !path.isAbsolute(icmlPdfRoot)
             || typeof icmlFreshPdfRoot !== 'string' || !path.isAbsolute(icmlFreshPdfRoot)
@@ -518,8 +850,10 @@ function buildLocalSourcesManifest({ dataRoot, iclrAcceptedRoot, icmlPosterSnaps
             || typeof alternateReceiptRoot !== 'string' || !path.isAbsolute(alternateReceiptRoot))) {
         fail('explicit absolute ICML poster snapshot, retained/fresh PDF roots, and receipt roots are required');
     }
-    const specs = sourceSets || localSourceSets({ dataRoot, iclrAcceptedRoot });
-    if (!Array.isArray(specs) || !specs.length) fail('必须提供来源集');
+    const specs = sourceSets !== null
+        ? sourceSets
+        : (hasLegacyInputs || !hasModernRoots ? localSourceSets({ dataRoot, iclrAcceptedRoot }) : []);
+    if (!Array.isArray(specs) || (!specs.length && !hasModernRoots)) fail('必须提供来源集');
     const hashCache = new Map();
     const grouped = new Map();
     const sourceSummaries = [];
@@ -552,6 +886,11 @@ function buildLocalSourcesManifest({ dataRoot, iclrAcceptedRoot, icmlPosterSnaps
         for (const item of poster.items) addGroupedSource(grouped, item.paperId, item.source);
         sourceSummaries.push(poster.summary);
     }
+    if (hasModernRoots) {
+        const modern = modernConferenceManifestSources({ conferenceSourcesRoot, conferenceStagingSourcesRoot }, hashCache);
+        for (const item of modern.items) addGroupedSource(grouped, item.paperId, item.source);
+        for (const summary of modern.summaries) sourceSummaries.push(summary);
+    }
     const records = [...grouped.entries()].map(([paperId, sources]) => ({ paperId, sources: sources.sort((left, right) => left.sourceSet.localeCompare(right.sourceSet)) }))
         .sort((left, right) => left.paperId.localeCompare(right.paperId));
     const summary = { sourceSets: sourceSummaries.sort((left, right) => left.sourceSet.localeCompare(right.sourceSet)),
@@ -571,7 +910,8 @@ function writeManifest({ root, outputName, manifest }) {
     return { filename, status, manifestSha256: normalized.manifestSha256, summary: clone(normalized.summary) };
 }
 
-module.exports = { CONTRACT, ICML_POSTER_SOURCE_SET, ICML_POSTER_PROVENANCE, SAFE_JSON_NAME,
-    HistoricalConferenceLocalSourcesError, stableHash, prettyBytes, externalIdFor, hashAvailablePdf,
-    localSourceSets, posterManifestSources, validateAcquisition, validateSource,
+module.exports = { CONTRACT, ICML_POSTER_SOURCE_SET, ICML_POSTER_PROVENANCE,
+    MODERN_CONFERENCE_SOURCES_PROVENANCE, MODERN_CONFERENCE_STAGING_PROVENANCE, MODERN_CONFERENCE_SOURCE_KIND,
+    SAFE_JSON_NAME, HistoricalConferenceLocalSourcesError, stableHash, prettyBytes, externalIdFor, hashAvailablePdf,
+    localSourceSets, posterManifestSources, modernConferenceManifestSources, validateAcquisition, validateSource,
     buildLocalSourcesManifest, assertManifest, writeManifest };

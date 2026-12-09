@@ -48,6 +48,7 @@ ORIGINAL_WORKSPACE_ROLE_CONTRACT = _ROLE_CONTRACT_SPEC['originalContract']
 WORKSPACE_ROLES = tuple(_ROLE_CONTRACT_SPEC['roles'])
 CROSS_ROLE_ENV = _ROLE_CONTRACT_SPEC['crossRoleEnv']
 CROSS_ROLE_VALUE = _ROLE_CONTRACT_SPEC['crossRoleValue']
+CROSS_ROLE_WARNED_ENV = 'PD_WORKSPACE_ROLE_WARNED'
 _PY_NEW_CONFERENCE_DAILY = frozenset(_ROLE_CONTRACT_SPEC['commands']['python']['newConferenceDaily'])
 _PY_DAILY_COMMANDS = frozenset(_ROLE_CONTRACT_SPEC['commands']['python']['daily'])
 _PY_HISTORY_EXACT_COMMANDS = frozenset(_ROLE_CONTRACT_SPEC['commands']['python']['historyExact'])
@@ -194,10 +195,12 @@ def require_workspace_role(required_role, project_root=PROJECT_ROOT):
                                  '反向不放行）')
             raise ExternalRuntimeRequired(
                 f'当前工作区 role={value["role"]}，该命令只允许 role={required_role}{reversed_hint}')
-        print(f'[workspace-role] 跨角色放行：当前工作区 role={value["role"]}，'
-              f'命令要求 role={required_role}（{CROSS_ROLE_ENV}={CROSS_ROLE_VALUE}）。'
-              '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。',
-              file=sys.stderr)
+        if os.environ.get(CROSS_ROLE_WARNED_ENV, '').strip() != '1':
+            print(f'[workspace-role] 跨角色放行：当前工作区 role={value["role"]}，'
+                  f'命令要求 role={required_role}（{CROSS_ROLE_ENV}={CROSS_ROLE_VALUE}）。'
+                  '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。',
+                  file=sys.stderr)
+            os.environ[CROSS_ROLE_WARNED_ENV] = '1'
     return value
 
 

@@ -7,7 +7,7 @@ const { requireExternalRuntime } = require('./env-loader.js');
 
 const USAGE = '--dry-run|--apply --plan ABSOLUTE.json --generation N [--all-plan-arxiv | --all-parser-failures | --paper-ids ID[,ID...]] [--concurrency 1-5]';
 function parsePaperIds(value) {
-    const ids = String(value || '').split(',').map(item => item.trim()).filter(Boolean);
+    const ids = String(value || '').split(',').map(item => item.trim().replace(/^arxiv:/i, '')).filter(Boolean);
     if (!ids.length || ids.some(id => !/^\d{4}\.\d{4,5}$/.test(id)) || new Set(ids).size !== ids.length) {
         throw new Error(`用法：${USAGE}`);
     }

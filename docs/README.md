@@ -73,7 +73,7 @@ Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（202
 | 任务 | 操作说明 |
 |---|---|
 | 当天日更与阶段恢复 | [日更操作](../SKILL.md#1-日更)、[补抓边界](daily-fetch-boundary.md)、[锁内来源核验](locked-source-validation.md) |
-| 官方会议获取、筛选、分析与发布 | [会议流程](conference-workflow.md)、[新会议全流程接入指南（2026/2027+）](conference-workflow.md#新会议全流程接入指南20262027) |
+| 官方会议获取、筛选、分析与发布 | [会议流程](conference-workflow.md)、[会议恢复与迁移参考](conference-recovery-reference.md)、[新会议全流程接入指南（2026/2027+）](conference-workflow.md#新会议全流程接入指南20262027) |
 | 审计并批量重写过时历史博客（保留原 URL） | [过时历史博客批量重写指南](history-rewrite.md#过时历史博客批量重写指南)、[全历史来源与更新](history-rewrite.md) |
 | 历史结果的审查、发布和网页验收 | [历史发布](history-direct-publication.md) |
 | 只更新完整日批的页面呈现 | [同来源同分析的重发布](data-format.md#同来源同分析的日批重发布) |
@@ -100,6 +100,7 @@ Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（202
 
 | 想核对什么 | 阅读位置 |
 |---|---|
+| 开发者定向测试、指纹闭包、冻结文件与存储维护速查 | [开发者一页速查](developer-quickstart.md) |
 | 当前命令、入口与公共模块 | [脚本索引](../scripts/README.md)、[三流程表](three-workflows.md) |
 | 修改、验证、中文提交与推送 | [维护指南](maintenance.md) |
 | 用真实付费材料做人工验收 | [人工验收清单](manual-acceptance-checklist.md) |

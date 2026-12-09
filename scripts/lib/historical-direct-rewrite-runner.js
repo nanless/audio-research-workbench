@@ -19,15 +19,19 @@ const { classifyFailure, analysisFailureFromRecord } = require('./workflow-error
 const codec = require('./protocol-codec');
 const { recordHeaderFor: readRecordHeader } = require('./workflow-record-format');
 const { relocatePathWithinRoot, matchesRelocatedRepoPath } = require('./repo-rename-path.js');
+const { withReaderProofReadScope } = require('./reader-proof-read-scope.js');
 
 const CONFERENCE_VISUAL_PAGE_LIMIT = 6;
 const REGISTRY_CONTRACT = codec.contract('historical-direct-rewrite-execution-registry');
+const REGISTRY_JOURNAL_CONTRACT = 'historical-direct-rewrite-registry-journal-v1';
+const DEFAULT_REGISTRY_SNAPSHOT_INTERVAL = 25;
+const JOURNAL_AUTO_THRESHOLD = 20;
 const STAGING_CONTRACT = codec.contract('historical-direct-rewrite-staging');
 const ANALYSIS_RECOVERY_CONTRACT = codec.contract('historical-direct-analysis-recovery');
 const LEGACY_PAPER_LOCK_RECLAIM_INTENT_CONTRACT = 'historical-direct-legacy-paper-lock-reclaim-intent-v1';
 const LEGACY_PAPER_LOCK_RECLAIM_COMPLETION_CONTRACT = 'historical-direct-legacy-paper-lock-reclaim-completion-v1';
 const PRIOR_PREPRINT_VERSION_RELATION = 'author-prior-preprint-with-different-title';
-const PRIOR_PREPRINT_PAPER_ID = 'conference:icml:2026:openreview-forum-id:n1mAjfRDZ6';
+const { AUTHORIZED_PRIOR_PREPRINT_PAPER_ID: PRIOR_PREPRINT_PAPER_ID } = require('./historical-icml-alternate-pdf-source.js');
 const PUBLICATION_SOURCE_CONTRACT = codec.contract('historical-direct-publication-source');
 const SHA = /^[a-f0-9]{64}$/;
 const STATES = new Set(['pending', 'sourcing', 'source_ready', 'analyzing', 'analysis_partial', 'analysis_complete', 'staged', 'failed']);
@@ -117,55 +121,56 @@ function withHistoricalAnalysisSource(handle, analysis, callback) {
 }
 
 async function replayHistoricalReaderPdfSource(paper, sourceIdentity) {
-    const files = require('../config').FILES;
-    if (sourceIdentity?.contract !== 'historical-direct-reader-pdf-source-v1'
-        || !SHA.test(sourceIdentity.planSha256 || '') || paper?.directPaperId !== sourceIdentity.paperId
-        || paper.freshRewriteProvenance?.runId !== sourceIdentity.runId) fail('historical PDF cold source identity is invalid');
-    const planRoot = safeDirectory(files.historicalDirectRewritePlanDir, false, 'historical plans');
-    const plans = [];
-    for (const name of fs.readdirSync(planRoot).filter(name => planApi.SAFE_NAME_RE.test(name))) {
-        const filename = path.join(planRoot, name), record = readRegular(filename);
-        const parsed = JSON.parse(record.bytes.toString('utf8'));
-        if (parsed.planSha256 !== sourceIdentity.planSha256) continue;
-        plans.push({ filename, record, plan: planApi.normalizePlan(parsed) });
-    }
-    if (plans.length !== 1) fail('historical PDF cold source lacks one original configured plan');
-    const selected = plans[0], plan = selected.plan;
-    const item = plan.queue.find(value => value.paperId === sourceIdentity.paperId && value.runId === sourceIdentity.runId);
-    if (!item || item.route.kind !== sourceIdentity.route) fail('historical PDF cold source is outside the original plan');
-    const registryRoot = safeDirectory(files.historicalDirectRewriteRegistryDir, false, 'historical registries');
-    const matches = [];
-    for (const name of fs.readdirSync(registryRoot).filter(name => new RegExp(`^${plan.planSha256}\\.arxiv-generation-[0-9]{6}\\.json$`).test(name))) {
-        const filename = path.join(registryRoot, name), record = readRegular(filename);
-        const registry = normalizeRegistry(JSON.parse(record.bytes.toString('utf8')), plan);
-        const active = registry.entries.find(value => value.paperId === item.paperId);
-        if (!['analysis_complete', 'staged'].includes(active?.status) || !active.analysis
-            || stableHash(active.source) !== stableHash(sourceIdentity.sourceDescriptor)) continue;
-        matches.push({ filename, record, active, generation: Number(name.match(/generation-([0-9]{6})/)[1]) });
-    }
-    if (matches.length !== 1) fail('historical PDF cold source lacks one completed original registry entry');
-    const chosen = matches[0];
-    safeDirectory(files.historicalDirectRewriteExecutionDir, false, 'historical completed executions');
-    safeDirectory(chosen.active.analysis.directory, false, 'historical canonical analysis');
-    const completed = await replayCompletedAnalysisForStaging({ plan, item, active: chosen.active,
-        generation: chosen.generation, executionRoot: files.historicalDirectRewriteExecutionDir,
-        freshArxivSourceRoot: files.freshArxivFetchedSourcesDir, readFreshArxivSource: freshArxiv.readFreshArxivRewriteSource });
-    const handle = completed.readerPdfSourceHandle, value = handle && historicalReaderPdfSources.get(handle);
-    const equal = require('node:util').isDeepStrictEqual;
-    if (!value || !equal(value.sourceIdentity, sourceIdentity)
-        || ['analysis', 'apiReaderArticle', 'apiReaderPlan', 'apiReaderResources', 'apiReaderAuthors',
-            'apiReaderFigures', 'sourceSha256', 'analysisManifest', 'freshRewriteProvenance']
-            .some(field => !equal(paper[field], completed.analysis[field]))) fail('historical PDF cold Reader differs from the saved canonical analysis');
-    const pins = [{ filename: selected.filename, sha256: selected.record.sha256 },
-        { filename: chosen.filename, sha256: chosen.record.sha256 },
-        { filename: path.join(chosen.active.analysis.directory, 'analysis.json'), sha256: chosen.active.analysis.analysisFileSha256 }];
-    const originalAssert = value.assertUnchanged;
-    value.assertUnchanged = () => {
-        originalAssert();
-        for (const pin of pins) if (readRegular(pin.filename).sha256 !== pin.sha256) fail('historical PDF cold canonical source changed');
-    };
-    value.assertUnchanged();
-    return handle;
+    return withReaderProofReadScope(async () => {
+        const files = require('../config').FILES;
+        if (sourceIdentity?.contract !== 'historical-direct-reader-pdf-source-v1'
+            || !SHA.test(sourceIdentity.planSha256 || '') || paper?.directPaperId !== sourceIdentity.paperId
+            || paper.freshRewriteProvenance?.runId !== sourceIdentity.runId) fail('historical PDF cold source identity is invalid');
+        const planRoot = safeDirectory(files.historicalDirectRewritePlanDir, false, 'historical plans');
+        const plans = [];
+        for (const name of fs.readdirSync(planRoot).filter(name => planApi.SAFE_NAME_RE.test(name))) {
+            const filename = path.join(planRoot, name), record = readRegular(filename);
+            const parsed = JSON.parse(record.bytes.toString('utf8'));
+            if (parsed.planSha256 !== sourceIdentity.planSha256) continue;
+            plans.push({ filename, record, plan: planApi.normalizePlan(parsed) });
+        }
+        if (plans.length !== 1) fail('historical PDF cold source lacks one original configured plan');
+        const selected = plans[0], plan = selected.plan;
+        const item = plan.queue.find(value => value.paperId === sourceIdentity.paperId && value.runId === sourceIdentity.runId);
+        if (!item || item.route.kind !== sourceIdentity.route) fail('historical PDF cold source is outside the original plan');
+        const registryRoot = safeDirectory(files.historicalDirectRewriteRegistryDir, false, 'historical registries');
+        const matches = [];
+        for (const name of fs.readdirSync(registryRoot).filter(name => new RegExp(`^${plan.planSha256}\\.arxiv-generation-[0-9]{6}\\.json$`).test(name))) {
+            const filename = path.join(registryRoot, name), loaded = loadRegistryWithJournal(filename, plan);
+            const active = loaded.registry.entries.find(value => value.paperId === item.paperId);
+            if (!['analysis_complete', 'staged'].includes(active?.status) || !active.analysis
+                || stableHash(active.source) !== stableHash(sourceIdentity.sourceDescriptor)) continue;
+            matches.push({ filename, record: { sha256: loaded.baseSha256 }, active, generation: Number(name.match(/generation-([0-9]{6})/)[1]) });
+        }
+        if (matches.length !== 1) fail('historical PDF cold source lacks one completed original registry entry');
+        const chosen = matches[0];
+        safeDirectory(files.historicalDirectRewriteExecutionDir, false, 'historical completed executions');
+        safeDirectory(chosen.active.analysis.directory, false, 'historical canonical analysis');
+        const completed = await replayCompletedAnalysisForStaging({ plan, item, active: chosen.active,
+            generation: chosen.generation, executionRoot: files.historicalDirectRewriteExecutionDir,
+            freshArxivSourceRoot: files.freshArxivFetchedSourcesDir, readFreshArxivSource: freshArxiv.readFreshArxivRewriteSource });
+        const handle = completed.readerPdfSourceHandle, value = handle && historicalReaderPdfSources.get(handle);
+        const equal = require('node:util').isDeepStrictEqual;
+        if (!value || !equal(value.sourceIdentity, sourceIdentity)
+            || ['analysis', 'apiReaderArticle', 'apiReaderPlan', 'apiReaderResources', 'apiReaderAuthors',
+                'apiReaderFigures', 'sourceSha256', 'analysisManifest', 'freshRewriteProvenance']
+                .some(field => !equal(paper[field], completed.analysis[field]))) fail('historical PDF cold Reader differs from the saved canonical analysis');
+        const pins = [{ filename: selected.filename, sha256: selected.record.sha256 },
+            { filename: chosen.filename, sha256: chosen.record.sha256 },
+            { filename: path.join(chosen.active.analysis.directory, 'analysis.json'), sha256: chosen.active.analysis.analysisFileSha256 }];
+        const originalAssert = value.assertUnchanged;
+        value.assertUnchanged = () => {
+            originalAssert();
+            for (const pin of pins) if (readRegular(pin.filename).sha256 !== pin.sha256) fail('historical PDF cold canonical source changed');
+        };
+        value.assertUnchanged();
+        return handle;
+    });
 }
 function persistenceOperation(operation) {
     const mark = error => { persistenceScope.getStore()?.add(error); throw error; };
@@ -631,25 +636,137 @@ function normalizeRegistry(value, plan) {
     }).sort((a, b) => a.paperId.localeCompare(b.paperId));
     return { ...clone(value), entries };
 }
+function registryJournalPath(registryFile) {
+    if (typeof registryFile !== 'string' || !path.isAbsolute(registryFile)) {
+        fail('registry file must be an absolute path');
+    }
+    return `${path.resolve(registryFile)}.journal.ndjson`;
+}
+function appendRegistryJournalEntry(journalFile, { planSha256, seq, entry, recordedAt }) {
+    if (!SHA.test(String(planSha256 || '')) || !Number.isSafeInteger(seq) || seq < 1
+        || !entry || typeof entry !== 'object' || typeof entry.paperId !== 'string' || !STATES.has(entry.status)) {
+        fail('registry journal entry is invalid');
+    }
+    const body = {
+        contract: REGISTRY_JOURNAL_CONTRACT,
+        version: 1,
+        planSha256,
+        seq,
+        paperId: entry.paperId,
+        status: entry.status,
+        entry: clone(entry),
+        recordedAt
+    };
+    const record = { ...body, recordSha256: stableHash(body) };
+    const line = Buffer.from(`${JSON.stringify(canonical(record))}\n`, 'utf8');
+    return persistenceOperation(() => {
+        safeDirectory(path.dirname(journalFile), true, 'registry journal directory');
+        let fd;
+        try {
+            fd = fs.openSync(journalFile,
+                fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+            const stat = fs.fstatSync(fd);
+            if (!stat.isFile() || stat.nlink !== 1) fail(`unsafe registry journal: ${journalFile}`);
+            fs.writeFileSync(fd, line);
+            fs.fsyncSync(fd);
+        } finally {
+            if (fd !== undefined) fs.closeSync(fd);
+        }
+        return record;
+    });
+}
+function removeRegistryJournalIfExists(journalFile) {
+    return persistenceOperation(() => {
+        try { fs.unlinkSync(journalFile); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+    });
+}
+function replayRegistryJournal(registryFile, baseRegistry, plan) {
+    const normalizedBase = normalizeRegistry(baseRegistry, plan);
+    const journalFile = registryJournalPath(registryFile);
+    if (!fs.existsSync(journalFile)) {
+        return { registry: normalizedBase, replayedCount: 0, journalFile };
+    }
+    const loaded = readRegular(journalFile, 128 * 1024 * 1024);
+    const lines = loaded.bytes.toString('utf8').split('\n').filter(line => line.trim().length > 0);
+    if (!lines.length) {
+        return { registry: normalizedBase, replayedCount: 0, journalFile };
+    }
+    const entries = normalizedBase.entries.map(clone);
+    const indexById = new Map(entries.map((entry, index) => [entry.paperId, index]));
+    let lastSeq = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+        let parsed;
+        try { parsed = JSON.parse(lines[i]); }
+        catch { fail(`registry journal line ${i + 1} is invalid JSON`); }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+            || parsed.contract !== REGISTRY_JOURNAL_CONTRACT || parsed.version !== 1
+            || parsed.planSha256 !== plan.planSha256 || !Number.isSafeInteger(parsed.seq) || parsed.seq <= lastSeq
+            || !SHA.test(String(parsed.recordSha256 || ''))
+            || !parsed.entry || typeof parsed.entry !== 'object' || Array.isArray(parsed.entry)
+            || parsed.entry.paperId !== parsed.paperId || parsed.entry.status !== parsed.status
+            || !STATES.has(parsed.status)) {
+            fail(`registry journal line ${i + 1} is invalid`);
+        }
+        const body = { ...parsed }; delete body.recordSha256;
+        if (stableHash(body) !== parsed.recordSha256) {
+            fail(`registry journal line ${i + 1} SHA drifted`);
+        }
+        const index = indexById.get(parsed.paperId);
+        if (index === undefined) fail(`registry journal line ${i + 1} references unknown paperId ${parsed.paperId}`);
+        const nextEntry = clone(parsed.entry);
+        if (nextEntry.status === 'staged') {
+            delete nextEntry.latestFailure;
+            if (nextEntry.latestError === undefined) nextEntry.latestError = null;
+        }
+        entries[index] = nextEntry;
+        lastSeq = parsed.seq;
+    }
+    const body = {
+        ...readFormatHeader(normalizedBase, 'historical-direct-rewrite-execution-registry'),
+        planSha256: normalizedBase.planSha256,
+        createdAt: normalizedBase.createdAt,
+        entries
+    };
+    const replayed = normalizeRegistry({ ...body, registrySha256: stableHash(body) }, plan);
+    return { registry: replayed, replayedCount: lines.length, journalFile };
+}
+function loadRegistryWithJournal(registryFile, plan) {
+    const baseRecord = readRegular(registryFile);
+    const base = normalizeRegistry(JSON.parse(baseRecord.bytes.toString('utf8')), plan);
+    const replayed = replayRegistryJournal(registryFile, base, plan);
+    return { registry: replayed.registry, replayedCount: replayed.replayedCount, baseSha256: baseRecord.sha256 };
+}
 function loadOrCreateRegistry({ registryRoot, plan, now, arxivGeneration = 1 }) {
     const filename = path.join(safeDirectory(registryRoot, true, 'registry root'), registryName(plan, arxivGeneration));
     if (!fs.existsSync(filename)) {
         const registry = initialRegistry(plan, now); writeAtomic(filename, registry); return { filename, registry, created: true };
     }
-    const loaded = JSON.parse(readRegular(filename).bytes.toString('utf8'));
-    return { filename, registry: normalizeRegistry(loaded, plan), created: false };
+    const { registry } = loadRegistryWithJournal(filename, plan);
+    return { filename, registry, created: false };
+}
+function applyEntryTransition(before, paperId, status, changes, now) {
+    if (!STATES.has(status)) fail('unknown registry transition');
+    if (before.status !== status && !TRANSITIONS.get(before.status)?.has(status)) {
+        fail(`${paperId} cannot transition ${before.status} -> ${status}`);
+    }
+    const updates = clone(changes || {});
+    const next = { ...before, ...updates, status, updatedAt: now };
+    // 显式传 undefined 表示有意删除字段。新一次尝试消费掉可持久化的
+    // 部分恢复记录之后，用它把已进入终态的暂存 registry 还原成规范字段集。
+    for (const [key, value] of Object.entries(updates)) if (value === undefined) delete next[key];
+    // P0: 失败论文重试成功后进入 staged，必须显式清除残留的 latestFailure，
+    // 否则下游 aggregate 的严格字段校验会崩溃。
+    if (status === 'staged') {
+        delete next.latestFailure;
+        if (!Object.hasOwn(updates, 'latestError')) next.latestError = null;
+    }
+    return next;
 }
 function transition(registry, plan, paperId, status, changes, now) {
     const current = normalizeRegistry(registry, plan); const index = current.entries.findIndex(item => item.paperId === paperId);
     if (index < 0 || !STATES.has(status)) fail('unknown registry transition');
-    const before = current.entries[index];
-    if (before.status !== status && !TRANSITIONS.get(before.status)?.has(status)) {
-        fail(`${paperId} cannot transition ${before.status} -> ${status}`);
-    }
-    const updates = clone(changes || {}); const next = { ...before, ...updates, status, updatedAt: now };
-    // 显式传 undefined 表示有意删除字段。新一次尝试消费掉可持久化的
-    // 部分恢复记录之后，用它把已进入终态的暂存 registry 还原成规范字段集。
-    for (const [key, value] of Object.entries(updates)) if (value === undefined) delete next[key];
+    const next = applyEntryTransition(current.entries[index], paperId, status, changes, now);
     const entries = current.entries.slice(); entries[index] = next;
     const body = { ...readFormatHeader(current, 'historical-direct-rewrite-execution-registry'), planSha256: current.planSha256, createdAt: current.createdAt, entries };
     return { ...body, registrySha256: stableHash(body) };
@@ -1065,7 +1182,7 @@ function bindVerifiedHistoricalArxivAuthorSource({ freshArxivSourceRoot, item, s
 }
 
 function replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescriptor, executionRoot,
-    freshArxivSourceRoot }) {
+    freshArxivSourceRoot, pdfLayoutCache = null }) {
     let source;
     if (item.route.kind === 'arxiv-fresh-fetch') {
         source = freshArxiv.readFreshArxivRewriteSource({ rootDir: freshArxivSourceRoot,
@@ -1075,8 +1192,13 @@ function replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescripto
         const selected = conferenceLocalSources.validateSource(item.route.writerInputs[0], item.paperId);
         const pdf = readRegular(selected.pdf.absolutePath, 512 * 1024 * 1024);
         if (pdf.sha256 !== selected.pdf.sha256 || pdf.bytes.subarray(0, 5).toString('ascii') !== '%PDF-') fail('historical PDF changed before cold replay');
-        const layout = pdfLayout.extractPdfLayoutFromPathSync(selected.pdf.absolutePath);
-        if (layout.pdfSha256 !== pdf.sha256) fail('historical PDF changed during cold replay');
+        const cacheKey = `${path.resolve(selected.pdf.absolutePath)}\0${pdf.sha256}`;
+        let layout = pdfLayoutCache instanceof Map ? pdfLayoutCache.get(cacheKey) : null;
+        if (!layout || layout.pdfSha256 !== pdf.sha256) {
+            layout = pdfLayout.extractPdfLayoutFromPathSync(selected.pdf.absolutePath);
+            if (layout.pdfSha256 !== pdf.sha256) fail('historical PDF changed during cold replay');
+            if (pdfLayoutCache instanceof Map) pdfLayoutCache.set(cacheKey, layout);
+        }
         source = conferenceSourceFromLayout(item, selected, pdf, layout.text, layout.visualAudit,
             priorPreprintAnalysisDisclosure(selected, item));
     }
@@ -1538,91 +1660,93 @@ async function replayCompletedSource(operation) {
 
 async function replayCompletedAnalysisForStaging({ plan, item, active, generation, executionRoot,
     freshArxivSourceRoot, readFreshArxivSource }) {
-    const { sourceDescriptor, sourceDetails: replayedSourceDetails } = await replayCompletedSource(async () => {
-        const sourceDescriptor = validateInterruptedSourceDescriptor(item, active.source, generation);
-        let sourceDetails = null;
-        if (item.route.kind === 'arxiv-fresh-fetch') {
-            const stored = await readFreshArxivSource({ rootDir: freshArxivSourceRoot,
-                arxivId: item.route.arxivId, generation });
-            if (!stored || stored.arxivId !== item.route.arxivId || stored.generation !== generation) {
-                fail(`${item.paperId} completed analysis source generation cannot be replayed`);
+    return withReaderProofReadScope(async () => {
+        const { sourceDescriptor, sourceDetails: replayedSourceDetails } = await replayCompletedSource(async () => {
+            const sourceDescriptor = validateInterruptedSourceDescriptor(item, active.source, generation);
+            let sourceDetails = null;
+            if (item.route.kind === 'arxiv-fresh-fetch') {
+                const stored = await readFreshArxivSource({ rootDir: freshArxivSourceRoot,
+                    arxivId: item.route.arxivId, generation });
+                if (!stored || stored.arxivId !== item.route.arxivId || stored.generation !== generation) {
+                    fail(`${item.paperId} completed analysis source generation cannot be replayed`);
+                }
+                stored.paperId = item.paperId;
+                const replayedDescriptor = compactSourceDescriptor(item.route.kind, stored, item);
+                if (stableHash(replayedDescriptor) !== stableHash(sourceDescriptor)) {
+                    fail(`${item.paperId} completed analysis source descriptor drifted from sealed bytes`);
+                }
+                sourceDetails = stored.runtimeDetails || fallbackArxivDetails(stored);
+                bindVerifiedHistoricalArxivAuthorSource({
+                    freshArxivSourceRoot,
+                    item,
+                    stored,
+                    generation,
+                    sourceManifestSha256: sourceDescriptor.sourceManifestSha256,
+                    sourceDetails
+                });
+            } else {
+                planApi.verifyConferenceWriterInputs(item);
             }
-            stored.paperId = item.paperId;
-            const replayedDescriptor = compactSourceDescriptor(item.route.kind, stored, item);
-            if (stableHash(replayedDescriptor) !== stableHash(sourceDescriptor)) {
-                fail(`${item.paperId} completed analysis source descriptor drifted from sealed bytes`);
-            }
-            sourceDetails = stored.runtimeDetails || fallbackArxivDetails(stored);
-            bindVerifiedHistoricalArxivAuthorSource({
-                freshArxivSourceRoot,
-                item,
-                stored,
-                generation,
-                sourceManifestSha256: sourceDescriptor.sourceManifestSha256,
-                sourceDetails
-            });
-        } else {
-            planApi.verifyConferenceWriterInputs(item);
-        }
-        return { sourceDescriptor, sourceDetails };
-    });
-    let sourceDetails = replayedSourceDetails;
-    const analysisFields = ['directory', 'analysisFileSha256', 'analysisRecordSha256',
-        'sourceSnapshotSha256', ...(Object.hasOwn(active.analysis || {}, 'recovery') ? ['recovery'] : [])];
-    exactObjectKeys(active.analysis, analysisFields, `${item.paperId} completed analysis receipt`);
-    if (!SHA.test(String(active.analysis.analysisFileSha256 || ''))
-        || !SHA.test(String(active.analysis.analysisRecordSha256 || ''))
-        || active.analysis.sourceSnapshotSha256 !== sourceDescriptor.sourceSnapshotSha256) {
-        fail(`${item.paperId} completed analysis receipt is not bound to its source`);
-    }
-    const expectedDirectory = executionDirectory(executionRoot, item, sourceDescriptor);
-    if (typeof active.analysis.directory !== 'string' || !path.isAbsolute(active.analysis.directory)
-        || !matchesRelocatedRepoPath(active.analysis.directory, expectedDirectory)) {
-        fail(`${item.paperId} completed analysis directory drifted`);
-    }
-    const loaded = readRegular(path.join(expectedDirectory, 'analysis.json'));
-    let analysis;
-    try { analysis = JSON.parse(loaded.bytes.toString('utf8')); }
-    catch { fail(`${item.paperId} completed analysis file is invalid JSON`); }
-    if (loaded.sha256 !== active.analysis.analysisFileSha256
-        || stableHash(analysis) !== active.analysis.analysisRecordSha256) {
-        fail(`${item.paperId} completed analysis bytes drifted from its receipt`);
-    }
-    if (active.analysis.recovery) {
-        exactObjectKeys(active.analysis.recovery,
-            ['filename', 'fileSha256', 'recoverySha256', 'recordSha256', 'updatedAt'],
-            `${item.paperId} completed analysis recovery receipt`);
-        const recovery = readAnalysisRecovery({ executionDirectory: expectedDirectory, item,
-            sourceDescriptor, allowMissing: false });
-        if (stableHash(analysisRecoveryReceipt(recovery)) !== stableHash(active.analysis.recovery)) {
-            fail(`${item.paperId} completed analysis recovery receipt drifted`);
-        }
-    }
-    let readerPdfSourceHandle = null;
-    if (requiresHistoricalSourceScope(analysis)) {
-        readerPdfSourceHandle = await replayCompletedSource(async () => {
-            const source = item.route.kind === 'arxiv-fresh-fetch'
-                ? await freshArxiv.readFreshArxivRewriteSource({ rootDir: freshArxivSourceRoot,
-                    arxivId: item.route.arxivId, generation }) : await extractConferenceSource(item);
-            source.paperId = item.paperId;
-            sourceDetails = source.sourceDetails || source.runtimeDetails || fallbackArxivDetails(source);
-            if (stableHash(compactSourceDescriptor(item.route.kind, source, item)) !== stableHash(sourceDescriptor)) {
-                fail('completed historical PDF source no longer reproduces its original descriptor');
-            }
-            bindVerifiedHistoricalArxivAuthorSource({
-                freshArxivSourceRoot,
-                item,
-                stored: source,
-                generation,
-                sourceManifestSha256: sourceDescriptor.sourceManifestSha256,
-                sourceDetails
-            });
-            return historicalReaderPdfSource({ plan, item, source, sourceDetails,
-                descriptor: sourceDescriptor, freshArxivSourceRoot, executionRoot });
+            return { sourceDescriptor, sourceDetails };
         });
-    }
-    assertDirectAnalysisReadyForStaging({ item, sourceDescriptor, analysis, sourceDetails, readerPdfSourceHandle });
-    return { sourceDescriptor, sourceDetails, analysis, readerPdfSourceHandle };
+        let sourceDetails = replayedSourceDetails;
+        const analysisFields = ['directory', 'analysisFileSha256', 'analysisRecordSha256',
+            'sourceSnapshotSha256', ...(Object.hasOwn(active.analysis || {}, 'recovery') ? ['recovery'] : [])];
+        exactObjectKeys(active.analysis, analysisFields, `${item.paperId} completed analysis receipt`);
+        if (!SHA.test(String(active.analysis.analysisFileSha256 || ''))
+            || !SHA.test(String(active.analysis.analysisRecordSha256 || ''))
+            || active.analysis.sourceSnapshotSha256 !== sourceDescriptor.sourceSnapshotSha256) {
+            fail(`${item.paperId} completed analysis receipt is not bound to its source`);
+        }
+        const expectedDirectory = executionDirectory(executionRoot, item, sourceDescriptor);
+        if (typeof active.analysis.directory !== 'string' || !path.isAbsolute(active.analysis.directory)
+            || !matchesRelocatedRepoPath(active.analysis.directory, expectedDirectory)) {
+            fail(`${item.paperId} completed analysis directory drifted`);
+        }
+        const loaded = readRegular(path.join(expectedDirectory, 'analysis.json'));
+        let analysis;
+        try { analysis = JSON.parse(loaded.bytes.toString('utf8')); }
+        catch { fail(`${item.paperId} completed analysis file is invalid JSON`); }
+        if (loaded.sha256 !== active.analysis.analysisFileSha256
+            || stableHash(analysis) !== active.analysis.analysisRecordSha256) {
+            fail(`${item.paperId} completed analysis bytes drifted from its receipt`);
+        }
+        if (active.analysis.recovery) {
+            exactObjectKeys(active.analysis.recovery,
+                ['filename', 'fileSha256', 'recoverySha256', 'recordSha256', 'updatedAt'],
+                `${item.paperId} completed analysis recovery receipt`);
+            const recovery = readAnalysisRecovery({ executionDirectory: expectedDirectory, item,
+                sourceDescriptor, allowMissing: false });
+            if (stableHash(analysisRecoveryReceipt(recovery)) !== stableHash(active.analysis.recovery)) {
+                fail(`${item.paperId} completed analysis recovery receipt drifted`);
+            }
+        }
+        let readerPdfSourceHandle = null;
+        if (requiresHistoricalSourceScope(analysis)) {
+            readerPdfSourceHandle = await replayCompletedSource(async () => {
+                const source = item.route.kind === 'arxiv-fresh-fetch'
+                    ? await freshArxiv.readFreshArxivRewriteSource({ rootDir: freshArxivSourceRoot,
+                        arxivId: item.route.arxivId, generation }) : await extractConferenceSource(item);
+                source.paperId = item.paperId;
+                sourceDetails = source.sourceDetails || source.runtimeDetails || fallbackArxivDetails(source);
+                if (stableHash(compactSourceDescriptor(item.route.kind, source, item)) !== stableHash(sourceDescriptor)) {
+                    fail('completed historical PDF source no longer reproduces its original descriptor');
+                }
+                bindVerifiedHistoricalArxivAuthorSource({
+                    freshArxivSourceRoot,
+                    item,
+                    stored: source,
+                    generation,
+                    sourceManifestSha256: sourceDescriptor.sourceManifestSha256,
+                    sourceDetails
+                });
+                return historicalReaderPdfSource({ plan, item, source, sourceDetails,
+                    descriptor: sourceDescriptor, freshArxivSourceRoot, executionRoot });
+            });
+        }
+        assertDirectAnalysisReadyForStaging({ item, sourceDescriptor, analysis, sourceDetails, readerPdfSourceHandle });
+        return { sourceDescriptor, sourceDetails, analysis, readerPdfSourceHandle };
+    });
 }
 
 function resealCompletedAnalysisSurfaceRepair({ item, active, completed, now,
@@ -1771,97 +1895,100 @@ function stageDirectExecution({ plan, registry, item, sourceDescriptor, sourceDe
 }
 
 function replayDirectPageStaging({ plan, item, active, stagingRoot, executionRoot,
-    freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null }) {
-    const staging = active?.staging;
-    if (!staging?.pageStaging || !staging.analysisArtifact || !active?.source || !active?.analysis) {
-        fail(`${item.paperId} staged execution lacks a direct page staging receipt`);
-    }
-    const safeStagingRoot = safeDirectory(stagingRoot, false, 'staging root');
-    const { routeDirectory, rendererDirectory: currentDirectory, analysisBoundDirectory } =
-        directPages.stagingDirectories({ stagingRoot: safeStagingRoot,
-            item, sourceDescriptor: active.source,
-            rendererImplementationSha256: staging.pageStaging.rendererImplementationSha256,
-            analysisRecordSha256: staging.analysisArtifact.analysisRecordSha256 });
-    const relocatedStagingDirectory = relocatePathWithinRoot(staging.directory, safeStagingRoot) || staging.directory;
-    const directory = safeDirectory(relocatedStagingDirectory, false, 'direct staging directory');
-    if (directory !== routeDirectory && directory !== currentDirectory
-        && directory !== analysisBoundDirectory) {
-        fail(`${item.paperId} staged page directory drifted`);
-    }
-    const stagingInput = readRegular(path.join(directory, 'staging-input.json'));
-    const body = JSON.parse(stagingInput.bytes.toString('utf8'));
-    if (body?.stagingBindingSha256 !== staging.stagingBindingSha256
-        || stableHash(body?.analysisArtifact) !== stableHash(staging.analysisArtifact)) {
-        fail(`${item.paperId} staged page input drifted from the registry`);
-    }
-    const executionDirectory = path.join(safeDirectory(executionRoot, false, 'execution root'), item.runId,
-        item.route.kind === 'arxiv-fresh-fetch' ? active.source.sourceRunIdentitySha256 : 'conference-local');
-    if (!matchesRelocatedRepoPath(active.analysis.directory, executionDirectory)) fail(`${item.paperId} staged analysis directory drifted`);
-    const storedAnalysis = readRegular(path.join(executionDirectory, 'analysis.json'));
-    const analysis = JSON.parse(storedAnalysis.bytes.toString('utf8'));
-    if (storedAnalysis.sha256 !== active.analysis.analysisFileSha256
-        || stableHash(analysis) !== active.analysis.analysisRecordSha256
-        || staging.analysisArtifact.analysisFileSha256 !== active.analysis.analysisFileSha256
-        || staging.analysisArtifact.analysisRecordSha256 !== active.analysis.analysisRecordSha256) {
-        fail(`${item.paperId} staged analysis bytes drifted`);
-    }
-    let sourceDetails = null, readerPdfSourceHandle = null;
-    replayCompletedSourceSync(() => {
-        if (item.route.kind === 'arxiv-fresh-fetch') {
-            const stored = freshArxiv.readFreshArxivRewriteSource({ rootDir: freshArxivSourceRoot,
-                arxivId: item.route.arxivId, generation: active.source.generation });
-            stored.paperId = item.paperId;
-            if (stableHash(compactSourceDescriptor(item.route.kind, stored, item)) !== stableHash(active.source)) {
-                fail(`${item.paperId} 暂存分析的来源描述与封存字节不符`);
+    freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
+    pdfLayoutCache = null }) {
+    return withReaderProofReadScope(() => {
+        const staging = active?.staging;
+        if (!staging?.pageStaging || !staging.analysisArtifact || !active?.source || !active?.analysis) {
+            fail(`${item.paperId} staged execution lacks a direct page staging receipt`);
+        }
+        const safeStagingRoot = safeDirectory(stagingRoot, false, 'staging root');
+        const { routeDirectory, rendererDirectory: currentDirectory, analysisBoundDirectory } =
+            directPages.stagingDirectories({ stagingRoot: safeStagingRoot,
+                item, sourceDescriptor: active.source,
+                rendererImplementationSha256: staging.pageStaging.rendererImplementationSha256,
+                analysisRecordSha256: staging.analysisArtifact.analysisRecordSha256 });
+        const relocatedStagingDirectory = relocatePathWithinRoot(staging.directory, safeStagingRoot) || staging.directory;
+        const directory = safeDirectory(relocatedStagingDirectory, false, 'direct staging directory');
+        if (directory !== routeDirectory && directory !== currentDirectory
+            && directory !== analysisBoundDirectory) {
+            fail(`${item.paperId} staged page directory drifted`);
+        }
+        const stagingInput = readRegular(path.join(directory, 'staging-input.json'));
+        const body = JSON.parse(stagingInput.bytes.toString('utf8'));
+        if (body?.stagingBindingSha256 !== staging.stagingBindingSha256
+            || stableHash(body?.analysisArtifact) !== stableHash(staging.analysisArtifact)) {
+            fail(`${item.paperId} staged page input drifted from the registry`);
+        }
+        const executionDirectory = path.join(safeDirectory(executionRoot, false, 'execution root'), item.runId,
+            item.route.kind === 'arxiv-fresh-fetch' ? active.source.sourceRunIdentitySha256 : 'conference-local');
+        if (!matchesRelocatedRepoPath(active.analysis.directory, executionDirectory)) fail(`${item.paperId} staged analysis directory drifted`);
+        const storedAnalysis = readRegular(path.join(executionDirectory, 'analysis.json'));
+        const analysis = JSON.parse(storedAnalysis.bytes.toString('utf8'));
+        if (storedAnalysis.sha256 !== active.analysis.analysisFileSha256
+            || stableHash(analysis) !== active.analysis.analysisRecordSha256
+            || staging.analysisArtifact.analysisFileSha256 !== active.analysis.analysisFileSha256
+            || staging.analysisArtifact.analysisRecordSha256 !== active.analysis.analysisRecordSha256) {
+            fail(`${item.paperId} staged analysis bytes drifted`);
+        }
+        let sourceDetails = null, readerPdfSourceHandle = null;
+        replayCompletedSourceSync(() => {
+            if (item.route.kind === 'arxiv-fresh-fetch') {
+                const stored = freshArxiv.readFreshArxivRewriteSource({ rootDir: freshArxivSourceRoot,
+                    arxivId: item.route.arxivId, generation: active.source.generation });
+                stored.paperId = item.paperId;
+                if (stableHash(compactSourceDescriptor(item.route.kind, stored, item)) !== stableHash(active.source)) {
+                    fail(`${item.paperId} 暂存分析的来源描述与封存字节不符`);
+                }
+                sourceDetails = stored.runtimeDetails || fallbackArxivDetails(stored);
+                bindVerifiedHistoricalArxivAuthorSource({
+                    freshArxivSourceRoot,
+                    item,
+                    stored,
+                    generation: active.source.generation,
+                    sourceManifestSha256: active.source.sourceManifestSha256,
+                    sourceDetails
+                });
             }
-            sourceDetails = stored.runtimeDetails || fallbackArxivDetails(stored);
-            bindVerifiedHistoricalArxivAuthorSource({
-                freshArxivSourceRoot,
-                item,
-                stored,
-                generation: active.source.generation,
-                sourceManifestSha256: active.source.sourceManifestSha256,
-                sourceDetails
-            });
+            if (requiresHistoricalSourceScope(analysis)) {
+                if (!plan || plan.queue?.find(value => value.paperId === item.paperId)?.runId !== item.runId) fail('historical PDF staged replay lacks the real original plan');
+                const replayed = replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescriptor: active.source,
+                    executionRoot, freshArxivSourceRoot, pdfLayoutCache });
+                sourceDetails = replayed.sourceDetails; readerPdfSourceHandle = replayed.readerPdfSourceHandle;
+            }
+        });
+        const manifest = directPages.validateManifest({
+            value: JSON.parse(readRegular(path.join(directory, 'page-staging-manifest.json')).bytes.toString('utf8')),
+            item, sourceDescriptor: active.source, publicationSource: body.publicationSource,
+            artifact: staging.analysisArtifact, analysis,
+            stagingInputSha256: stagingInput.sha256, stagingBindingSha256: body.stagingBindingSha256, directory,
+            rendererImplementationSha256: staging.pageStaging.rendererImplementationSha256,
+            assertCompleteAnalysis: candidate => assertDirectAnalysisReadyForStaging({ item, sourceDescriptor: active.source,
+                analysis: candidate, sourceDetails, readerPdfSourceHandle })
+        });
+        if (stableHash(directPages.receipt(manifest)) !== stableHash(staging.pageStaging)) {
+            fail(`${item.paperId} staged page receipt drifted`);
         }
-        if (requiresHistoricalSourceScope(analysis)) {
-            if (!plan || plan.queue?.find(value => value.paperId === item.paperId)?.runId !== item.runId) fail('historical PDF staged replay lacks the real original plan');
-            const replayed = replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescriptor: active.source,
-                executionRoot, freshArxivSourceRoot });
-            sourceDetails = replayed.sourceDetails; readerPdfSourceHandle = replayed.readerPdfSourceHandle;
+        if (manifest.publicationSource?.metadataSidecar) {
+            if (typeof freshArxivSourceRoot !== 'string' || !path.isAbsolute(freshArxivSourceRoot)
+                || typeof publicationMetadataRoot !== 'string' || !path.isAbsolute(publicationMetadataRoot)) {
+                fail(`${item.paperId} staged metadata sidecar cannot be replayed`);
+            }
+            const read = readPublicationMetadata
+                || require('./historical-arxiv-publication-metadata.js').readPublicationMetadata;
+            const replayed = read({ rootDir: publicationMetadataRoot, sourceRoot: freshArxivSourceRoot,
+                arxivId: item.route.arxivId, generation: active.source.generation,
+                expectedSourceDescriptor: active.source });
+            if (stableHash(replayed.proof) !== stableHash(manifest.publicationSource.metadataSidecar)
+                || replayed.abstract !== manifest.publicationSource.abstract
+                || replayed.sourceManifestSha256 !== active.source.sourceManifestSha256
+                || replayed.sourceSnapshotSha256 !== active.source.sourceSnapshotSha256
+                || replayed.sourceTextSha256 !== active.source.textSha256) {
+                fail(`${item.paperId} staged metadata sidecar drifted`);
+            }
         }
+        return manifest;
     });
-    const manifest = directPages.validateManifest({
-        value: JSON.parse(readRegular(path.join(directory, 'page-staging-manifest.json')).bytes.toString('utf8')),
-        item, sourceDescriptor: active.source, publicationSource: body.publicationSource,
-        artifact: staging.analysisArtifact, analysis,
-        stagingInputSha256: stagingInput.sha256, stagingBindingSha256: body.stagingBindingSha256, directory,
-        rendererImplementationSha256: staging.pageStaging.rendererImplementationSha256,
-        assertCompleteAnalysis: candidate => assertDirectAnalysisReadyForStaging({ item, sourceDescriptor: active.source,
-            analysis: candidate, sourceDetails, readerPdfSourceHandle })
-    });
-    if (stableHash(directPages.receipt(manifest)) !== stableHash(staging.pageStaging)) {
-        fail(`${item.paperId} staged page receipt drifted`);
-    }
-    if (manifest.publicationSource?.metadataSidecar) {
-        if (typeof freshArxivSourceRoot !== 'string' || !path.isAbsolute(freshArxivSourceRoot)
-            || typeof publicationMetadataRoot !== 'string' || !path.isAbsolute(publicationMetadataRoot)) {
-            fail(`${item.paperId} staged metadata sidecar cannot be replayed`);
-        }
-        const read = readPublicationMetadata
-            || require('./historical-arxiv-publication-metadata.js').readPublicationMetadata;
-        const replayed = read({ rootDir: publicationMetadataRoot, sourceRoot: freshArxivSourceRoot,
-            arxivId: item.route.arxivId, generation: active.source.generation,
-            expectedSourceDescriptor: active.source });
-        if (stableHash(replayed.proof) !== stableHash(manifest.publicationSource.metadataSidecar)
-            || replayed.abstract !== manifest.publicationSource.abstract
-            || replayed.sourceManifestSha256 !== active.source.sourceManifestSha256
-            || replayed.sourceSnapshotSha256 !== active.source.sourceSnapshotSha256
-            || replayed.sourceTextSha256 !== active.source.textSha256) {
-            fail(`${item.paperId} staged metadata sidecar drifted`);
-        }
-    }
-    return manifest;
 }
 
 async function sealedFailureHandoff({ root, plan, item, generation, error, observedAt, writeFailureHandoff }) {
@@ -1887,492 +2014,558 @@ async function sealedFailureHandoff({ root, plan, item, generation, error, obser
 
 async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
     lockTarget }, dependencies = {}) {
-    const saveErrors = persistenceScope.getStore() || new Set();
-    const arxivGeneration = checkedArxivGeneration(options.arxivGeneration || 1);
-    const clock = dependencies.now || (() => new Date().toISOString());
-    const filename = registryPath(options.registryRoot, plan, arxivGeneration);
-    let registry = fs.existsSync(filename)
-        ? normalizeRegistry(JSON.parse(readRegular(filename).bytes.toString('utf8')), plan)
-        : initialRegistry(plan, clock());
-    if (filename !== registryFile) fail('registry path changed after the direct-run operation lock was acquired');
-    const { items: selected, selection } = selectDirectItems(plan, options, registry);
-    // 选片和前置条件检查用的是同一份加锁后的 registry 快照。
-    const sourcePrerequisite = sourcePrerequisiteSnapshot({ sourceRoot: options.freshArxivSourceRoot,
-        plan, generation: arxivGeneration, selected, required: true });
-    const assertMetadataReady = dependencies.assertPublicationMetadataReady || (item => {
-        const read = dependencies.readPublicationMetadata
-            || require('./historical-arxiv-publication-metadata.js').readPublicationMetadata;
-        read({ rootDir: options.publicationMetadataRoot, sourceRoot: options.freshArxivSourceRoot,
-            arxivId: item.route.arxivId, generation: arxivGeneration });
-    });
-    for (const item of selected.filter(candidate => candidate.route.kind === 'arxiv-fresh-fetch')) {
-        await assertMetadataReady(item);
-    }
-    const persist = () => { writeAtomic(registryFile, registry); };
-    if (!fs.existsSync(registryFile)) persist();
-    let pauseReason = null;
-    const requestPause = reason => {
-        pauseReason ||= { code: reason.code, detail: safeErrorText(reason.detail) };
-        if (!pauseFileRequested(pauseFile, plan, arxivGeneration)) {
-            const record = require('./historical-direct-control.js').pauseRecord(plan, arxivGeneration, clock(), pauseReason);
-            try { writeExclusiveAtomic(pauseFile, record); }
-            catch (error) {
-                if (error.code !== 'EEXIST') throw error;
-                pauseFileRequested(pauseFile, plan, arxivGeneration);
-                // A validated concurrent pause request satisfied this write.
-                saveErrors.delete(error);
+    return withReaderProofReadScope(async () => {
+        const saveErrors = persistenceScope.getStore() || new Set();
+        const arxivGeneration = checkedArxivGeneration(options.arxivGeneration || 1);
+        const clock = dependencies.now || (() => new Date().toISOString());
+        const filename = registryPath(options.registryRoot, plan, arxivGeneration);
+        let replayedJournalCount = 0;
+        let registry;
+        if (fs.existsSync(filename)) {
+            const loaded = loadRegistryWithJournal(filename, plan);
+            registry = loaded.registry;
+            replayedJournalCount = loaded.replayedCount;
+        } else {
+            registry = initialRegistry(plan, clock());
+        }
+        if (filename !== registryFile) fail('registry path changed after the direct-run operation lock was acquired');
+        const registryHeader = readFormatHeader(registry, 'historical-direct-rewrite-execution-registry');
+        const entryIndexById = new Map(registry.entries.map((entry, index) => [entry.paperId, index]));
+        const countsByStatus = registryCounts(registry);
+        const getEntry = paperId => registry.entries[entryIndexById.get(paperId)];
+        const envSnapshotIntervalRaw = Number(process.env.PD_HISTORY_REGISTRY_SNAPSHOT_INTERVAL);
+        const configuredSnapshotInterval = options.registrySnapshotInterval ?? dependencies.registrySnapshotInterval
+            ?? (Number.isSafeInteger(envSnapshotIntervalRaw) && envSnapshotIntervalRaw >= 1 ? envSnapshotIntervalRaw : null);
+        if (configuredSnapshotInterval !== null
+            && (!Number.isSafeInteger(configuredSnapshotInterval) || configuredSnapshotInterval < 1)) {
+            fail('registrySnapshotInterval must be a positive integer');
+        }
+        const useJournal = options.registryJournal === false ? false
+            : (options.registryJournal === true
+                || (configuredSnapshotInterval !== null && configuredSnapshotInterval > 1)
+                || plan.queue.length >= JOURNAL_AUTO_THRESHOLD);
+        const snapshotInterval = configuredSnapshotInterval ?? (useJournal ? DEFAULT_REGISTRY_SNAPSHOT_INTERVAL : 1);
+        const journalFile = registryJournalPath(registryFile);
+        let journalSeq = 0;
+        let pendingJournalTransitions = 0;
+        let registryDirty = replayedJournalCount > 0;
+        const sealRegistrySnapshot = () => {
+            const body = { ...registryHeader, planSha256: registry.planSha256, createdAt: registry.createdAt, entries: registry.entries };
+            registry = { ...body, registrySha256: stableHash(body) };
+            registryDirty = false;
+            return registry;
+        };
+        const flushSnapshot = () => {
+            sealRegistrySnapshot();
+            writeAtomic(registryFile, registry);
+            if (useJournal || replayedJournalCount > 0) {
+                removeRegistryJournalIfExists(journalFile);
+                replayedJournalCount = 0;
             }
+            pendingJournalTransitions = 0;
+        };
+        const applyTransition = (paperId, status, changes, now, { flush = false } = {}) => {
+            const index = entryIndexById.get(paperId);
+            if (index === undefined) fail('unknown registry transition');
+            const before = registry.entries[index];
+            const next = applyEntryTransition(before, paperId, status, changes, now);
+            countsByStatus[before.status] -= 1;
+            countsByStatus[next.status] += 1;
+            registry.entries[index] = next;
+            registryDirty = true;
+            if (!useJournal) {
+                flushSnapshot();
+                return next;
+            }
+            journalSeq += 1;
+            appendRegistryJournalEntry(journalFile, {
+                planSha256: plan.planSha256,
+                seq: journalSeq,
+                entry: next,
+                recordedAt: now
+            });
+            pendingJournalTransitions += 1;
+            if (flush || pendingJournalTransitions >= snapshotInterval) {
+                flushSnapshot();
+            }
+            return next;
+        };
+        const { items: selected, selection } = selectDirectItems(plan, options, registry);
+        // 选片和前置条件检查用的是同一份加锁后的 registry 快照。
+        const sourcePrerequisite = sourcePrerequisiteSnapshot({ sourceRoot: options.freshArxivSourceRoot,
+            plan, generation: arxivGeneration, selected, required: true });
+        const assertMetadataReady = dependencies.assertPublicationMetadataReady || (item => {
+            const read = dependencies.readPublicationMetadata
+                || require('./historical-arxiv-publication-metadata.js').readPublicationMetadata;
+            read({ rootDir: options.publicationMetadataRoot, sourceRoot: options.freshArxivSourceRoot,
+                arxivId: item.route.arxivId, generation: arxivGeneration });
+        });
+        for (const item of selected.filter(candidate => candidate.route.kind === 'arxiv-fresh-fetch')) {
+            await assertMetadataReady(item);
         }
-    };
-    const pauseForAccountFailure = (...errors) => {
-        const code = globalAccountFailure(...errors);
-        if (code) requestPause({ code, detail: code });
-    };
-    // 生产上的直接重写只做重放。所有网络抓取和失败交接都归调度器；
-    // 这个阶段只能读调度器标记为 ready 的那个 generation。旧的依赖名
-    // 保留下来，作为测试注入 fixture 的入口；生产默认实现不能再抓取
-    // 或修补缺失的 bundle。
-    const preserveSystemicReplayFailure = (item, error) => {
-        const failure = classifyFailure(error, clock());
-        if (!failure.systemic) return null;
-        const reason = failure.category === 'storage' ? 'recovery-storage-failed'
-            : error.code === 'HISTORICAL_DIRECT_SOURCE_REPLAY_FAILED' ? 'recovery-source-failed'
-                : globalAccountFailure(error) || 'recovery-run-failed';
-        requestPause({ code: reason, detail: safeErrorText(error) });
-        // A service or disk failure cannot invalidate or erase a paid completed draft.
-        registry = transition(registry, plan, item.paperId, 'failed', {
-            latestError: safeErrorText(error), latestFailure: { ...failure, retryable: false }
-        }, clock());
-        persist();
-        return { paperId: item.paperId, status: 'failed', retryable: false,
-            scope: 'run', error: safeErrorText(error) };
-    };
-    const readFreshArxivSource = dependencies.captureFreshArxivRewriteSource
-        || freshArxiv.readFreshArxivRewriteSource;
-    const analyze = dependencies.analyze || defaultAnalyze;
-    const runOne = async item => {
-        let active = registry.entries.find(entry => entry.paperId === item.paperId);
-        let executionDir = null; let descriptor = null; let attemptedAnalysis = null;
-        let rendererRestaging = false; let previousRendererImplementationSha256 = null;
-        if (active.status === 'staged'
-            && active.staging?.pageStaging?.rendererImplementationSha256
-                !== options.currentRendererImplementationSha256) {
-            const previousRenderer = active.staging?.pageStaging?.rendererImplementationSha256 || null;
-            rendererRestaging = true;
-            previousRendererImplementationSha256 = previousRenderer;
-            registry = transition(registry, plan, item.paperId, 'failed', {
-                latestError: `[renderer-drift] staged renderer ${previousRenderer || 'missing'} `
-                    + `differs from current ${options.currentRendererImplementationSha256}; `
-                    + 'sealed analysis will be replayed without an LLM call'
-            }, clock());
-            persist();
-            active = registry.entries.find(entry => entry.paperId === item.paperId);
-        }
-        const replayableCompletedAnalysis = active.status === 'analysis_complete'
-            || active.status === 'failed' && active.analysis;
-        if (replayableCompletedAnalysis) {
-            const replayFromStatus = active.status;
-            let completed;
+        const persist = () => { flushSnapshot(); };
+        if (!fs.existsSync(registryFile) || replayedJournalCount > 0) persist();
+        let pauseReason = null;
+        const requestPause = reason => {
+            pauseReason ||= { code: reason.code, detail: safeErrorText(reason.detail) };
+            if (!pauseFileRequested(pauseFile, plan, arxivGeneration)) {
+                const record = require('./historical-direct-control.js').pauseRecord(plan, arxivGeneration, clock(), pauseReason);
+                try { writeExclusiveAtomic(pauseFile, record); }
+                catch (error) {
+                    if (error.code !== 'EEXIST') throw error;
+                    pauseFileRequested(pauseFile, plan, arxivGeneration);
+                    // A validated concurrent pause request satisfied this write.
+                    saveErrors.delete(error);
+                }
+            }
+        };
+        const pauseForAccountFailure = (...errors) => {
+            const code = globalAccountFailure(...errors);
+            if (code) requestPause({ code, detail: code });
+        };
+        // 生产上的直接重写只做重放。所有网络抓取和失败交接都归调度器；
+        // 这个阶段只能读调度器标记为 ready 的那个 generation。旧的依赖名
+        // 保留下来，作为测试注入 fixture 的入口；生产默认实现不能再抓取
+        // 或修补缺失的 bundle。
+        const preserveSystemicReplayFailure = (item, error) => {
+            const failure = classifyFailure(error, clock());
+            if (!failure.systemic) return null;
+            const reason = failure.category === 'storage' ? 'recovery-storage-failed'
+                : error.code === 'HISTORICAL_DIRECT_SOURCE_REPLAY_FAILED' ? 'recovery-source-failed'
+                    : globalAccountFailure(error) || 'recovery-run-failed';
+            requestPause({ code: reason, detail: safeErrorText(error) });
+            // A service or disk failure cannot invalidate or erase a paid completed draft.
+            applyTransition(item.paperId, 'failed', {
+                latestError: safeErrorText(error), latestFailure: { ...failure, retryable: false }
+            }, clock(), { flush: true });
+            return { paperId: item.paperId, status: 'failed', retryable: false,
+                scope: 'run', error: safeErrorText(error) };
+        };
+        const readFreshArxivSource = dependencies.captureFreshArxivRewriteSource
+            || freshArxiv.readFreshArxivRewriteSource;
+        const analyze = dependencies.analyze || defaultAnalyze;
+        const runOne = async item => {
+            let active = getEntry(item.paperId);
+            let executionDir = null; let descriptor = null; let attemptedAnalysis = null;
+            let rendererRestaging = false; let previousRendererImplementationSha256 = null;
+            if (active.status === 'staged'
+                && active.staging?.pageStaging?.rendererImplementationSha256
+                    !== options.currentRendererImplementationSha256) {
+                const previousRenderer = active.staging?.pageStaging?.rendererImplementationSha256 || null;
+                rendererRestaging = true;
+                previousRendererImplementationSha256 = previousRenderer;
+                active = applyTransition(item.paperId, 'failed', {
+                    latestError: `[renderer-drift] staged renderer ${previousRenderer || 'missing'} `
+                        + `differs from current ${options.currentRendererImplementationSha256}; `
+                        + 'sealed analysis will be replayed without an LLM call'
+                }, clock());
+            }
+            const replayableCompletedAnalysis = active.status === 'analysis_complete'
+                || active.status === 'failed' && active.analysis;
+            if (replayableCompletedAnalysis) {
+                const replayFromStatus = active.status;
+                let completed;
+                try {
+                    completed = await replayCompletedAnalysisForStaging({ plan, item, active,
+                        generation: arxivGeneration, executionRoot: options.executionRoot,
+                        freshArxivSourceRoot: options.freshArxivSourceRoot, readFreshArxivSource });
+                    completed = resealCompletedAnalysisSurfaceRepair({ item, active, completed, now: clock(),
+                        repairCompletedAnalysisSurface: dependencies.repairCompletedAnalysisSurface });
+                    if (completed.surfaceRepair) {
+                        active = applyTransition(item.paperId, replayFromStatus, {
+                            analysis: completed.analysisReceipt
+                        }, clock());
+                    }
+                } catch (error) {
+                    if (saveErrors.has(error)) throw error;
+                    const systemic = preserveSystemicReplayFailure(item, error);
+                    if (systemic) return systemic;
+                    const detail = `${replayFromStatus} completed-analysis replay rejected: ${safeErrorText(error, 1200)}`;
+                    applyTransition(item.paperId, 'failed', {
+                        analysis: undefined, analysisRecovery: undefined, staging: undefined,
+                        latestError: `[crash-recovery] ${detail}`
+                    }, clock(), { flush: true });
+                    const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
+                        paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
+                        fromStatus: replayFromStatus, normalizedStatus: 'failed',
+                        recoveryStatus: 'completed-analysis-invalid',
+                        sourceSnapshotSha256: SHA.test(String(active.source?.sourceSnapshotSha256 || ''))
+                            ? active.source.sourceSnapshotSha256 : null,
+                        recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
+                        recoveredAt: clock(), detail };
+                    console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
+                    if (typeof dependencies.onCrashRecoveryAudit === 'function') {
+                        dependencies.onCrashRecoveryAudit(clone(audit));
+                    }
+                    return { paperId: item.paperId, status: 'failed', error: detail };
+                }
+                try {
+                    const staging = stageDirectExecution({ plan, registry, item,
+                        sourceDescriptor: completed.sourceDescriptor, sourceDetails: completed.sourceDetails,
+                        readerPdfSourceHandle: completed.readerPdfSourceHandle,
+                        analysis: completed.analysis,
+                        stagingRoot: options.stagingRoot, freshArxivSourceRoot: options.freshArxivSourceRoot,
+                        publicationMetadataRoot: options.publicationMetadataRoot, dependencies });
+                    applyTransition(item.paperId, 'staged', {
+                        staging, latestError: null, latestFailure: undefined
+                    }, clock(), { flush: typeof dependencies.onCrashRecoveryAudit === 'function' });
+                    const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
+                        paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
+                        fromStatus: rendererRestaging ? 'staged' : replayFromStatus, normalizedStatus: 'staged',
+                        recoveryStatus: rendererRestaging ? 'renderer-restaged'
+                            : completed.surfaceRepair
+                                ? 'completed-analysis-surface-resealed'
+                                : 'completed-analysis-replayed',
+                        sourceSnapshotSha256: completed.sourceDescriptor.sourceSnapshotSha256,
+                        recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
+                        recoveredAt: clock(), detail: rendererRestaging
+                            ? `renderer ${previousRendererImplementationSha256 || 'missing'} was replaced by `
+                                + `${options.currentRendererImplementationSha256}; sealed analysis was replayed without an LLM call`
+                            : completed.surfaceRepair
+                                ? `analysis_complete Reader surface was deterministically resealed `
+                                    + `${completed.surfaceRepair.beforeRecordSha256} -> `
+                                    + `${completed.surfaceRepair.afterRecordSha256}; LLM analysis was not repeated`
+                                : 'analysis_complete bytes and source were replayed; LLM analysis was not repeated' };
+                    console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
+                    if (typeof dependencies.onCrashRecoveryAudit === 'function') {
+                        dependencies.onCrashRecoveryAudit(clone(audit));
+                    }
+                    return { paperId: item.paperId, status: rendererRestaging ? 'restaged' : 'staged' };
+                } catch (error) {
+                    if (saveErrors.has(error)) throw error;
+                    const systemic = preserveSystemicReplayFailure(item, error);
+                    if (systemic) return systemic;
+                    const detail = `${replayFromStatus} completed-analysis staging failed: ${safeErrorText(error, 1200)}`;
+                    applyTransition(item.paperId, 'failed', {
+                        latestError: `[crash-recovery] ${detail}`
+                    }, clock(), { flush: typeof dependencies.onCrashRecoveryAudit === 'function' });
+                    const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
+                        paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
+                        fromStatus: replayFromStatus, normalizedStatus: 'failed',
+                        recoveryStatus: 'completed-analysis-staging-failed',
+                        sourceSnapshotSha256: completed.sourceDescriptor.sourceSnapshotSha256,
+                        recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
+                        recoveredAt: clock(), detail };
+                    console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
+                    if (typeof dependencies.onCrashRecoveryAudit === 'function') {
+                        dependencies.onCrashRecoveryAudit(clone(audit));
+                    }
+                    return { paperId: item.paperId, status: 'failed', error: detail };
+                }
+            }
+            let interrupted;
             try {
-                completed = await replayCompletedAnalysisForStaging({ plan, item, active,
-                    generation: arxivGeneration, executionRoot: options.executionRoot,
-                    freshArxivSourceRoot: options.freshArxivSourceRoot, readFreshArxivSource });
-                completed = resealCompletedAnalysisSurfaceRepair({ item, active, completed, now: clock(),
-                    repairCompletedAnalysisSurface: dependencies.repairCompletedAnalysisSurface });
-                if (completed.surfaceRepair) {
-                    registry = transition(registry, plan, item.paperId, replayFromStatus, {
-                        analysis: completed.analysisReceipt
+                if (registryDirty) sealRegistrySnapshot();
+                interrupted = recoverInterruptedRegistryEntry({ registry, plan, item,
+                    generation: arxivGeneration, executionRoot: options.executionRoot, now: clock() });
+            } catch (error) {
+                if (saveErrors.has(error)) throw error;
+                const systemic = preserveSystemicReplayFailure(item, error);
+                if (systemic) return systemic;
+                throw error;
+            }
+            if (interrupted) {
+                const prevStatus = active.status;
+                const nextEntry = interrupted.registry.entries[entryIndexById.get(item.paperId)];
+                countsByStatus[prevStatus] -= 1;
+                countsByStatus[nextEntry.status] += 1;
+                registry.entries[entryIndexById.get(item.paperId)] = nextEntry;
+                registryDirty = true;
+                flushSnapshot();
+                console.warn(`[historical-direct-rewrite] ${JSON.stringify(interrupted.audit)}`);
+                if (typeof dependencies.onCrashRecoveryAudit === 'function') {
+                    dependencies.onCrashRecoveryAudit(clone(interrupted.audit));
+                }
+                active = getEntry(item.paperId);
+            }
+            if (active.status === 'staged') {
+                try {
+                    replayCompletedSourceSync(() => {
+                        if (item.route.kind === 'arxiv-fresh-fetch') {
+                            // 暂存记录只有在同一个已核验 generation 下才可恢复。registry 文件名
+                            // 按 generation 区分，新 generation 本来就选不到它；这次重放检查
+                            // 还能发现来源 bundle 被删掉或被换掉。
+                            const stored = freshArxiv.readFreshArxivRewriteSource({ rootDir: options.freshArxivSourceRoot,
+                                arxivId: item.route.arxivId, generation: arxivGeneration });
+                            if (active.source?.generation !== arxivGeneration
+                                || active.source?.sourceManifestSha256 !== stored.sourceManifestSha256
+                                || active.source?.textSha256 !== stored.manifest.text.responseSha256
+                                || active.source?.pdfSha256 !== stored.manifest.pdf.responseSha256) {
+                                fail(`${item.paperId} staged output belongs to a different sealed arXiv source generation`);
+                            }
+                        }
+                        else {
+                            // 要把暂存的分析当成可恢复，先重放规划里的两份本地字节：拿元数据
+                            // 和每个本地 PDF，跟不可改的计划值重新算哈希比对。
+                            planApi.verifyConferenceWriterInputs(item);
+                        }
+                    });
+                    replayDirectPageStaging({ plan, item, active, stagingRoot: options.stagingRoot, executionRoot: options.executionRoot,
+                        freshArxivSourceRoot: options.freshArxivSourceRoot,
+                        publicationMetadataRoot: options.publicationMetadataRoot,
+                        readPublicationMetadata: dependencies.readPublicationMetadata });
+                } catch (error) {
+                    if (saveErrors.has(error)) throw error;
+                    const systemic = preserveSystemicReplayFailure(item, error);
+                    if (systemic) return systemic;
+                    applyTransition(item.paperId, 'failed', {
+                        latestError: safeErrorText(error)
                     }, clock());
-                    persist();
-                    active = registry.entries.find(entry => entry.paperId === item.paperId);
+                    return { paperId: item.paperId, status: 'failed', error: safeErrorText(error) };
                 }
-            } catch (error) {
-                if (saveErrors.has(error)) throw error;
-                const systemic = preserveSystemicReplayFailure(item, error);
-                if (systemic) return systemic;
-                const detail = `${replayFromStatus} completed-analysis replay rejected: ${safeErrorText(error, 1200)}`;
-                registry = transition(registry, plan, item.paperId, 'failed', {
-                    analysis: undefined, analysisRecovery: undefined, staging: undefined,
-                    latestError: `[crash-recovery] ${detail}`
-                }, clock());
-                persist();
-                const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
-                    paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
-                    fromStatus: replayFromStatus, normalizedStatus: 'failed',
-                    recoveryStatus: 'completed-analysis-invalid',
-                    sourceSnapshotSha256: SHA.test(String(active.source?.sourceSnapshotSha256 || ''))
-                        ? active.source.sourceSnapshotSha256 : null,
-                    recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
-                    recoveredAt: clock(), detail };
-                console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
-                if (typeof dependencies.onCrashRecoveryAudit === 'function') {
-                    dependencies.onCrashRecoveryAudit(clone(audit));
-                }
-                return { paperId: item.paperId, status: 'failed', error: detail };
+                return { paperId: item.paperId, status: 'recovered' };
             }
             try {
-                const staging = stageDirectExecution({ plan, registry, item,
-                    sourceDescriptor: completed.sourceDescriptor, sourceDetails: completed.sourceDetails,
-                    readerPdfSourceHandle: completed.readerPdfSourceHandle,
-                    analysis: completed.analysis,
-                    stagingRoot: options.stagingRoot, freshArxivSourceRoot: options.freshArxivSourceRoot,
-                    publicationMetadataRoot: options.publicationMetadataRoot, dependencies });
-                registry = transition(registry, plan, item.paperId, 'staged', {
-                    staging, latestError: null
+                applyTransition(item.paperId, 'sourcing', {
+                    attempts: active.attempts + 1, latestError: null
                 }, clock());
-                persist();
-                const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
-                    paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
-                    fromStatus: rendererRestaging ? 'staged' : replayFromStatus, normalizedStatus: 'staged',
-                    recoveryStatus: rendererRestaging ? 'renderer-restaged'
-                        : completed.surfaceRepair
-                            ? 'completed-analysis-surface-resealed'
-                            : 'completed-analysis-replayed',
-                    sourceSnapshotSha256: completed.sourceDescriptor.sourceSnapshotSha256,
-                    recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
-                    recoveredAt: clock(), detail: rendererRestaging
-                        ? `renderer ${previousRendererImplementationSha256 || 'missing'} was replaced by `
-                            + `${options.currentRendererImplementationSha256}; sealed analysis was replayed without an LLM call`
-                        : completed.surfaceRepair
-                            ? `analysis_complete Reader surface was deterministically resealed `
-                                + `${completed.surfaceRepair.beforeRecordSha256} -> `
-                                + `${completed.surfaceRepair.afterRecordSha256}; LLM analysis was not repeated`
-                            : 'analysis_complete bytes and source were replayed; LLM analysis was not repeated' };
-                console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
-                if (typeof dependencies.onCrashRecoveryAudit === 'function') {
-                    dependencies.onCrashRecoveryAudit(clone(audit));
-                }
-                return { paperId: item.paperId, status: rendererRestaging ? 'restaged' : 'staged' };
-            } catch (error) {
-                if (saveErrors.has(error)) throw error;
-                const systemic = preserveSystemicReplayFailure(item, error);
-                if (systemic) return systemic;
-                const detail = `${replayFromStatus} completed-analysis staging failed: ${safeErrorText(error, 1200)}`;
-                registry = transition(registry, plan, item.paperId, 'failed', {
-                    latestError: `[crash-recovery] ${detail}`
-                }, clock());
-                persist();
-                const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
-                    paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
-                    fromStatus: replayFromStatus, normalizedStatus: 'failed',
-                    recoveryStatus: 'completed-analysis-staging-failed',
-                    sourceSnapshotSha256: completed.sourceDescriptor.sourceSnapshotSha256,
-                    recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
-                    recoveredAt: clock(), detail };
-                console.warn(`[historical-direct-rewrite] ${JSON.stringify(audit)}`);
-                if (typeof dependencies.onCrashRecoveryAudit === 'function') {
-                    dependencies.onCrashRecoveryAudit(clone(audit));
-                }
-                return { paperId: item.paperId, status: 'failed', error: detail };
-            }
-        }
-        let interrupted;
-        try {
-            interrupted = recoverInterruptedRegistryEntry({ registry, plan, item,
-                generation: arxivGeneration, executionRoot: options.executionRoot, now: clock() });
-        } catch (error) {
-            if (saveErrors.has(error)) throw error;
-            const systemic = preserveSystemicReplayFailure(item, error);
-            if (systemic) return systemic;
-            throw error;
-        }
-        if (interrupted) {
-            registry = interrupted.registry;
-            persist();
-            console.warn(`[historical-direct-rewrite] ${JSON.stringify(interrupted.audit)}`);
-            if (typeof dependencies.onCrashRecoveryAudit === 'function') {
-                dependencies.onCrashRecoveryAudit(clone(interrupted.audit));
-            }
-            active = registry.entries.find(entry => entry.paperId === item.paperId);
-        }
-        if (active.status === 'staged') {
-            try {
-                replayCompletedSourceSync(() => {
-                    if (item.route.kind === 'arxiv-fresh-fetch') {
-                        // 暂存记录只有在同一个已核验 generation 下才可恢复。registry 文件名
-                        // 按 generation 区分，新 generation 本来就选不到它；这次重放检查
-                        // 还能发现来源 bundle 被删掉或被换掉。
-                        const stored = freshArxiv.readFreshArxivRewriteSource({ rootDir: options.freshArxivSourceRoot,
-                            arxivId: item.route.arxivId, generation: arxivGeneration });
-                        if (active.source?.generation !== arxivGeneration
-                            || active.source?.sourceManifestSha256 !== stored.sourceManifestSha256
-                            || active.source?.textSha256 !== stored.manifest.text.responseSha256
-                            || active.source?.pdfSha256 !== stored.manifest.pdf.responseSha256) {
-                            fail(`${item.paperId} staged output belongs to a different sealed arXiv source generation`);
+                let source, sourceDetails;
+                if (item.route.kind === 'arxiv-fresh-fetch') {
+                    source = await readFreshArxivSource({ rootDir: options.freshArxivSourceRoot,
+                        arxivId: item.route.arxivId, generation: arxivGeneration });
+                    if (!source || source.arxivId !== item.route.arxivId || !source.manifest
+                        || source.generation !== arxivGeneration || !SHA.test(String(source.sourceManifestSha256 || ''))
+                        || !SHA.test(String(source.manifest.text?.responseSha256 || ''))
+                        || !SHA.test(String(source.manifest.pdf?.responseSha256 || ''))
+                        || (!source.runtimeDetails && typeof source.text !== 'string')) {
+                        fail(`${item.paperId} sealed arXiv source replay mismatched the plan`);
+                    }
+                    source.paperId = item.paperId; sourceDetails = source.runtimeDetails || fallbackArxivDetails(source);
+                } else { source = await extractConferenceSource(item, dependencies); sourceDetails = source.sourceDetails; }
+                descriptor = compactSourceDescriptor(item.route.kind, source, item);
+                const readerPdfSourceHandle = historicalReaderPdfSource({ plan, item, source, sourceDetails,
+                    descriptor, freshArxivSourceRoot: options.freshArxivSourceRoot, executionRoot: options.executionRoot });
+                applyTransition(item.paperId, 'source_ready', { source: descriptor }, clock());
+                let publicationMetadataAuthors;
+                let publicationMetadataExtras;
+                if (item.route.kind === 'arxiv-fresh-fetch') {
+                    const publication = publicationSourceFor(item, sourceDetails, descriptor, {
+                        freshArxivSourceRoot: options.freshArxivSourceRoot,
+                        publicationMetadataRoot: options.publicationMetadataRoot,
+                        readPublicationMetadata: dependencies.readPublicationMetadata,
+                        includeAuthors: true
+                    });
+                    publicationMetadataAuthors = publication.authors;
+                    const extras = {};
+                    for (const field of ['comment', 'journalRef', 'doi', 'venueBadge']) {
+                        if (typeof publication[field] === 'string' && publication[field].trim()) {
+                            extras[field] = publication[field].trim();
                         }
                     }
-                    else {
-                        // 要把暂存的分析当成可恢复，先重放规划里的两份本地字节：拿元数据
-                        // 和每个本地 PDF，跟不可改的计划值重新算哈希比对。
-                        planApi.verifyConferenceWriterInputs(item);
+                    if (Object.keys(extras).length) publicationMetadataExtras = extras;
+                }
+                applyTransition(item.paperId, 'analyzing', {}, clock());
+                executionDir = executionDirectory(options.executionRoot, item, descriptor); safeDirectory(executionDir, true, 'paper execution directory');
+                const figureCache = new Map();
+                const executionDependencies = { ...dependencies, freshArxivSourceRoot: options.freshArxivSourceRoot,
+                    figureCache,
+                    ...(item.route.kind === 'arxiv-fresh-fetch' ? {
+                        ...(Number.isSafeInteger(descriptor?.generation) ? { sourceGeneration: descriptor.generation } : {}),
+                        ...(descriptor?.sourceManifestSha256 ? { sourceManifestSha256: descriptor.sourceManifestSha256 } : {})
+                    } : {}),
+                    ...(publicationMetadataAuthors ? { publicationMetadataAuthors } : {}),
+                    ...(publicationMetadataExtras ? { publicationMetadataExtras } : {}),
+                    // Normal failure rounds reuse the same candidate and paid
+                    // ledger. Attempt counters never authorize a fresh Reader epoch.
+                    persistentRoots: [options.registryRoot, options.executionRoot, options.stagingRoot] };
+                const readerAttemptsDir = path.join(executionDir, 'reader-attempts');
+                const materializeReaderFigures = async (figures, id) => item.route.kind === 'arxiv-fresh-fetch'
+                    ? ephemeralArxivMaterializer(id, figures, executionDependencies)
+                    : [];
+                const downloadPrimaryImage = item.route.kind === 'arxiv-fresh-fetch'
+                    ? (url => ephemeralArxivPrimaryImageDownloader(item.route.arxivId, url, executionDependencies)) : undefined;
+                const invokeAnalysis = supplementaryReaderImages => directContext.withDirectRewriteAnalysisSource({ paperId: item.paperId,
+                    runId: item.runId, route: item.route.kind, sourceDetails: clone(sourceDetails),
+                    ...(readerPdfSourceHandle ? { readerPdfSourceHandle } : {}),
+                    sourceSha256: descriptor.textSha256, structuredArtifactsSha256: descriptor.structuredArtifactsSha256,
+                    sourceSnapshotSha256: descriptor.sourceSnapshotSha256,
+                    ...(executionDependencies.historicalDirectRetryEpoch !== undefined
+                        ? { readerRetryEpoch: executionDependencies.historicalDirectRetryEpoch } : {}),
+                    ...(item.route.kind === 'arxiv-fresh-fetch' ? { sourceGeneration: descriptor.generation,
+                        sourceManifestSha256: descriptor.sourceManifestSha256,
+                        ...(descriptor.sourceVersion ? {
+                            sourceVersionIdentitySha256: descriptor.sourceVersion.identitySha256
+                        } : {}) } : {}),
+                    readerAttemptsDir, materializeReaderFigures, downloadPrimaryImage, supplementaryReaderImages,
+                    deferReaderCandidateCommit: true }, () => analyze({ item,
+                    sourceDetails: clone(sourceDetails), sourceDescriptor: descriptor, executionDirectory: executionDir,
+                    dependencies: executionDependencies }));
+                const runArxivWithVerifiedBundleAuthorSource = () => {
+                    if (item.route.kind !== 'arxiv-fresh-fetch'
+                        || !Buffer.isBuffer(source?.pdf)
+                        || typeof options.freshArxivSourceRoot !== 'string'
+                        || !freshArxiv.generationExists(options.freshArxivSourceRoot, item.route.arxivId, arxivGeneration)) {
+                        return invokeAnalysis([]);
                     }
-                });
-                replayDirectPageStaging({ plan, item, active, stagingRoot: options.stagingRoot, executionRoot: options.executionRoot,
-                    freshArxivSourceRoot: options.freshArxivSourceRoot,
+                    const freshContext = require('./fresh-analysis-context.js');
+                    freshContext.prepareVerifiedHistoricalBundleAuthorSource({
+                        rootDir: options.freshArxivSourceRoot,
+                        arxivId: item.route.arxivId,
+                        generation: arxivGeneration,
+                        sourceManifestSha256: descriptor.sourceManifestSha256,
+                        details: sourceDetails
+                    });
+                    return freshContext.withVerifiedBundleReaderAuthorSource(sourceDetails, () => invokeAnalysis([]));
+                };
+                const analysis = item.route.kind === 'conference-local-pdf'
+                    ? await withEphemeralConferenceFigures({ pdfPath: item.route.writerInputs[0]?.pdf.absolutePath,
+                        visualAudit: sourceDetails.pdfVisualAudit },
+                        invokeAnalysis, executionDependencies)
+                    : await runArxivWithVerifiedBundleAuthorSource();
+                // A nested analyzer may have retained a callback error in its
+                // failure result. The marked save failure still stops the batch.
+                if (saveErrors.size) throw saveErrors.values().next().value;
+                attemptedAnalysis = analysis;
+                pauseForAccountFailure(analysis);
+                assertDirectAnalysisReadyForStaging({ item, sourceDescriptor: descriptor, analysis, sourceDetails, readerPdfSourceHandle });
+                const analysisFile = path.join(executionDir, 'analysis.json');
+                const analysisFileSha256 = writeAtomic(analysisFile, analysis);
+                const analysisRecovery = readAnalysisRecovery({ executionDirectory: executionDir, item,
+                    sourceDescriptor: descriptor, allowMissing: true });
+                applyTransition(item.paperId, 'analysis_complete', { analysis: { directory: executionDir,
+                    analysisFileSha256, analysisRecordSha256: stableHash(analysis), sourceSnapshotSha256: descriptor.sourceSnapshotSha256,
+                    ...(analysisRecovery ? { recovery: { filename: analysisRecovery.filename,
+                        fileSha256: analysisRecovery.fileSha256, recoverySha256: analysisRecovery.recoverySha256,
+                        recordSha256: analysisRecovery.recordSha256, updatedAt: analysisRecovery.updatedAt } } : {}) },
+                    analysisRecovery: undefined }, clock());
+                const staging = stageDirectExecution({ plan, registry, item, sourceDescriptor: descriptor,
+                    sourceDetails, analysis, readerPdfSourceHandle,
+                    stagingRoot: options.stagingRoot, freshArxivSourceRoot: options.freshArxivSourceRoot,
                     publicationMetadataRoot: options.publicationMetadataRoot,
-                    readPublicationMetadata: dependencies.readPublicationMetadata });
+                    dependencies: executionDependencies });
+                applyTransition(item.paperId, 'staged', {
+                    staging, latestError: null, latestFailure: undefined
+                }, clock());
+                return { paperId: item.paperId, status: 'staged' };
             } catch (error) {
                 if (saveErrors.has(error)) throw error;
-                const systemic = preserveSystemicReplayFailure(item, error);
-                if (systemic) return systemic;
-                registry = transition(registry, plan, item.paperId, 'failed', {
-                    latestError: safeErrorText(error)
-                }, clock()); persist();
+                pauseForAccountFailure(error);
+                active = getEntry(item.paperId);
+                if (active && active.status !== 'staged' && TRANSITIONS.get(active.status)?.has('failed')) {
+                    let recovery = null;
+                    if (executionDir && descriptor) {
+                        recovery = readAnalysisRecovery({ executionDirectory: executionDir, item,
+                            sourceDescriptor: descriptor, allowMissing: true });
+                        pauseForAccountFailure(recovery?.record);
+                    }
+                    const recoveryReceipt = recovery && hasRecoverableAnalysisState(recovery) ? {
+                        filename: recovery.filename, fileSha256: recovery.fileSha256,
+                        recoverySha256: recovery.recoverySha256, recordSha256: recovery.recordSha256,
+                        updatedAt: recovery.updatedAt
+                    } : null;
+                    const recoverablePartial = active.status === 'analyzing' && recoveryReceipt
+                        && TRANSITIONS.get(active.status)?.has('analysis_partial');
+                    const analysisFailure = attemptedAnalysis?.directPaperId === item.paperId
+                        && !require('../analysis-engine.js').isSuccessfulAnalysisRecord(attemptedAnalysis);
+                    const failure = classifyFailure(analysisFailure
+                        ? analysisFailureFromRecord(attemptedAnalysis, safeErrorText(error)) : error, clock());
+                    const retryable = (analysisFailure || !(error instanceof HistoricalDirectRewriteRunnerError))
+                        && failure.retryable && !failure.systemic;
+                    applyTransition(item.paperId,
+                        recoverablePartial ? 'analysis_partial' : 'failed', {
+                            latestError: safeErrorText(error),
+                            latestFailure: { ...failure, retryable },
+                            ...(recoveryReceipt ? { analysisRecovery: recoveryReceipt } : {})
+                        }, clock());
+                    return { paperId: item.paperId, status: recoverablePartial ? 'analysis_partial' : 'failed',
+                        retryable, scope: failure.systemic ? 'run' : 'paper',
+                        progressKey: require('./analysis-failure-rounds.js').semanticAnalysisProgress(
+                            recovery?.record || attemptedAnalysis || {}),
+                        error: safeErrorText(error) };
+                }
                 return { paperId: item.paperId, status: 'failed', error: safeErrorText(error) };
             }
-            return { paperId: item.paperId, status: 'recovered' };
-        }
+        };
+        let completedThisRun = 0; let attemptsThisRun = 0;
+        const processedPaperIds = new Set();
+        const pauseRequested = async () => {
+            if (saveErrors.size) return saveErrors.values().next().value;
+            const requested = await dependencies.shouldPause?.();
+            if (requested) requestPause(typeof requested === 'object' ? requested
+                : { code: 'external-pause', detail: 'External graceful pause requested' });
+            const persisted = pauseFileRequested(pauseFile, plan, arxivGeneration);
+            if (persisted && !pauseReason) pauseReason = require('./historical-direct-control.js')
+                .readPauseFile(pauseFile, plan, arxivGeneration)?.record.reason || null;
+            return Boolean(pauseReason) || persisted;
+        };
+        let boundedResult;
+        const analysisConfig = dependencies.analysisConfig || require('../config.js').ANALYSIS_CONFIG;
+        const roundApi = require('./analysis-failure-rounds.js');
+        const initialProgress = new Map(selected.map(item => {
+            const entry = getEntry(item.paperId);
+            let recovery = null;
+            if (entry.source && entry.analysisRecovery) {
+                try { recovery = readAnalysisRecovery({ executionDirectory: executionDirectory(options.executionRoot, item, entry.source),
+                    item, sourceDescriptor: entry.source, allowMissing: false }); }
+                // This snapshot only measures semantic progress. runOne still owns
+                // the strict replay and durable rejection of an invalid recovery.
+                catch (_) { /* no progress proof */ }
+            }
+            return [item.paperId, roundApi.semanticAnalysisProgress(recovery?.record || {})];
+        }));
         try {
-            registry = transition(registry, plan, item.paperId, 'sourcing', {
-                attempts: active.attempts + 1, latestError: null
-            }, clock()); persist();
-            let source, sourceDetails;
-            if (item.route.kind === 'arxiv-fresh-fetch') {
-                source = await readFreshArxivSource({ rootDir: options.freshArxivSourceRoot,
-                    arxivId: item.route.arxivId, generation: arxivGeneration });
-                if (!source || source.arxivId !== item.route.arxivId || !source.manifest
-                    || source.generation !== arxivGeneration || !SHA.test(String(source.sourceManifestSha256 || ''))
-                    || !SHA.test(String(source.manifest.text?.responseSha256 || ''))
-                    || !SHA.test(String(source.manifest.pdf?.responseSha256 || ''))
-                    || (!source.runtimeDetails && typeof source.text !== 'string')) {
-                    fail(`${item.paperId} sealed arXiv source replay mismatched the plan`);
+            boundedResult = await roundApi.runFailureRounds(selected, {
+                concurrency: options.concurrency || 3,
+                maxRounds: dependencies.maxRounds ?? analysisConfig.batchMaxRounds ?? 3,
+                manualHandoffMaxItems: analysisConfig.manualHandoffMaxItems ?? 5,
+                manualHandoffMinRounds: analysisConfig.manualHandoffMinRounds ?? 3,
+                manualHandoffNoProgressRounds: analysisConfig.manualHandoffNoProgressRounds ?? 3,
+                getItemId: item => item.paperId,
+                getProgressKey: (item, outcome) => outcome?.progressKey || initialProgress.get(item.paperId),
+                shouldStop: pauseRequested,
+                onRoundDone: async round => {
+                    if (saveErrors.size) throw saveErrors.values().next().value;
+                    if (pendingJournalTransitions > 0 || registryDirty || !useJournal) persist();
+                    await dependencies.onRoundDone?.(round);
+                },
+                runItem: async (item, roundContext) => {
+                    const result = await runOne(item); attemptsThisRun += 1;
+                    processedPaperIds.add(item.paperId); completedThisRun = processedPaperIds.size;
+                    const counts = { ...countsByStatus };
+                    const event = { ...codec.recordHeader(codec.contract('historical-direct-rewrite-progress'), 'historical-direct-rewrite-progress'),
+                        planSha256: plan.planSha256, arxivGeneration, queue: selection.queue,
+                        selectedCount: selected.length, completedThisRun, attemptsThisRun,
+                        round: roundContext.round,
+                        remainingSelected: Math.max(0, selected.length - completedThisRun),
+                        paperId: item.paperId, outcome: result.status, registrySha256: registry.registrySha256,
+                        registryCounts: counts, pauseRequested: await pauseRequested(), pauseReason,
+                        updatedAt: clock() };
+                    if (dependencies.onProgress) await dependencies.onProgress(event);
+                    // onProgress 回调可能保存暂停文件；回调返回后再更新同一个 event 对象。
+                    // 进程内监控和测试由此能读取最新暂停状态，已输出的命令行信息仍对应输出时的状态。
+                    event.pauseRequested = await pauseRequested();
+                    const success = ['staged', 'restaged', 'recovered'].includes(result.status);
+                    return { result, success, retryable: result.retryable === true, scope: result.scope,
+                        progressKey: result.progressKey || initialProgress.get(item.paperId) };
                 }
-                source.paperId = item.paperId; sourceDetails = source.runtimeDetails || fallbackArxivDetails(source);
-            } else { source = await extractConferenceSource(item, dependencies); sourceDetails = source.sourceDetails; }
-            descriptor = compactSourceDescriptor(item.route.kind, source, item);
-            const readerPdfSourceHandle = historicalReaderPdfSource({ plan, item, source, sourceDetails,
-                descriptor, freshArxivSourceRoot: options.freshArxivSourceRoot, executionRoot: options.executionRoot });
-            registry = transition(registry, plan, item.paperId, 'source_ready', { source: descriptor }, clock()); persist();
-            let publicationMetadataAuthors;
-            let publicationMetadataExtras;
-            if (item.route.kind === 'arxiv-fresh-fetch') {
-                const publication = publicationSourceFor(item, sourceDetails, descriptor, {
-                    freshArxivSourceRoot: options.freshArxivSourceRoot,
-                    publicationMetadataRoot: options.publicationMetadataRoot,
-                    readPublicationMetadata: dependencies.readPublicationMetadata,
-                    includeAuthors: true
-                });
-                publicationMetadataAuthors = publication.authors;
-                const extras = {};
-                for (const field of ['comment', 'journalRef', 'doi', 'venueBadge']) {
-                    if (typeof publication[field] === 'string' && publication[field].trim()) {
-                        extras[field] = publication[field].trim();
-                    }
-                }
-                if (Object.keys(extras).length) publicationMetadataExtras = extras;
-            }
-            registry = transition(registry, plan, item.paperId, 'analyzing', {}, clock()); persist();
-            executionDir = executionDirectory(options.executionRoot, item, descriptor); safeDirectory(executionDir, true, 'paper execution directory');
-            const figureCache = new Map();
-            const executionDependencies = { ...dependencies, freshArxivSourceRoot: options.freshArxivSourceRoot,
-                figureCache,
-                ...(item.route.kind === 'arxiv-fresh-fetch' ? {
-                    ...(Number.isSafeInteger(descriptor?.generation) ? { sourceGeneration: descriptor.generation } : {}),
-                    ...(descriptor?.sourceManifestSha256 ? { sourceManifestSha256: descriptor.sourceManifestSha256 } : {})
-                } : {}),
-                ...(publicationMetadataAuthors ? { publicationMetadataAuthors } : {}),
-                ...(publicationMetadataExtras ? { publicationMetadataExtras } : {}),
-                // Normal failure rounds reuse the same candidate and paid
-                // ledger. Attempt counters never authorize a fresh Reader epoch.
-                persistentRoots: [options.registryRoot, options.executionRoot, options.stagingRoot] };
-            const readerAttemptsDir = path.join(executionDir, 'reader-attempts');
-            const materializeReaderFigures = async (figures, id) => item.route.kind === 'arxiv-fresh-fetch'
-                ? ephemeralArxivMaterializer(id, figures, executionDependencies)
-                : [];
-            const downloadPrimaryImage = item.route.kind === 'arxiv-fresh-fetch'
-                ? (url => ephemeralArxivPrimaryImageDownloader(item.route.arxivId, url, executionDependencies)) : undefined;
-            // 无论是注入的测试 worker 还是生产引擎，都要把来源作用域包在外面。
-            // 这样抓请求的测试才会跟真实模型调用走同一道「不带旧输入」的边界。
-            // 会议 PDF 的页面字节在这里注入，之后一路嵌套的分析和 Reader 调用
-            // 都能看到，直到操作系统临时目录里的渲染结果被清理。
-            const invokeAnalysis = supplementaryReaderImages => directContext.withDirectRewriteAnalysisSource({ paperId: item.paperId,
-                runId: item.runId, route: item.route.kind, sourceDetails: clone(sourceDetails),
-                ...(readerPdfSourceHandle ? { readerPdfSourceHandle } : {}),
-                sourceSha256: descriptor.textSha256, structuredArtifactsSha256: descriptor.structuredArtifactsSha256,
-                sourceSnapshotSha256: descriptor.sourceSnapshotSha256,
-                ...(executionDependencies.historicalDirectRetryEpoch !== undefined
-                    ? { readerRetryEpoch: executionDependencies.historicalDirectRetryEpoch } : {}),
-                ...(item.route.kind === 'arxiv-fresh-fetch' ? { sourceGeneration: descriptor.generation,
-                    sourceManifestSha256: descriptor.sourceManifestSha256,
-                    ...(descriptor.sourceVersion ? {
-                        sourceVersionIdentitySha256: descriptor.sourceVersion.identitySha256
-                    } : {}) } : {}),
-                readerAttemptsDir, materializeReaderFigures, downloadPrimaryImage, supplementaryReaderImages,
-                deferReaderCandidateCommit: true }, () => analyze({ item,
-                sourceDetails: clone(sourceDetails), sourceDescriptor: descriptor, executionDirectory: executionDir,
-                dependencies: executionDependencies }));
-            const runArxivWithVerifiedBundleAuthorSource = () => {
-                if (item.route.kind !== 'arxiv-fresh-fetch'
-                    || !Buffer.isBuffer(source?.pdf)
-                    || typeof options.freshArxivSourceRoot !== 'string'
-                    || !freshArxiv.generationExists(options.freshArxivSourceRoot, item.route.arxivId, arxivGeneration)) {
-                    return invokeAnalysis([]);
-                }
-                const freshContext = require('./fresh-analysis-context.js');
-                freshContext.prepareVerifiedHistoricalBundleAuthorSource({
-                    rootDir: options.freshArxivSourceRoot,
-                    arxivId: item.route.arxivId,
-                    generation: arxivGeneration,
-                    sourceManifestSha256: descriptor.sourceManifestSha256,
-                    details: sourceDetails
-                });
-                return freshContext.withVerifiedBundleReaderAuthorSource(sourceDetails, () => invokeAnalysis([]));
-            };
-            const analysis = item.route.kind === 'conference-local-pdf'
-                ? await withEphemeralConferenceFigures({ pdfPath: item.route.writerInputs[0]?.pdf.absolutePath,
-                    visualAudit: sourceDetails.pdfVisualAudit },
-                    invokeAnalysis, executionDependencies)
-                : await runArxivWithVerifiedBundleAuthorSource();
-            // A nested analyzer may have retained a callback error in its
-            // failure result. The marked save failure still stops the batch.
-            if (saveErrors.size) throw saveErrors.values().next().value;
-            attemptedAnalysis = analysis;
-            pauseForAccountFailure(analysis);
-            // 保存分析文件前先检查结果是否满足暂存要求，stageDirectExecution
-            // 内部也会检查。引擎返回 failed/partial 时，将失败或可恢复状态写入
-            // registry，不接受为本次成功分析，也不据此生成新的暂存页面。
-            assertDirectAnalysisReadyForStaging({ item, sourceDescriptor: descriptor, analysis, sourceDetails, readerPdfSourceHandle });
-            const analysisFile = path.join(executionDir, 'analysis.json');
-            const analysisFileSha256 = writeAtomic(analysisFile, analysis);
-            const analysisRecovery = readAnalysisRecovery({ executionDirectory: executionDir, item,
-                sourceDescriptor: descriptor, allowMissing: true });
-            registry = transition(registry, plan, item.paperId, 'analysis_complete', { analysis: { directory: executionDir,
-                analysisFileSha256, analysisRecordSha256: stableHash(analysis), sourceSnapshotSha256: descriptor.sourceSnapshotSha256,
-                ...(analysisRecovery ? { recovery: { filename: analysisRecovery.filename,
-                    fileSha256: analysisRecovery.fileSha256, recoverySha256: analysisRecovery.recoverySha256,
-                    recordSha256: analysisRecovery.recordSha256, updatedAt: analysisRecovery.updatedAt } } : {}) },
-                analysisRecovery: undefined }, clock()); persist();
-            const staging = stageDirectExecution({ plan, registry, item, sourceDescriptor: descriptor,
-                sourceDetails, analysis, readerPdfSourceHandle,
-                stagingRoot: options.stagingRoot, freshArxivSourceRoot: options.freshArxivSourceRoot,
-                publicationMetadataRoot: options.publicationMetadataRoot,
-                dependencies: executionDependencies });
-            registry = transition(registry, plan, item.paperId, 'staged', { staging }, clock()); persist();
-            return { paperId: item.paperId, status: 'staged' };
+            });
         } catch (error) {
-            if (saveErrors.has(error)) throw error;
-            pauseForAccountFailure(error);
-            active = registry.entries.find(entry => entry.paperId === item.paperId);
-            if (active && active.status !== 'staged' && TRANSITIONS.get(active.status)?.has('failed')) {
-                let recovery = null;
-                if (executionDir && descriptor) {
-                    recovery = readAnalysisRecovery({ executionDirectory: executionDir, item,
-                        sourceDescriptor: descriptor, allowMissing: true });
-                    pauseForAccountFailure(recovery?.record);
-                }
-                const recoveryReceipt = recovery && hasRecoverableAnalysisState(recovery) ? {
-                    filename: recovery.filename, fileSha256: recovery.fileSha256,
-                    recoverySha256: recovery.recoverySha256, recordSha256: recovery.recordSha256,
-                    updatedAt: recovery.updatedAt
-                } : null;
-                const recoverablePartial = active.status === 'analyzing' && recoveryReceipt
-                    && TRANSITIONS.get(active.status)?.has('analysis_partial');
-                const analysisFailure = attemptedAnalysis?.directPaperId === item.paperId
-                    && !require('../analysis-engine.js').isSuccessfulAnalysisRecord(attemptedAnalysis);
-                const failure = classifyFailure(analysisFailure
-                    ? analysisFailureFromRecord(attemptedAnalysis, safeErrorText(error)) : error, clock());
-                const retryable = (analysisFailure || !(error instanceof HistoricalDirectRewriteRunnerError))
-                    && failure.retryable && !failure.systemic;
-                registry = transition(registry, plan, item.paperId,
-                    recoverablePartial ? 'analysis_partial' : 'failed', {
-                        latestError: safeErrorText(error),
-                        latestFailure: { ...failure, retryable },
-                        ...(recoveryReceipt ? { analysisRecovery: recoveryReceipt } : {})
-                    }, clock()); persist();
-                return { paperId: item.paperId, status: recoverablePartial ? 'analysis_partial' : 'failed',
-                    retryable, scope: failure.systemic ? 'run' : 'paper',
-                    progressKey: require('./analysis-failure-rounds.js').semanticAnalysisProgress(
-                        recovery?.record || attemptedAnalysis || {}),
-                    error: safeErrorText(error) };
+            if (saveErrors.size) throw error;
+            if ((!pauseReason && error.code !== 'ANALYSIS_BATCH_STOP_REQUESTED')
+                || !Array.isArray(error.outcomes)) {
+                if (pendingJournalTransitions > 0 || registryDirty) flushSnapshot();
+                throw error;
             }
-            return { paperId: item.paperId, status: 'failed', error: safeErrorText(error) };
+            boundedResult = { outcomes: error.outcomes, rounds: error.rounds,
+                manualHandoff: error.manualHandoff, stopped: true };
         }
-    };
-    let completedThisRun = 0; let attemptsThisRun = 0;
-    const processedPaperIds = new Set();
-    const pauseRequested = async () => {
-        if (saveErrors.size) return saveErrors.values().next().value;
-        const requested = await dependencies.shouldPause?.();
-        if (requested) requestPause(typeof requested === 'object' ? requested
-            : { code: 'external-pause', detail: 'External graceful pause requested' });
-        const persisted = pauseFileRequested(pauseFile, plan, arxivGeneration);
-        if (persisted && !pauseReason) pauseReason = require('./historical-direct-control.js')
-            .readPauseFile(pauseFile, plan, arxivGeneration)?.record.reason || null;
-        return Boolean(pauseReason) || persisted;
-    };
-    let boundedResult;
-    const analysisConfig = dependencies.analysisConfig || require('../config.js').ANALYSIS_CONFIG;
-    const roundApi = require('./analysis-failure-rounds.js');
-    const initialProgress = new Map(selected.map(item => {
-        const entry = registry.entries.find(candidate => candidate.paperId === item.paperId);
-        let recovery = null;
-        if (entry.source && entry.analysisRecovery) {
-            try { recovery = readAnalysisRecovery({ executionDirectory: executionDirectory(options.executionRoot, item, entry.source),
-                item, sourceDescriptor: entry.source, allowMissing: false }); }
-            // This snapshot only measures semantic progress. runOne still owns
-            // the strict replay and durable rejection of an invalid recovery.
-            catch (_) { /* no progress proof */ }
-        }
-        return [item.paperId, roundApi.semanticAnalysisProgress(recovery?.record || {})];
-    }));
-    try {
-        boundedResult = await roundApi.runFailureRounds(selected, {
-            concurrency: options.concurrency || 3,
-            maxRounds: dependencies.maxRounds ?? analysisConfig.batchMaxRounds ?? 3,
-            manualHandoffMaxItems: analysisConfig.manualHandoffMaxItems ?? 5,
-            manualHandoffMinRounds: analysisConfig.manualHandoffMinRounds ?? 3,
-            manualHandoffNoProgressRounds: analysisConfig.manualHandoffNoProgressRounds ?? 3,
-            getItemId: item => item.paperId,
-            getProgressKey: (item, outcome) => outcome?.progressKey || initialProgress.get(item.paperId),
-            shouldStop: pauseRequested,
-            onRoundDone: async round => {
-                if (saveErrors.size) throw saveErrors.values().next().value;
-                persist();
-                await dependencies.onRoundDone?.(round);
-            },
-            runItem: async (item, roundContext) => {
-                const result = await runOne(item); attemptsThisRun += 1;
-                processedPaperIds.add(item.paperId); completedThisRun = processedPaperIds.size;
-                const current = normalizeRegistry(registry, plan); const counts = registryCounts(current);
-                const event = { ...codec.recordHeader(codec.contract('historical-direct-rewrite-progress'), 'historical-direct-rewrite-progress'),
-                    planSha256: plan.planSha256, arxivGeneration, queue: selection.queue,
-                    selectedCount: selected.length, completedThisRun, attemptsThisRun,
-                    round: roundContext.round,
-                    remainingSelected: Math.max(0, selected.length - completedThisRun),
-                    paperId: item.paperId, outcome: result.status, registrySha256: current.registrySha256,
-                    registryCounts: counts, pauseRequested: await pauseRequested(), pauseReason,
-                    updatedAt: clock() };
-                if (dependencies.onProgress) await dependencies.onProgress(event);
-                // onProgress 回调可能保存暂停文件；回调返回后再更新同一个 event 对象。
-                // 进程内监控和测试由此能读取最新暂停状态，已输出的命令行信息仍对应输出时的状态。
-                event.pauseRequested = await pauseRequested();
-                const success = ['staged', 'restaged', 'recovered'].includes(result.status);
-                return { result, success, retryable: result.retryable === true, scope: result.scope,
-                    progressKey: result.progressKey || initialProgress.get(item.paperId) };
-            }
-        });
-    } catch (error) {
-        if (saveErrors.size) throw error;
-        if ((!pauseReason && error.code !== 'ANALYSIS_BATCH_STOP_REQUESTED')
-            || !Array.isArray(error.outcomes)) throw error;
-        boundedResult = { outcomes: error.outcomes, rounds: error.rounds,
-            manualHandoff: error.manualHandoff, stopped: true };
-    }
-    const results = boundedResult.outcomes.filter(Boolean).map(outcome => outcome.result);
-    const final = normalizeRegistry(registry, plan);
-    const paused = await pauseRequested() || boundedResult.stopped;
-    const counts = registryCounts(final);
-    return { status: paused ? 'paused' : results.some(item => ['failed', 'handoff', 'analysis_partial'].includes(item.status)) ? 'partial' : 'complete',
-        planSha256: plan.planSha256, arxivGeneration, selection, sourcePrerequisite, pauseReason,
-        progress: { selected: selected.length, processed: results.length,
-            remaining: selected.length - results.length }, pauseFile, operationLockTarget: lockTarget,
-        operationLockPath: `${lockTarget}.lock`, registryFile,
-        registrySha256: final.registrySha256, staged: final.entries.filter(item => item.status === 'staged').length,
-        failed: final.entries.filter(item => item.status === 'failed').length,
-        analysisPartial: final.entries.filter(item => item.status === 'analysis_partial').length, registryCounts: counts,
-        rounds: boundedResult.rounds,
-        ...(boundedResult.manualHandoff ? { manualHandoff: boundedResult.manualHandoff } : {}),
-        results: results.sort((a, b) => a.paperId.localeCompare(b.paperId)) };
+        if (pendingJournalTransitions > 0 || registryDirty) flushSnapshot();
+        const results = boundedResult.outcomes.filter(Boolean).map(outcome => outcome.result);
+        const final = normalizeRegistry(registry, plan);
+        const paused = await pauseRequested() || boundedResult.stopped;
+        const counts = registryCounts(final);
+        return { status: paused ? 'paused' : results.some(item => ['failed', 'handoff', 'analysis_partial'].includes(item.status)) ? 'partial' : 'complete',
+            planSha256: plan.planSha256, arxivGeneration, selection, sourcePrerequisite, pauseReason,
+            progress: { selected: selected.length, processed: results.length,
+                remaining: selected.length - results.length }, pauseFile, operationLockTarget: lockTarget,
+            operationLockPath: `${lockTarget}.lock`, registryFile,
+            registrySha256: final.registrySha256, staged: final.entries.filter(item => item.status === 'staged').length,
+            failed: final.entries.filter(item => item.status === 'failed').length,
+            analysisPartial: final.entries.filter(item => item.status === 'analysis_partial').length, registryCounts: counts,
+            rounds: boundedResult.rounds,
+            ...(boundedResult.manualHandoff ? { manualHandoff: boundedResult.manualHandoff } : {}),
+            results: results.sort((a, b) => a.paperId.localeCompare(b.paperId)) };
+    });
 }
 
 function registryCounts(registry) {
@@ -2394,7 +2587,7 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
     const registryFile = hasRegistryRoot ? registryPath(options.registryRoot, plan, arxivGeneration) : null;
     let existingRegistry = null;
     if (options.apply !== true && registryFile && fs.existsSync(registryFile)) {
-        existingRegistry = normalizeRegistry(JSON.parse(readRegular(registryFile).bytes.toString('utf8')), plan);
+        existingRegistry = loadRegistryWithJournal(registryFile, plan).registry;
     }
     const { items: selected, selection } = selectDirectItems(plan, options, existingRegistry);
     if (options.pauseFile !== undefined && options.pauseFile !== null
@@ -2427,12 +2620,15 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
     return result;
 }
 
-module.exports = { REGISTRY_CONTRACT, STAGING_CONTRACT, ANALYSIS_RECOVERY_CONTRACT,
+module.exports = { REGISTRY_CONTRACT, REGISTRY_JOURNAL_CONTRACT, DEFAULT_REGISTRY_SNAPSHOT_INTERVAL,
+    STAGING_CONTRACT, ANALYSIS_RECOVERY_CONTRACT,
     readVerifiedHistoricalReaderPdfSource,
     replayHistoricalReaderPdfSource,
     PUBLICATION_SOURCE_CONTRACT,
     HistoricalDirectRewriteRunnerError, stableHash, safeErrorText, globalAccountFailure, bounded,
-    STATES, registryName, registryPath, defaultPauseFilePath, operationLockTarget, pauseFileRequested, selectDirectItems,
+    STATES, registryName, registryPath, registryJournalPath, appendRegistryJournalEntry,
+    replayRegistryJournal, loadRegistryWithJournal,
+    defaultPauseFilePath, operationLockTarget, pauseFileRequested, selectDirectItems,
     initialRegistry, normalizeRegistry, loadOrCreateRegistry, transition, registryCounts, directPaper, fallbackArxivDetails,
     extractSealedArxivAbstract, parseConferencePdfAuthors, publicationSourceFor, refreshHistoricalDirectReaderAuthors,
     analysisRecoveryPath, analysisRecoveryRecord, normalizeAnalysisRecovery, writeAnalysisRecovery,

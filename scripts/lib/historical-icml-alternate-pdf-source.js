@@ -26,6 +26,7 @@ const REQUEST_TIMEOUT_MS = 180000;
 const FORUM_ID_RE = /^[A-Za-z0-9_-]{6,128}$/;
 const SHA_RE = /^[a-f0-9]{64}$/;
 const RECEIPT_NAME_RE = /^alternate-[A-Za-z0-9_-]{6,128}\.json$/;
+const AUTHORIZED_PRIOR_PREPRINT_PAPER_ID = 'conference:icml:2026:openreview-forum-id:n1mAjfRDZ6';
 
 const PROFILE_DEFINITIONS = Object.freeze({
     jfpkqjhex4: Object.freeze({
@@ -712,7 +713,7 @@ async function sealImportedAlternatePdf({ apply = false, snapshotFile, forumId, 
 }
 
 module.exports = { CONTRACT, MAX_PDF_BYTES, MAX_REDIRECTS, REQUEST_TIMEOUT_MS, RECEIPT_NAME_RE,
-    IMPORT_CONTRACT, IMPORT_METHOD,
+    IMPORT_CONTRACT, IMPORT_METHOD, AUTHORIZED_PRIOR_PREPRINT_PAPER_ID,
     HistoricalIcmlAlternatePdfSourceError, stableHash, profileForForum, validateProfileUrl,
     authenticateSourceIdentity, validPdfContentType, normalizeReceipt, readReceipt, readReceiptEvidence, replayReceipt, replayReceiptEvidence,
     defaultFetchPdf, validateImportedPdf, sealImportedAlternatePdf, sealAlternatePdf };

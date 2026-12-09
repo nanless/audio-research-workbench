@@ -100,7 +100,7 @@ const SCHEMA = Object.freeze([
         hint: '会议发布后等待 GitHub Pages 部署的轮询间隔（秒），默认 10，范围 1–120' },
     { name: 'PD_PAGES_DEPLOY_TIMEOUT_SECONDS', required: false, type: 'int', min: 10, max: 1800,
         hint: '会议发布后等待 GitHub Pages 部署的超时上限（秒），默认 600，范围 10–1800' },
-    { name: 'PD_HISTORY_REVIEW_CONCURRENCY', required: false, type: 'int', min: 1, max: 16 },
+    { name: 'PD_HISTORY_REVIEW_CONCURRENCY', required: false, type: 'int', min: 1, max: 32 },
     { name: 'PD_ANALYSIS_BATCH_MAX_ROUNDS', required: false, type: 'int', min: 1, max: 10 },
     { name: 'PD_DAILY_CORRECTION_LIMIT', required: false, type: 'int', min: 1, max: 15, hint: '用户明确授权的日更人工修正名额，只允许抬高到硬上限 15；默认按入选数 10% 计算' },
     { name: 'PD_ANALYSIS_MAX_RETRIES', required: false, type: 'int', min: 0, max: 9 },

@@ -17,6 +17,10 @@ const tagRulesApi = require('./lib/tag-rules.js');
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAILY_SUMMARY_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
 const DAILY_PAPER_FILE_RE = /^(\d{4}-\d{2}-\d{2})-.+\.md$/;
+const FILENAME_ARXIV_DASH_RE = /-(\d{4})-(\d{4,5})(?:v[1-9]\d*)?$/i;
+const FILENAME_ARXIV_DOT_RE = /-(\d{4}\.\d{4,5})(?:v[1-9]\d*)?$/i;
+const ARXIV_ID_VALUE_RE = /^(?:arxiv:)?(\d{4}\.\d{4,5})(?:v[1-9]\d*)?$/i;
+const BODY_ARXIV_URL_RE = /https?:\/\/arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5})(?:v[1-9]\d*)?(?:\.pdf)?(?![A-Za-z0-9_/%+-]|\.[A-Za-z0-9_./%+-])/gi;
 const CONFERENCE_PREFIX_RE = /^(?:conference-[a-z0-9-]+-20\d{2}(?:-|$)|(icassp|interspeech|icml|neurips|iclr|acl|emnlp|aaai|waspaa|ismir|asru|slt|cvpr)-?\d{4})/i;
 const CONFERENCE_SUMMARY_FILE_RE = /^(?:(?:icassp|iclr|icml)\d{4}-(?:summary|task-[^/]+)\.md|conference-[a-z0-9-]+-20\d{2}(?:-task-[^/]+)?\.md)$/i;
 
@@ -94,18 +98,86 @@ function parseArgs(argv = []) {
     return options;
 }
 
+function countUnescapedQuotes(text, quoteChar) {
+    let count = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        if (quoteChar === '"' && text[i] === '\\') {
+            i += 1;
+            continue;
+        }
+        if (text[i] === quoteChar) count += 1;
+    }
+    return count;
+}
+
+function normalizeHugoYaml11Frontmatter(rawFm) {
+    const lines = String(rawFm || '').split(/\r?\n/);
+    const out = [];
+    let openQuote = null;
+    for (const line of lines) {
+        if (openQuote !== null) {
+            const indented = /^\s/.test(line) ? line : `  ${line}`;
+            out.push(indented);
+            if (countUnescapedQuotes(line, openQuote) % 2 === 1) {
+                openQuote = null;
+            }
+            continue;
+        }
+        const kv = line.match(/^([A-Za-z0-9_.-]+):([ \t]+)(.*)$/);
+        if (!kv) {
+            out.push(line);
+            continue;
+        }
+        const [, key, sep, val] = kv;
+        const trimmed = val.trim();
+        if (!trimmed) {
+            out.push(line);
+            continue;
+        }
+        if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+            const q = trimmed[0];
+            if (countUnescapedQuotes(trimmed.slice(1), q) % 2 === 0) {
+                openQuote = q;
+            }
+            out.push(line);
+            continue;
+        }
+        if (/^[[\]{}|>&*!%@]/.test(trimmed)) {
+            out.push(line);
+            continue;
+        }
+        if (trimmed.includes(': ')) {
+            out.push(`${key}:${sep}${JSON.stringify(trimmed)}`);
+            continue;
+        }
+        out.push(line);
+    }
+    return out.join('\n');
+}
+
 function parseFrontmatterAndBody(text) {
     const match = String(text || '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/);
     if (!match) return { frontmatter: null, body: String(text || ''), parseError: 'missing-frontmatter' };
-    try {
-        const parsed = YAML.parse(match[1], { uniqueKeys: false, maxAliasCount: 100 });
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return { frontmatter: null, body: match[2] || '', parseError: 'non-object-frontmatter' };
+    const rawFm = match[1];
+    const body = match[2] || '';
+    const attempts = [
+        () => YAML.parse(rawFm, { uniqueKeys: false, maxAliasCount: 100 }),
+        () => YAML.parse(rawFm, { version: '1.1', strict: false, uniqueKeys: false, maxAliasCount: 100 }),
+        () => YAML.parse(normalizeHugoYaml11Frontmatter(rawFm), { version: '1.1', strict: false, uniqueKeys: false, maxAliasCount: 100 })
+    ];
+    let lastError = null;
+    for (const attempt of attempts) {
+        try {
+            const parsed = attempt();
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { frontmatter: null, body, parseError: 'non-object-frontmatter' };
+            }
+            return { frontmatter: parsed, body, parseError: null };
+        } catch (error) {
+            lastError = error;
         }
-        return { frontmatter: parsed, body: match[2] || '', parseError: null };
-    } catch (error) {
-        return { frontmatter: null, body: match[2] || '', parseError: `yaml-parse-error: ${error.message}` };
     }
+    return { frontmatter: null, body, parseError: `yaml-parse-error: ${lastError?.message || 'invalid YAML'}` };
 }
 
 function normalizeFrontmatterDate(value) {
@@ -117,7 +189,46 @@ function normalizeFrontmatterDate(value) {
     return match ? match[1] : null;
 }
 
-function classifyPage(relativePath, frontmatter) {
+function normalizeArxivIdScalar(value) {
+    if (typeof value !== 'string') return null;
+    const match = value.trim().match(ARXIV_ID_VALUE_RE);
+    return match ? match[1] : null;
+}
+
+function extractArxivIdFromFilename(basename) {
+    const stem = basename.replace(/\.md$/i, '');
+    if (DATE_RE.test(stem)) return null;
+    const dashMatch = stem.match(FILENAME_ARXIV_DASH_RE);
+    if (dashMatch) return `${dashMatch[1]}.${dashMatch[2]}`;
+    const dotMatch = stem.match(FILENAME_ARXIV_DOT_RE);
+    if (dotMatch) return dotMatch[1];
+    return null;
+}
+
+function extractArxivIdFromBody(body) {
+    const text = String(body || '');
+    if (!text) return null;
+    const collect = segment => {
+        const ids = [];
+        for (const match of segment.matchAll(BODY_ARXIV_URL_RE)) {
+            if (!ids.includes(match[1])) ids.push(match[1]);
+        }
+        return ids;
+    };
+    const allIds = collect(text);
+    if (allIds.length === 1) return allIds[0];
+    if (allIds.length > 1) {
+        const firstSectionIdx = text.search(/\n#{2,3}\s+/);
+        const lead = firstSectionIdx > 0 ? text.slice(0, Math.min(firstSectionIdx, 2000)) : text.slice(0, 2000);
+        const leadIds = collect(lead);
+        if (leadIds.length === 1) return leadIds[0];
+        const explicitMatch = lead.match(/\[(?:arxiv(?:\s*原文)?|原文)\]\(https?:\/\/arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5})(?:v[1-9]\d*)?(?:\.pdf)?\)/i);
+        if (explicitMatch) return explicitMatch[1];
+    }
+    return null;
+}
+
+function classifyPage(relativePath, frontmatter, body = '') {
     const basename = path.basename(relativePath);
     const fm = frontmatter || {};
     const pageType = String(fm.paper_digest_page_type || '').trim();
@@ -126,9 +237,15 @@ function classifyPage(relativePath, frontmatter) {
         || DAILY_SUMMARY_FILE_RE.test(basename)
         || CONFERENCE_SUMMARY_FILE_RE.test(basename);
     const categories = Array.isArray(fm.categories) ? fm.categories.map(String) : [];
-    const directPaperId = typeof fm.paper_digest_direct_paper_id === 'string' ? fm.paper_digest_direct_paper_id : '';
-    const paperId = typeof fm.paper_digest_paper_id === 'string' ? fm.paper_digest_paper_id : '';
-    const arxivId = typeof fm.paper_digest_arxiv_id === 'string' ? fm.paper_digest_arxiv_id : '';
+    const directPaperId = typeof fm.paper_digest_direct_paper_id === 'string' ? fm.paper_digest_direct_paper_id.trim() : '';
+    const paperId = typeof fm.paper_digest_paper_id === 'string' ? fm.paper_digest_paper_id.trim() : '';
+    let arxivId = normalizeArxivIdScalar(fm.paper_digest_arxiv_id)
+        || normalizeArxivIdScalar(fm.paper_digest_arxiv_versioned_id)
+        || normalizeArxivIdScalar(fm.arxiv_id)
+        || normalizeArxivIdScalar(fm.arxivId)
+        || normalizeArxivIdScalar(directPaperId)
+        || normalizeArxivIdScalar(paperId)
+        || null;
     const isConference = fm.paper_digest_source_kind === 'conference'
         || pageType === 'conference'
         || Boolean(fm.paper_digest_conference_id)
@@ -139,8 +256,11 @@ function classifyPage(relativePath, frontmatter) {
     const scope = isConference ? 'conference' : 'daily';
     const dailyFileDate = (DAILY_SUMMARY_FILE_RE.exec(basename) || DAILY_PAPER_FILE_RE.exec(basename))?.[1] || null;
     const date = dailyFileDate || normalizeFrontmatterDate(fm.date);
+    if (!isSummary && scope === 'daily' && !arxivId) {
+        arxivId = extractArxivIdFromFilename(basename) || extractArxivIdFromBody(body);
+    }
     const canonicalPaperId = directPaperId || paperId || (arxivId ? `arxiv:${arxivId}` : null);
-    return { scope, kind: isSummary ? 'summary' : 'paper', date, paperId: canonicalPaperId, arxivId: arxivId || null };
+    return { scope, kind: isSummary ? 'summary' : 'paper', date, paperId: canonicalPaperId, arxivId };
 }
 
 function isValidEmptyDailySummary(record, standards) {
@@ -253,6 +373,12 @@ function buildRecommendedCommands(report) {
         const paperIdsArg = outdatedPaperIds.length > 0 && outdatedPaperIds.length <= 20
             ? ` --paper-ids ${outdatedPaperIds.join(',')}`
             : ' --paper-ids <ARXIV_IDS_COMMA_SEPARATED>';
+        const rawArxivIds = outdatedPaperIds
+            .map(id => id.replace(/^arxiv:/i, ''))
+            .filter(id => /^\d{4}\.\d{4,5}$/.test(id));
+        const metadataIdsArg = rawArxivIds.length > 0 && rawArxivIds.length <= 20
+            ? ` --paper-ids ${rawArxivIds.join(',')}`
+            : ' --all-plan-arxiv';
         commands.push({
             label: `日更 arXiv 范围重写（${dateHint}，${outdatedDailyPapers.length} 篇）`,
             steps: [
@@ -260,7 +386,9 @@ function buildRecommendedCommands(report) {
                 'npm run history:inputs -- --apply --arxiv-only --inventory <INVENTORY_JSON> --blog-root <BLOG_REPO> --name scoped-arxiv.json',
                 'npm run history:plan -- --apply --catalog <CATALOG_JSON> --inventory <INVENTORY_JSON>',
                 `npm run history:sources -- --apply --plan <PLAN_JSON> --queue arxiv${paperIdsArg}`,
+                `npm run history:metadata -- --apply --plan <PLAN_JSON> --generation 1${metadataIdsArg}`,
                 `npm run history:run -- --apply --plan <PLAN_JSON> --queue arxiv${paperIdsArg}`,
+                'npm run history:aggregate -- projection --apply --scoped --plan-file <PLAN_JSON> --inventory-file <INVENTORY_JSON> --output-name <PROJECTION_NAME.json>',
                 ...(dates.length === 1
                     ? [`npm run history:aggregate -- aggregate --apply --plan-file <PLAN_JSON> --registry-file <REGISTRY_JSON> --projection-file <PROJECTION_JSON> --daily ${dates[0]}`]
                     : ['npm run history:aggregate -- aggregate --apply --plan-file <PLAN_JSON> --registry-file <REGISTRY_JSON> --projection-file <PROJECTION_JSON> --daily <YYYY-MM-DD>']),
@@ -282,6 +410,7 @@ function buildRecommendedCommands(report) {
                 'npm run history:plan -- --apply --catalog <CATALOG_JSON> --inventory <INVENTORY_JSON> --conference-projections <PROJECTION_JSON>',
                 'npm run history:sources -- --apply --plan <PLAN_JSON> --queue conference',
                 'npm run history:run -- --apply --plan <PLAN_JSON> --queue conference',
+                'npm run history:aggregate -- projection --apply --plan-file <PLAN_JSON> --inventory-file <INVENTORY_JSON> --output-name <PROJECTION_NAME.json>',
                 'npm run history:aggregate -- aggregate --apply --plan-file <PLAN_JSON> --registry-file <REGISTRY_JSON> --projection-file <PROJECTION_JSON> --conference <CONFERENCE_KEY>',
                 'npm run history:publication -- plan --apply --publication-id <UUID> --plan-file <PLAN_JSON> --registry-file <REGISTRY_JSON> --projection-file <PROJECTION_JSON> --waive-visuals',
                 'npm run history:publication -- generate --apply --publication-id <UUID> --plan-file <PLAN_JSON> --registry-file <REGISTRY_JSON> --projection-file <PROJECTION_JSON> --waive-visuals',
@@ -305,7 +434,7 @@ function auditBlogPosts(options = {}) {
         const relativePath = path.relative(blogRepo, filename).split(path.sep).join('/');
         const text = fs.readFileSync(filename, 'utf8');
         const parsed = parseFrontmatterAndBody(text);
-        const classified = classifyPage(relativePath, parsed.frontmatter);
+        const classified = classifyPage(relativePath, parsed.frontmatter, parsed.body);
         const reasons = evaluatePageOutdatedReasons({ ...parsed, ...classified }, standards);
         allPages.push({
             path: relativePath,
@@ -451,7 +580,10 @@ module.exports = {
     USAGE,
     currentStandards,
     parseArgs,
+    normalizeHugoYaml11Frontmatter,
     parseFrontmatterAndBody,
+    extractArxivIdFromFilename,
+    extractArxivIdFromBody,
     classifyPage,
     evaluatePageOutdatedReasons,
     auditBlogPosts,

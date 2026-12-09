@@ -155,7 +155,7 @@ npm run validate:data -- --allow-empty
 | `PD_CONFERENCE_QUEUE_CONCURRENCY` | 会议队列调度最大并发上限，默认 3，范围 1–32 |
 | `PD_PAGES_DEPLOY_POLL_SECONDS` | 会议发布后等待 GitHub Pages 部署的轮询间隔（秒），默认 10，范围 1–120 |
 | `PD_PAGES_DEPLOY_TIMEOUT_SECONDS` | 会议发布后等待 GitHub Pages 部署的超时上限（秒），默认 600，范围 10–1800 |
-| `PD_HISTORY_REVIEW_CONCURRENCY` | 历史独立页面审查默认 5，范围 1–16 |
+| `PD_HISTORY_REVIEW_CONCURRENCY` | 历史独立页面审查默认 16，范围 1–32 |
 | `PD_BLOG_REVIEW_CHUNK_CHARS` | 单页审查分块字符数，默认 20000，范围 4000–24000 |
 | `PD_BLOG_REVIEW_MAX_TOKENS` | 单页审查单次输出上限，默认 4000，范围 1000–32000 |
 | `PD_BLOG_REVIEW_TIMEOUT` | 单页审查读超时（秒），默认 120，范围 30–600；不进审查协议指纹 |

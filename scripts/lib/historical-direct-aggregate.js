@@ -20,6 +20,7 @@ const { recordHeaderFor: readRecordHeader } = require('./workflow-record-format'
 
 const CONTRACT = codec.contract('historical-direct-aggregate');
 const PROJECTION_CONTRACT = codec.contract('historical-direct-aggregate-projection');
+const SCOPED_PROJECTION_CONTRACT = 'historical-direct-aggregate-projection-scoped-v1';
 const SHA_RE = /^[a-f0-9]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PAGE_KEY_RE = /^page:[a-f0-9]{64}$/;
@@ -28,6 +29,11 @@ const CONFERENCE_KEY_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const CONFERENCE_TASK_KEY_RE = /^task-[a-z0-9._-]+$/;
 const TASK_RENDERER = codec.contract('historical-conference-task-reader-facing');
 const RETAIN_UNCHANGED_REASON = 'frozen-summary-has-no-direct-paper-members';
+const OUT_OF_SCOPE_RETAINED_REASON = 'out-of-scope-page-retained-unchanged';
+const VALID_SCOPED_INVENTORY_KINDS = new Set([
+    'paper', 'daily-summary', 'conference-summary', 'conference-task', 'unknown', 'unknown-index'
+]);
+const { withReaderProofReadScope } = require('./reader-proof-read-scope.js');
 
 class HistoricalDirectAggregateError extends Error {
     constructor(message) {
@@ -176,7 +182,28 @@ function projectionRetainedPage(page, label) {
     return { ...output, kind: page.kind, scope: clone(page.scope), publicationDisposition: 'retain-unchanged',
         reason: RETAIN_UNCHANGED_REASON };
 }
-function normalizeInventoryForAggregateProjection(value, plan) {
+function isValidInventoryScope(scope, { allowUnknownNullKey = false } = {}) {
+    if (!plain(scope) || typeof scope.type !== 'string' || !scope.type) return false;
+    if (allowUnknownNullKey && (scope.type === 'unknown' || scope.type === 'conflict')) {
+        return scope.key === null || (typeof scope.key === 'string' && scope.key.length > 0);
+    }
+    return typeof scope.key === 'string' && scope.key.length > 0;
+}
+function projectionOutOfScopeRetainedPage(page, label) {
+    exact(page, ['pageKey', 'path', 'primaryUrl', 'previousContentSha256', 'kind', 'scope',
+        'publicationDisposition', 'reason'], label);
+    const output = projectionOutputPage({ pageKey: page.pageKey, path: page.path, primaryUrl: page.primaryUrl,
+        previousContentSha256: page.previousContentSha256 }, label);
+    if (!VALID_SCOPED_INVENTORY_KINDS.has(page.kind)
+        || !isValidInventoryScope(page.scope, { allowUnknownNullKey: true })
+        || page.publicationDisposition !== 'retain-unchanged'
+        || page.reason !== OUT_OF_SCOPE_RETAINED_REASON) {
+        fail(`${label} out-of-scope retain-unchanged disposition is invalid`);
+    }
+    return { ...output, kind: page.kind, scope: { type: page.scope.type, key: page.scope.key },
+        publicationDisposition: 'retain-unchanged', reason: OUT_OF_SCOPE_RETAINED_REASON };
+}
+function normalizeInventoryForAggregateProjection(value, plan, { allowScopedUnknown = false } = {}) {
     if (!plain(value) || !validSha(value.ledgerSha256) || !validSha(value.pageSetSha256) || !Array.isArray(value.pages)
         || stableHash(value.pages) !== value.pageSetSha256) {
         fail('aggregate projection inventory is invalid or page-set hash drifted');
@@ -184,27 +211,36 @@ function normalizeInventoryForAggregateProjection(value, plan) {
     if (value.ledgerSha256 !== plan.inventory.ledgerSha256 || value.pageSetSha256 !== plan.inventory.pageSetSha256) {
         fail('aggregate projection inventory differs from direct plan');
     }
+    const allowedKinds = allowScopedUnknown
+        ? VALID_SCOPED_INVENTORY_KINDS
+        : new Set(['paper', 'daily-summary', 'conference-summary', 'conference-task']);
     const seen = new Set();
     return value.pages.map((page, index) => {
         if (!plain(page) || !PAGE_KEY_RE.test(String(page.pageId || '')) || seen.has(page.pageId)
             || typeof page.path !== 'string' || !/^content\/posts\/[A-Za-z0-9._/-]+\.md$/.test(page.path)
-            || !validSha(page.contentSha256) || !plain(page.scope) || typeof page.scope.type !== 'string'
-            || typeof page.scope.key !== 'string' || typeof page.cohortDate !== 'string'
-            || !['paper', 'daily-summary', 'conference-summary', 'conference-task'].includes(page.kind)) {
+            || !validSha(page.contentSha256)
+            || !isValidInventoryScope(page.scope, { allowUnknownNullKey: allowScopedUnknown })
+            || typeof page.cohortDate !== 'string'
+            || !allowedKinds.has(page.kind)) {
             fail(`aggregate projection inventory page ${index} is invalid`);
         }
-        if (page.kind === 'conference-task' && (page.scope.type !== 'conference'
+        if (page.kind === 'conference-task' && !allowScopedUnknown && (page.scope.type !== 'conference'
             || !CONFERENCE_KEY_RE.test(page.scope.key) || !CONFERENCE_TASK_KEY_RE.test(String(page.legacyTaskKey || '')))) {
             fail(`aggregate projection inventory conference task page ${index} is invalid`);
         }
         seen.add(page.pageId);
-        const taskTags = page.kind === 'conference-task' ? page.legacy?.tags : null;
-        const taskLinks = page.kind === 'conference-task' ? page.outboundPostLinks : null;
-        if (page.kind === 'conference-task' && (!Array.isArray(taskTags) || taskTags.length !== 1
+        const isValidConferenceTask = page.kind === 'conference-task'
+            && page.scope.type === 'conference'
+            && CONFERENCE_KEY_RE.test(page.scope.key)
+            && CONFERENCE_TASK_KEY_RE.test(String(page.legacyTaskKey || ''));
+        const taskTags = isValidConferenceTask ? page.legacy?.tags : null;
+        const taskLinks = isValidConferenceTask ? page.outboundPostLinks : null;
+        if (page.kind === 'conference-task' && !allowScopedUnknown && (!Array.isArray(taskTags) || taskTags.length !== 1
             || !Array.isArray(taskLinks))) fail(`aggregate projection inventory conference task identity ${index} is invalid`);
+        const hasCompleteTaskFields = isValidConferenceTask && Array.isArray(taskTags) && taskTags.length === 1 && Array.isArray(taskLinks);
         return { pageKey: page.pageId, path: page.path, primaryUrl: validUrl(page.primaryUrl, `inventory page ${page.pageId} URL`),
             previousContentSha256: page.contentSha256, kind: page.kind, scope: { type: page.scope.type, key: page.scope.key },
-            cohortDate: page.cohortDate, ...(page.kind === 'conference-task' ? {
+            cohortDate: page.cohortDate, ...(hasCompleteTaskFields ? {
                 legacyTaskKey: page.legacyTaskKey, displayLabel: text(taskTags[0], `conference task ${index} label`, 200),
                 outboundPostLinks: clone(taskLinks)
             } : {}) };
@@ -221,11 +257,19 @@ function cohortEntries(plan, scope, key) {
 
 // 这里不读任何正文字节。只把冻结清单压缩成保留输出的
 // 路由/SHA 元数据，动手前绑到直接计划上。
-function buildAggregateProjection({ plan, inventory } = {}) {
+function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly = false, mode = null } = {}) {
+    if (mode !== null && mode !== 'full-scope' && mode !== 'scoped-subset') {
+        fail(`unsupported aggregate projection mode: ${mode}`);
+    }
+    const isScoped = scoped === true || arxivOnly === true || mode === 'scoped-subset';
     const normalizedPlan = planApi.normalizePlan(plan);
-    const pages = normalizeInventoryForAggregateProjection(inventory, normalizedPlan);
+    if (arxivOnly === true && normalizedPlan.queue.some(item => item.route.kind !== 'arxiv-fresh-fetch')) {
+        fail('arxivOnly aggregate projection requires an arXiv-only direct rewrite plan');
+    }
+    const pages = normalizeInventoryForAggregateProjection(inventory, normalizedPlan, { allowScopedUnknown: isScoped });
     const dailyKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'daily').map(page => page.scope.key))].sort();
     const conferenceKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'conference').map(page => page.scope.key))].sort();
+    const conferenceKeySet = new Set(conferenceKeys);
     const build = (scope, key, kind) => {
         const target = pages.filter(page => page.kind === kind && page.scope.type === scope && page.scope.key === key);
         if (target.length !== 1) fail(`${scope}:${key} must have exactly one retained aggregate output page`);
@@ -236,7 +280,12 @@ function buildAggregateProjection({ plan, inventory } = {}) {
     const daily = dailyKeys.map(key => build('daily', key, 'daily-summary'));
     const conference = conferenceKeys.map(key => build('conference', key, 'conference-summary'));
     const paperByPageKey = new Map(normalizedPlan.queue.flatMap(item => item.pages.map(page => [page.pageKey, item])));
-    const conferenceTaskPages = pages.filter(page => page.kind === 'conference-task').map(page => {
+    const eligibleTaskInventoryPages = pages.filter(page => page.kind === 'conference-task'
+        && (!isScoped || conferenceKeySet.has(page.scope.key)));
+    const conferenceTaskPages = eligibleTaskInventoryPages.map(page => {
+        if (!Array.isArray(page.outboundPostLinks) || !page.legacyTaskKey || !page.displayLabel) {
+            fail(`conference task ${page.pageKey} lacks valid identity or outbound links`);
+        }
         const links = page.outboundPostLinks.filter(link => plain(link) && link.status === 'resolved'
             && PAGE_KEY_RE.test(String(link.targetPageId || '')) && paperByPageKey.has(link.targetPageId)
             && paperByPageKey.get(link.targetPageId).pages.some(projected => projected.pageKey === link.targetPageId
@@ -259,6 +308,82 @@ function buildAggregateProjection({ plan, inventory } = {}) {
             publicationDisposition: 'rewrite', reason: null }, `conference task ${page.pageKey}`);
     }).sort((left, right) => left.pageKey.localeCompare(right.pageKey));
     const conferenceTaskCoverage = conferenceTaskCoverageFor(conferenceTaskPages, normalizedPlan.inventory.pageSetSha256);
+    const inventoryPageKeys = pages.map(page => page.pageKey).sort();
+    const inventoryPageKeySet = new Set(inventoryPageKeys);
+    if (isScoped) {
+        const plannedPaperKeys = normalizedPlan.projectedPages.map(page => page.pageKey);
+        const missingPlannedPaperKeys = plannedPaperKeys.filter(pageKey => !inventoryPageKeySet.has(pageKey));
+        if (missingPlannedPaperKeys.length) {
+            fail(`scoped aggregate projection has planned paper pages missing from inventory: ${missingPlannedPaperKeys.join(', ')}`);
+        }
+        const inScopePageKeys = [...new Set([
+            ...plannedPaperKeys,
+            ...daily.map(item => item.outputPage.pageKey),
+            ...conference.map(item => item.outputPage.pageKey),
+            ...conferenceTaskPages.map(page => page.pageKey)
+        ])].sort();
+        const inScopeKeySet = new Set(inScopePageKeys);
+        const retainedPages = [];
+        const outOfScopeRetainedPages = pages
+            .filter(page => !inScopeKeySet.has(page.pageKey))
+            .map(page => projectionOutOfScopeRetainedPage({
+                pageKey: page.pageKey,
+                path: page.path,
+                primaryUrl: page.primaryUrl,
+                previousContentSha256: page.previousContentSha256,
+                kind: page.kind,
+                scope: page.scope,
+                publicationDisposition: 'retain-unchanged',
+                reason: OUT_OF_SCOPE_RETAINED_REASON
+            }, `out-of-scope retained page ${page.pageKey}`))
+            .sort((left, right) => left.pageKey.localeCompare(right.pageKey));
+        const coveredPageKeys = [...new Set([
+            ...inScopePageKeys,
+            ...outOfScopeRetainedPages.map(page => page.pageKey)
+        ])].sort();
+        const outOfScopeRetainedPageSetSha256 = stableHash(outOfScopeRetainedPages);
+        const pageCoverage = {
+            projectionMode: 'scoped-subset',
+            inventoryPageCount: inventoryPageKeys.length,
+            inScopePageCount: inScopePageKeys.length,
+            outOfScopeRetainedPageCount: outOfScopeRetainedPages.length,
+            coveredPageCount: coveredPageKeys.length,
+            paperPageCount: normalizedPlan.projectedPages.length,
+            aggregatePageCount: daily.length + conference.length,
+            conferenceTaskPageCount: conferenceTaskPages.length,
+            retainedUnchangedPageCount: retainedPages.length,
+            uncoveredPageKeys: inventoryPageKeys.filter(pageKey => !coveredPageKeys.includes(pageKey)),
+            inScopePageSetSha256: stableHash(inScopePageKeys),
+            outOfScopeRetainedPageSetSha256,
+            coveredPageSetSha256: stableHash(coveredPageKeys),
+            publicationReady: false
+        };
+        pageCoverage.publicationReady = pageCoverage.uncoveredPageKeys.length === 0
+            && pageCoverage.coveredPageCount === pageCoverage.inventoryPageCount
+            && pageCoverage.inScopePageCount + pageCoverage.outOfScopeRetainedPageCount === pageCoverage.inventoryPageCount;
+        const body = {
+            contract: SCOPED_PROJECTION_CONTRACT,
+            version: 1,
+            projectionMode: 'scoped-subset',
+            planSha256: normalizedPlan.planSha256,
+            inventory: clone(normalizedPlan.inventory),
+            daily,
+            dailySetSha256: stableHash(daily),
+            conference,
+            conferenceSetSha256: stableHash(conference),
+            conferenceTaskPages,
+            conferenceTaskPageSetSha256: stableHash(conferenceTaskPages),
+            conferenceTaskCoverage,
+            conferenceTaskCoverageSha256: stableHash(conferenceTaskCoverage),
+            retainedPages,
+            retainedPageSetSha256: stableHash(retainedPages),
+            outOfScopeRetainedPages,
+            outOfScopeRetainedPageSetSha256,
+            pageCoverage,
+            pageCoverageSha256: stableHash(pageCoverage)
+        };
+        return { ...body, projectionSha256: stableHash(body) };
+    }
     const selectedAggregatePageKeys = new Set([...daily, ...conference].map(item => item.outputPage.pageKey));
     const retainedPages = pages.filter(page => ['daily-summary', 'conference-summary'].includes(page.kind)
         && !selectedAggregatePageKeys.has(page.pageKey)).map(page => projectionRetainedPage({
@@ -269,7 +394,6 @@ function buildAggregateProjection({ plan, inventory } = {}) {
     const coveredPageKeys = [...new Set([...normalizedPlan.projectedPages.map(page => page.pageKey),
         ...daily.map(item => item.outputPage.pageKey), ...conference.map(item => item.outputPage.pageKey),
         ...conferenceTaskPages.map(page => page.pageKey), ...retainedPages.map(page => page.pageKey)])].sort();
-    const inventoryPageKeys = pages.map(page => page.pageKey).sort();
     const pageCoverage = { inventoryPageCount: inventoryPageKeys.length, coveredPageCount: coveredPageKeys.length,
         paperPageCount: normalizedPlan.projectedPages.length, aggregatePageCount: daily.length + conference.length,
         conferenceTaskPageCount: conferenceTaskPages.length, retainedUnchangedPageCount: retainedPages.length,
@@ -288,16 +412,31 @@ function buildAggregateProjection({ plan, inventory } = {}) {
 }
 function normalizeAggregateProjection(value, plan) {
     const normalizedPlan = planApi.normalizePlan(plan);
-    const header = recordHeaderFor(value, 'historical-direct-aggregate-projection');
-    exact(value, [...Object.keys(header), 'planSha256', 'inventory', 'daily', 'dailySetSha256',
-        'conference', 'conferenceSetSha256', 'conferenceTaskPages', 'conferenceTaskPageSetSha256',
-        'conferenceTaskCoverage', 'conferenceTaskCoverageSha256', 'retainedPages', 'retainedPageSetSha256',
-        'pageCoverage', 'pageCoverageSha256', 'projectionSha256'], 'direct aggregate projection');
+    const isScoped = value?.contract === SCOPED_PROJECTION_CONTRACT;
+    const header = isScoped
+        ? { contract: SCOPED_PROJECTION_CONTRACT, version: 1 }
+        : recordHeaderFor(value, 'historical-direct-aggregate-projection');
+    if (isScoped) {
+        if (value.version !== 1 || value.projectionMode !== 'scoped-subset') {
+            fail('scoped direct aggregate projection header is invalid');
+        }
+        exact(value, ['contract', 'version', 'projectionMode', 'planSha256', 'inventory', 'daily', 'dailySetSha256',
+            'conference', 'conferenceSetSha256', 'conferenceTaskPages', 'conferenceTaskPageSetSha256',
+            'conferenceTaskCoverage', 'conferenceTaskCoverageSha256', 'retainedPages', 'retainedPageSetSha256',
+            'outOfScopeRetainedPages', 'outOfScopeRetainedPageSetSha256',
+            'pageCoverage', 'pageCoverageSha256', 'projectionSha256'], 'scoped direct aggregate projection');
+    } else {
+        exact(value, [...Object.keys(header), 'planSha256', 'inventory', 'daily', 'dailySetSha256',
+            'conference', 'conferenceSetSha256', 'conferenceTaskPages', 'conferenceTaskPageSetSha256',
+            'conferenceTaskCoverage', 'conferenceTaskCoverageSha256', 'retainedPages', 'retainedPageSetSha256',
+            'pageCoverage', 'pageCoverageSha256', 'projectionSha256'], 'direct aggregate projection');
+    }
     if (value.planSha256 !== normalizedPlan.planSha256
         || !plain(value.inventory) || Object.keys(value.inventory).sort().join('\0') !== ['ledgerSha256', 'pageSetSha256'].join('\0')
         || value.inventory.ledgerSha256 !== normalizedPlan.inventory.ledgerSha256
         || value.inventory.pageSetSha256 !== normalizedPlan.inventory.pageSetSha256 || !Array.isArray(value.daily)
         || !Array.isArray(value.conference) || !Array.isArray(value.conferenceTaskPages) || !Array.isArray(value.retainedPages)
+        || (isScoped && (!Array.isArray(value.outOfScopeRetainedPages) || !validSha(value.outOfScopeRetainedPageSetSha256)))
         || !validSha(value.dailySetSha256) || !validSha(value.conferenceSetSha256)
         || !validSha(value.conferenceTaskPageSetSha256) || !validSha(value.conferenceTaskCoverageSha256)
         || !validSha(value.retainedPageSetSha256) || !validSha(value.pageCoverageSha256)
@@ -365,6 +504,75 @@ function normalizeAggregateProjection(value, plan) {
         || conference.map(item => item.key).join('\0') !== expectedConferenceKeys.join('\0')
         || stableHash(daily) !== value.dailySetSha256 || stableHash(conference) !== value.conferenceSetSha256) {
         fail('direct aggregate projection cohort coverage, ordering, or hash drifted');
+    }
+    if (isScoped) {
+        const outOfScopeRetainedPages = value.outOfScopeRetainedPages.map((item, index) =>
+            projectionOutOfScopeRetainedPage(item, `outOfScopeRetainedPages[${index}]`));
+        if (new Set(outOfScopeRetainedPages.map(item => item.pageKey)).size !== outOfScopeRetainedPages.length
+            || outOfScopeRetainedPages.some((item, index) => index && outOfScopeRetainedPages[index - 1].pageKey.localeCompare(item.pageKey) >= 0)
+            || stableHash(outOfScopeRetainedPages) !== value.outOfScopeRetainedPageSetSha256) {
+            fail('out-of-scope retained page dispositions are duplicate, unsorted, or hash-drifted');
+        }
+        const inScopePageKeys = [...new Set([
+            ...normalizedPlan.projectedPages.map(page => page.pageKey),
+            ...daily.map(item => item.outputPage.pageKey),
+            ...conference.map(item => item.outputPage.pageKey),
+            ...conferenceTaskPages.map(page => page.pageKey)
+        ])].sort();
+        const inScopeKeySet = new Set(inScopePageKeys);
+        if (outOfScopeRetainedPages.some(page => inScopeKeySet.has(page.pageKey))) {
+            fail('out-of-scope retained pages overlap with in-scope planned or aggregate pages');
+        }
+        const coveredPageKeys = [...new Set([
+            ...inScopePageKeys,
+            ...retainedPages.map(page => page.pageKey),
+            ...outOfScopeRetainedPages.map(page => page.pageKey)
+        ])].sort();
+        const expectedCoverage = {
+            projectionMode: 'scoped-subset',
+            inventoryPageCount: value.pageCoverage?.inventoryPageCount,
+            inScopePageCount: inScopePageKeys.length,
+            outOfScopeRetainedPageCount: outOfScopeRetainedPages.length,
+            coveredPageCount: coveredPageKeys.length,
+            paperPageCount: normalizedPlan.projectedPages.length,
+            aggregatePageCount: daily.length + conference.length,
+            conferenceTaskPageCount: conferenceTaskPages.length,
+            retainedUnchangedPageCount: retainedPages.length,
+            uncoveredPageKeys: [],
+            inScopePageSetSha256: stableHash(inScopePageKeys),
+            outOfScopeRetainedPageSetSha256: value.outOfScopeRetainedPageSetSha256,
+            coveredPageSetSha256: stableHash(coveredPageKeys),
+            publicationReady: true
+        };
+        if (!plain(value.pageCoverage)
+            || value.pageCoverage.inventoryPageCount !== coveredPageKeys.length
+            || value.pageCoverage.inScopePageCount + value.pageCoverage.outOfScopeRetainedPageCount !== coveredPageKeys.length
+            || stableHash(value.pageCoverage) !== value.pageCoverageSha256
+            || stableHash(value.pageCoverage) !== stableHash(expectedCoverage)) {
+            fail('scoped aggregate projection page coverage drifted');
+        }
+        const body = {
+            ...header,
+            projectionMode: 'scoped-subset',
+            planSha256: value.planSha256,
+            inventory: clone(value.inventory),
+            daily,
+            dailySetSha256: value.dailySetSha256,
+            conference,
+            conferenceSetSha256: value.conferenceSetSha256,
+            conferenceTaskPages,
+            conferenceTaskPageSetSha256: value.conferenceTaskPageSetSha256,
+            conferenceTaskCoverage: clone(value.conferenceTaskCoverage),
+            conferenceTaskCoverageSha256: value.conferenceTaskCoverageSha256,
+            retainedPages,
+            retainedPageSetSha256: value.retainedPageSetSha256,
+            outOfScopeRetainedPages,
+            outOfScopeRetainedPageSetSha256: value.outOfScopeRetainedPageSetSha256,
+            pageCoverage: clone(value.pageCoverage),
+            pageCoverageSha256: value.pageCoverageSha256
+        };
+        if (stableHash(body) !== value.projectionSha256) fail('scoped direct aggregate projection self-SHA drifted');
+        return { ...body, projectionSha256: value.projectionSha256 };
     }
     const coveredPageKeys = [...new Set([...normalizedPlan.projectedPages.map(page => page.pageKey),
         ...daily.map(item => item.outputPage.pageKey), ...conference.map(item => item.outputPage.pageKey),
@@ -580,7 +788,7 @@ function readAnalysis(entry, item, artifact, executionRoot, source) {
 }
 function loadStagedMember({ plan, registryEntry, item, stagingRoot, executionRoot,
     freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
-    currentRendererImplementationSha256 }) {
+    currentRendererImplementationSha256, pdfLayoutCache = null }) {
     const entry = exactRegistryEntry(registryEntry, item);
     if (entry.status !== 'staged') fail(`${item.paperId} is not staged; aggregate requires complete cohort staging`);
     if (!validSha(currentRendererImplementationSha256)
@@ -641,7 +849,7 @@ function loadStagedMember({ plan, registryEntry, item, stagingRoot, executionRoo
     return { item, source, artifact, stageFileSha256: loaded.fileSha256, stagingBindingSha256: stage.stagingBindingSha256,
         pageStaging: pageManifest, canonical,
         sourceText: runnerApi.replayHistoricalReaderPdfSourceForStaging({ plan, item,
-            sourceDescriptor: source, executionRoot, freshArxivSourceRoot }).sourceDetails.text };
+            sourceDescriptor: source, executionRoot, freshArxivSourceRoot, pdfLayoutCache }).sourceDetails.text };
 }
 function loadDirectAggregateInputs({ planFile, registryFile, projectionFile, stagingRoot, executionRoot,
     freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
@@ -650,7 +858,11 @@ function loadDirectAggregateInputs({ planFile, registryFile, projectionFile, sta
         fail('plan, registry, and aggregate projection files are required');
     }
     const planLoaded = readJson(planFile, 'direct aggregate plan'); const plan = planApi.normalizePlan(planLoaded.value);
-    const registryLoaded = readJson(registryFile, 'direct execution registry'); const registry = runnerApi.normalizeRegistry(registryLoaded.value, plan);
+    const registryLoaded = readJson(registryFile, 'direct execution registry');
+    const registryBase = runnerApi.normalizeRegistry(registryLoaded.value, plan);
+    const registry = typeof runnerApi.replayRegistryJournal === 'function'
+        ? runnerApi.replayRegistryJournal(registryFile, registryBase, plan).registry
+        : registryBase;
     const projectionLoaded = readJson(projectionFile, 'direct aggregate projection');
     const projection = normalizeAggregateProjection(projectionLoaded.value, plan);
     const rendererSha256 = currentRendererImplementationSha256
@@ -763,12 +975,20 @@ function renderAggregate(scope, key, members, options = {}) {
     const conceptLink = concept => `[#${md(concept.label)}](${normalizedBasePath}/papers/?concept=${encodeURIComponent(concept.id)})`;
     const records = members.map(member => ({ registryVersion: tagCatalogIdentity(catalog),
         registrySha256: catalog.registrySha256, concepts: member.canonical.labels.map(selectedConcept) }));
-    // 与会议汇总复用已有有界 Python 桥，一次投影整批，避免逐篇启动进程。
-    const rendered = require('./conference-postprocess.js').render({ tagPresentationBatch: { catalog, records } });
-    if (!Array.isArray(rendered?.tagPresentations) || rendered.tagPresentations.length !== members.length
-        || rendered.tagPresentations.some(value => typeof value !== 'string' || !value.trim())) {
+    // 优先复用跨分组批处理好的 tag_presentation 结果；独立调用时退回单分组一次投影。
+    const precomputedMap = options.precomputedTagPresentations instanceof Map ? options.precomputedTagPresentations : null;
+    let tagPresentations;
+    if (precomputedMap && members.every(member => precomputedMap.has(member.canonical.labels.join('\0')))) {
+        tagPresentations = members.map(member => precomputedMap.get(member.canonical.labels.join('\0')));
+    } else {
+        const rendered = require('./conference-postprocess.js').render({ tagPresentationBatch: { catalog, records } });
+        tagPresentations = rendered?.tagPresentations;
+    }
+    if (!Array.isArray(tagPresentations) || tagPresentations.length !== members.length
+        || tagPresentations.some(value => typeof value !== 'string' || !value.trim())) {
         fail(`汇总 ${scope}:${key} 的逐篇多级标签展示不完整。`);
     }
+    const rendered = { tagPresentations };
     const readerDisplays = require('./reader-aggregate-presentation.js').renderReaderAggregatePresentations(
         members.map(member => {
             // Preserve this workflow's independent HTTPS gate before display.
@@ -975,15 +1195,63 @@ function sourceGenerationFor(scope, key, staged) {
         conference: { ...conferenceBinding, sources: conferenceSources, sourceSetSha256: stableHash(conferenceSources) } };
     return { ...body, bindingSha256: stableHash(body) };
 }
-function buildCohort(inputs, cohort) {
+function batchTagPresentationsForMembers(stagedMembers, renderTagBatch = null) {
+    const catalog = tagRules.tagCatalog;
+    const registryVersion = tagCatalogIdentity(catalog);
+    const byLabel = new Map(catalog.concepts.filter(concept => concept.status === 'active')
+        .map(concept => [concept.preferredLabel.zh, concept]));
+    const uniqueKeys = [];
+    const uniqueRecords = [];
+    const seen = new Set();
+    for (const member of stagedMembers) {
+        const labels = member?.canonical?.labels;
+        if (!Array.isArray(labels) || !labels.length) continue;
+        const key = labels.join('\0');
+        if (seen.has(key)) continue;
+        const concepts = [];
+        let allValid = true;
+        for (const label of labels) {
+            const concept = byLabel.get(label);
+            if (!concept) { allValid = false; break; }
+            concepts.push({ id: concept.id, facet: concept.facet, label: concept.preferredLabel.zh });
+        }
+        if (!allValid) continue;
+        seen.add(key);
+        uniqueKeys.push(key);
+        uniqueRecords.push({ registryVersion, registrySha256: catalog.registrySha256, concepts });
+    }
+    const map = new Map();
+    if (!uniqueRecords.length) return map;
+    const renderFn = renderTagBatch || (payload => require('./conference-postprocess.js').render(payload));
+    const rendered = renderFn({ tagPresentationBatch: { catalog, records: uniqueRecords } });
+    if (!Array.isArray(rendered?.tagPresentations) || rendered.tagPresentations.length !== uniqueRecords.length
+        || rendered.tagPresentations.some(value => typeof value !== 'string' || !value.trim())) {
+        fail('跨分组批处理的多级标签展示结果不完整。');
+    }
+    for (let i = 0; i < uniqueKeys.length; i += 1) {
+        map.set(uniqueKeys[i], rendered.tagPresentations[i]);
+    }
+    return map;
+}
+function buildCohort(inputs, cohort, sharedState = {}) {
     const selected = cohort.requiredPaperIds.map(paperId => inputs.members.get(paperId));
     if (selected.some(item => !item)) fail(`${cohort.scope}:${cohort.key} is missing a direct plan member`);
-    const staged = selected.map(({ item, entry }) => loadStagedMember({ plan: inputs.plan, registryEntry: entry, item,
-        stagingRoot: inputs.stagingRoot, executionRoot: inputs.executionRoot,
-        freshArxivSourceRoot: inputs.freshArxivSourceRoot,
-        publicationMetadataRoot: inputs.publicationMetadataRoot,
-        readPublicationMetadata: inputs.readPublicationMetadata,
-        currentRendererImplementationSha256: inputs.currentRendererImplementationSha256 }));
+    const stagedMemberCache = sharedState.stagedMemberCache instanceof Map ? sharedState.stagedMemberCache : null;
+    const pdfLayoutCache = sharedState.pdfLayoutCache instanceof Map ? sharedState.pdfLayoutCache : null;
+    const staged = selected.map(({ item, entry }) => {
+        if (stagedMemberCache && stagedMemberCache.has(item.paperId)) {
+            return stagedMemberCache.get(item.paperId);
+        }
+        const loaded = loadStagedMember({ plan: inputs.plan, registryEntry: entry, item,
+            stagingRoot: inputs.stagingRoot, executionRoot: inputs.executionRoot,
+            freshArxivSourceRoot: inputs.freshArxivSourceRoot,
+            publicationMetadataRoot: inputs.publicationMetadataRoot,
+            readPublicationMetadata: inputs.readPublicationMetadata,
+            currentRendererImplementationSha256: inputs.currentRendererImplementationSha256,
+            pdfLayoutCache });
+        if (stagedMemberCache) stagedMemberCache.set(item.paperId, loaded);
+        return loaded;
+    });
     const memberScope = cohort.scope === 'conference-task' ? 'conference' : cohort.scope;
     const memberKey = cohort.scope === 'conference-task' ? cohort.conferenceKey : cohort.key;
     const pages = staged.flatMap(member => member.item.pages.filter(page => page.scope.type === memberScope
@@ -1001,7 +1269,10 @@ function buildCohort(inputs, cohort) {
     })
         .sort((left, right) => right.canonical.score - left.canonical.score || left.item.paperId.localeCompare(right.item.paperId))
         .map((member, index) => ({ rank: index + 1, ...member }));
-    const markdown = renderAggregate(cohort.scope, cohort.key, members, cohort);
+    const markdown = renderAggregate(cohort.scope, cohort.key, members, {
+        ...cohort,
+        ...(sharedState.precomputedTagPresentations ? { precomputedTagPresentations: sharedState.precomputedTagPresentations } : {})
+    });
     const memberRecords = members.map(member => ({ rank: member.rank, paperId: member.item.paperId, runId: member.item.runId, route: member.item.route.kind,
         pageKeys: member.pages.map(page => page.pageKey).sort(), pagePaths: member.pages.map(page => page.pagePath).sort(),
         renderedPages: member.renderedPages.map(page => ({ pageKey: page.pageKey, stagedPath: page.stagedPath,
@@ -1032,7 +1303,7 @@ function buildCohort(inputs, cohort) {
         markdownSha256: sha256(Buffer.from(markdown, 'utf8')) };
     return { ...body, manifestSha256: stableHash(body) };
 }
-function buildDirectAggregates({ inputs, daily = null, conference = null } = {}) {
+function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLayoutCache = null, renderTagBatch = null } = {}) {
     if (!inputs || !inputs.plan || !inputs.projection) fail('loaded direct aggregate inputs are required');
     const pick = (entries, key, label) => {
         if (key === null) return entries;
@@ -1049,8 +1320,38 @@ function buildDirectAggregates({ inputs, daily = null, conference = null } = {})
             outputPage: projectionOutputPage({ pageKey: task.pageKey, path: task.path, primaryUrl: task.primaryUrl,
                 previousContentSha256: task.previousContentSha256 }, `conference task ${task.pageKey} output page`) }));
     if (!dailyCohorts.length && !conferenceCohorts.length) fail('direct aggregate projection has no selected cohort');
-    // 会议任务页清单排在会议汇总之前，保存流程按此顺序处理。
-    return [...dailyCohorts, ...taskCohorts, ...conferenceCohorts].map(cohort => buildCohort(inputs, cohort));
+    const cohorts = [...dailyCohorts, ...taskCohorts, ...conferenceCohorts];
+    return withReaderProofReadScope(() => {
+        const layoutCache = pdfLayoutCache instanceof Map ? pdfLayoutCache : new Map();
+        const stagedMemberCache = new Map();
+        // 跨分组一次性加载唯一成员（复用 PyMuPDF 布局缓存），再一次性批量渲染 tag_presentation.py。
+        for (const cohort of cohorts) {
+            for (const paperId of cohort.requiredPaperIds) {
+                if (stagedMemberCache.has(paperId)) continue;
+                const found = inputs.members.get(paperId);
+                if (!found) fail(`${cohort.scope}:${cohort.key} is missing a direct plan member`);
+                stagedMemberCache.set(paperId, loadStagedMember({
+                    plan: inputs.plan,
+                    registryEntry: found.entry,
+                    item: found.item,
+                    stagingRoot: inputs.stagingRoot,
+                    executionRoot: inputs.executionRoot,
+                    freshArxivSourceRoot: inputs.freshArxivSourceRoot,
+                    publicationMetadataRoot: inputs.publicationMetadataRoot,
+                    readPublicationMetadata: inputs.readPublicationMetadata,
+                    currentRendererImplementationSha256: inputs.currentRendererImplementationSha256,
+                    pdfLayoutCache: layoutCache
+                }));
+            }
+        }
+        const precomputedTagPresentations = batchTagPresentationsForMembers([...stagedMemberCache.values()], renderTagBatch);
+        // 会议任务页清单排在会议汇总之前，保存流程按此顺序处理。
+        return cohorts.map(cohort => buildCohort(inputs, cohort, {
+            stagedMemberCache,
+            pdfLayoutCache: layoutCache,
+            precomputedTagPresentations
+        }));
+    });
 }
 function aggregateRunIdFor(aggregates) {
     if (!Array.isArray(aggregates) || !aggregates.length || aggregates.some(item => !validSha(item?.manifestSha256))) fail('complete aggregate manifests are required');
@@ -1095,6 +1396,7 @@ function writeDirectAggregates({ outputRoot, aggregateRunId, aggregates } = {}) 
     return outputs;
 }
 
-module.exports = { CONTRACT, PROJECTION_CONTRACT, HistoricalDirectAggregateError,
+module.exports = { CONTRACT, PROJECTION_CONTRACT, SCOPED_PROJECTION_CONTRACT,
+    RETAIN_UNCHANGED_REASON, OUT_OF_SCOPE_RETAINED_REASON, HistoricalDirectAggregateError,
     stableHash, buildAggregateProjection, normalizeAggregateProjection, writeAggregateProjection, loadDirectAggregateInputs, loadStagedMember,
-    buildDirectAggregates, aggregateRunIdFor, writeDirectAggregates, renderAggregate };
+    batchTagPresentationsForMembers, buildDirectAggregates, aggregateRunIdFor, writeDirectAggregates, renderAggregate };

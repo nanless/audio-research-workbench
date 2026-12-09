@@ -265,7 +265,7 @@ test('播客分组、thinking mode、温度上限与历史审查并发与运行�
         PD_PODCAST_RELEASE_TAG_GROUPING: 'monthly',
         PD_API_READER_THINKING_MODE: 'disabled',
         PD_SCORING_AUDIT_TEMPERATURE: '1',
-        PD_HISTORY_REVIEW_CONCURRENCY: '16',
+        PD_HISTORY_REVIEW_CONCURRENCY: '32',
         PD_ARXIV_HEALTHY_COOLDOWN_MS: '0'
     });
     assert.strictEqual(ok.items.some(item => item.ok === 'fail'), false);
@@ -275,7 +275,7 @@ test('播客分组、thinking mode、温度上限与历史审查并发与运行�
         PD_PODCAST_RELEASE_TAG_GROUPING: 'single',
         PD_API_READER_THINKING_MODE: 'auto',
         PD_SCORING_AUDIT_TEMPERATURE: '1.5',
-        PD_HISTORY_REVIEW_CONCURRENCY: '17'
+        PD_HISTORY_REVIEW_CONCURRENCY: '33'
     });
     const failedNames = bad.items.filter(item => item.ok === 'fail').map(item => item.name);
     for (const name of [

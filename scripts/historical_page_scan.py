@@ -15,8 +15,12 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
+import time
 import unicodedata
-from datetime import date, datetime
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+import shutil
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -28,9 +32,14 @@ import protocol_codec
 DEFAULT_OUTPUT_DIR = HISTORICAL_PAGE_INVENTORY_DIR
 LEDGER_CONTRACT = protocol_codec.contract("historical-page-ledger")
 RECEIPT_CONTRACT = protocol_codec.contract("historical-page-ledger-receipt")
+LEDGER_V2_CONTRACT = "historical-page-ledger-v2"
+RECEIPT_V2_CONTRACT = "historical-page-ledger-receipt-v2"
 MAX_MARKDOWN_BYTES = 64 * 1024 * 1024
+MAX_LEDGER_BYTES = 512 * 1024 * 1024
+DEFAULT_V2_MAX_SHARD_BYTES = 32 * 1024 * 1024
 MAX_CONFIG_BYTES = 16 * 1024 * 1024
 SAFE_JSON_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,159}\.json$")
+SAFE_SHARD_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,180}\.ndjson$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 GIT_OID_RE = re.compile(r"^[a-f0-9]{40,64}$")
 ARXIV_RE = re.compile(r"(?<!\d)(\d{4}\.\d{4,5})(?:v([1-9]\d*))?(?!\d)", re.I)
@@ -42,8 +51,13 @@ MARKDOWN_DESTINATION_RE = re.compile(
 )
 HTML_LINK_RE = re.compile(r"<a\b[^>]*\bhref\s*=\s*([\"'])(.*?)\1", re.I | re.DOTALL)
 CONFERENCE_RE = re.compile(r"^(icassp|iclr|icml)-(\d{4})$", re.I)
+MODERN_CONFERENCE_KEY_RE = re.compile(r"^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-((?:19|20)\d{2})$", re.I)
+MODERN_CONFERENCE_CATEGORY_RE = re.compile(r"^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-((?:19|20)\d{2})(?:\s+论文)?$", re.I)
 CONFERENCE_FILE_RE = re.compile(r"^(icassp|iclr|icml)(\d{4})-(summary|task-[a-z0-9._-]+)$", re.I)
+MODERN_CONFERENCE_FILE_RE = re.compile(r"^conference-([a-z][a-z0-9]*(?:-[a-z0-9]+)*?)-((?:19|20)\d{2})(?:-(.+))?$", re.I)
+CONFERENCE_PAPER_ID_RE = re.compile(r"^conference:([a-z0-9]+(?:-[a-z0-9]+)*):((?:19|20)\d{2}):", re.I)
 DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:-|$)")
+VALID_PAGE_KINDS = {"paper", "daily-summary", "conference-summary", "conference-task", "unknown", "unknown-index"}
 PAGE_ID_CONTRACT = "historical-page-id"
 LINK_TYPES = {"markdown-inline", "html-anchor"}
 LINK_STATUSES = {"resolved", "unresolved", "ambiguous"}
@@ -376,7 +390,23 @@ def _base_url(repo: Path) -> tuple[str, dict[str, Any], bytes]:
     return base.rstrip("/") + "/", values, raw
 
 
-def _hugo_page_snapshot(repo: Path, base: str) -> tuple[dict[str, str], set[str], dict[str, Any]]:
+def _parse_hugo_timestamp(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _hugo_page_snapshot(repo: Path, base: str,
+                        config_values: dict[str, Any] | None = None) -> tuple[dict[str, str], set[str], dict[str, Any]]:
     def run(arguments: list[str]) -> bytes:
         try:
             result = subprocess.run(["hugo", *arguments, "--source", str(repo), "--noBuildLock"],
@@ -397,9 +427,10 @@ def _hugo_page_snapshot(repo: Path, base: str) -> tuple[dict[str, str], set[str]
     if not version or len(version) > 500 or re.search(r"[\x00-\x1f\x7f]", version):
         raise _fail("Hugo version output is malformed")
 
-    def rows(command: str) -> list[dict[str, str]]:
+    def parse_rows(command: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         text = run(["list", command]).decode("utf-8", errors="strict")
         result = []
+        raw_rows = []
         for item in csv.DictReader(io.StringIO(text)):
             pathname = item.get("path", "")
             if pathname.startswith("content/posts/") and pathname.lower().endswith(".md"):
@@ -408,13 +439,56 @@ def _hugo_page_snapshot(repo: Path, base: str) -> tuple[dict[str, str], set[str]
                     raise _fail(f"Hugo omitted permalink for {pathname}")
                 permalink = _canonical_blog_url(raw_permalink, base)
                 result.append({"path": pathname, "permalink": permalink})
-        result.sort(key=lambda item: item["path"])
+                raw_rows.append(item)
+        order = sorted(range(len(result)), key=lambda idx: result[idx]["path"])
+        result = [result[idx] for idx in order]
+        raw_rows = [raw_rows[idx] for idx in order]
         if len({item["path"] for item in result}) != len(result):
             raise _fail("Hugo returned duplicate content/posts paths")
-        return result
+        return result, raw_rows
 
-    all_pages = rows("all")
-    published_pages = rows("published")
+    all_pages, all_raw_rows = parse_rows("all")
+    has_build_overrides = isinstance(config_values, dict) and any(
+        bool(config_values.get(flag)) for flag in ("buildDrafts", "buildFuture", "buildExpired")
+    )
+    now_utc = datetime.now(timezone.utc)
+    can_derive_published = not has_build_overrides
+    derived_published: list[dict[str, str]] = []
+    if can_derive_published:
+        for page_entry, raw_row in zip(all_pages, all_raw_rows):
+            draft_flag = str(raw_row.get("draft", "")).strip().lower()
+            if draft_flag not in ("true", "false"):
+                can_derive_published = False
+                break
+            if draft_flag == "true":
+                continue
+            pub_raw = raw_row.get("publishDate", "")
+            exp_raw = raw_row.get("expiryDate", "")
+            pub_dt = _parse_hugo_timestamp(pub_raw)
+            exp_dt = _parse_hugo_timestamp(exp_raw)
+            if (pub_raw and not str(pub_raw).startswith("0001-01-01") and pub_dt is None) or (
+                    exp_raw and not str(exp_raw).startswith("0001-01-01") and exp_dt is None):
+                can_derive_published = False
+                break
+            if pub_dt is not None:
+                delta = (pub_dt - now_utc).total_seconds()
+                if abs(delta) <= 60:
+                    can_derive_published = False
+                    break
+                if delta > 0:
+                    continue
+            if exp_dt is not None:
+                delta = (exp_dt - now_utc).total_seconds()
+                if abs(delta) <= 60:
+                    can_derive_published = False
+                    break
+                if delta <= 0:
+                    continue
+            derived_published.append(page_entry)
+    if can_derive_published:
+        published_pages = derived_published
+    else:
+        published_pages, _ = parse_rows("published")
     all_mapping = {item["path"]: item["permalink"] for item in all_pages}
     published_paths = {item["path"] for item in published_pages}
     if not published_paths.issubset(all_mapping):
@@ -483,11 +557,34 @@ def _legacy_list(frontmatter: dict[str, Any], field: str) -> list[str]:
 
 def _kind_scope(path: Path, frontmatter: dict[str, Any], categories: list[str]) -> tuple[str, dict[str, Any]]:
     stem = path.stem
-    conference_keys = {f"{match.group(1).lower()}-{match.group(2)}" for item in categories
-                       if (match := CONFERENCE_RE.fullmatch(item))}
+    conference_keys: set[str] = set()
+    for item in categories:
+        cat_match = CONFERENCE_RE.fullmatch(item) or MODERN_CONFERENCE_CATEGORY_RE.fullmatch(item)
+        if cat_match:
+            conference_keys.add(f"{cat_match.group(1).lower()}-{cat_match.group(2)}")
     file_match = CONFERENCE_FILE_RE.fullmatch(stem)
     if file_match:
         conference_keys.add(f"{file_match.group(1).lower()}-{file_match.group(2)}")
+    modern_file_match = MODERN_CONFERENCE_FILE_RE.fullmatch(stem)
+    if modern_file_match:
+        conference_keys.add(f"{modern_file_match.group(1).lower()}-{modern_file_match.group(2)}")
+    declared_conf_id = frontmatter.get("paper_digest_conference_id")
+    if declared_conf_id is not None:
+        if not isinstance(declared_conf_id, str):
+            raise _fail("paper_digest_conference_id must be a string when present")
+        conf_id_match = MODERN_CONFERENCE_KEY_RE.fullmatch(declared_conf_id.strip())
+        if conf_id_match:
+            conference_keys.add(f"{conf_id_match.group(1).lower()}-{conf_id_match.group(2)}")
+    for id_field in ("paper_digest_paper_id", "paper_digest_direct_paper_id"):
+        raw_id = frontmatter.get(id_field)
+        if isinstance(raw_id, str):
+            pid_match = CONFERENCE_PAPER_ID_RE.match(raw_id.strip())
+            if pid_match:
+                conference_keys.add(f"{pid_match.group(1).lower()}-{pid_match.group(2)}")
+    source_kind = frontmatter.get("paper_digest_source_kind")
+    if source_kind is not None and not isinstance(source_kind, str):
+        raise _fail("paper_digest_source_kind must be a string when present")
+    is_explicit_conference = (source_kind == "conference")
     date_match = DATE_PREFIX_RE.match(stem)
     day = date_match.group(1) if date_match else None
     if day:
@@ -497,6 +594,8 @@ def _kind_scope(path: Path, frontmatter: dict[str, Any], categories: list[str]) 
         scope = {"type": "conference", "key": next(iter(conference_keys))}
     elif len(conference_keys) > 1:
         scope = {"type": "conflict", "key": None}
+    elif is_explicit_conference:
+        scope = {"type": "unknown", "key": None}
     elif day:
         scope = {"type": "daily", "key": day}
     else:
@@ -510,8 +609,19 @@ def _kind_scope(path: Path, frontmatter: dict[str, Any], categories: list[str]) 
         kind = "conference-summary"
     elif file_match:
         kind = "conference-task"
+    elif modern_file_match and modern_file_match.group(3) is None:
+        kind = "conference-summary"
+    elif modern_file_match and modern_file_match.group(3).lower().startswith("task-"):
+        kind = "conference-task"
+    elif declared == "conference":
+        kind = "conference-summary" if scope["type"] == "conference" else "unknown-index"
     elif declared in ("summary", "digest", "index"):
-        kind = "conference-summary" if scope["type"] == "conference" else "daily-summary"
+        if scope["type"] == "conference":
+            kind = "conference-summary"
+        elif scope["type"] == "daily":
+            kind = "daily-summary"
+        else:
+            kind = "unknown-index"
     elif declared in (None, "paper"):
         kind = "paper"
     else:
@@ -666,7 +776,7 @@ def _preserved_publication_string(field: str, value: str) -> str | None:
         if not re.fullmatch(r"\d{4}\.\d{4,5}v[1-9]\d*", value):
             raise _fail("paper_digest_arxiv_versioned_id must be a normalized versioned arXiv ID")
     elif field == "paper_digest_page_type":
-        if value not in {"paper", "index", "summary", "digest"}:
+        if value not in {"paper", "index", "summary", "digest", "conference"}:
             raise _fail("paper_digest_page_type is outside the preserved enum")
     return value
 
@@ -735,7 +845,12 @@ def _page_record(repo: Path, path: Path, raw: bytes, base: str, git_blob_oid: st
     date_match = DATE_PREFIX_RE.match(path.stem)
     cohort_date = date_match.group(1) if date_match else published_date
     file_match = CONFERENCE_FILE_RE.fullmatch(path.stem)
-    legacy_task_key = file_match.group(3).lower() if file_match and file_match.group(3).lower().startswith("task-") else None
+    modern_file_match = MODERN_CONFERENCE_FILE_RE.fullmatch(path.stem)
+    legacy_task_key = None
+    if file_match and file_match.group(3).lower().startswith("task-"):
+        legacy_task_key = file_match.group(3).lower()
+    elif modern_file_match and modern_file_match.group(3) and modern_file_match.group(3).lower().startswith("task-"):
+        legacy_task_key = modern_file_match.group(3).lower()
     page_id = f"page:{stable_hash({**_SCAN_DECLARATION['pageIdentityFormat'], 'path': relative, 'primaryUrl': primary_url})}"
     marker_fields = sorted(key for key in frontmatter if key.startswith("paper_digest_"))
     marker_values = {key: frontmatter[key] for key in marker_fields}
@@ -800,67 +915,181 @@ def _page_sha_map(repo: Path) -> dict[str, str]:
             for path in _markdown_paths(repo)}
 
 
-def _assert_repository_snapshot(repo: Path, ledger: dict[str, Any], remote_name: str) -> None:
+def _stat_fingerprint(path: Path) -> tuple[int, int, int, int]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_nlink != 1:
+        raise _fail(f"blog posts tree contains an unsafe file: {path.name}")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _verify_markdown_unchanged(
+    repo: Path,
+    expected_sha: dict[str, str],
+    expected_stat: dict[str, tuple[int, int, int, int]] | None = None,
+    *,
+    scan_start_ns: int | None = None,
+    expected_blob_oid: dict[str, str] | None = None,
+    object_format: str | None = None,
+) -> dict[str, tuple[int, int, int, int]]:
+    paths = _markdown_paths(repo)
+    names = [path.relative_to(repo).as_posix() for path in paths]
+    if names != sorted(expected_sha):
+        raise _fail("blog Markdown page set drifted after inventory scan")
+    fresh_stats: dict[str, tuple[int, int, int, int]] = {}
+    recent_cutoff_ns = (scan_start_ns if scan_start_ns is not None else time.time_ns()) - 2_000_000_000
+    for path, relative in zip(paths, names):
+        current_stat = _stat_fingerprint(path)
+        fresh_stats[relative] = current_stat
+        cached_stat = expected_stat.get(relative) if expected_stat is not None else None
+        needs_read = (
+            cached_stat is None
+            or cached_stat != current_stat
+            or current_stat[3] >= recent_cutoff_ns
+        )
+        if needs_read:
+            raw = _read_regular(path, MAX_MARKDOWN_BYTES, "Markdown page")
+            if sha256_bytes(raw) != expected_sha[relative]:
+                raise _fail(f"blog page bytes drifted after inventory scan: {relative}")
+            if expected_blob_oid is not None and object_format is not None:
+                if _git_blob_oid(raw, object_format) != expected_blob_oid[relative]:
+                    raise _fail(f"blog page bytes drifted after inventory scan: {relative}")
+    return fresh_stats
+
+
+def _head_tracked_markdown(repo: Path, head: str) -> tuple[str, str, list[dict[str, str]]]:
+    object_format = _git(repo, ["rev-parse", "--show-object-format"]).decode("ascii", errors="strict").strip()
+    if object_format not in ("sha1", "sha256"):
+        raise _fail("blog Git object format is unsupported")
+    tree_oid = _git(repo, ["rev-parse", f"{head}:content/posts"]).decode("ascii", errors="strict").strip().lower()
+    if not GIT_OID_RE.fullmatch(tree_oid):
+        raise _fail("content/posts tree OID is malformed")
+    tree_raw = _git(repo, ["ls-tree", "-r", "-z", head, "--", "content/posts"])
+    records = []
+    for item in tree_raw.split(b"\0"):
+        if not item:
+            continue
+        metadata, raw_path = item.split(b"\t", 1)
+        mode, obj_type, oid = metadata.decode("ascii", errors="strict").split(" ")
+        pathname = raw_path.decode("utf-8", errors="strict")
+        if obj_type != "blob" or not pathname.lower().endswith(".md"):
+            continue
+        if mode not in ("100644", "100755") or not GIT_OID_RE.fullmatch(oid):
+            raise _fail(f"tracked Markdown page has unsupported tree metadata: {pathname}")
+        records.append({"path": pathname, "blobOid": oid.lower()})
+    records.sort(key=lambda item: item["path"])
+    return object_format, tree_oid, records
+
+
+@contextmanager
+def _read_only_worktree(repo: Path, head: str):
+    temp_root = Path(tempfile.mkdtemp(prefix="historical-page-scan-wt-")).resolve()
+    worktree_path = temp_root / "worktree"
+    added = False
+    try:
+        _git(repo, ["worktree", "add", "--detach", "--quiet", str(worktree_path), head])
+        added = True
+        yield worktree_path
+    finally:
+        if added:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree_path)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "prune"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+        if temp_root.exists():
+            shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def _assert_repository_snapshot(
+    repo: Path,
+    ledger: dict[str, Any],
+    remote_name: str,
+    *,
+    use_worktree: bool = False,
+    verify_hugo: bool = False,
+    stat_cache: dict[str, tuple[int, int, int, int]] | None = None,
+) -> dict[str, tuple[int, int, int, int]] | None:
     source = ledger["source"]
     current_git = _git_snapshot(repo, remote_name)
+    if use_worktree:
+        for field in ("branch", "head", "remoteName", "remoteIdentitySha256", "remoteMain"):
+            if current_git[field] != source[field]:
+                raise _fail(f"blog repository {field} drifted after inventory scan")
+        config_raw = _git(repo, ["cat-file", "blob", f"{source['head']}:hugo.yaml"])
+        if sha256_bytes(config_raw) != source["hugoConfig"]["sha256"]:
+            raise _fail("blog Hugo configuration drifted after inventory scan")
+        object_format, tree_oid, tracked = _head_tracked_markdown(repo, source["head"])
+        if (object_format != source["gitObjectFormat"] or tree_oid != source["contentTreeOid"]
+                or len(tracked) != source["trackedPages"]["count"]
+                or stable_hash(tracked) != source["trackedPages"]["setSha256"]):
+            raise _fail("blog tracked page/tree proof drifted after inventory scan")
+        return None
     for field in ("branch", "head", "clean", "statusSha256", "remoteName",
                   "remoteIdentitySha256", "remoteMain"):
         if current_git[field] != source[field]:
             raise _fail(f"blog repository {field} drifted after inventory scan")
-    base, _config, config_raw = _base_url(repo)
-    hugo_urls, hugo_published, hugo_runtime = _hugo_page_snapshot(repo, base)
+    base, config_values, config_raw = _base_url(repo)
     if base != source["baseUrl"] or sha256_bytes(config_raw) != source["hugoConfig"]["sha256"]:
         raise _fail("blog Hugo configuration drifted after inventory scan")
-    if hugo_runtime != source["hugoRuntime"]:
-        raise _fail("blog Hugo runtime/page-set proof drifted after inventory scan")
     object_format, tree_oid, tracked = _tracked_markdown(repo)
     if (object_format != source["gitObjectFormat"] or tree_oid != source["contentTreeOid"]
             or len(tracked) != source["trackedPages"]["count"]
             or stable_hash(tracked) != source["trackedPages"]["setSha256"]):
         raise _fail("blog tracked page/tree proof drifted after inventory scan")
-    expected = {page["path"]: page for page in ledger["pages"]}
-    paths = _markdown_paths(repo)
-    if [path.relative_to(repo).as_posix() for path in paths] != sorted(expected):
-        raise _fail("blog Markdown page set drifted after inventory scan")
-    for path in paths:
-        relative = path.relative_to(repo).as_posix()
-        raw = _read_regular(path, MAX_MARKDOWN_BYTES, "Markdown page")
-        page = expected[relative]
-        if (sha256_bytes(raw) != page["contentSha256"]
-                or _git_blob_oid(raw, object_format) != page["gitBlobOid"]
-                or hugo_urls.get(relative) != page["primaryUrl"]
-                or (relative in hugo_published) != page["published"]):
-            raise _fail(f"blog page bytes drifted after inventory scan: {relative}")
+    expected_sha = {page["path"]: page["contentSha256"] for page in ledger["pages"]}
+    expected_blob = {page["path"]: page["gitBlobOid"] for page in ledger["pages"]}
+    updated_stats = _verify_markdown_unchanged(
+        repo,
+        expected_sha,
+        stat_cache,
+        expected_blob_oid=expected_blob,
+        object_format=object_format,
+    )
+    if verify_hugo:
+        hugo_urls, hugo_published, hugo_runtime = _hugo_page_snapshot(repo, base, config_values)
+        if hugo_runtime != source["hugoRuntime"]:
+            raise _fail("blog Hugo runtime/page-set proof drifted after inventory scan")
+        for page in ledger["pages"]:
+            relative = page["path"]
+            if hugo_urls.get(relative) != page["primaryUrl"] or (relative in hugo_published) != page["published"]:
+                raise _fail(f"blog page bytes drifted after inventory scan: {relative}")
+    return updated_stats
 
 
-def scan_historical_pages(blog_repo: Path, *, require_clean_main: bool = False,
-                          remote_name: str = "origin",
-                          after_scan_hook: Callable[[], None] | None = None) -> dict[str, Any]:
-    """构建并自检一份不可变快照，不写任何输出。"""
-    if SCAN_POLICY != {**_SCAN_HEADER, **_SCAN_DECLARATION["policy"]}:
-        raise HistoricalPageInventoryError("历史页面标签链接候选被拒绝：新的扫描只能使用当前标签链接候选格式。")
-    repo = _safe_directory(Path(blog_repo))
-    before = _git_snapshot(repo, remote_name)
-    if require_clean_main and (before["branch"] != "main" or not before["clean"]):
-        raise _fail("apply requires the blog repository on clean branch main")
-    base, _config, config_raw = _base_url(repo)
-    hugo_urls, hugo_published, hugo_runtime = _hugo_page_snapshot(repo, base)
-    object_format, content_tree_oid, tracked_pages = _tracked_markdown(repo)
+def _scan_repo_tree(
+    scan_repo: Path,
+    source_git: dict[str, Any],
+    *,
+    host_repo: Path,
+    remote_name: str,
+    use_worktree: bool,
+    after_scan_hook: Callable[[], None] | None,
+    ledger_format: str,
+) -> dict[str, Any]:
+    scan_start_ns = time.time_ns()
+    base, config_values, config_raw = _base_url(scan_repo)
+    hugo_urls, hugo_published, hugo_runtime = _hugo_page_snapshot(scan_repo, base, config_values)
+    object_format, content_tree_oid, tracked_pages = _tracked_markdown(scan_repo)
     tracked_by_path = {item["path"]: item["blobOid"] for item in tracked_pages}
-    markdown_paths = _markdown_paths(repo)
-    markdown_names = [path.relative_to(repo).as_posix() for path in markdown_paths]
+    markdown_paths = _markdown_paths(scan_repo)
+    markdown_names = [path.relative_to(scan_repo).as_posix() for path in markdown_paths]
     if markdown_names != sorted(tracked_by_path):
         raise _fail("content/posts Markdown pages must exactly equal the normal tracked Git page set")
     if markdown_names != sorted(hugo_urls):
         raise _fail("tracked Markdown page set differs from Hugo all-page inventory")
     pages = []
-    initial_sha = {}
+    initial_sha: dict[str, str] = {}
+    initial_stat: dict[str, tuple[int, int, int, int]] = {}
     for path in markdown_paths:
+        relative = path.relative_to(scan_repo).as_posix()
+        initial_stat[relative] = _stat_fingerprint(path)
         raw = _read_regular(path, MAX_MARKDOWN_BYTES, "Markdown page")
-        relative = path.relative_to(repo).as_posix()
         initial_sha[relative] = sha256_bytes(raw)
         blob_oid = _git_blob_oid(raw, object_format)
-        page = _page_record(repo, path, raw, base, blob_oid, hugo_urls[relative], relative in hugo_published)
+        page = _page_record(scan_repo, path, raw, base, blob_oid, hugo_urls[relative], relative in hugo_published)
         if blob_oid != tracked_by_path[relative]:
             raise _fail(f"working page bytes do not equal the tracked Git blob: {relative}")
         pages.append(page)
@@ -868,17 +1097,33 @@ def scan_historical_pages(blog_repo: Path, *, require_clean_main: bool = False,
         raise _fail("content/posts contains no Markdown pages")
     if after_scan_hook:
         after_scan_hook()
-    final_sha = _page_sha_map(repo)
-    _base_after, _config_after, config_raw_after = _base_url(repo)
-    after = _git_snapshot(repo, remote_name)
-    after_format, after_tree_oid, tracked_after = _tracked_markdown(repo)
-    hugo_urls_after, hugo_published_after, hugo_runtime_after = _hugo_page_snapshot(repo, base)
-    if (before != after or initial_sha != final_sha or config_raw != config_raw_after
-            or base != _base_after or object_format != after_format
-            or content_tree_oid != after_tree_oid or tracked_pages != tracked_after
-            or hugo_urls != hugo_urls_after or hugo_published != hugo_published_after
-            or hugo_runtime != hugo_runtime_after):
-        raise _fail("blog HEAD/status/config/pages drifted during inventory scan")
+    if use_worktree:
+        after_host = _git_snapshot(host_repo, remote_name)
+        for field in ("branch", "head", "remoteName", "remoteIdentitySha256", "remoteMain"):
+            if after_host[field] != source_git[field]:
+                raise _fail("blog HEAD/status/config/pages drifted during inventory scan")
+        after_config = _git(host_repo, ["cat-file", "blob", f"{source_git['head']}:hugo.yaml"])
+        after_format, after_tree_oid, tracked_after = _head_tracked_markdown(host_repo, source_git["head"])
+        if (after_config != config_raw or object_format != after_format
+                or content_tree_oid != after_tree_oid or tracked_pages != tracked_after):
+            raise _fail("blog HEAD/status/config/pages drifted during inventory scan")
+    else:
+        _base_after, _config_after, config_raw_after = _base_url(scan_repo)
+        after = _git_snapshot(scan_repo, remote_name)
+        after_format, after_tree_oid, tracked_after = _tracked_markdown(scan_repo)
+        if (source_git != after or config_raw != config_raw_after
+                or base != _base_after or object_format != after_format
+                or content_tree_oid != after_tree_oid or tracked_pages != tracked_after):
+            raise _fail("blog HEAD/status/config/pages drifted during inventory scan")
+        try:
+            _verify_markdown_unchanged(
+                scan_repo,
+                initial_sha,
+                initial_stat,
+                scan_start_ns=scan_start_ns,
+            )
+        except HistoricalPageInventoryError as exc:
+            raise _fail("blog HEAD/status/config/pages drifted during inventory scan") from exc
     _resolve_links(pages)
     collisions = _url_collisions(pages)
     outbound_links = [{"sourcePageId": page["pageId"], "sourcePath": page["path"], **target}
@@ -887,18 +1132,21 @@ def scan_historical_pages(blog_repo: Path, *, require_clean_main: bool = False,
               "dailySummaries": sum(page["kind"] == "daily-summary" for page in pages),
               "conferenceSummaries": sum(page["kind"] == "conference-summary" for page in pages),
               "conferenceTasks": sum(page["kind"] == "conference-task" for page in pages),
-              "unknown": sum(page["kind"] == "unknown" for page in pages),
+              "unknown": sum(page["kind"] in ("unknown", "unknown-index") for page in pages),
               "urlCollisions": len(collisions), "outboundPostLinks": len(outbound_links),
               "resolvedOutboundPostLinks": sum(item["status"] == "resolved" for item in outbound_links),
               "unresolvedOutboundPostLinks": sum(item["status"] == "unresolved" for item in outbound_links),
               "ambiguousOutboundPostLinks": sum(item["status"] == "ambiguous" for item in outbound_links)}
-    source = {**before, "baseUrl": base, "hugoConfig": {"path": "hugo.yaml",
+    source = {**source_git, "baseUrl": base, "hugoConfig": {"path": "hugo.yaml",
         "sha256": sha256_bytes(config_raw)}, "contentRoot": "content/posts",
         "hugoRuntime": hugo_runtime,
         "gitObjectFormat": object_format, "contentTreeOid": content_tree_oid,
         "trackedPages": {"count": len(tracked_pages), "setSha256": stable_hash(tracked_pages)}}
     policy = dict(SCAN_POLICY)
-    body = {**protocol_codec.record_header(LEDGER_CONTRACT, LEDGER_CONTRACT), "source": source,
+    header = ({"contract": LEDGER_V2_CONTRACT, "version": 2}
+              if ledger_format == "v2"
+              else protocol_codec.record_header(LEDGER_CONTRACT, LEDGER_CONTRACT))
+    body = {**header, "source": source,
             "policy": policy, "pages": pages, "urlCollisions": collisions,
             "outboundPostLinks": outbound_links, "outboundPostLinksSha256": stable_hash(outbound_links),
             "counts": counts, "pageSetSha256": stable_hash(pages)}
@@ -906,10 +1154,65 @@ def scan_historical_pages(blog_repo: Path, *, require_clean_main: bool = False,
     return validate_ledger(ledger)
 
 
+def scan_historical_pages(blog_repo: Path, *, require_clean_main: bool = False,
+                          remote_name: str = "origin",
+                          after_scan_hook: Callable[[], None] | None = None,
+                          use_worktree: bool = False,
+                          ledger_format: str = "v1") -> dict[str, Any]:
+    """构建并自检一份不可变快照，不写任何输出。"""
+    if SCAN_POLICY != {**_SCAN_HEADER, **_SCAN_DECLARATION["policy"]}:
+        raise HistoricalPageInventoryError("历史页面标签链接候选被拒绝：新的扫描只能使用当前标签链接候选格式。")
+    if ledger_format not in ("v1", "v2"):
+        raise _fail(f"unsupported ledger format: {ledger_format}")
+    repo = _safe_directory(Path(blog_repo))
+    before = _git_snapshot(repo, remote_name)
+    if use_worktree:
+        if require_clean_main and before["branch"] != "main":
+            raise _fail("apply requires the blog repository on branch main")
+        worktree_git = {**before, "clean": True, "statusSha256": sha256_bytes(b"")}
+        with _read_only_worktree(repo, before["head"]) as worktree_path:
+            wt_status = _git(worktree_path, ["status", "--porcelain=v1", "--untracked-files=all"])
+            if wt_status:
+                raise _fail("detached read-only worktree was unexpectedly dirty")
+            return _scan_repo_tree(
+                worktree_path,
+                worktree_git,
+                host_repo=repo,
+                remote_name=remote_name,
+                use_worktree=True,
+                after_scan_hook=after_scan_hook,
+                ledger_format=ledger_format,
+            )
+    if require_clean_main and (before["branch"] != "main" or not before["clean"]):
+        raise _fail("apply requires the blog repository on clean branch main")
+    return _scan_repo_tree(
+        repo,
+        before,
+        host_repo=repo,
+        remote_name=remote_name,
+        use_worktree=False,
+        after_scan_hook=after_scan_hook,
+        ledger_format=ledger_format,
+    )
+
+
+def _is_v2_ledger(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("contract") == LEDGER_V2_CONTRACT
+        and value.get("version") == 2
+        and not isinstance(value.get("version"), bool)
+        and "schemaFingerprint" not in value
+    )
+
+
 def validate_ledger(value: Any) -> dict[str, Any]:
-    if not protocol_codec.has_valid_header(value, LEDGER_CONTRACT):
+    if _is_v2_ledger(value):
+        header = {"contract": LEDGER_V2_CONTRACT, "version": 2}
+    elif protocol_codec.has_valid_header(value, LEDGER_CONTRACT):
+        header = protocol_codec.record_header(value["contract"], LEDGER_CONTRACT, value.get("schemaFingerprint"))
+    else:
         raise _fail("historical inventory format is unsupported")
-    header = protocol_codec.record_header(value["contract"], LEDGER_CONTRACT, value.get("schemaFingerprint"))
     value = _exact(value, {*header, "source", "policy", "pages", "urlCollisions",
                            "outboundPostLinks", "outboundPostLinksSha256", "counts", "pageSetSha256",
                            "ledgerSha256"}, "historical page ledger")
@@ -1038,7 +1341,7 @@ def validate_ledger(value: Any) -> dict[str, Any]:
         "dailySummaries": sum(page["kind"] == "daily-summary" for page in value["pages"]),
         "conferenceSummaries": sum(page["kind"] == "conference-summary" for page in value["pages"]),
         "conferenceTasks": sum(page["kind"] == "conference-task" for page in value["pages"]),
-        "unknown": sum(page["kind"] == "unknown" for page in value["pages"]),
+        "unknown": sum(page["kind"] in ("unknown", "unknown-index") for page in value["pages"]),
         "urlCollisions": len(expected_collisions), "outboundPostLinks": len(expected_outbound),
         "resolvedOutboundPostLinks": sum(item["status"] == "resolved" for item in expected_outbound),
         "unresolvedOutboundPostLinks": sum(item["status"] == "unresolved" for item in expected_outbound),
@@ -1087,7 +1390,7 @@ def _validate_page(page: Any, index: int, publication_fields: set[str], candidat
     if (not isinstance(page["aliases"], list) or any(not isinstance(item, str) for item in page["aliases"])
             or page["aliases"] != sorted(set(page["aliases"]))):
         raise _fail(f"pages[{index}].aliases must be unique and sorted")
-    if page["kind"] not in {"paper", "daily-summary", "conference-summary", "conference-task", "unknown"}:
+    if page["kind"] not in VALID_PAGE_KINDS:
         raise _fail(f"pages[{index}].kind is unsupported")
     scope = _exact(page["scope"], {"type", "key"}, f"pages[{index}].scope")
     if scope["type"] not in {"daily", "conference", "unknown", "conflict"}:
@@ -1098,7 +1401,7 @@ def _validate_page(page: Any, index: int, publication_fields: set[str], candidat
         try: date.fromisoformat(scope["key"])
         except ValueError as exc: raise _fail(f"pages[{index}].scope daily key is invalid") from exc
     elif scope["type"] == "conference":
-        if not isinstance(scope["key"], str) or not CONFERENCE_RE.fullmatch(scope["key"]):
+        if not isinstance(scope["key"], str) or not MODERN_CONFERENCE_KEY_RE.fullmatch(scope["key"]):
             raise _fail(f"pages[{index}].scope conference key is invalid")
     elif scope["key"] is not None:
         raise _fail(f"pages[{index}].scope key must be null for unknown/conflict")
@@ -1310,18 +1613,252 @@ def _strict_json(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
+def build_v2_inventory_artifacts(
+    ledger: dict[str, Any],
+    ledger_name: str,
+    *,
+    max_shard_bytes: int = DEFAULT_V2_MAX_SHARD_BYTES,
+) -> tuple[bytes, list[tuple[str, bytes]], dict[str, Any], bytes]:
+    checked = validate_ledger(ledger)
+    if not _is_v2_ledger(checked):
+        raise _fail("v2 inventory artifacts require a historical-page-ledger-v2 ledger")
+    if not isinstance(ledger_name, str) or not SAFE_JSON_NAME.fullmatch(ledger_name):
+        raise _fail("ledger output name must be a safe direct JSON filename")
+    if not isinstance(max_shard_bytes, int) or isinstance(max_shard_bytes, bool) or max_shard_bytes < 1024:
+        raise _fail("max_shard_bytes must be an integer >= 1024")
+    stem = ledger_name[:-5]
+    shard_payloads: list[tuple[str, bytes, int]] = []
+    current_lines: list[bytes] = []
+    current_bytes = 0
+    for page in checked["pages"]:
+        line = canonical_json(page) + b"\n"
+        if current_lines and current_bytes + len(line) > max_shard_bytes:
+            shard_index = len(shard_payloads) + 1
+            shard_name = f"{stem}.pages-{shard_index:04d}.ndjson"
+            if not SAFE_SHARD_NAME.fullmatch(shard_name):
+                raise _fail(f"generated shard filename is unsafe: {shard_name}")
+            shard_payloads.append((shard_name, b"".join(current_lines), len(current_lines)))
+            current_lines = []
+            current_bytes = 0
+        current_lines.append(line)
+        current_bytes += len(line)
+    if current_lines:
+        shard_index = len(shard_payloads) + 1
+        shard_name = f"{stem}.pages-{shard_index:04d}.ndjson"
+        if not SAFE_SHARD_NAME.fullmatch(shard_name):
+            raise _fail(f"generated shard filename is unsafe: {shard_name}")
+        shard_payloads.append((shard_name, b"".join(current_lines), len(current_lines)))
+    shard_descriptors = [
+        {"name": name, "bytes": len(payload), "pageCount": count, "sha256": sha256_bytes(payload)}
+        for name, payload, count in shard_payloads
+    ]
+    manifest = {
+        "contract": LEDGER_V2_CONTRACT,
+        "version": 2,
+        "storage": {
+            "mode": "chunked-ndjson",
+            "shards": shard_descriptors,
+            "shardSetSha256": stable_hash(shard_descriptors),
+        },
+        "source": checked["source"],
+        "policy": checked["policy"],
+        "urlCollisions": checked["urlCollisions"],
+        "outboundPostLinksSha256": checked["outboundPostLinksSha256"],
+        "counts": checked["counts"],
+        "pageSetSha256": checked["pageSetSha256"],
+        "ledgerSha256": checked["ledgerSha256"],
+    }
+    manifest_bytes = encoded_json(manifest)
+    receipt_body = {
+        "contract": RECEIPT_V2_CONTRACT,
+        "version": 2,
+        "ledger": {
+            "name": ledger_name,
+            "fileSha256": sha256_bytes(manifest_bytes),
+            "ledgerSha256": checked["ledgerSha256"],
+            "pageSetSha256": checked["pageSetSha256"],
+            "pageCount": len(checked["pages"]),
+            "storageMode": "chunked-ndjson",
+            "shards": shard_descriptors,
+            "shardSetSha256": stable_hash(shard_descriptors),
+        },
+        "repositorySnapshotSha256": stable_hash(checked["source"]),
+    }
+    receipt = {**receipt_body, "receiptSha256": stable_hash(receipt_body)}
+    return manifest_bytes, [(name, payload) for name, payload, _ in shard_payloads], receipt, encoded_json(receipt)
+
+
+def _stream_ndjson_shard(shard_path: Path, expected_bytes: int, expected_sha256: str, expected_count: int) -> list[dict[str, Any]]:
+    shard_path = Path(shard_path)
+    try:
+        before = shard_path.lstat()
+        if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_nlink != 1:
+            raise _fail(f"historical page shard must be a regular single-link file: {shard_path.name}")
+        fd = os.open(shard_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except HistoricalPageInventoryError:
+        raise
+    except OSError as exc:
+        raise _fail(f"cannot safely open historical page shard: {shard_path}") from exc
+    digest = hashlib.sha256()
+    total_bytes = 0
+    pages: list[dict[str, Any]] = []
+    pending = bytearray()
+    try:
+        opened = os.fstat(fd)
+        named = shard_path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or stat.S_ISLNK(named.st_mode) or named.st_nlink != 1
+                or (opened.st_dev, opened.st_ino, opened.st_size)
+                != (named.st_dev, named.st_ino, named.st_size)):
+            raise _fail(f"historical page shard changed or became unsafe while opening: {shard_path.name}")
+        if opened.st_size != expected_bytes:
+            raise _fail(f"historical page shard byte size drifted: {shard_path.name}")
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > expected_bytes:
+                raise _fail(f"historical page shard grew while reading: {shard_path.name}")
+            pending.extend(chunk)
+            while True:
+                newline_idx = pending.find(b"\n")
+                if newline_idx < 0:
+                    break
+                line_bytes = bytes(pending[:newline_idx])
+                del pending[:newline_idx + 1]
+                page = _strict_json(line_bytes, f"historical page shard {shard_path.name}")
+                if canonical_json(page) != line_bytes:
+                    raise _fail(f"historical page shard line is not canonical JSON: {shard_path.name}")
+                pages.append(page)
+        if pending:
+            raise _fail(f"historical page shard is missing trailing newline: {shard_path.name}")
+    finally:
+        os.close(fd)
+    if total_bytes != expected_bytes or digest.hexdigest() != expected_sha256 or len(pages) != expected_count:
+        raise _fail(f"historical page shard digest or count drifted: {shard_path.name}")
+    return pages
+
+
+def _load_v2_inventory_pair(
+    ledger_path: Path,
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    receipt_raw: bytes,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    receipt = _exact(
+        receipt,
+        {"contract", "version", "ledger", "repositorySnapshotSha256", "receiptSha256"},
+        "historical page v2 receipt",
+    )
+    if receipt["contract"] != RECEIPT_V2_CONTRACT or receipt["version"] != 2 or isinstance(receipt["version"], bool):
+        raise _fail("historical inventory v2 receipt format is unsupported")
+    body = dict(receipt); body.pop("receiptSha256")
+    if _sha(receipt["receiptSha256"], "receiptSha256") != stable_hash(body):
+        raise _fail("receiptSha256 drifted")
+    bound = _exact(
+        receipt["ledger"],
+        {"name", "fileSha256", "ledgerSha256", "pageSetSha256", "pageCount", "storageMode", "shards", "shardSetSha256"},
+        "v2 receipt ledger binding",
+    )
+    if (bound["name"] != ledger_path.name or bound["storageMode"] != "chunked-ndjson"
+            or not isinstance(bound["pageCount"], int) or isinstance(bound["pageCount"], bool)
+            or bound["pageCount"] < 1 or not isinstance(bound["shards"], list) or not bound["shards"]):
+        raise _fail("v2 receipt ledger binding is malformed")
+    if _sha(bound["shardSetSha256"], "shardSetSha256") != stable_hash(bound["shards"]):
+        raise _fail("v2 receipt shardSetSha256 drifted")
+    manifest_raw = _read_regular(ledger_path, MAX_LEDGER_BYTES, "historical page v2 manifest")
+    if bound["fileSha256"] != sha256_bytes(manifest_raw):
+        raise _fail("receipt does not bind the exact ledger file/content")
+    manifest = _strict_json(manifest_raw, "historical page v2 manifest")
+    manifest = _exact(
+        manifest,
+        {"contract", "version", "storage", "source", "policy", "urlCollisions",
+         "outboundPostLinksSha256", "counts", "pageSetSha256", "ledgerSha256"},
+        "historical page v2 manifest",
+    )
+    if manifest["contract"] != LEDGER_V2_CONTRACT or manifest["version"] != 2 or isinstance(manifest["version"], bool):
+        raise _fail("historical page v2 manifest contract/version is invalid")
+    if encoded_json(manifest) != manifest_raw:
+        raise _fail("historical page ledger bytes are not canonical")
+    storage = _exact(manifest["storage"], {"mode", "shards", "shardSetSha256"}, "historical page v2 storage")
+    if (storage["mode"] != "chunked-ndjson" or storage["shards"] != bound["shards"]
+            or storage["shardSetSha256"] != bound["shardSetSha256"]):
+        raise _fail("v2 manifest storage shards differ from receipt binding")
+    parent_dir = ledger_path.parent.resolve()
+    pages: list[dict[str, Any]] = []
+    seen_shards: set[str] = set()
+    for shard in storage["shards"]:
+        shard = _exact(shard, {"name", "bytes", "pageCount", "sha256"}, "v2 shard descriptor")
+        shard_name = shard["name"]
+        if (not isinstance(shard_name, str) or not SAFE_SHARD_NAME.fullmatch(shard_name)
+                or shard_name in seen_shards):
+            raise _fail(f"v2 shard name is unsafe or duplicated: {shard_name}")
+        seen_shards.add(shard_name)
+        if (not isinstance(shard["bytes"], int) or isinstance(shard["bytes"], bool) or shard["bytes"] < 1
+                or not isinstance(shard["pageCount"], int) or isinstance(shard["pageCount"], bool)
+                or shard["pageCount"] < 1):
+            raise _fail(f"v2 shard descriptor counts are invalid: {shard_name}")
+        _sha(shard["sha256"], f"shard.{shard_name}.sha256")
+        pages.extend(_stream_ndjson_shard(
+            parent_dir / shard_name,
+            shard["bytes"],
+            shard["sha256"],
+            shard["pageCount"],
+        ))
+    outbound_links = [
+        {"sourcePageId": page["pageId"], "sourcePath": page["path"], **target}
+        for page in pages for target in page["outboundPostLinks"]
+    ]
+    reconstructed = {
+        "contract": LEDGER_V2_CONTRACT,
+        "version": 2,
+        "source": manifest["source"],
+        "policy": manifest["policy"],
+        "pages": pages,
+        "urlCollisions": manifest["urlCollisions"],
+        "outboundPostLinks": outbound_links,
+        "outboundPostLinksSha256": manifest["outboundPostLinksSha256"],
+        "counts": manifest["counts"],
+        "pageSetSha256": manifest["pageSetSha256"],
+        "ledgerSha256": manifest["ledgerSha256"],
+    }
+    ledger = validate_ledger(reconstructed)
+    if (bound["ledgerSha256"] != ledger["ledgerSha256"]
+            or bound["pageSetSha256"] != ledger["pageSetSha256"]
+            or bound["pageCount"] != len(ledger["pages"])):
+        raise _fail("receipt does not bind the exact ledger file/content")
+    if _sha(receipt["repositorySnapshotSha256"], "repositorySnapshotSha256") != stable_hash(ledger["source"]):
+        raise _fail("receipt repository snapshot binding drifted")
+    if encoded_json(_json_value(receipt)) != receipt_raw:
+        raise _fail("historical page receipt bytes are not canonical")
+    return ledger, _json_value(receipt)
+
+
 def write_inventory_pair(output_dir: Path, ledger_name: str, receipt_name: str,
                          ledger: dict[str, Any], *, expected_repo: Path,
                          remote_name: str = "origin",
-                         after_reservation_hook: Callable[[], None] | None = None) -> dict[str, str]:
+                         after_reservation_hook: Callable[[], None] | None = None,
+                         use_worktree: bool = False,
+                         max_shard_bytes: int = DEFAULT_V2_MAX_SHARD_BYTES) -> dict[str, Any]:
     if (not isinstance(receipt_name, str) or not SAFE_JSON_NAME.fullmatch(receipt_name)
             or receipt_name == ledger_name):
         raise _fail("receipt output name must be a different safe direct JSON filename")
-    ledger_bytes, receipt, receipt_bytes = build_receipt(ledger, ledger_name)
+    is_v2 = _is_v2_ledger(ledger)
+    shard_entries: list[tuple[str, bytes]] = []
+    if is_v2:
+        ledger_bytes, shard_entries, receipt, receipt_bytes = build_v2_inventory_artifacts(
+            ledger, ledger_name, max_shard_bytes=max_shard_bytes,
+        )
+    else:
+        ledger_bytes, receipt, receipt_bytes = build_receipt(ledger, ledger_name)
     checked_repo = _safe_directory(Path(expected_repo))
-    _assert_repository_snapshot(checked_repo, ledger, remote_name)
+    stat_cache = _assert_repository_snapshot(checked_repo, ledger, remote_name, use_worktree=use_worktree)
     root = _safe_directory(Path(output_dir), create=True)
     ledger_path = root / ledger_name; receipt_path = root / receipt_name
+    shard_targets = [(root / name, payload) for name, payload in shard_entries]
+    write_plan: list[tuple[Path, bytes]] = [*shard_targets, (ledger_path, ledger_bytes), (receipt_path, receipt_bytes)]
     root_stat = root.stat()
     opened: list[tuple[Path, int]] = []
 
@@ -1348,13 +1885,15 @@ def write_inventory_pair(output_dir: Path, ledger_name: str, receipt_name: str,
             raise ExceptionGroup("清单写入失败后部分文件不能安全清理", errors)
 
     try:
-        for target in (ledger_path, receipt_path):
+        for target, _payload in write_plan:
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             opened.append((target, fd))
         if after_reservation_hook:
             after_reservation_hook()
-        _assert_repository_snapshot(checked_repo, ledger, remote_name)
-        for (_path, fd), payload in zip(opened, (ledger_bytes, receipt_bytes)):
+        stat_cache = _assert_repository_snapshot(
+            checked_repo, ledger, remote_name, use_worktree=use_worktree, stat_cache=stat_cache,
+        )
+        for (_path, fd), (_target, payload) in zip(opened, write_plan):
             written = 0
             while written < len(payload):
                 count = os.write(fd, payload[written:])
@@ -1362,7 +1901,9 @@ def write_inventory_pair(output_dir: Path, ledger_name: str, receipt_name: str,
                     raise OSError("写入不完整")
                 written += count
             os.fsync(fd); os.fchmod(fd, 0o600)
-        _assert_repository_snapshot(checked_repo, ledger, remote_name)
+        _assert_repository_snapshot(
+            checked_repo, ledger, remote_name, use_worktree=use_worktree, stat_cache=stat_cache,
+        )
         directory_fd = os.open(root, os.O_RDONLY)
         try: os.fsync(directory_fd)
         finally: os.close(directory_fd)
@@ -1377,16 +1918,21 @@ def write_inventory_pair(output_dir: Path, ledger_name: str, receipt_name: str,
         for _path, fd in opened:
             os.close(fd)
 
-    return {"ledger": str(ledger_path), "receipt": str(receipt_path)}
+    result: dict[str, Any] = {"ledger": str(ledger_path), "receipt": str(receipt_path)}
+    if shard_targets:
+        result["shards"] = [str(target) for target, _ in shard_targets]
+    return result
 
 
 def load_inventory_pair(ledger_path: Path, receipt_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     ledger_path = Path(ledger_path); receipt_path = Path(receipt_path)
     if ledger_path.parent.resolve() != receipt_path.parent.resolve():
         raise _fail("ledger and receipt must share one directory")
-    ledger_raw = _read_regular(ledger_path, MAX_MARKDOWN_BYTES, "historical page ledger")
     receipt_raw = _read_regular(receipt_path, MAX_CONFIG_BYTES, "historical page receipt")
     receipt = _strict_json(receipt_raw, "historical page receipt")
+    if receipt.get("contract") == RECEIPT_V2_CONTRACT:
+        return _load_v2_inventory_pair(ledger_path, receipt_path, receipt, receipt_raw)
+    ledger_raw = _read_regular(ledger_path, MAX_LEDGER_BYTES, "historical page ledger")
     parsed_ledger = _strict_json(ledger_raw, "historical page ledger")
     # JSON 仍先拒绝重复键；格式和资格检查只在原凭证及实际字节对应后进行。
     _receipt_file_binding(receipt, ledger_raw, ledger_path.name)
@@ -1400,9 +1946,12 @@ def load_inventory_pair(ledger_path: Path, receipt_path: Path) -> tuple[dict[str
 
 
 __all__ = [
-    "DEFAULT_OUTPUT_DIR", "HistoricalPageInventoryError", "LEDGER_CONTRACT", "RECEIPT_CONTRACT",
-    "build_receipt", "encoded_json", "load_inventory_pair", "scan_historical_pages",
-    "sha256_bytes", "stable_hash", "validate_ledger", "validate_receipt", "write_inventory_pair",
+    "DEFAULT_OUTPUT_DIR", "DEFAULT_V2_MAX_SHARD_BYTES", "HistoricalPageInventoryError",
+    "LEDGER_CONTRACT", "LEDGER_V2_CONTRACT", "MAX_LEDGER_BYTES",
+    "RECEIPT_CONTRACT", "RECEIPT_V2_CONTRACT",
+    "build_receipt", "build_v2_inventory_artifacts", "encoded_json", "load_inventory_pair",
+    "scan_historical_pages", "sha256_bytes", "stable_hash", "validate_ledger",
+    "validate_receipt", "write_inventory_pair",
 ]
 
 

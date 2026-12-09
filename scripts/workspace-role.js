@@ -26,6 +26,7 @@ const ROLES = Object.freeze([...ROLE_CONTRACT_SPEC.roles]);
 const MARKER_NAME = ROLE_CONTRACT_SPEC.markerName;
 const CROSS_ROLE_ENV = ROLE_CONTRACT_SPEC.crossRoleEnv;
 const CROSS_ROLE_VALUE = ROLE_CONTRACT_SPEC.crossRoleValue;
+const CROSS_ROLE_WARNED_ENV = 'PD_WORKSPACE_ROLE_WARNED';
 
 function workspaceRoot(value) {
     const root = path.resolve(value === undefined ? path.resolve(__dirname, '..') : value);
@@ -215,9 +216,12 @@ function requireWorkspaceRole(requiredRole, root = path.resolve(__dirname, '..')
             throw new Error(`当前工作区 role=${marker.role}，该命令只允许 role=${requiredRole}`
                 + (reversed ? `（${CROSS_ROLE_ENV}=1 只放行 daily 工作区执行 history 命令，反向不放行）` : ''));
         }
-        console.warn(`[workspace-role] 跨角色放行：当前工作区 role=${marker.role}，`
-            + `命令要求 role=${requiredRole}（${CROSS_ROLE_ENV}=${CROSS_ROLE_VALUE}）。`
-            + '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。');
+        if (String(process.env[CROSS_ROLE_WARNED_ENV] || '').trim() !== '1') {
+            console.warn(`[workspace-role] 跨角色放行：当前工作区 role=${marker.role}，`
+                + `命令要求 role=${requiredRole}（${CROSS_ROLE_ENV}=${CROSS_ROLE_VALUE}）。`
+                + '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。');
+            process.env[CROSS_ROLE_WARNED_ENV] = '1';
+        }
     }
     return marker;
 }
@@ -249,11 +253,13 @@ async function main(argv = process.argv.slice(2)) {
         console.log(JSON.stringify(currentMarker(writeWorkspaceRole(options.role, { force: options.force }))));
         return;
     }
-    requireWorkspaceRole(options.role);
+    const marker = requireWorkspaceRole(options.role);
+    const crossRoleActive = marker.role !== options.role;
     const exit = await new Promise((resolve, reject) => {
         const child = spawn(options.command, options.args, {
             cwd: workspaceRoot(), stdio: 'inherit', env: { ...process.env,
-                AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE: options.role }
+                AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE: options.role,
+                ...(crossRoleActive ? { [CROSS_ROLE_WARNED_ENV]: '1' } : {}) }
         });
         const handlers = new Map(['SIGINT', 'SIGTERM'].map(signal => [signal, () => {
             if (!child.killed) child.kill(signal);
@@ -273,5 +279,5 @@ if (require.main === module) {
     main().catch(error => { console.error(`[workspace-role] ${error.message}`); process.exitCode = 1; });
 }
 
-module.exports = { CONTRACT, SCHEMA_FINGERPRINT, ROLES, MARKER_NAME, CROSS_ROLE_ENV, workspaceRoot, markerPath,
+module.exports = { CONTRACT, SCHEMA_FINGERPRINT, ROLES, MARKER_NAME, CROSS_ROLE_ENV, CROSS_ROLE_WARNED_ENV, workspaceRoot, markerPath,
     validateMarker, readWorkspaceRole, writeWorkspaceRole, requireWorkspaceRole, parseCli, main };

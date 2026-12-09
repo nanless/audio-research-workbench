@@ -22,6 +22,7 @@
  * 符合项目“脚本只在沙箱外运行”的约束；被 import 时不杀进程。
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -92,6 +93,12 @@ const DISK_SPACE_FAIL_PERCENT = 5;
 const DISK_SPACE_WARN_PERCENT = 15;
 const PAPERS_LEDGER_WARN_BYTES = 30 * 1024 * 1024;
 const PAPERS_LEDGER_COMPACT_COMMAND = 'npm run papers:compact -- --write';
+const MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024;
+const SKILL_MIRROR_RELATIVE_DIRS = Object.freeze([
+    path.join('.codex', 'skills'),
+    path.join('.gemini', 'antigravity', 'skills')
+]);
+const SKILLS_SYNC_HINT = '按 skills/README.md 同步副本：rsync -a --delete skills/<name>/ ~/.codex/skills/<name>/（并用 diff -r 核对）';
 
 const DISK_TARGETS = Object.freeze([
     { key: 'data/current', label: 'data/current 占用', softLimitBytes: DISK_SOFT_LIMIT_CURRENT },
@@ -1718,6 +1725,7 @@ function createDefaultDeps(projectRoot, nowMs) {
         }),
         measureDiskSpace: () => measureDiskSpace(projectRoot),
         measurePapersLedger: () => measurePapersLedgerSize(projectRoot),
+        measureSkillsSync: () => measureSkillsSync(projectRoot),
         inspectBlog: (env) => inspectBlogRepo(resolveBlogRepoPath(env).path),
         readAccountPool: () => readAccountPoolState(path.join(projectRoot, 'data', 'runtime', 'llm-account-pool.json'), nowMs),
         probeNetwork: (context) => probeNetwork(context)
@@ -1796,6 +1804,220 @@ function evaluatePapersLedgerSize(info) {
 }
 
 // ═══════════════════════════════════════════════════════
+// skills/ 副本同步提示（纯只读对比仓库 skills/*/SKILL.md 与本机安装副本）
+// ═══════════════════════════════════════════════════════
+
+function readSkillFileReadOnly(filePath, fsImpl = fs) {
+    let stat;
+    try {
+        stat = fsImpl.lstatSync(filePath);
+    } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+            return { kind: 'missing', sha256: null, bytes: 0, error: null };
+        }
+        return { kind: 'error', sha256: null, bytes: 0, error: error?.code || error?.message || String(error) };
+    }
+    if (stat.isSymbolicLink()) {
+        return { kind: 'symlink', sha256: null, bytes: 0, error: null };
+    }
+    if (!stat.isFile()) {
+        return { kind: 'other', sha256: null, bytes: 0, error: null };
+    }
+    if (stat.size > MAX_SKILL_FILE_BYTES) {
+        return { kind: 'too_large', sha256: null, bytes: Number(stat.size) || 0, error: null };
+    }
+    let fd;
+    try {
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        if (typeof fsImpl.openSync === 'function' && typeof fsImpl.fstatSync === 'function' && typeof fsImpl.readSync === 'function') {
+            fd = fsImpl.openSync(filePath, openFlags);
+            const opened = fsImpl.fstatSync(fd);
+            if (!opened.isFile() || opened.size > MAX_SKILL_FILE_BYTES) {
+                return { kind: 'other', sha256: null, bytes: Number(opened.size) || 0, error: null };
+            }
+            const chunks = [];
+            let total = 0;
+            const buffer = Buffer.allocUnsafe(Math.min(65536, Math.max(1, opened.size)));
+            while (total <= MAX_SKILL_FILE_BYTES) {
+                const n = fsImpl.readSync(fd, buffer, 0, buffer.length, null);
+                if (n <= 0) break;
+                total += n;
+                if (total > MAX_SKILL_FILE_BYTES) {
+                    return { kind: 'too_large', sha256: null, bytes: total, error: null };
+                }
+                chunks.push(Buffer.from(buffer.subarray(0, n)));
+            }
+            const raw = Buffer.concat(chunks, total);
+            return {
+                kind: 'file',
+                sha256: crypto.createHash('sha256').update(raw).digest('hex'),
+                bytes: raw.length,
+                error: null
+            };
+        }
+        const raw = fsImpl.readFileSync(filePath);
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
+        if (buf.length > MAX_SKILL_FILE_BYTES) {
+            return { kind: 'too_large', sha256: null, bytes: buf.length, error: null };
+        }
+        return {
+            kind: 'file',
+            sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+            bytes: buf.length,
+            error: null
+        };
+    } catch (error) {
+        return { kind: 'error', sha256: null, bytes: 0, error: error?.code || error?.message || String(error) };
+    } finally {
+        if (fd !== undefined && typeof fsImpl.closeSync === 'function') {
+            try { fsImpl.closeSync(fd); } catch (_error) { /* ignore */ }
+        }
+    }
+}
+
+function measureSkillsSync(projectRoot = PROJECT_ROOT, options = {}) {
+    const fsImpl = options.fs || fs;
+    const homeDirectory = options.homeDirectory || os.homedir();
+    const skillsRoot = path.join(projectRoot, 'skills');
+    const result = {
+        repoSkillsExist: false,
+        skills: [],
+        mirrorsChecked: [],
+        inSyncCount: 0,
+        drifted: [],
+        error: null
+    };
+    let rootStat;
+    try {
+        rootStat = fsImpl.lstatSync(skillsRoot);
+    } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return result;
+        result.error = error?.code || error?.message || String(error);
+        return result;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return result;
+    let entries;
+    try {
+        entries = fsImpl.readdirSync(skillsRoot).sort();
+    } catch (error) {
+        result.error = error?.code || error?.message || String(error);
+        return result;
+    }
+
+    const repoSkills = [];
+    for (const name of entries) {
+        if (!name || name.startsWith('.')) continue;
+        const skillDir = path.join(skillsRoot, name);
+        let dirStat;
+        try {
+            dirStat = fsImpl.lstatSync(skillDir);
+        } catch (_error) {
+            continue;
+        }
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+        const repoDoc = readSkillFileReadOnly(path.join(skillDir, 'SKILL.md'), fsImpl);
+        if (repoDoc.kind !== 'file') continue;
+        repoSkills.push({ name, sha256: repoDoc.sha256 });
+    }
+    result.repoSkillsExist = repoSkills.length > 0;
+    result.skills = repoSkills.map(item => item.name);
+    if (repoSkills.length === 0) return result;
+
+    const candidateMirrors = Array.isArray(options.mirrorDirs)
+        ? options.mirrorDirs
+        : (homeDirectory ? SKILL_MIRROR_RELATIVE_DIRS.map(rel => path.join(homeDirectory, rel)) : []);
+
+    for (const mirrorDir of candidateMirrors) {
+        if (!mirrorDir) continue;
+        let mirrorStat;
+        try {
+            mirrorStat = fsImpl.lstatSync(mirrorDir);
+        } catch (_error) {
+            continue;
+        }
+        if (mirrorStat.isSymbolicLink() || !mirrorStat.isDirectory()) continue;
+        const maskedMirror = maskPath(mirrorDir, homeDirectory);
+        result.mirrorsChecked.push(maskedMirror);
+
+        for (const skill of repoSkills) {
+            const installedDir = path.join(mirrorDir, skill.name);
+            let installedStat;
+            try {
+                installedStat = fsImpl.lstatSync(installedDir);
+            } catch (error) {
+                if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue;
+                result.drifted.push({
+                    skill: skill.name,
+                    mirror: maskedMirror,
+                    reason: 'unreadable'
+                });
+                continue;
+            }
+            if (installedStat.isSymbolicLink() || !installedStat.isDirectory()) {
+                result.drifted.push({
+                    skill: skill.name,
+                    mirror: maskedMirror,
+                    reason: installedStat.isSymbolicLink() ? 'symlink' : 'not_directory'
+                });
+                continue;
+            }
+            const installedDoc = readSkillFileReadOnly(path.join(installedDir, 'SKILL.md'), fsImpl);
+            if (installedDoc.kind !== 'file') {
+                result.drifted.push({
+                    skill: skill.name,
+                    mirror: maskedMirror,
+                    reason: installedDoc.kind === 'missing' ? 'missing_skill_md' : installedDoc.kind
+                });
+                continue;
+            }
+            if (installedDoc.sha256 !== skill.sha256) {
+                result.drifted.push({
+                    skill: skill.name,
+                    mirror: maskedMirror,
+                    reason: 'content_drift'
+                });
+            } else {
+                result.inSyncCount += 1;
+            }
+        }
+    }
+    return result;
+}
+
+function evaluateSkillsSync(info) {
+    const state = info || {};
+    if (state.error) {
+        return makeCheck(
+            'warn',
+            '技能副本同步',
+            `无法检查 skills 同步状态: ${truncatedText(maskTextPaths(state.error), 120)}`,
+            SKILLS_SYNC_HINT
+        );
+    }
+    if (!state.repoSkillsExist) {
+        return makeCheck('ok', '技能副本同步', '仓库未包含可比对的 skills/*/SKILL.md');
+    }
+    const drifted = Array.isArray(state.drifted) ? state.drifted : [];
+    if (drifted.length === 0) {
+        const mirrors = Array.isArray(state.mirrorsChecked) ? state.mirrorsChecked.length : 0;
+        if (mirrors === 0) {
+            return makeCheck('ok', '技能副本同步', '未发现本机 skill 安装副本，已跳过同步对比');
+        }
+        return makeCheck('ok', '技能副本同步', `已检查 ${mirrors} 处本机目录，skill 副本与仓库一致`);
+    }
+    const names = [...new Set(drifted.map(item => item?.skill).filter(Boolean))];
+    const mirrors = [...new Set(drifted.map(item => item?.mirror).filter(Boolean))];
+    const shownNames = names.slice(0, 4).join('、') + (names.length > 4 ? ` 等 ${names.length} 项` : '');
+    const mirrorText = mirrors.length ? `（目录 ${mirrors.join('、')}）` : '';
+    return makeCheck(
+        'warn',
+        '技能副本同步',
+        `检测到 ${drifted.length} 处本机 skill 副本与仓库 skills/*/SKILL.md 存在漂移：${shownNames}${mirrorText}`,
+        SKILLS_SYNC_HINT
+    );
+}
+
+// ═══════════════════════════════════════════════════════
 // 聚合与输出
 // ═══════════════════════════════════════════════════════
 
@@ -1861,6 +2083,11 @@ async function runDoctor(options = {}) {
     checks.push(...safeCollect('论文台账体积', () => {
         const ledger = evaluatePapersLedgerSize(deps.measurePapersLedger());
         return ledger.ok === 'ok' ? [] : [ledger];
+    }));
+    // 只在检测到本机 skill 副本与仓库 skills/*/SKILL.md 漂移时增加一行提醒；健康配置的体检项数量保持原样。
+    checks.push(...safeCollect('技能副本同步', () => {
+        const sync = evaluateSkillsSync(deps.measureSkillsSync());
+        return sync.ok === 'ok' ? [] : [sync];
     }));
     checks.push(...safeCollect('博客仓库', () => evaluateBlogRepo({
         ...deps.inspectBlog(env),
@@ -1957,6 +2184,9 @@ module.exports = {
     DISK_SPACE_WARN_PERCENT,
     PAPERS_LEDGER_WARN_BYTES,
     PAPERS_LEDGER_COMPACT_COMMAND,
+    MAX_SKILL_FILE_BYTES,
+    SKILL_MIRROR_RELATIVE_DIRS,
+    SKILLS_SYNC_HINT,
     USAGE,
     makeCheck,
     maskPath,
@@ -2001,6 +2231,8 @@ module.exports = {
     evaluateDiskSpace,
     measurePapersLedgerSize,
     evaluatePapersLedgerSize,
+    measureSkillsSync,
+    evaluateSkillsSync,
     resolveBlogRepoPath,
     pathKind,
     unquoteGitPath,

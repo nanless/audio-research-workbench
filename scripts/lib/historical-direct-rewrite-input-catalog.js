@@ -25,7 +25,7 @@ const ARXIV_ID_RE = /^\d{4}\.\d{4,5}$/;
 const SAFE_NAME_RE = /^(?!current\.json$)[a-z0-9][a-z0-9._-]{0,159}\.json$/;
 const MAX_MANIFEST_BYTES = 128 * 1024 * 1024;
 const BLOCKED_CROSS_VERSION_RELATION = 'author-prior-preprint-with-different-title';
-const AUTHORIZED_PRIOR_PREPRINT_PAPER_ID = 'conference:icml:2026:openreview-forum-id:n1mAjfRDZ6';
+const { AUTHORIZED_PRIOR_PREPRINT_PAPER_ID } = alternatePdfApi;
 const PRIOR_PREPRINT_DISCLOSURE_CONTRACT = codec.contract('historical-author-prior-preprint-disclosure');
 
 class HistoricalDirectRewriteInputCatalogError extends Error {

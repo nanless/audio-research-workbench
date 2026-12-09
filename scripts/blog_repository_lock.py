@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """博客 Git 仓库各写入方共用的锁，绑定到 inode。"""
 
+import argparse
 import errno
 import hashlib
 import json
 import math
 import os
+import select
+import signal
 import socket
 import stat
 import subprocess
@@ -696,8 +699,11 @@ def assert_blog_lock_held(lock_path=None, *, require_active=False):
             raise BlogRepositoryLockError('共享博客锁已被移除，当前进程已失去所有权') from exc
         if replay['directoryIdentity'] != current['directoryIdentity'] \
                 or not replay.get('owner') or not replay['owner'].get('record') \
+                or not current.get('owner') or not current['owner'].get('record') \
+                or replay['owner']['identity'] != current['owner']['identity'] \
+                or replay['owner']['bytesSha256'] != current['owner']['bytesSha256'] \
                 or replay['owner']['record']['token'] != current['owner']['record']['token']:
-            raise BlogRepositoryLockError('共享博客锁身份已变更，当前进程已失去所有权')
+            raise BlogRepositoryLockError('共享博客锁身份已变更，文件身份发生变化，当前进程已失去所有权')
         return replay
 
 
@@ -759,7 +765,238 @@ def shared_blog_repository_lock(blog_repo, *, owner='paper-digest-publisher',
             pass
 
 
+def _atomic_write_ipc_json(target_path, payload):
+    """原子写出 IPC 状态 JSON（0600），保证父进程只读到完整字节。"""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+    tmp = target.with_name(f'.{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        _write_all(fd, raw)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, target)
+
+
+def _emit_ipc(payload, file_path=None):
+    if file_path:
+        _atomic_write_ipc_json(file_path, payload)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + '\n')
+    sys.stdout.flush()
+
+
+def hold_blog_repository_lock(
+    blog_repo,
+    *,
+    owner=None,
+    timeout_seconds=30.0,
+    stale_seconds=2 * 60 * 60,
+    ready_file=None,
+    done_file=None,
+    release_file=None,
+    parent_pid=None,
+    watch_stdin=True,
+    poll_interval=0.02,
+):
+    """长驻托管持锁模式：持有共享博客锁并自动续租，父进程关闭 stdin、发 SIGTERM 或写释放标记时安全解锁。"""
+    if owner is None or not str(owner).strip():
+        owner = f'blog-lock-helper:{os.getpid()}'
+    if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) \
+            or not math.isfinite(timeout_seconds) or timeout_seconds <= 0 or timeout_seconds > 24 * 60 * 60:
+        raise ValueError('timeout_seconds 必须为 (0, 86400] 的有限数值')
+    if not isinstance(stale_seconds, (int, float)) or isinstance(stale_seconds, bool) \
+            or not math.isfinite(stale_seconds) or stale_seconds < 0.05 or stale_seconds > 24 * 60 * 60:
+        raise ValueError('stale_seconds 必须为 [0.05, 86400] 的有限数值')
+
+    stop = threading.Event()
+    stop_reason = {'reason': None}
+
+    def _request_stop(reason):
+        if stop_reason['reason'] is None:
+            stop_reason['reason'] = reason
+        stop.set()
+
+    prev_sigterm = None
+    prev_sigint = None
+    can_install_signals = threading.current_thread() is threading.main_thread()
+    if can_install_signals:
+        def _handle_signal(signum, _frame):
+            _request_stop(f'signal:{signum}')
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+
+    stdin_fd = None
+    if watch_stdin:
+        try:
+            candidate_fd = sys.stdin.fileno()
+            if isinstance(candidate_fd, int) and candidate_fd >= 0:
+                stdin_fd = candidate_fd
+        except (AttributeError, OSError, ValueError):
+            stdin_fd = None
+    stdin_buf = b''
+
+    acquired = False
+    try:
+        try:
+            with shared_blog_repository_lock(
+                blog_repo,
+                owner=str(owner),
+                timeout_seconds=float(timeout_seconds),
+                stale_seconds=float(stale_seconds),
+            ) as lock_path:
+                acquired = True
+                snap = assert_blog_lock_held(lock_path, require_active=True)
+                rec = (snap.get('owner') or {}).get('record') or {}
+                ready_payload = {
+                    'status': 'acquired',
+                    'lockPath': str(lock_path),
+                    'pid': rec.get('pid'),
+                    'owner': rec.get('owner'),
+                    'token': rec.get('token'),
+                    'ownerSha256': rec.get('ownerSha256'),
+                    'bootTime': rec.get('bootTime'),
+                    'pidStartTime': rec.get('pidStartTime'),
+                    'heartbeatAt': rec.get('heartbeatAt'),
+                    'leaseSeconds': rec.get('leaseSeconds'),
+                }
+                _emit_ipc(ready_payload, ready_file)
+                release_marker = Path(release_file) if release_file else None
+                stack = _holder_stack()
+                holder = stack[-1] if stack else None
+                step = max(0.005, min(0.1, float(poll_interval)))
+                while not stop.is_set():
+                    if stdin_fd is not None:
+                        try:
+                            readable, _, _ = select.select([stdin_fd], [], [], step)
+                        except InterruptedError:
+                            readable = []
+                        except (OSError, ValueError):
+                            _request_stop('stdin-error')
+                            break
+                        if readable:
+                            try:
+                                chunk = os.read(stdin_fd, 256)
+                            except InterruptedError:
+                                chunk = None
+                            except OSError:
+                                _request_stop('stdin-error')
+                                break
+                            if chunk == b'':
+                                _request_stop('stdin-eof')
+                                break
+                            if chunk:
+                                stdin_buf += chunk
+                                while b'\n' in stdin_buf:
+                                    raw_line, stdin_buf = stdin_buf.split(b'\n', 1)
+                                    cmd = raw_line.decode('utf-8', errors='ignore').strip().lower()
+                                    if cmd in ('release', 'unlock', 'quit', 'exit'):
+                                        _request_stop(f'stdin:{cmd}')
+                                        break
+                                if stop.is_set():
+                                    break
+                    else:
+                        if stop.wait(step):
+                            break
+                    if release_marker is not None and release_marker.exists():
+                        _request_stop('release-file')
+                        break
+                    if isinstance(parent_pid, int) and parent_pid > 1:
+                        try:
+                            os.kill(parent_pid, 0)
+                        except ProcessLookupError:
+                            _request_stop('parent-exited')
+                            break
+                        except PermissionError:
+                            pass
+                    if holder is not None:
+                        with holder['guard']:
+                            if holder['state']['error'] is not None:
+                                _request_stop('heartbeat-error')
+                                break
+        except TimeoutError as exc:
+            err_payload = {
+                'status': 'error',
+                'errorType': 'TimeoutError',
+                'message': str(exc),
+            }
+            _emit_ipc(err_payload, done_file if acquired else ready_file)
+            return 3
+        except BlogRepositoryLockError as exc:
+            err_payload = {
+                'status': 'error',
+                'errorType': 'BlogRepositoryLockError',
+                'message': str(exc),
+            }
+            _emit_ipc(err_payload, done_file if acquired else ready_file)
+            return 2
+        except Exception as exc:
+            err_payload = {
+                'status': 'error',
+                'errorType': type(exc).__name__,
+                'message': str(exc),
+            }
+            _emit_ipc(err_payload, done_file if acquired else ready_file)
+            return 1
+        done_payload = {
+            'status': 'released',
+            'reason': stop_reason['reason'] or 'normal',
+        }
+        _emit_ipc(done_payload, done_file)
+        return 0
+    finally:
+        if can_install_signals:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog='blog_repository_lock.py',
+        description='博客 Git 仓库共享锁托管助手（支持 --hold 长驻续租与 stdin EOF / SIGTERM 自动释放）',
+        allow_abbrev=False,
+    )
+    parser.add_argument('--hold', action='store_true', required=True, help='获取并持续持有共享博客锁直到 stdin EOF 或 SIGTERM')
+    parser.add_argument('--blog-repo', required=True, help='博客 Git 仓库绝对路径')
+    parser.add_argument('--owner', default=None, help='持锁者身份标识')
+    parser.add_argument('--timeout', type=float, default=30.0, help='获取锁等待超时秒数')
+    parser.add_argument('--stale', type=float, default=float(2 * 60 * 60), help='锁租约秒数（心跳周期为 min(30, stale/3)）')
+    parser.add_argument('--ready-file', default=None, help='原子写出持锁就绪/失败状态的 JSON 文件路径')
+    parser.add_argument('--done-file', default=None, help='原子写出释放/异常状态的 JSON 文件路径')
+    parser.add_argument('--release-file', default=None, help='检测到该文件出现后立即安全释放锁')
+    parser.add_argument('--parent-pid', type=int, default=None, help='父进程 PID；父进程退出时自动释放锁')
+    parser.add_argument('--no-stdin-watch', action='store_true', help='仅用于特殊调试：不监听 stdin EOF')
+    args = parser.parse_args(argv)
+    return hold_blog_repository_lock(
+        args.blog_repo,
+        owner=args.owner,
+        timeout_seconds=args.timeout,
+        stale_seconds=args.stale,
+        ready_file=args.ready_file,
+        done_file=args.done_file,
+        release_file=args.release_file,
+        parent_pid=args.parent_pid,
+        watch_stdin=not args.no_stdin_watch,
+    )
+
+
 __all__ = [
     'BlogRepositoryLockError', 'CONTRACT', 'LOCK_NAME', 'PRIVATE_DIRNAME',
-    'assert_blog_lock_held', 'shared_blog_repository_lock', 'shared_lock_root',
+    'assert_blog_lock_held', 'hold_blog_repository_lock', 'main',
+    'shared_blog_repository_lock', 'shared_lock_root',
 ]
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

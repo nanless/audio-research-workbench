@@ -3,13 +3,20 @@
 
 const { requireExternalRuntime } = require('./env-loader.js');
 
-const USAGE = 'projection --dry-run|--apply --plan-file ABS --inventory-file ABS --output-name NAME | aggregate --dry-run|--apply --plan-file ABS --registry-file ABS --projection-file ABS (--daily YYYY-MM-DD|--conference KEY)';
-function parsePairs(argv, fields) {
+const USAGE = 'projection --dry-run|--apply --plan-file ABS --inventory-file ABS --output-name NAME [--scoped] [--arxiv-only] | aggregate --dry-run|--apply --plan-file ABS --registry-file ABS --projection-file ABS (--daily YYYY-MM-DD|--conference KEY)';
+function parsePairs(argv, fields, booleanFlags = []) {
     const values = {};
-    for (let index = 0; index < argv.length; index += 2) {
-        const flag = argv[index]; const value = argv[index + 1];
+    for (let index = 0; index < argv.length; index += 1) {
+        const flag = argv[index];
+        if (booleanFlags.includes(flag)) {
+            if (Object.hasOwn(values, flag)) throw new Error(`Use ${USAGE}`);
+            values[flag] = true;
+            continue;
+        }
+        const value = argv[index + 1];
         if (!fields.includes(flag) || value === undefined || Object.hasOwn(values, flag)) throw new Error(`Use ${USAGE}`);
         values[flag] = value;
+        index += 1;
     }
     return values;
 }
@@ -18,9 +25,17 @@ function parseArgs(argv) {
     const command = argv[0]; const mode = argv[1];
     if (!['projection', 'aggregate'].includes(command) || !['--dry-run', '--apply'].includes(mode)) throw new Error(`Use ${USAGE}`);
     if (command === 'projection') {
-        const values = parsePairs(argv.slice(2), ['--plan-file', '--inventory-file', '--output-name']);
+        const values = parsePairs(argv.slice(2), ['--plan-file', '--inventory-file', '--output-name'], ['--scoped', '--arxiv-only']);
         if (!absolute(values['--plan-file']) || !absolute(values['--inventory-file']) || !/^[a-z0-9][a-z0-9._-]{0,159}\.json$/.test(values['--output-name'] || '')) throw new Error(`Use ${USAGE}`);
-        return { command, apply: mode === '--apply', planFile: values['--plan-file'], inventoryFile: values['--inventory-file'], outputName: values['--output-name'] };
+        return {
+            command,
+            apply: mode === '--apply',
+            planFile: values['--plan-file'],
+            inventoryFile: values['--inventory-file'],
+            outputName: values['--output-name'],
+            scoped: values['--scoped'] === true,
+            arxivOnly: values['--arxiv-only'] === true
+        };
     }
     const values = parsePairs(argv.slice(2), ['--plan-file', '--registry-file', '--projection-file', '--daily', '--conference']);
     if (!absolute(values['--plan-file']) || !absolute(values['--registry-file']) || !absolute(values['--projection-file'])
@@ -37,7 +52,12 @@ function main(argv = process.argv.slice(2), runtime = {}) {
     const read = filename => require('./lib/historical-conference-page-projections.js').readStableJson(filename, 'direct aggregate CLI input').value;
     if (options.command === 'projection') {
         const plan = read(options.planFile); const inventory = read(options.inventoryFile);
-        const projection = api.buildAggregateProjection({ plan, inventory });
+        const projection = api.buildAggregateProjection({
+            plan,
+            inventory,
+            ...(options.scoped ? { scoped: true } : {}),
+            ...(options.arxivOnly ? { arxivOnly: true } : {})
+        });
         const output = { status: options.apply ? 'written' : 'dry-run',
             conferenceTaskCoverage: projection.conferenceTaskCoverage, projection };
         if (options.apply) output.output = api.writeAggregateProjection({ root: Config.FILES.historicalDirectAggregateProjectionDir,
