@@ -1258,6 +1258,449 @@ function isValidFirstPartyLeadClause(leadClause) {
     return true;
 }
 
+const SHARED_TRAILING_PLURAL_AFFIRMATIVE_RE = /^[)\]}.,\s]*(?:are|were|have\s+been|can\s+be)\s+(?:(?:both|all|now|hereby|jointly|also)\s+)?(?:(?:publicly|openly|freely)\s+)?(?:available|accessible|released|published|open[- ]sourced|hosted|provided|shared)\b/i;
+
+const PAPER_IDENTITY_STOPWORDS = new Set([
+    'abstract', 'introduction', 'related', 'work', 'background', 'method', 'methods', 'methodology',
+    'approach', 'model', 'models', 'system', 'systems', 'framework', 'frameworks', 'architecture',
+    'experiment', 'experiments', 'evaluation', 'results', 'discussion', 'conclusion', 'conclusions',
+    'appendix', 'references', 'acknowledgment', 'acknowledgments', 'acknowledgement', 'acknowledgements',
+    'keywords', 'index', 'terms', 'table', 'figure', 'section', 'paper', 'study', 'article', 'preprint',
+    'note', 'warning', 'summary', 'overview', 'details', 'title', 'author', 'authors', 'arxiv',
+    'code', 'codebase', 'implementation', 'software', 'repository', 'repo', 'github', 'gitlab',
+    'huggingface', 'modelscope', 'dataset', 'datasets', 'corpus', 'corpora', 'benchmark', 'benchmarks',
+    'demo', 'demos', 'project', 'page', 'homepage', 'website', 'link', 'links', 'url', 'urls',
+    'official', 'public', 'open', 'source', 'opensource', 'release', 'availability', 'reproducibility',
+    'audio', 'speech', 'music', 'sound', 'voice', 'video', 'text', 'image', 'vision', 'language',
+    'multimodal', 'omnimodal', 'acoustic', 'neural', 'deep', 'learning', 'towards', 'toward',
+    'unified', 'efficient', 'fast', 'large', 'small', 'scalable', 'robust', 'streaming', 'realtime',
+    'zeroshot', 'fewshot', 'endtoend', 'transformer', 'diffusion', 'codec', 'vocoder', 'encoder',
+    'decoder', 'tokenizer', 'embedding', 'embeddings', 'representation', 'representations',
+    'synthesis', 'recognition', 'generation', 'enhancement', 'separation', 'detection', 'classification',
+    'understanding', 'alignment', 'adaptation', 'foundation', 'pretrained', 'baseline', 'baselines',
+    'toolkit', 'toolkits', 'library', 'package', 'pipeline', 'module', 'algorithm', 'analysis',
+    'training', 'inference', 'decoding', 'encoding', 'captioning', 'diarization', 'transcription',
+    'translation', 'conversion', 'cloning', 'editing', 'retrieval', 'watermarking', 'localization'
+]);
+
+const KNOWN_EXTERNAL_TOOLKIT_SLUGS = new Set([
+    'whisper', 'whisperx', 'fasterwhisper', 'whispercpp',
+    'qwen', 'qwenaudio', 'qwen2audio', 'qwen25omni', 'qwenomni',
+    'audioldm', 'audioldm2', 'speechbrain', 'espnet', 'fairseq', 'torchaudio', 'kaldi', 'nemo',
+    'encodec', 'soundstream', 'descriptaudiocodec', 'dac', 'speechtokenizer', 'mimi',
+    'hubert', 'wavlm', 'wav2vec', 'wav2vec2', 'xlsr', 'mms', 'clap', 'beats', 'ast',
+    'bigvgan', 'hifigan', 'vocos', 'demucs', 'htdemucs', 'pyannote', 'pyannoteaudio',
+    'musicgen', 'audiogen', 'audiocraft', 'bark', 'valle', 'cosyvoice', 'f5tts', 'matchatts',
+    'styletts', 'styletts2', 'librispeech', 'libritts', 'vctk', 'ljspeech', 'commonvoice',
+    'audiocaps', 'clotho', 'audioset', 'esc50', 'musdb', 'musdb18', 'voxceleb', 'voxceleb1',
+    'voxceleb2', 'iemocap', 'timit', 'audiobench', 'mmeb',
+    'fishspeech', 'chattts', 'parlertts', 'seamless', 'seamlessm4t', 'moshi', 'minicpm',
+    'llama', 'llama2', 'llama3', 'mistral', 'deepseek', 'gemma', 'bert', 'roberta', 't5', 'clip', 'siglip',
+    'pytorch', 'tensorflow', 'transformers', 'diffusers', 'accelerate', 'deepspeed', 'vllm',
+    'ffmpeg', 'librosa', 'sox', 'scipy', 'numpy', 'gradio', 'streamlit'
+]);
+
+const PAPER_IDENTITY_CONSUMPTION_VERB_RE = /\b(?:uses?|used|using|utiliz(?:e[ds]?|ing)|adopt(?:s|ed|ing)?|reus(?:e[ds]?|ing)|builds?\s+on|built\s+on|based\s+on|adapted\s+from|trained\s+on|initializ(?:e[ds]?|ing)|download(?:s|ed|ing)?|obtain(?:s|ed|ing)?|load(?:s|ed|ing)?|evaluat(?:e[ds]?|ing)|compar(?:e[ds]?|ing)|follow(?:s|ed|ing)?|employ(?:s|ed|ing)?|leverag(?:e[ds]?|ing))\b/i;
+
+function canonicalIdentitySlug(value) {
+    return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function escapeRegExpLiteral(value) {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isDistinctivePaperIdentityName(rawName) {
+    const name = String(rawName || '').trim();
+    if (!name || name.length < 3 || name.length > 42) return false;
+    if (!/^[A-Za-z]/.test(name)) return false;
+    if (/https?:\/\//i.test(name) || /[@/\\]/.test(name)) return false;
+    const words = name.split(/\s+/).filter(Boolean);
+    if (words.length < 1 || words.length > 3) return false;
+    if (words.some(word => !/^[A-Za-z][A-Za-z0-9._+-]*$/.test(word))) return false;
+    const slug = canonicalIdentitySlug(name);
+    if (slug.length < 4 || PAPER_IDENTITY_STOPWORDS.has(slug)) return false;
+    if (words.length === 1 && /^[a-z]+$/.test(name) && name.length < 6) return false;
+    if (words.every(word => PAPER_IDENTITY_STOPWORDS.has(canonicalIdentitySlug(word)))) return false;
+    if (/^(?:icassp|interspeech|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|aaai|ijcai|dcase|ismir|waspaa|asru|slt|eusipco|ieee|acm)(?:20\d{2})?$/i.test(slug)) {
+        return false;
+    }
+    return true;
+}
+
+function extractRepoNameFromUrl(url) {
+    try {
+        const parsed = new URL(url);
+        const host = parsed.hostname.toLowerCase();
+        const segs = parsed.pathname.split('/').filter(Boolean);
+        if (host === 'github.com' || host === 'gitlab.com') {
+            return segs.length >= 2 ? segs[1].replace(/\.git$/i, '') : '';
+        }
+        if (host === 'huggingface.co') {
+            if (segs[0] === 'datasets' || segs[0] === 'spaces') {
+                return segs.length >= 3 ? segs[2] : '';
+            }
+            return segs.length >= 2 ? segs[1] : '';
+        }
+        if (host === 'modelscope.cn') {
+            if (segs[0] === 'models' || segs[0] === 'datasets' || segs[0] === 'studios') {
+                return segs.length >= 3 ? segs[2] : '';
+            }
+            return segs.length >= 2 ? segs[1] : '';
+        }
+    } catch {
+        return '';
+    }
+    return '';
+}
+
+function repoMatchesPaperIdentity(url, identityName) {
+    const repoName = extractRepoNameFromUrl(url);
+    if (!repoName) return false;
+    const idSlug = canonicalIdentitySlug(identityName);
+    const rawRepoSlug = canonicalIdentitySlug(repoName);
+    if (idSlug.length < 4 || rawRepoSlug.length < 4) return false;
+    if (PAPER_IDENTITY_STOPWORDS.has(rawRepoSlug) || KNOWN_EXTERNAL_TOOLKIT_SLUGS.has(rawRepoSlug)) {
+        return false;
+    }
+    if (rawRepoSlug === idSlug) return true;
+    const strippedRepo = repoName.replace(/(?:[-_.](?:code|codebase|official|repo|repository|pytorch|torch|jax|release|model|models|weights?|ckpt|checkpoints?|dataset|datasets|data|bench|benchmark|eval|demo|project|github|io|public|open|source|v\d+(?:\.\d+)*))+$/i, '');
+    const strippedRepoSlug = canonicalIdentitySlug(strippedRepo);
+    if (strippedRepoSlug.length >= 4 && !PAPER_IDENTITY_STOPWORDS.has(strippedRepoSlug)
+        && !KNOWN_EXTERNAL_TOOLKIT_SLUGS.has(strippedRepoSlug)
+        && strippedRepoSlug === idSlug) {
+        return true;
+    }
+    const idBaseStem = idSlug.replace(/v?\d+(?:\.\d+)*$/, '');
+    if (idBaseStem.length >= 6 && idBaseStem !== idSlug
+        && !PAPER_IDENTITY_STOPWORDS.has(idBaseStem)
+        && !KNOWN_EXTERNAL_TOOLKIT_SLUGS.has(idBaseStem)
+        && (rawRepoSlug === idBaseStem || strippedRepoSlug === idBaseStem)) {
+        return true;
+    }
+    return false;
+}
+
+const NON_AUTHORSHIP_TITLE_SUBTITLE_RE = /\b(?:empirical\s+(?:analysis|study|evaluation|investigation)|(?:a\s+)?(?:comprehensive\s+)?(?:evaluation|benchmarking|benchmark\s+study|analysis|study|survey|review|audit|reassessment|reproduction|replication|revisiting|probing|dissecting|understanding|investigating|exploring|comparing|comparison)\s+(?:of|on|for|into|across)|evaluat(?:ing|ion)\b[^\n]{0,80}\bon\b|revisiting\b|a\s+(?:critical\s+)?(?:survey|review|overview|study|analysis|benchmark\s+of)|how\s+(?:well|does|do)\b|when\s+does\b|why\s+does\b|what\s+makes\b|does\s+[A-Z])/i;
+const NON_AUTHORSHIP_TITLE_LEAD_RE = /^(?:Evaluating|Benchmarking|Analyzing|Analysing|Probing|Auditing|Revisiting|Comparing|Studying|Exploring|Investigating|Understanding|Survey|A\s+Survey|Review|A\s+Review|Empirical\s+(?:Analysis|Study|Evaluation)|On\s+the)\b/i;
+const HEADER_AUTHOR_OR_AFFILIATION_RE = /(?:@|\b(?:University|Institute|Department|Laboratory|Lab|College|School\s+of|Affiliation|Corresponding\s+author|Equal\s+contribution|Google|Microsoft|Meta|Amazon|Alibaba|Tencent|ByteDance|NVIDIA|Apple)\b|^[A-Z][A-Za-z.'’-]+\s+[A-Z][A-Za-z.'’-]+(?:\d|[*†‡§])?\s*,\s*[A-Z][A-Za-z.'’-]+\s+[A-Z][A-Za-z.'’-]+)/;
+
+function extractHeaderTitleIdentities(source) {
+    const text = String(source || '');
+    if (!text) return [];
+    const headerStopMatch = /\r?\n[ \t]*(?:Abstract\b|ABSTRACT\b|1\.?[ \t]+Introduction\b|I\.?[ \t]+INTRODUCTION\b|References\b|REFERENCES\b)/.exec(text);
+    const headerLimit = Math.min(text.length, 1600, headerStopMatch ? headerStopMatch.index : 1600);
+    const header = text.slice(0, headerLimit);
+    if (/^\s*(?:>|<!--|```|~~~)/.test(header)
+        || /^\s*(?:other\s+authors?\s+wrote|quoted\s+from|baseline|prior\s+work|cited\s+(?:paper|work))\b/i.test(header)) {
+        return [];
+    }
+    const identities = [];
+    const seen = new Set();
+    let offset = 0;
+    let skippedMetaLines = 0;
+    let titleLinesSeen = 0;
+    const lines = header.split('\n');
+    for (const rawLine of lines) {
+        const lineStart = offset;
+        const lineEnd = lineStart + rawLine.length;
+        offset = lineEnd + 1;
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+            if (titleLinesSeen > 0) break;
+            continue;
+        }
+        if (/^(?:\\paperlinks|https?:\/\/|arXiv:|preprint|published\s+as|accepted\s+at|proceedings\s+of|copyright|©|>|<!--)/i.test(trimmed)) {
+            if (titleLinesSeen > 0) break;
+            skippedMetaLines += 1;
+            if (skippedMetaLines > 3) break;
+            continue;
+        }
+        if (/https?:\/\//i.test(trimmed) || HEADER_AUTHOR_OR_AFFILIATION_RE.test(trimmed)) {
+            break;
+        }
+        titleLinesSeen += 1;
+        if (titleLinesSeen > 3) break;
+        if (THIRD_PARTY_RESOURCE.test(trimmed) || hasNotReleasedContext(trimmed)
+            || INLINE_CITATION_RE.test(trimmed) || /\bet\s+al\b/i.test(trimmed)) {
+            continue;
+        }
+        const colonMatch = /^([A-Za-z][A-Za-z0-9._+-]{1,36}(?:[ \t]+[A-Za-z][A-Za-z0-9._+-]{1,20}){0,2})(?:\s*:\s*|\s+[—–-]\s+)([A-Z][^\n]{10,})$/.exec(trimmed);
+        if (colonMatch) {
+            const candidateName = colonMatch[1].trim();
+            const subtitle = colonMatch[2].trim();
+            const subtitleWords = subtitle.split(/\s+/).filter(Boolean);
+            if (subtitleWords.length >= 3
+                && !NON_AUTHORSHIP_TITLE_SUBTITLE_RE.test(subtitle)
+                && !NON_AUTHORSHIP_TITLE_SUBTITLE_RE.test(trimmed)
+                && !isGenericResourceColonHeading(candidateName)
+                && isDistinctivePaperIdentityName(candidateName)) {
+                const slug = canonicalIdentitySlug(candidateName);
+                if (!seen.has(slug)) {
+                    seen.add(slug);
+                    identities.push({ name: candidateName, anchorStart: lineStart, anchorEnd: lineEnd, kind: 'title_prefix' });
+                }
+            }
+        }
+        const parenMatch = /^([^\n]{14,180})\(([A-Za-z][A-Za-z0-9._+-]{2,32})\)\s*$/.exec(trimmed);
+        if (parenMatch) {
+            const beforeParen = parenMatch[1].trim();
+            const candidateName = parenMatch[2].trim();
+            const prevWord = beforeParen.split(/\s+/).at(-1) || '';
+            const repeatsPrevWord = canonicalIdentitySlug(prevWord) === canonicalIdentitySlug(candidateName);
+            const evaluatedOnTarget = /\bon\s+[A-Za-z0-9._+-]+\s*$/i.test(beforeParen);
+            if (!repeatsPrevWord && !evaluatedOnTarget
+                && !NON_AUTHORSHIP_TITLE_LEAD_RE.test(trimmed)
+                && !NON_AUTHORSHIP_TITLE_SUBTITLE_RE.test(trimmed)
+                && isDistinctivePaperIdentityName(candidateName)) {
+                const slug = canonicalIdentitySlug(candidateName);
+                if (!seen.has(slug)) {
+                    seen.add(slug);
+                    identities.push({ name: candidateName, anchorStart: lineStart, anchorEnd: lineEnd, kind: 'title_acronym' });
+                }
+            }
+        }
+    }
+    return identities;
+}
+
+const TRAILING_THIRD_PARTY_ROLE_RE = /\b(?:as\s+(?:a|an|the|our)\s+(?:[a-z0-9-]+\s+){0,3}(?:baseline|benchmark|evaluation\s+(?:benchmark|dataset|corpus|set|suite|metric|model|system)|test\s+(?:set|benchmark|dataset)|reference\s+(?:model|system|baseline)|comparison\s+(?:model|system|baseline)|backbone|encoder|decoder|frontend|teacher|extractor|evaluator|judge|pre-?trained\s+model|existing\s+(?:model|system|method|framework|toolkit|benchmark|dataset)|prior\s+(?:model|system|method|work))|(?:for|as)\s+(?:comparison|benchmarking|evaluation|baseline|reference|ablation|background)|in\s+(?:Section|Sec\.?)\s+\d|from\s+(?:prior|previous|earlier)\s+work|originally\s+(?:proposed|introduced|developed|released)|(?:proposed|introduced|developed|released)\s+by\s+[A-Z][A-Za-z-]+)\b/i;
+
+function extractFirstPersonCreationIdentities(source, maxOffset) {
+    const text = String(source || '');
+    const refsMatch = /(?:^|\n)[ \t]*(?:References|REFERENCES)[ \t]*(?:\r?\n|$)/.exec(text);
+    const upper = Math.min(text.length, maxOffset, refsMatch ? refsMatch.index : text.length);
+    const windowText = text.slice(0, upper);
+    const creationRe = /(?:^|[.!?。]\s+|\r?\n)(?:In\s+this\s+(?:paper|work|study),?\s+)?([Ww]e\s+(?:(?:hereby|first|further|also|publicly|openly|freely)\s+)?(?:propose|present|introduce|develop|design|build|create|construct|release|open[- ]source)\s+(?:(?:a|an|the)\s+)?(?:(?:new|novel|unified|efficient|streaming|real[- ]time|lightweight|end[- ]to[- ]end|multimodal|omni[- ]modal|audio[- ]visual|zero[- ]shot|open[- ]source|public|first)\s+){0,4}(?:(?:framework|model|system|method|approach|architecture|benchmark|dataset|toolkit|library|pipeline|codec|vocoder|tokenizer)\s+(?:called|named)\s+)?([A-Z][A-Za-z0-9._+-]{2,36}))(?=(?:\s*[,.:;(]|\s+(?:at|on|in|for|that|which|to|as|is|are|and)\b|$))/g;
+    const identities = [];
+    for (const match of windowText.matchAll(creationRe)) {
+        const phrase = match[1];
+        const candidateName = match[2];
+        const anchorStart = match.index + match[0].indexOf(phrase);
+        const anchorEnd = anchorStart + phrase.length;
+        if (!isDistinctivePaperIdentityName(candidateName)) continue;
+        if (hasUnclosedFenceBefore(text, anchorStart)) continue;
+        const lineStart = text.lastIndexOf('\n', anchorStart - 1) + 1;
+        if (/^\s*>/.test(text.slice(lineStart, anchorStart))) continue;
+        // 检查完整所在句（而不仅是短前缀 phrase），拒绝把 “We introduce X as a strong baseline in Section 2”
+        // 或 “we present Y as our evaluation benchmark” 误认为作者自研方法。
+        const beforeSlice = text.slice(Math.max(0, anchorStart - 240), anchorStart);
+        const prevStopRel = Math.max(
+            beforeSlice.lastIndexOf('. '),
+            beforeSlice.lastIndexOf('.\n'),
+            beforeSlice.lastIndexOf('! '),
+            beforeSlice.lastIndexOf('? '),
+            beforeSlice.lastIndexOf('。'),
+            beforeSlice.lastIndexOf('\n\n')
+        );
+        const sentenceStart = prevStopRel < 0
+            ? Math.max(0, anchorStart - 240)
+            : Math.max(0, anchorStart - 240) + prevStopRel + (beforeSlice[prevStopRel] === '。' ? 1 : 2);
+        const afterSlice = text.slice(anchorEnd, Math.min(text.length, anchorEnd + 320));
+        const nextStopMatch = /(?:\.(?=\s|$)|[!?。]|\r?\n\s*\r?\n)/.exec(afterSlice);
+        const sentenceEnd = anchorEnd + (nextStopMatch ? nextStopMatch.index + nextStopMatch[0].length : afterSlice.length);
+        const fullSentence = text.slice(sentenceStart, sentenceEnd);
+        const afterNameInSentence = text.slice(anchorEnd, sentenceEnd);
+        const immediateTail = text.slice(anchorEnd, Math.min(text.length, anchorEnd + 48));
+        if (/^\s*(?:\[\d+|\([A-Z][A-Za-z-]+\s+(?:et\s+al\.?|&|and)?[^)\n]{0,20}(?:19|20)\d{2})/.test(immediateTail)) {
+            continue;
+        }
+        if (THIRD_PARTY_RESOURCE.test(fullSentence) || hasNotReleasedContext(fullSentence)
+            || INLINE_CITATION_RE.test(fullSentence) || /\bet\s+al\b/i.test(fullSentence)
+            || EXTERNAL_OWNERSHIP_RE.test(fullSentence)
+            || TRAILING_THIRD_PARTY_ROLE_RE.test(afterNameInSentence)) {
+            continue;
+        }
+        identities.push({ name: candidateName, anchorStart, anchorEnd, kind: 'first_person_creation' });
+    }
+    return identities;
+}
+
+// 文档页眉区与论文主标题名称匹配的官方仓库链接（如 `\paperlinksOmni2Vec (https://github.com/EIT-NLP/Omni2Vec)`、
+// `HumanOmni-Speaker: ...\nAuthors...\nhttps://github.com/HumanMLLM/HumanOmni-Speaker`）。
+function paperHeaderIdentityRepositoryMatch(source, token, start) {
+    if (!token || /\r?\n/.test(token)) return null;
+    const url = normalizePaperSourceRepositoryToken(token);
+    if (!url) return null;
+    const hostFacets = classifyRepositoryHostFacets(url);
+    if (!hostFacets) return null;
+    if (!isInHeaderOrAbstractRegion(source, start)) return null;
+    // 页眉链接只允许出现在文档开头 1600 字符内、Abstract 正文之前，且不在正文段落内部。
+    if (start > 1600) return null;
+    if (/(?:^|\r?\n)[ \t]*(?:Abstract|ABSTRACT)(?:\s*[.:—–-]|\s*\r?\n)/.test(source.slice(0, start))) {
+        return null;
+    }
+    const end = advanceEndPastUrlSuffix(source, start + token.length);
+    if (hasBlockingAttributionOrQuoteContext(source, start, end)) return null;
+    const lineStart = source.lastIndexOf('\n', start - 1) + 1;
+    const lineEndRaw = source.indexOf('\n', end);
+    const lineEnd = lineEndRaw < 0 ? source.length : lineEndRaw;
+    const beforeOnLine = source.slice(lineStart, start);
+    const afterOnLine = source.slice(end, lineEnd);
+    const headerPrefixMatch = /^\s*(?:[-*•·|]\s*)?(?:(?:\\paperlinks\s*)?([A-Za-z][A-Za-z0-9._+-]{2,36})\s*(?:[:(]\s*)?|(?:Official\s+)?(?:Code|Source[- ]code|Codebase|Implementation|Models?|Weights?|Datasets?|Project|Repositor(?:y|ies)|Repo|Links?|URL|Website|GitHub|GitLab|Hugging\s*Face|ModelScope)\s*(?:[:(]\s*)?)?$/i.exec(beforeOnLine);
+    if (!headerPrefixMatch) return null;
+    if (!/^\s*[)\]}.,;]*(?:\s*(?:[|·•]|\/(?=\s))\s*.*)?$/.test(afterOnLine)) return null;
+    if (THIRD_PARTY_RESOURCE.test(beforeOnLine) || hasNotReleasedContext(beforeOnLine)
+        || INLINE_CITATION_RE.test(beforeOnLine) || /\bet\s+al\b/i.test(beforeOnLine)
+        || EXTERNAL_OWNERSHIP_RE.test(beforeOnLine) || PAPER_IDENTITY_CONSUMPTION_VERB_RE.test(beforeOnLine)) {
+        return null;
+    }
+    if (THIRD_PARTY_RESOURCE.test(afterOnLine) || hasNotReleasedContext(afterOnLine)
+        || hasInlineUnavailableTag(afterOnLine) || INLINE_CITATION_RE.test(afterOnLine)
+        || /\bet\s+al\b/i.test(afterOnLine) || EXTERNAL_OWNERSHIP_RE.test(afterOnLine)) {
+        return null;
+    }
+    if (isBlockedByPrecedingColonHeading(source, lineStart, beforeOnLine.trim(), false)) return null;
+    const identities = extractHeaderTitleIdentities(source);
+    const matched = identities.find(identity => repoMatchesPaperIdentity(url, identity.name));
+    if (!matched) return null;
+    const explicitLabel = headerPrefixMatch[1] ? headerPrefixMatch[1].trim() : '';
+    if (explicitLabel && !isGenericResourceColonHeading(explicitLabel)
+        && canonicalIdentitySlug(explicitLabel) !== canonicalIdentitySlug(matched.name)
+        && !repoMatchesPaperIdentity(url, explicitLabel)) {
+        return null;
+    }
+    const demoPlatform = demoPlatformForToken(token);
+    if (hasFollowingResourceRetraction(source, end, hostFacets, { demoPlatform })
+        || hostFacets.some(facet => hasInlineTailRetraction(source, end, facet, { demoPlatform }))
+        || hasPrecedingResourceRetractionOrDeferral(source, Math.min(matched.anchorStart, lineStart), hostFacets, { demoPlatform })) {
+        return null;
+    }
+    const closeParen = beforeOnLine.trimEnd().endsWith('(') && source[end] === ')' ? 1 : 0;
+    const quoteStart = Math.min(matched.anchorStart, lineStart);
+    const quoteEnd = Math.max(matched.anchorEnd, end + closeParen);
+    if (quoteEnd - quoteStart > 1800) return null;
+    const quote = source.slice(quoteStart, quoteEnd).trim();
+    if (!quote || hasNotReleasedContext(quote) || hasInlineUnavailableTag(quote)) return null;
+    return { quote, facets: hostFacets };
+}
+
+function hasSentenceBlockingQuoteOrFenceContext(source, start, end) {
+    if (hasUnclosedFenceBefore(source, start)) return true;
+    const localBefore = source.slice(Math.max(0, start - 600), start);
+    if (localBefore.lastIndexOf('<!--') > localBefore.lastIndexOf('-->')) return true;
+    const curLineStart = source.lastIndexOf('\n', start - 1) + 1;
+    const curParaBreak = source.lastIndexOf('\n\n', start - 1);
+    const curParaStart = curParaBreak >= 0 ? curParaBreak + 2 : 0;
+    if (/^\s*['>]|^ {4}|<\/?(?:blockquote|pre|code)\b/im.test(source.slice(curParaStart, start))) return true;
+    const currentLinePrefix = source.slice(Math.max(curLineStart, start - 400), start);
+    if ((currentLinePrefix.match(/"/g) || []).length % 2 === 1) return true;
+    if ((currentLinePrefix.match(/`/g) || []).length % 2 === 1) return true;
+    if ((currentLinePrefix.match(/“/g) || []).length > (currentLinePrefix.match(/”/g) || []).length) return true;
+    if (/^\s*['"“‘`]/.test(currentLinePrefix.trim()) && /['"”’`]\s*$/.test(source.slice(end, end + 4))) return true;
+    const prevLineEnd = curLineStart > 0 ? curLineStart - 1 : -1;
+    const prevLineStart = prevLineEnd >= 0 ? source.lastIndexOf('\n', prevLineEnd - 1) + 1 : -1;
+    const prevLine = prevLineEnd >= 0 ? source.slice(prevLineStart, prevLineEnd).trim() : '';
+    const prevPara = curParaBreak >= 0
+        ? (source.slice(Math.max(0, curParaBreak - 600), curParaBreak).trim().split(/\n\s*\n/).at(-1)?.trim() || '')
+        : '';
+    const quoteIntroRe = /\b(?:quotes?|quoted|quotation|following(?:\s+(?:statement|declaration|excerpt|two\s+paragraphs|text))?|(?:other|cited|another)\s+authors?|(?:documentation|website)\s+contains\s+this\s+sentence|definition\s+contains\s+the\s+statement|(?:provides?|provided|offers?|contains?|describes?)\s+(?:this\s+example|resources|another\s+author|other\s+authors?)|(?:states?|stated|says?|said|writes?|wrote|claims?|claimed|reported|noted)\b[^.\n]{0,120}(?:following|statement|declaration|excerpt|:))\b|引用|以下声明|其他作者/i;
+    if (prevPara && /:\s*$/.test(prevPara) && quoteIntroRe.test(prevPara)) return true;
+    if (prevLine && (/:$/.test(prevLine) || /\b(?:documentation|website)\s+contains\s+this\s+sentence\b|\b(?:offers?|provides?)\s+resources\.?$/i.test(prevLine))
+        && quoteIntroRe.test(prevLine)) {
+        return true;
+    }
+    return false;
+}
+
+// 论文用自身方法名发布仓库（如 `Tri-PvP code is publicly available at ...`、`We release Tri-PvP at ...`、
+// `The official implementation of HumanOmni-Speaker is available at ...`、`Omni2Vec weights are publicly available at ...`）。
+// 仅在普通句级分类已将其降为 third_party 时作为精确补全启用，且严格要求仓库名与论文自证标题/首人称命名一致，
+// 并返回包含自证锚点与发布句的连续逐字子串以保证独立引文回放 100% 成立。
+function paperIdentityReleaseClauseMatch(source, token, start) {
+    if (!token || /\r?\n/.test(token)) return null;
+    const url = normalizePaperSourceRepositoryToken(token);
+    if (!url) return null;
+    const hostFacets = classifyRepositoryHostFacets(url);
+    if (!hostFacets) return null;
+    if (/^References[ \t]*\r?$/m.test(source.slice(0, start))) return null;
+    const end = advanceEndPastUrlSuffix(source, start + token.length);
+    if (hasSentenceBlockingQuoteOrFenceContext(source, start, end)) return null;
+    const rawClause = repositoryClassificationQuote(source, start, end);
+    if (!rawClause || !RESOURCE_AFFIRMATIVE.test(rawClause)) return null;
+    if (hasNotReleasedContext(rawClause) || THIRD_PARTY_RESOURCE.test(rawClause)
+        || hasInlineUnavailableTag(rawClause) || hasExplicitResourceRetractionPredicate(rawClause)
+        || INLINE_CITATION_RE.test(rawClause) || TRAILING_URL_CITATION_RE.test(rawClause)
+        || /\bet\s+al\b/i.test(rawClause) || EXTERNAL_OWNERSHIP_RE.test(rawClause)) {
+        return null;
+    }
+    const clauseWithPlaceholder = replaceBoundedTokenInQuote(rawClause, token, '[RESOURCE_URL]');
+    // 若普通规则本身已能归类为第一方资源，保持原有简洁引文与分类逻辑不介入。
+    if (classifyPaperSourceResourceFacets(clauseWithPlaceholder).some(facet => facet !== 'third_party')) {
+        return null;
+    }
+    const placeholderIdx = clauseWithPlaceholder.indexOf('[RESOURCE_URL]');
+    const beforePlaceholder = placeholderIdx >= 0 ? clauseWithPlaceholder.slice(0, placeholderIdx) : clauseWithPlaceholder;
+    if (/\b(?:their|his|her|its)\b/i.test(beforePlaceholder)
+        || PAPER_IDENTITY_CONSUMPTION_VERB_RE.test(beforePlaceholder)) {
+        return null;
+    }
+    // 定位 rawClause 在 source 中包含 [start, end] 的精确字节偏移。
+    let clauseStart = -1;
+    let searchFrom = Math.max(0, start - rawClause.length - 8);
+    while (searchFrom <= start) {
+        const hit = source.indexOf(rawClause, searchFrom);
+        if (hit < 0 || hit > start) break;
+        if (hit <= start && hit + rawClause.length >= end) {
+            clauseStart = hit;
+            break;
+        }
+        searchFrom = hit + 1;
+    }
+    if (clauseStart < 0) return null;
+    const clauseEnd = clauseStart + rawClause.length;
+    const candidates = [
+        ...extractFirstPersonCreationIdentities(source, clauseEnd),
+        ...extractHeaderTitleIdentities(source)
+    ].filter(identity => repoMatchesPaperIdentity(url, identity.name));
+    if (!candidates.length) return null;
+    candidates.sort((left, right) => {
+        const leftSpan = Math.max(left.anchorEnd, clauseEnd) - Math.min(left.anchorStart, clauseStart);
+        const rightSpan = Math.max(right.anchorEnd, clauseEnd) - Math.min(right.anchorStart, clauseStart);
+        return leftSpan - rightSpan;
+    });
+    const matched = candidates[0];
+    const quoteStart = Math.min(matched.anchorStart, clauseStart);
+    const quoteEnd = Math.max(matched.anchorEnd, clauseEnd);
+    if (quoteEnd - quoteStart > 2400) return null;
+    const escapedName = escapeRegExpLiteral(matched.name);
+    const nameRe = new RegExp(`(?<![A-Za-z0-9_-])${escapedName}(?![A-Za-z0-9_-])`, 'i');
+    // 若 rawClause 因缺少句号跨越了文档开头的 Abstract 标题行，分类探测只看 Abstract 之后的实际发布句，
+    // 防止页眉标题与作者姓名混入主语探测或把跨链接子句的另一个资源类型泄漏到当前 URL。
+    const abstractHeaderBreak = /(?:^|\r?\n)[ \t]*(?:Abstract|ABSTRACT)(?:\s*[.:—–-]|\s*\r?\n)/.exec(beforePlaceholder);
+    const effectiveClauseWithPlaceholder = abstractHeaderBreak
+        ? clauseWithPlaceholder.slice(abstractHeaderBreak.index + abstractHeaderBreak[0].length).trimStart()
+        : clauseWithPlaceholder;
+    const explicitFirstPersonClause = /^(?:our\b|we\b|the\s+authors?\b|本文|本研究|我们|作者)/i.test(effectiveClauseWithPlaceholder.trim());
+    if (!nameRe.test(effectiveClauseWithPlaceholder) && !explicitFirstPersonClause && !abstractHeaderBreak) return null;
+    const probeClause = effectiveClauseWithPlaceholder
+        .replace(new RegExp(`\\b(?:of|for)\\s+(?:the\\s+)?${escapedName}(?:[’']s)?(?![A-Za-z0-9_-])`, 'gi'), '')
+        .replace(new RegExp(`(?<![A-Za-z0-9_-])${escapedName}(?:[’']s)?(?![A-Za-z0-9_-])`, 'gi'), 'our')
+        .replace(/\s+/g, ' ').trim();
+    const probeFacets = classifyPaperSourceResourceFacets(probeClause);
+    let facets = probeFacets.filter(facet => facet !== 'third_party');
+    if (!facets.length) {
+        // 如 `We release Tri-PvP at [RESOURCE_URL]` 或 `Tri-PvP is publicly available at [RESOURCE_URL]`：
+        // 未写出 code/weights 等显式资源名词，确认无其他未知命名主体后按仓库主机推断精确类型。
+        const strippedSelf = effectiveClauseWithPlaceholder
+            .replace(/\[RESOURCE_URL\](?:\/?[?#][^\s<>"'\]})>,;]*)?/g, ' ')
+            .replace(new RegExp(`(?<![A-Za-z0-9_-])${escapedName}(?:[’']s)?(?![A-Za-z0-9_-])`, 'gi'), ' ')
+            .replace(/\b(?:our|the|this|these|all|both|an?|and|we|authors?|have|has|is|are|was|were|can|be|been|work|paper|project|release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?|publicly|openly|freely|hereby|jointly|also|now|make[sd]?|made|available|accessible|hosted|found|at|on|in|via|under|for|with|official|full|complete|pre-?trained|trained|mit|apache|bsd|gpl|lgpl|agpl|mpl|cc[- ]?by|licen[cs]e|github|gitlab|hugging\s*face|modelscope)\b/gi, ' ')
+            .replace(/[\s:：,，.。;；()\[\]{}'"“”\-–—/]+/gu, '');
+        if (strippedSelf) return null;
+        facets = hostFacets;
+    }
+    const demoPlatform = demoPlatformForToken(token);
+    if (hasFollowingResourceRetraction(source, end, facets, { demoPlatform })
+        || facets.some(facet => hasInlineTailRetraction(source, end, facet, { demoPlatform }))
+        || hasPrecedingResourceRetractionOrDeferral(source, clauseStart, facets, { demoPlatform })) {
+        return null;
+    }
+    const quote = source.slice(quoteStart, quoteEnd).trim();
+    if (!quote) return null;
+    return { quote, facets };
+}
+
 function classifyPaperSourceResourceFacets(sourceQuote) {
     if (isAuthorAudioExamplesStatement(sourceQuote)) return ['demo'];
     const quote = String(sourceQuote || '').replace(/\bavail-\s*able\b/gi, 'available')
@@ -1317,6 +1760,35 @@ function classifyPaperSourceResourceFacets(sourceQuote) {
                 if (url2Facets.length) return url2Facets;
             }
             return ['third_party'];
+        }
+        if (lastPriorUrlEnd < 0) {
+            const placeholderEnd = placeholderIdx + '[RESOURCE_URL]'.length;
+            const afterPlaceholder = quote.slice(placeholderEnd);
+            let lastLaterUrlEnd = -1;
+            for (const um of afterPlaceholder.matchAll(fullUrlTokenRe)) {
+                lastLaterUrlEnd = placeholderEnd + um.index + um[0].length;
+            }
+            if (lastLaterUrlEnd >= 0) {
+                const coordSplitRe = /(?:\s*,\s*(?:and\s+)?|\s+and\s+)/gi;
+                coordSplitRe.lastIndex = placeholderEnd;
+                const firstSplitAfter = coordSplitRe.exec(quote);
+                if (firstSplitAfter && firstSplitAfter.index < lastLaterUrlEnd) {
+                    const left = quote.slice(0, firstSplitAfter.index).trim();
+                    const right = quote.slice(firstSplitAfter.index + firstSplitAfter[0].length).trim();
+                    const trailingPred = quote.slice(lastLaterUrlEnd);
+                    const leftHasFiniteVerb = /\b(?:is|are|was|were|has|have|can|we\s+(?:(?:also|publicly|openly|freely|hereby|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?))\b/i.test(left);
+                    if (left && right && urlTokenRe.test(right)
+                        && !leftHasFiniteVerb && !RESOURCE_AFFIRMATIVE.test(left)
+                        && SHARED_TRAILING_PLURAL_AFFIRMATIVE_RE.test(trailingPred)
+                        && !hasNotReleasedContext(quote) && !THIRD_PARTY_RESOURCE.test(quote)
+                        && !hasInlineUnavailableTag(left) && !hasExplicitResourceRetractionPredicate(trailingPred)
+                        && !INLINE_CITATION_RE.test(left) && !TRAILING_URL_CITATION_RE.test(left)
+                        && !/\bet\s+al\b/i.test(quote)) {
+                        const cleanPred = trailingPred.replace(/^[)\]}.,\s]+/, '');
+                        return classifySingleClauseFirstPartyFacets(`${left} ${cleanPred}`);
+                    }
+                }
+            }
         }
     }
     return classifySingleClauseFirstPartyFacets(quote);
@@ -1411,6 +1883,7 @@ function repositoryClassificationQuote(sourceText, start, end) {
     let leadStart = 0;
     let clauseEnd = sentence.length;
     let lastAndSplitBeforeTarget = null;
+    let stoppedAtCoordAfterTarget = false;
     const namedClauseRe = /^\s*(?:(?:and|but)\s+)?(?!(?:GitHub|GitLab|Hugging\s*Face|ModelScope)\b)[A-Z][A-Za-z0-9._-]*(?:['’]s)?(?:\s+[A-Za-z0-9._-]+(?:['’]s)?){0,2}(?:\s*\([^()\n]{1,24}\))?\s+(?:is|are|was|were|can|has|have|provides?|releases?|hosts?|offers?|open[- ]sources?)\b/;
     const hasLeftPredicate = seg => RESOURCE_AFFIRMATIVE.test(seg) || /\b(?:is|are|was|were)\b/i.test(seg);
     const hasClauseVerbRe = /\b(?:is|are|was|were|has|have|had|can|could|will|would|may|might|should|release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?|make[sd]?|made|hosts?|offers?|train(?:s|ed)?|evaluat(?:e[ds]?)|us(?:e[ds]?)|propos(?:e[ds]?)|present(?:s|ed)?|introduc(?:e[ds]?)|show[ns]?|achiev(?:e[ds]?)|outperform(?:s|ed)?|build[s]?|built|develop(?:s|ed)?|collect(?:s|ed)?|curat(?:e[ds]?)|design(?:s|ed)?|conduct(?:s|ed)?|perform(?:s|ed)?|adopt(?:s|ed)?|employ(?:s|ed)?|leverag(?:e[ds]?)|compar(?:e[ds]?)|obtain(?:s|ed)?|download(?:s|ed)?|follow(?:s|ed)?|fine-?tun(?:e[ds]?)|adapt(?:s|ed)?)\b/i;
@@ -1483,6 +1956,7 @@ function repositoryClassificationQuote(sourceText, start, end) {
             clauseStart = match.index + match[0].length;
         } else if (match.index >= relativeEnd) {
             if (match.index < postUrlCitationEnd) continue;
+            stoppedAtCoordAfterTarget = /^and$/i.test(match[0]) || match[0] === ',';
             clauseEnd = match.index;
             break;
         }
@@ -1504,6 +1978,24 @@ function repositoryClassificationQuote(sourceText, start, end) {
         // non-first-party lead context so third-party attribution is preserved.
         if (!isValidFirstPartyLeadClause(leadPart) && !splitClauseHasFiniteVerb && RESOURCE_AFFIRMATIVE.test(splitClause)) {
             return sentence.slice(leadStart, clauseEnd).trim();
+        }
+    }
+    if (stoppedAtCoordAfterTarget && !splitClauseHasFiniteVerb && !RESOURCE_AFFIRMATIVE.test(splitClause)) {
+        const restAfterClause = sentence.slice(clauseEnd);
+        const fullUrlScanRe = /(?:https?:\/\/[^\s<>"'\]})>,;]+|(?:github\.com|gitlab\.com|huggingface\.co|modelscope\.cn)\/[^\s<>"'\]})>,;]+)/gi;
+        let lastAfterUrlEnd = -1;
+        for (const um of restAfterClause.matchAll(fullUrlScanRe)) {
+            lastAfterUrlEnd = um.index + um[0].length;
+        }
+        if (lastAfterUrlEnd >= 0) {
+            const trailingPred = restAfterClause.slice(lastAfterUrlEnd);
+            const fullCoordinated = sentence.slice(clauseStart).trim();
+            if (SHARED_TRAILING_PLURAL_AFFIRMATIVE_RE.test(trailingPred)
+                && !hasNotReleasedContext(fullCoordinated)
+                && !THIRD_PARTY_RESOURCE.test(fullCoordinated)
+                && !hasExplicitResourceRetractionPredicate(trailingPred)) {
+                return fullCoordinated;
+            }
         }
     }
     return splitClause;
@@ -1729,6 +2221,8 @@ function paperSourceResourceQuote(sourceText, sourceToken) {
         || standaloneReleaseBlockMatch(source, token, start)?.quote
         || conciseAuthorResourceBadgeMatch(source, token, start)?.quote
         || authorFirstPartyDemoQuote(source, token, start)
+        || paperHeaderIdentityRepositoryMatch(source, token, start)?.quote
+        || paperIdentityReleaseClauseMatch(source, token, start)?.quote
         || repositoryClassificationQuote(source, start, advanceEndPastUrlSuffix(source, start + token.length));
 }
 
@@ -1753,7 +2247,9 @@ function resourceClassificationIsCurrent(resource, sourceText) {
             && !presentedLibraryRepositoryQuote(source, token, start)
             && !standaloneReleaseBlockMatch(source, token, start)
             && !conciseAuthorResourceBadgeMatch(source, token, start)
-            && !authorFirstPartyDemoQuote(source, token, start);
+            && !authorFirstPartyDemoQuote(source, token, start)
+            && !paperHeaderIdentityRepositoryMatch(source, token, start)
+            && !paperIdentityReleaseClauseMatch(source, token, start);
     }
     return paperSourceResourceFacets(source, token).includes(resource.type);
 }
@@ -1775,6 +2271,10 @@ function paperSourceResourceFacets(sourceText, sourceToken) {
         const badge = conciseAuthorResourceBadgeMatch(source, token, start);
         if (badge) return badge.facets;
         if (authorFirstPartyDemoQuote(source, token, start)) return ['demo'];
+        const headerIdentity = paperHeaderIdentityRepositoryMatch(source, token, start);
+        if (headerIdentity) return headerIdentity.facets;
+        const releaseIdentity = paperIdentityReleaseClauseMatch(source, token, start);
+        if (releaseIdentity) return releaseIdentity.facets;
     }
     const normalizedRepoUrlForQuote = normalizePaperSourceRepositoryToken(token);
     const repoHostDemoForQuote = Boolean(normalizedRepoUrlForQuote && classifyRepositoryHostFacets(normalizedRepoUrlForQuote)?.includes('code'));
@@ -2052,6 +2552,11 @@ function hasThirdPartyPrecedingColonHeading(source, start) {
 
 function hasExplicitThirdPartySourceAttribution(source, start, end) {
     const effectiveEnd = advanceEndPastUrlSuffix(source, end);
+    const token = String(source || '').slice(start, end);
+    if (token && (paperHeaderIdentityRepositoryMatch(source, token, start)
+        || paperIdentityReleaseClauseMatch(source, token, start))) {
+        return false;
+    }
     if (hasBlockingAttributionOrQuoteContext(source, start, effectiveEnd)) return true;
     if (hasThirdPartyPrecedingColonHeading(source, start)) return true;
     const rawQuote = repositoryClassificationQuote(source, start, effectiveEnd);

@@ -22,7 +22,13 @@
         "conference-plan.js",
         "conference-process.js",
         "conference-reader-publication-evidence.js",
-        "conference-publication-author-replay-cli.js"
+        "conference-publication-author-replay-cli.js",
+        "conference-maintenance-prepare.js",
+        "conference-maintenance-window.js",
+        "conference-audit-bind.js",
+        "conference-reanalysis-prepare.js",
+        "conference-directory-register.js",
+        "conference-publish-run.js"
       ],
       "daily": [
         "full-fetch.js",

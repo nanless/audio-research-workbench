@@ -815,7 +815,7 @@ function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementati
         identity: loaded.identity, identitySha256: loaded.identitySha256, implementation,
         capabilities: structuredClone(loaded.run.capabilities), date,
         tagMetadata: assignment, tagAssignmentFileSha256: sha256(assignmentBytes), pagePath: `content/posts/${stem}.md`,
-        primaryUrl: `/posts/${stem}/`, contentSha256: sha256(pageBytes), title: loaded.analysis.papers[0].title,
+        primaryUrl: withConferenceBlogBasePath(`/posts/${stem}/`), contentSha256: sha256(pageBytes), title: loaded.analysis.papers[0].title,
         publication: structuredClone(loaded.publication), readerContract: loaded.analysis.papers[0].apiReaderPlan.contract,
         ...(Object.hasOwn(loaded.analysis.papers[0].apiReaderPlan, 'schemaFingerprint')
             ? { readerSchemaFingerprint: loaded.analysis.papers[0].apiReaderPlan.schemaFingerprint } : {}),
@@ -1214,12 +1214,29 @@ function loadPreservedStage({ stagingRoot, executionId, paperId, pageProof, repa
     if (matches.length !== 1) fail(`preserved conference stage is not uniquely bound: ${paperId}`);
     return matches[0];
 }
+function resolveConferenceBlogBasePath() {
+    const config = require('../config.js');
+    if (typeof config.resolveBlogBasePath === 'function') {
+        const raw = process.env.PAPER_DIGEST_BLOG_BASE_PATH;
+        return raw === undefined ? config.PUBLISH_CONFIG.basePath : config.resolveBlogBasePath(raw);
+    }
+    return String(process.env.PAPER_DIGEST_BLOG_BASE_PATH || '/audio-research-portal').replace(/\/+$/, '');
+}
+function withConferenceBlogBasePath(relativeUrl) {
+    const raw = String(relativeUrl || '');
+    if (!raw.startsWith('/')) return raw;
+    const base = resolveConferenceBlogBasePath().replace(/\/+$/, '');
+    if (!base) return raw;
+    if (raw === base || raw.startsWith(`${base}/`)) return raw;
+    return `${base}${raw}`;
+}
 function md(value) {
     // 汇总页标题或标签里的括号是普通文字，不是行内 TeX 分隔符。
     // 换成 HTML 实体渲染结果相同，又能避免写出 `\\(` / `\\)` 这种写法——
     // Markdown 数学检查要把这种写法留给真正的公式。
     // 同样转义字面 `$`，避免两篇标题中的货币符号拼成伪 TeX 行内公式。
-    return String(value).replace(/([\\`*_\[\]<>|{}#+.!$-])/g, '\\$1')
+    // 行内普通连字符 `-` 与小数点 `.` 不再转义，避免 `AU\-Harness` 或 `1\.67` 破坏可读性。
+    return String(value).replace(/([\\`*_\[\]<>|{}#+!$])/g, '\\$1')
         .replace(/[()]/g, char => char === '(' ? '&#40;' : '&#41;')
         .replace(/\s+/g, ' ').trim();
 }
@@ -1354,13 +1371,17 @@ function hierarchyLines(hierarchy, facetDisplayLabels, countUnit = '篇') {
             walk(node.children);
         }
     };
-    for (const facet of used) {
-        lines.push(`#### ${md(facetDisplayLabels[facet.id])}`, '');
-        walk(facet.nodes);
-        lines.push('');
+    if (used.length) {
+        lines.push('<details>', `<summary>展开多级标签统计（共 ${used.length} 个分面）</summary>`, '');
+        for (const facet of used) {
+            lines.push(`#### ${md(facetDisplayLabels[facet.id])}`, '');
+            walk(facet.nodes);
+            lines.push('');
+        }
+        lines.push('</details>');
+    } else {
+        lines.push('本期没有可统计的受控标签。');
     }
-    if (!used.length) lines.push('本期没有可统计的受控标签。', '');
-    lines.pop();
     return lines;
 }
 
@@ -1455,7 +1476,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         // 但不能漏进会议汇总的对外内容。
         resources: structuredClone(item.manifest.resources).filter(resource => !isArxivResource(resource)),
         officialRecordUrl: item.manifest.publication.recordUrl, officialPdfUrl: item.manifest.publication.pdfUrl,
-        pagePath: item.manifest.pagePath, url: item.manifest.primaryUrl,
+        pagePath: item.manifest.pagePath, url: withConferenceBlogBasePath(item.manifest.primaryUrl),
         tagAssignmentSha256: item.tagMetadata.assignmentSha256,
         labels: item.tagMetadata.concepts.map(concept => concept.preferredLabel.zh),
         pageContentSha256: item.manifest.contentSha256, pageManifestSha256: item.manifest.manifestSha256,
@@ -1589,6 +1610,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const aggregateTags = [...new Set(members.flatMap(item => item.labels))].sort((left, right) => left.localeCompare(right, 'zh-CN'));
     const aggregateDate = members.map(item => item.date).sort().at(-1);
     const formatMedal = rank => (rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : String(rank));
+    const formatScore = value => (Number.isFinite(Number(value)) ? Number(value).toFixed(1) : String(value));
     const resourceBadgesFor = resources => {
         const list = Array.isArray(resources) ? resources : [];
         let hasCode = false, hasModelOrData = false, hasDemo = false;
@@ -1622,7 +1644,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const focusBits = directions.slice(0, 4).map(([label, count]) => {
         const concept = taskConceptByLabel.get(label);
         const topScore = Math.max(...members.filter(item => item.primaryTask === label).map(item => item.score));
-        return `[#${md(label)}](${conceptHref(concept.id)})（${count} ${countUnit}，最高 ${topScore} 分）`;
+        return `[#${md(label)}](${conceptHref(concept.id)})（${count} ${countUnit}，最高 ${formatScore(topScore)} 分）`;
     });
     const thematicBriefLines = [
         '### 🧭 会议研究脉络',
@@ -1631,7 +1653,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         `- **阅读与开源快照**：共 ${members.length} ${countUnit}完成评分（精读必看 ${tierMust.length} ${countUnit} · 重点关注 ${tierFocus.length} ${countUnit} · 速览参考 ${tierSkim.length} ${countUnit}）；资源覆盖 💻 代码 ${codeCnt} ${countUnit}、🤗 模型或数据 ${modelCnt} ${countUnit}、🔊 试听演示 ${demoCnt} ${countUnit}。`,
         ''
     ];
-    const readingTierLines = ['### 🎯 三档阅读分级', ''];
+    const readingTierBullets = [];
     for (const [tierLabel, tierItems] of [
         ['🔥 精读必看（8.0 分及以上）', tierMust],
         ['📌 重点关注（7.0–7.9 分）', tierFocus],
@@ -1641,14 +1663,27 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         const entries = tierItems.map(item => {
             const badgeText = badgesByPaperId.get(item.paperId).text;
             const badgeTail = badgeText !== '-' ? ` ${badgeText}` : '';
-            return `[${compactLabel(item.readerTitle, 36)}](${item.url})（${item.score} 分${badgeTail}）`;
+            return `[${compactLabel(item.readerTitle, 36)}](${item.url})（${formatScore(item.score)} 分${badgeTail}）`;
         });
         for (let idx = 0; idx < entries.length; idx += 3) {
             const prefix = idx === 0 ? `**${tierLabel}**（共 ${tierItems.length} ${countUnit}）：` : `**${tierLabel}**（续）：`;
-            readingTierLines.push(`- ${prefix}${entries.slice(idx, idx + 3).join('、')}`);
+            readingTierBullets.push(`- ${prefix}${entries.slice(idx, idx + 3).join('、')}`);
         }
     }
-    readingTierLines.push('');
+    const readingTierLines = ['### 🎯 三档阅读分级', ''];
+    if (readingTierBullets.length > 4 || members.length > 10) {
+        readingTierLines.push(
+            '<details>',
+            `<summary>展开完整三档阅读分级（精读必看 ${tierMust.length} · 重点关注 ${tierFocus.length} · 速览参考 ${tierSkim.length}）</summary>`,
+            '',
+            ...readingTierBullets,
+            '',
+            '</details>',
+            ''
+        );
+    } else {
+        readingTierLines.push(...readingTierBullets, '');
+    }
     const spotlightLines = [];
     if (members.length) {
         const top = members[0];
@@ -1658,7 +1693,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             topConcept ? `[#${md(top.primaryTask)}](${conceptHref(topConcept.id)})` : `#${md(top.primaryTask)}`].filter(Boolean);
         const badgeTail = topBadges !== '-' ? ` · 资源 ${topBadges}` : '';
         spotlightLines.push('### 🌟 会议精选焦点', '',
-            `> 🥇 **[${compactLabel(top.readerTitle, 48)}](${top.url})** · 总分 **${top.score}**/10（${metaBits.join(' · ')}）${badgeTail}`);
+            `> 🥇 **[${compactLabel(top.readerTitle, 48)}](${top.url})** · 总分 **${formatScore(top.score)}**/10（${metaBits.join(' · ')}）${badgeTail}`);
         const topParsed = readerRecordByPaperId.get(top.paperId)?.paper?.parsed || {};
         const isUnifiedRubric = require('./scoring-rubric').isUnifiedRubric(topParsed.scoringRubricVersion);
         const dimDefs = isUnifiedRubric ? [
@@ -1709,9 +1744,23 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         ...readingTierLines,
         ...spotlightLines,
         '### 🏷️ 热门方向', '', '| 方向（仅主任务） | 数量 | 分布 |', '|---|---:|---|'];
-    for (const [label, count] of directions) {
+    const TOP_DIRECTIONS_LIMIT = 10;
+    const topDirections = directions.slice(0, TOP_DIRECTIONS_LIMIT);
+    const extraDirections = directions.slice(TOP_DIRECTIONS_LIMIT);
+    for (const [label, count] of topDirections) {
         const concept = taskConceptByLabel.get(label);
         lines.push(`| [#${md(label)}](${conceptHref(concept.id)}) | ${count} ${countUnit} | ${'█'.repeat(Math.min(count, 15))} |`);
+    }
+    if (extraDirections.length) {
+        lines.push('',
+            `> 仅展示 Top ${TOP_DIRECTIONS_LIMIT} 热门主任务方向（本期共覆盖 ${directions.length} 个主任务方向）。`, '',
+            '<details>',
+            `<summary>展开其余 ${extraDirections.length} 个主任务方向</summary>`, '',
+            ...extraDirections.map(([label, count]) => {
+                const concept = taskConceptByLabel.get(label);
+                return `- [#${md(label)}](${conceptHref(concept.id)})（${count} ${countUnit}）`;
+            }),
+            '', '</details>');
     }
     // 热门方向表之后给出同一 registry 的多级下钻统计；排版保持与现有表格
     // 一致的中文克制风格（分面小节 + 缩进层级列表 + 概念子树筛选链接）。
@@ -1723,7 +1772,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         const concept = taskConceptByLabel.get(item.primaryTask);
         const taskLink = concept ? `[#${md(item.primaryTask)}](${conceptHref(concept.id)})` : `#${md(item.primaryTask)}`;
         const badges = badgesByPaperId.get(item.paperId).text;
-        lines.push(`| ${formatMedal(item.rank)} | [${md(item.title)}](${item.url}) | [${md(item.readerTitle)}](${item.url}) | ${item.score} | ${md(item.rankBucket)} | ${md(item.documentType)} | ${taskLink} | ${badges} |`);
+        lines.push(`| ${formatMedal(item.rank)} | [${md(item.title)}](${item.url}) | [${md(item.readerTitle)}](${item.url}) | ${formatScore(item.score)} | ${md(item.rankBucket)} | ${md(item.documentType)} | ${taskLink} | ${badges} |`);
     }
     lines.push('', '---', '', '## 📋 论文列表', '');
     if (hasRepeatedPdf) {
@@ -1741,13 +1790,14 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             lines.push('同一论文的其他会议记录', '', ...otherRecords.map(record =>
                 `- ${recordId(record)}（排行榜第 ${record.rank} 名） · [单篇解读](${record.url}) · [官方记录](${record.officialRecordUrl}) · [官方 PDF](${record.officialPdfUrl})`), '');
         }
+        const extraResourceLines = item.resources
+            .filter(resource => !readerRecordByPaperId.get(item.paperId).resources.includes(resource))
+            .map(resource => resourceLine(resource, item.paperId));
         lines.push('👥 **作者与机构**', '',
             ...item.authors.map(author => `- ${md(author.name)}：${author.affiliations.map(md).join('；')}`), '',
             '📌 **核心摘要**', '', readerDisplayByPaperId.get(item.paperId).summary, '',
-            '⚖️ **评分说明**', '', readerDisplayByPaperId.get(item.paperId).scoringBlock, '',
             '🔗 **开源资源**', '', readerDisplayByPaperId.get(item.paperId).resourceBlock, '',
-            ...item.resources.filter(resource => !readerRecordByPaperId.get(item.paperId)
-                .resources.includes(resource)).map(resource => resourceLine(resource, item.paperId)), '', '---', '');
+            ...(extraResourceLines.length ? [...extraResourceLines, ''] : []), '---', '');
     }
     const rawAggregate = lines.join('\n');
     const fmEnd = rawAggregate.indexOf('\n---\n');
@@ -1795,4 +1845,5 @@ module.exports = { CONTRACT, AGGREGATE_CONTRACT, ASSIGNMENT_CONTRACT, PROJECTION
     repairFormulaDelimiters, repairCurrencyDollars, repairTechnicalNotationAsterisks,
     repairStatisticalSignificanceStars, repairUnpairedMarkdownStars, repairDollarMath,
     stagePaper, loadStage, loadStageAndCompleted, loadPreservedStage, aggregateConference, aggregateConferenceParallel, aggregateHierarchy, hierarchyLines, conceptHref,
+    md, withConferenceBlogBasePath,
     repairConferenceImageUrls, repairCaptionQuotedGlossLinks, repairPreservedPage };

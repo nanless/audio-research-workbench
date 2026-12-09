@@ -400,6 +400,297 @@ def repair_caption_quoted_gloss_links(markdown):
     return '\n'.join(output)
 
 
+def collapse_consecutive_blank_lines(markdown):
+    """在围栏代码块之外把连续多个空行收敛为单个空行。"""
+    output = []
+    fence = None
+    prev_blank = False
+    for line in str(markdown).split('\n'):
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
+        if marker:
+            if fence is None:
+                fence = (marker.group(1)[0], len(marker.group(1)))
+            elif marker.group(1)[0] == fence[0] and len(marker.group(1)) >= fence[1] and not marker.group(2).strip():
+                fence = None
+            output.append(line)
+            prev_blank = False
+            continue
+        if fence is not None:
+            output.append(line)
+            prev_blank = False
+            continue
+        if not line.strip():
+            if not prev_blank:
+                output.append('')
+                prev_blank = True
+            continue
+        output.append(line)
+        prev_blank = False
+    return '\n'.join(output)
+
+
+_CONF_IMAGE_LINE_RE = re.compile(
+    r'^\s*(?:\[!\[[^\n]*\]\([^\n]+\)\]\([^\n]+\)|!\[[^\n]*\]\([^\n]+\))\s*$'
+)
+_CONF_ITALIC_FIG_CAPTION_RE = re.compile(
+    r'^\*((?:论文图\s+\d+|原论文\s*(?:Figure|Fig\.?)\s*\S+|Figure\s+\S+|图\s*\d+)[^\n]*)\*$'
+)
+_CONF_STACKED_FIG_META_RE = re.compile(
+    r'^(?:>\s*|[-*]\s+)?(?:\*\*)?'
+    r'(图片来源|原图来源|图源|原图编号|论文图号|原图位置|图片位置|原图说明|图片说明|图注|原论文图注|看图路径|原图页码)'
+    r'(?:\*\*)?\s*[：:]\s*(?:\*\*)?\s*(.+?)\s*$'
+)
+
+
+def _normalize_meta_compare(text):
+    value = str(text or '')
+    value = re.sub(r'[`*_]', '', value)
+    value = re.sub(r'[\s。．.，,；;：:（）()\[\]【】“”"\'·•|｜/—–-]+', '', value)
+    return value.lower()
+
+
+def _strip_outer_emphasis(text):
+    value = str(text or '').strip()
+    while len(value) >= 2 and ((value.startswith('**') and value.endswith('**') and len(value) > 4)
+                               or (value.startswith('*') and value.endswith('*') and not value.startswith('**'))):
+        if value.startswith('**') and value.endswith('**'):
+            value = value[2:-2].strip()
+        else:
+            value = value[1:-1].strip()
+    return value
+
+
+_CONF_V4_CAPTION_RE = re.compile(
+    r'^(\*论文图 [1-9][0-9]*：[^\r\n]*（原论文 (?:Figure|Fig\.) (?:[A-Z]\.?)?[1-9][0-9]*(?:；[^）\r\n]*)?)）(。\*)$'
+)
+_CONF_LEGACY_CAPTION_RE = re.compile(
+    r'^\*论文图 [1-9][0-9]*。原论文 (?:Figure|Fig\.) (?:[A-Z]\.?)?[1-9][0-9]*[.:]?：“[^\r\n]*”。\*$'
+)
+_CONF_FIG_META_LABEL_NORM_SET = frozenset({
+    '图片来源', '原图来源', '图源', '原图编号', '论文图号', '原图位置',
+    '图片位置', '原图说明', '图片说明', '图注', '原论文图注', '看图路径', '原图页码',
+})
+
+
+def _escape_inline_italic_stars(text):
+    value = _strip_outer_emphasis(text)
+    return re.sub(r'(?<!\\)\*', r'\\*', value)
+
+
+def _extract_kv_from_meta_line(text):
+    candidate = re.sub(r'^(?:[-*]\s+|>\s*)', '', str(text or '').strip()).strip()
+    candidate_no_bold = _strip_outer_emphasis(candidate)
+    label_match = re.match(r'^(?:\*\*)?([^：:\n]{1,18})(?:\*\*)?\s*[：:]\s*(.+)$', candidate_no_bold)
+    if label_match:
+        return (
+            _normalize_meta_compare(label_match.group(1)),
+            _normalize_meta_compare(_strip_outer_emphasis(label_match.group(2))),
+            _normalize_meta_compare(candidate_no_bold),
+        )
+    return ('', _normalize_meta_compare(candidate_no_bold), _normalize_meta_compare(candidate_no_bold))
+
+
+def _parse_figure_meta_line(line):
+    stripped = line.strip()
+    if not stripped:
+        return None
+    italic_match = _CONF_ITALIC_FIG_CAPTION_RE.fullmatch(stripped)
+    if italic_match:
+        return {'raw': stripped, 'label': '', 'value': italic_match.group(1).strip(), 'is_primary': True}
+    meta_match = _CONF_STACKED_FIG_META_RE.match(stripped)
+    if meta_match:
+        value = _strip_outer_emphasis(meta_match.group(2))
+        if value:
+            return {'raw': stripped, 'label': meta_match.group(1).strip(), 'value': value, 'is_primary': False}
+    return None
+
+
+def _strip_duplicate_details_lines(details_lines, *, exact_full_set, exact_kv_set, exact_fig_part_set):
+    if (not exact_full_set and not exact_kv_set and not exact_fig_part_set) or len(details_lines) < 3:
+        return details_lines
+    summary_idx = None
+    for idx, line in enumerate(details_lines):
+        if '<summary>' in line and '</summary>' in line:
+            summary_idx = idx
+            break
+    if summary_idx is None:
+        return details_lines
+    body_lines = details_lines[summary_idx + 1:-1]
+    kept_body = []
+    for line in body_lines:
+        stripped = line.strip()
+        if not stripped:
+            kept_body.append(line)
+            continue
+        norm_key, norm_val, norm_full = _extract_kv_from_meta_line(stripped)
+        is_dup = False
+        if norm_full and norm_full in exact_full_set:
+            is_dup = True
+        elif norm_key and norm_val and (norm_key, norm_val) in exact_kv_set:
+            is_dup = True
+        elif norm_key in _CONF_FIG_META_LABEL_NORM_SET and norm_val and norm_val in exact_fig_part_set:
+            is_dup = True
+        if not is_dup:
+            kept_body.append(line)
+    if not any(line.strip() for line in kept_body):
+        return []
+    return [*details_lines[:summary_idx + 1], *kept_body, details_lines[-1]]
+
+
+def compact_conference_figure_metadata(markdown, header_metadata_texts=None):
+    """将图片下方堆叠的多行图源/图注元信息合并为单行可读斜体图注，并剔除后续 <details> 中精确重复的元信息。"""
+    lines = str(markdown).split('\n')
+    header_full_set = set()
+    header_kv_set = set()
+    for item in (header_metadata_texts or []):
+        hk, hv, hf = _extract_kv_from_meta_line(item)
+        if hf:
+            header_full_set.add(hf)
+        if hk and hv:
+            header_kv_set.add((hk, hv))
+    output = []
+    fence = None
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
+        if marker:
+            if fence is None:
+                fence = (marker.group(1)[0], len(marker.group(1)))
+            elif marker.group(1)[0] == fence[0] and len(marker.group(1)) >= fence[1] and not marker.group(2).strip():
+                fence = None
+            output.append(line)
+            i += 1
+            continue
+        if fence is not None or not _CONF_IMAGE_LINE_RE.match(line):
+            output.append(line)
+            i += 1
+            continue
+        output.append(line)
+        i += 1
+        j = i
+        last_meta_idx = -1
+        meta_entries = []
+        while j < total:
+            probe = lines[j]
+            if not probe.strip():
+                j += 1
+                continue
+            parsed = _parse_figure_meta_line(probe)
+            if parsed is None:
+                break
+            meta_entries.append(parsed)
+            last_meta_idx = j
+            j += 1
+        if not meta_entries:
+            continue
+        exact_full_set = set(header_full_set)
+        exact_kv_set = set(header_kv_set)
+        exact_fig_part_set = set()
+
+        def _record_shown_entry(entry):
+            val_norm = _normalize_meta_compare(entry['value'])
+            if val_norm:
+                exact_fig_part_set.add(val_norm)
+                exact_full_set.add(val_norm)
+            if entry['label']:
+                lbl_norm = _normalize_meta_compare(entry['label'])
+                if lbl_norm and val_norm:
+                    exact_kv_set.add((lbl_norm, val_norm))
+                    exact_full_set.add(lbl_norm + val_norm)
+            # 记录标准图注括号内的精确图号（如 `（原论文 Figure 1）` / `（原论文 Figure 1；第 2 页）`），
+            # 仅做整项精确比对，绝不做短子串误删。
+            for paren_m in re.finditer(r'（(原论文\s*(?:Figure|Fig\.?)\s*(?:[A-Z]\.?)?[1-9][0-9]*)(?:；([^）\r\n]*))?）', entry['value']):
+                fig_lbl_norm = _normalize_meta_compare(paren_m.group(1))
+                if fig_lbl_norm:
+                    exact_fig_part_set.add(fig_lbl_norm)
+                if paren_m.group(2):
+                    for sub in paren_m.group(2).split('；'):
+                        sub_norm = _normalize_meta_compare(sub)
+                        if sub_norm:
+                            exact_fig_part_set.add(sub_norm)
+
+        shown_entries = []
+        if len(meta_entries) >= 2:
+            primaries = [entry for entry in meta_entries if entry['is_primary']]
+            extras = [entry for entry in meta_entries if not entry['is_primary']]
+            v4_primary = next((e for e in primaries if _CONF_V4_CAPTION_RE.fullmatch(e['raw'])), None)
+            legacy_primary = next((e for e in primaries if _CONF_LEGACY_CAPTION_RE.fullmatch(e['raw'])), None)
+            if v4_primary is not None:
+                _record_shown_entry(v4_primary)
+                shown_entries.append(v4_primary)
+                v4_match = _CONF_V4_CAPTION_RE.fullmatch(v4_primary['raw'])
+                primary_norm = _normalize_meta_compare(v4_primary['value'])
+                extra_parts = []
+                seen_extra_norms = set(exact_fig_part_set)
+                seen_extra_norms.add(primary_norm)
+                for entry in extras:
+                    part = _escape_inline_italic_stars(entry['value'].strip().rstrip('。')).replace('）', ')').replace('（', '(')
+                    part_norm = _normalize_meta_compare(part)
+                    if not part_norm or part_norm in seen_extra_norms:
+                        continue
+                    if part_norm in primary_norm:
+                        seen_extra_norms.add(part_norm)
+                        continue
+                    extra_parts.append(part)
+                    seen_extra_norms.add(part_norm)
+                    shown_entries.append(entry)
+                if extra_parts:
+                    merged_v4 = f'{v4_match.group(1)}；{"；".join(extra_parts)}）{v4_match.group(2)}'
+                    output.extend(['', merged_v4])
+                else:
+                    output.extend(['', v4_primary['raw']])
+            elif legacy_primary is not None:
+                # 保留旧版 `”。*` 精确图注行不被破坏，仅保留图注本身，剔除堆叠的冗余元信息行。
+                shown_entries.append(legacy_primary)
+                output.extend(['', legacy_primary['raw']])
+            else:
+                ordered = primaries + extras
+                kept_parts = []
+                seen_norms = []
+                for entry in ordered:
+                    part = _escape_inline_italic_stars(entry['value'].strip().rstrip('。'))
+                    norm = _normalize_meta_compare(part)
+                    if not norm:
+                        continue
+                    if any(norm == existing or norm in existing for existing in seen_norms):
+                        continue
+                    kept_parts.append(part)
+                    seen_norms.append(norm)
+                    shown_entries.append(entry)
+                if kept_parts:
+                    merged = ' · '.join(kept_parts)
+                    exact_full_set.add(_normalize_meta_compare(merged))
+                    output.extend(['', f'*{merged}*'])
+        else:
+            shown_entries.append(meta_entries[0])
+            output.extend(['', meta_entries[0]['raw']])
+        for entry in shown_entries:
+            _record_shown_entry(entry)
+        # 严格停在最后一条元信息行之后，保留后续段落或表格前原本的空行。
+        i = last_meta_idx + 1
+        # 检查图注紧接的 <details> 块，仅剔除与图注/页首精确重复的元信息行。
+        k = i
+        while k < total and not lines[k].strip():
+            k += 1
+        if k < total and lines[k].strip() == '<details>':
+            end = k + 1
+            while end < total and lines[end].strip() != '</details>':
+                end += 1
+            if end < total and lines[end].strip() == '</details>':
+                deduped = _strip_duplicate_details_lines(
+                    lines[k:end + 1],
+                    exact_full_set=exact_full_set,
+                    exact_kv_set=exact_kv_set,
+                    exact_fig_part_set=exact_fig_part_set,
+                )
+                if deduped:
+                    output.extend(['', *deduped])
+                i = end + 1
+    return '\n'.join(output)
+
+
 def repair_reader_figure_caption_emphasis(markdown):
     """把生成的斜体图片图注行里字面的星号用文字表达出来。"""
     pattern = re.compile(r'^\*论文图\s+(\d+)([。：:])([^\n]*)\*$', re.MULTILINE)
@@ -4777,6 +5068,33 @@ def render_packet(packet):
     valid_track = raw_track if raw_track and len(raw_track) <= 500 and not re.search(r'[\x00-\x1f\x7f]', raw_track) else ''
     plain_title = publisher.plain_title_for_publish(title)
     plain_one_sentence = publisher.plain_title_for_publish(one_sentence)
+    header_meta_lines = [
+        f'> 会议身份：`{paper_id}`',
+        *([f'> DOI：`{valid_doi}`'] if valid_doi else []),
+        *([f'> Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
+        f'> 会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
+    ]
+    source_notices = []
+    if capabilities == WEAK:
+        source_notices.append('⚠️ 来源为会议 PDF 提取的正文；表格、公式和论文图片均不可用，本文不会据此重建这些结构。')
+    if short_proceedings:
+        source_notices.append('ℹ️ 这是会议论文集中的短篇 PDF；正文较短，但分析使用封存的完整 PDF 文本，未降级为摘要。')
+    if capabilities == PDF_VISUAL:
+        source_notices.append('来源为官方会议 PDF；图片依据原页像素，表格数字依据原文引用。PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+    elif capabilities == PDF_VISUAL_TABLES:
+        source_notices.append('来源为官方会议 PDF（布局增强抽取）；表格结构与图片依据原页抽取与像素核验，PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+    elif capabilities == FULL:
+        source_notices.append('✅ 来源为官方会议 PDF；表格和公式来自 PDF 抽取结果，论文图片依据原页像素。PDF 公式以原页区域图片展示，未冒称作者原始 TeX；未成功恢复的结构不作推断。')
+    source_notice_lines = [f'*{" ".join(source_notices)}*', ''] if source_notices else []
+    header_shown_metadata = {
+        f'评分：{complete_score}',
+        f'排名：{rank_bucket} | 文档类型：{document_type}',
+        f'会议身份：`{paper_id}`',
+        f'会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
+        *([f'DOI：`{valid_doi}`'] if valid_doi else []),
+        *([f'Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
+    }
+    article = compact_conference_figure_metadata(article, header_metadata_texts=header_shown_metadata)
     lines = ['---', f'title: {json.dumps(plain_title, ensure_ascii=False)}', f'date: {packet["date"]}', 'draft: false',
              f'description: {json.dumps(plain_one_sentence, ensure_ascii=False)}',
              f'tags: {json.dumps(labels, ensure_ascii=False)}', f'categories: {json.dumps([category], ensure_ascii=False)}',
@@ -4828,22 +5146,15 @@ def render_packet(packet):
              f'paper_digest_primary_method: {json.dumps(concepts[assignment["primaryMethodId"]]["preferredLabel"]["zh"], ensure_ascii=False)}',
              f'paper_digest_conference_structure: {"pdf-visual-tables-v2" if capabilities == PDF_VISUAL_TABLES else "pdf-visual-quote-evidence-v1" if capabilities == PDF_VISUAL else "replayable-pdf-layout-v1" if capabilities == FULL else "weak-text-only-v1"}', '---', '',
              f'# 📄 {publisher.markdown_title_for_publish(reader_title)}', '', f'> 英文题目：*{publisher.markdown_title_for_publish(plain_title)}*', '',
-             f'> 会议身份：`{paper_id}`',
-             *([f'> DOI：`{valid_doi}`'] if valid_doi else []),
-             *([f'> Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []), '',
-             ('> ⚠️ 来源为会议 PDF 提取的正文；表格、公式和论文图片均不可用，本文不会据此重建这些结构。' if capabilities == WEAK else ''),
-             ('> ℹ️ 这是会议论文集中的短篇 PDF；正文较短，但分析使用封存的完整 PDF 文本，未降级为摘要。' if short_proceedings else ''),
-             ('> 来源为官方会议 PDF；图片依据原页像素，表格数字依据原文引用。PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。' if capabilities == PDF_VISUAL else ''),
-             ('> 来源为官方会议 PDF（布局增强抽取）；表格结构与图片依据原页抽取与像素核验，PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。' if capabilities == PDF_VISUAL_TABLES else ''),
-             ('> ✅ 来源为官方会议 PDF；表格和公式来自 PDF 抽取结果，论文图片依据原页像素。PDF 公式以原页区域图片展示，未冒称作者原始 TeX；未成功恢复的结构不作推断。' if capabilities == FULL else ''), '',
-             f'> 会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})', '',
+             *header_meta_lines, '',
+             *source_notice_lines,
              tag_presentation.rstrip(), '', f'评分：{complete_score}', '',
              f'排名：{rank_bucket} | 文档类型：{document_type}', '', '## 👥 作者与机构', '']
     lines.extend([presentation['authorBlock']])
     implementation_specs_block = publisher._render_api_reader_implementation_specs(paper.get('apiReaderPlan'))
     specs_lines = (['## ⚙️ 关键实现与复现规格', '', implementation_specs_block, '']
                    if implementation_specs_block else [])
-    metadata_lines = [
+    candidate_metadata_lines = [
         f'- 评分：{complete_score}',
         f'- 排名：{rank_bucket} | 文档类型：{document_type}',
         f'- 会议身份：`{paper_id}`',
@@ -4851,7 +5162,11 @@ def render_packet(packet):
         *([f'- DOI：`{valid_doi}`'] if valid_doi else []),
         *([f'- Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
     ]
-    metadata_details = [
+    metadata_lines = [
+        item for item in candidate_metadata_lines
+        if item.removeprefix('- ').strip() not in header_shown_metadata
+    ]
+    metadata_details = ([
         '<details>',
         '<summary>📎 论文与评分元数据</summary>',
         '',
@@ -4859,7 +5174,7 @@ def render_packet(packet):
         '',
         '</details>',
         '',
-    ]
+    ] if metadata_lines else [])
     lines.extend(['', '## 📌 核心摘要', '', presentation['summary'], '', '## 🔗 开源与复现资源', '',
                   presentation['resourceBlock'], '', '## 🧭 深度解读', '', article.strip(), '',
                   *formula_lines,
@@ -4868,7 +5183,7 @@ def render_packet(packet):
                   '## ⚖️ 评分明细', '', presentation['scoringBlock'], ''])
     lines.extend(['---', '', f'[← 返回 {conference["id"]} 论文汇总]({packet["aggregateUrl"]})', ''])
     lines[-1:] = [hide_arxiv_links(line) for line in lines[-1:]]
-    markdown = repair_formula_delimiters(hide_arxiv_links('\n'.join(lines)))
+    markdown = collapse_consecutive_blank_lines(repair_formula_delimiters(hide_arxiv_links('\n'.join(lines))))
     return {'markdown': publisher.sanitize_markdown_for_publish(markdown), 'assets': assets}
 
 

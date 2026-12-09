@@ -1080,11 +1080,24 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
             return token;
         });
     }
+    const strictEmphasisAndPunct = options?.strictMarkdownEmphasisAndPunct === true;
     let normalized = numeralSafeText
         .replace(/采样率\s*1\s*般(?=\s*16\s*千赫)/g, '采样率通常为')
         .replace(/([\u3400-\u9fff\uE201])([A-Za-z][A-Za-z0-9+.-]*)/g, '$1 $2')
-        .replace(/([\u3400-\u9fff\uE201])([α-ωΑ-Ω])/g, '$1 $2')
-        .replace(/([A-Za-z0-9.%+*)\]~*_α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g, '$1 $2')
+        .replace(/([\u3400-\u9fff\uE201])([α-ωΑ-Ω])/g, '$1 $2');
+    if (strictEmphasisAndPunct) {
+        normalized = normalized
+            .replace(/([A-Za-z0-9.%+)\]α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g, '$1 $2')
+            // 仅对紧贴英文/数字后的单星号或单波浪号技术后缀补汉字空格（如 GatherMOS-ZS*中的、bellplay~环境），
+            // 绝不把 Markdown 强调/删除线开定界符（**扩散先验：**、*斜体*、~~删除~~、_下划线_）拆开。
+            .replace(/(?<=[A-Za-z0-9])~(?!~)([\u3400-\u9fff\uE200])/g, '~ $1')
+            .replace(/(?<=[A-Za-z0-9])\*(?!\*)(?![^*\n]*[\u3400-\u9fff]\*)([\u3400-\u9fff\uE200])/g, '* $1');
+    } else {
+        // 默认路径与既有封存稿冷回放逐字节兼容。
+        normalized = normalized
+            .replace(/([A-Za-z0-9.%+*)\]~*_α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g, '$1 $2');
+    }
+    normalized = normalized
         // 论文提示词常把占位符写成 <S> 或 <True/False>。读者文章在发布前若不把它们绑成
         // 行内代码，Hugo 会把这些字节当成裸 HTML。
         .replace(
@@ -1372,13 +1385,27 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
         .replace(/(\p{N})(?=[\p{Script=Han}\uE200])/gu, '$1 ')
         // 频率和单位的替换发生在第一遍排版之后（例如 十六千赫兹 -> 16 kHz）。再跑一次
         // 拉丁字母到汉字的边界处理，免得新生成的单位和下一个词粘在一起。
-        .replace(/([A-Za-z0-9.%+*)\]α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g, '$1 $2');
+        .replace(
+            strictEmphasisAndPunct
+                ? /([A-Za-z0-9.%+)\]α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g
+                : /([A-Za-z0-9.%+*)\]α-ωΑ-Ω])([\u3400-\u9fff\uE200])/g,
+            '$1 $2'
+        );
+    if (strictEmphasisAndPunct) {
+        // 严格排版模式：加粗/斜体结束符后紧贴汉字/字母/数字时补空格以通过 markdown_hugo_gate，
+        // 同时清理全角中文标点两侧多余水平空格（跳过代码块、引用块、原文转录与表格竖线留白）。
+        normalized = stripFullWidthPunctSpaces(spaceAfterClosingEmphasis(normalized));
+    }
     // 不要推断缺失的 %，也不要把后面的单位搬到前面的数值上。这些语义由作者和原文校验
     // 决定，不由排版决定。
     const restoredMarkdown = protectedMarkdown.reduceRight(
-        (value, original, index) => value.replace(
-            `__PD_READER_PROTECTED_${index}__`, () => original
-        ),
+        (value, original, index) => {
+            const token = `__PD_READER_PROTECTED_${index}__`;
+            if (strictEmphasisAndPunct && /^“[^”]*”$/.test(original)) {
+                return restoreCurlyQuoteWithoutStraySpaces(value, token, original);
+            }
+            return value.replace(token, () => original);
+        },
         normalizeReaderCurrencyAmounts(normalized, { preserveTableIndexes: [] })
     );
     const restored = protectedChinese.reduceRight(
@@ -1386,6 +1413,117 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
         restoredMarkdown
     );
     return adjacentNumeralSurfaces.reduce((value, [token, original]) => value.split(token).join(original), restored);
+}
+
+const VERBATIM_PROSE_LINE_RE = /^(?:原文|原句|口语(?:转录|转写|输出)|输入(?:转录)?|Spoken(?:-form)?(?: transcript)?|Transcript|Input)\s*[:：]/i;
+const VERBATIM_TABLE_ROW_RE = /^\s*\|\s*(?:(?:输入|口语输出|Input)[^|\n]*|(?:原文|原句)(?=\s*[|:：])[^|\n]*|Spoken(?:-form)?(?: transcript)?(?=[|\s:：])[^|\n]*)\|/i;
+
+function isProtectedNonProseLine(line) {
+    return /^ {0,3}>/.test(line)
+        || VERBATIM_PROSE_LINE_RE.test(line)
+        || VERBATIM_TABLE_ROW_RE.test(line);
+}
+
+function spaceAfterClosingEmphasis(value) {
+    return String(value || '')
+        // 按从左到右严格消费每一对 **...**，在回调中检查紧跟字符，避免因前瞻回溯把前一个闭合符与下一个开定界符错配。
+        .replace(/\*\*(?:\\[^\n]|[^\\*\n])+\*\*/g, (match, offset, whole) => {
+            const nextChar = whole[offset + match.length] || '';
+            return nextChar && /[A-Za-z0-9\u3400-\u9fff\uE200]/.test(nextChar)
+                ? `${match} `
+                : match;
+        })
+        // 同理按从左到右严格消费每一对单星号斜体 *...*（避开 **）。
+        .replace(/(?<!\*)\*(?!\*|\s)(?:\\[^\n]|[^\\*\n])+(?<!\s)\*(?!\*)/g, (match, offset, whole) => {
+            const nextChar = whole[offset + match.length] || '';
+            return nextChar && /[\u3400-\u9fff\uE200]/.test(nextChar)
+                ? `${match} `
+                : match;
+        });
+}
+
+function stripFullWidthPunctSpaces(value) {
+    let fence = null;
+    return String(value || '').split('\n').map(line => {
+        const fenceMarker = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMarker) {
+            if (!fence) fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+            else if (fenceMarker[1][0] === fence.char && fenceMarker[1].length >= fence.length && !fenceMarker[2].trim()) fence = null;
+            return line;
+        }
+        if (fence || isProtectedNonProseLine(line)) return line;
+        const blockPrefixMatch = /^([ \t]*(?:(?:#{1,6}|[-*+]|\d+[.)])[ \t]+)?)(.*)$/.exec(line);
+        const lead = blockPrefixMatch ? blockPrefixMatch[1] : '';
+        const body = (blockPrefixMatch ? blockPrefixMatch[2] : line)
+            .replace(/(?<!\|)[ \t]+([、，。；：（）《》【】“”])/g, '$1')
+            .replace(/([、，。；：（）《》【】“”])[ \t]+(?!\|)/g, '$1');
+        return lead + body;
+    }).join('\n');
+}
+
+function restoreCurlyQuoteWithoutStraySpaces(value, token, original) {
+    const trimmedQuote = original.replace(/^“[ \t]+/, '“').replace(/[ \t]+”$/, '”');
+    const escapedToken = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let fence = null;
+    return value.split('\n').map(line => {
+        const fenceMarker = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMarker) {
+            if (!fence) fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+            else if (fenceMarker[1][0] === fence.char && fenceMarker[1].length >= fence.length && !fenceMarker[2].trim()) fence = null;
+            return line.replace(token, () => original);
+        }
+        if (!line.includes(token)) return line;
+        if (fence || isProtectedNonProseLine(line)) {
+            return line.replace(token, () => original);
+        }
+        const blockPrefixMatch = /^([ \t]*(?:(?:#{1,6}|[-*+]|\d+[.)])[ \t]+)?)(.*)$/.exec(line);
+        const lead = blockPrefixMatch ? blockPrefixMatch[1] : '';
+        const body = (blockPrefixMatch ? blockPrefixMatch[2] : line).replace(
+            new RegExp(`(?<!\\|)[ \\t]*${escapedToken}[ \\t]*(?!\\|)`, 'g'),
+            (match, offset, whole) => {
+                const hasLeadingSpace = /^[ \t]/.test(match);
+                const before = whole.slice(0, offset);
+                const preserveLead = hasLeadingSpace && (offset === 0 || /\|$/.test(before));
+                const hasTrailingSpace = /[ \t]$/.test(match);
+                const after = whole.slice(offset + match.length);
+                const preserveTrail = hasTrailingSpace && /^\|/.test(after);
+                return `${preserveLead ? ' ' : ''}${trimmedQuote}${preserveTrail ? ' ' : ''}`;
+            }
+        );
+        return lead + body;
+    }).join('\n');
+}
+
+/**
+ * 独立的 Markdown 强调边界与全角中文标点空白规范化入口（不影响旧封存稿冷回放默认路径）：
+ * - 修复 `** 扩散先验：**` 等误拆的加粗/斜体/删除线边界，并在加粗/斜体结束符后紧贴正文时补空格；
+ * - 清理全角中文标点两侧多余水平空格，同时严格保护围栏代码块、行内代码、URL、LaTeX 公式、
+ *   引用块（`> ...`）、逐字转录行（`原文：` / `口语转录：`）与表格竖线留白。
+ */
+function normalizeMarkdownEmphasisAndPunctuation(text) {
+    const protectedSpans = [];
+    const protect = value => {
+        const token = `__PD_MD_PUNCT_PROTECTED_${protectedSpans.length}__`;
+        protectedSpans.push(value);
+        return token;
+    };
+    let working = String(text || '')
+        .replace(/^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]{0,3}\1[`~]*[ \t]*(?=\n|$)/gm, protect)
+        .replace(/\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|(?<!\\)\$(?!\$)[^\n$]*?(?<!\\)\$/g, protect)
+        .replace(/(`+)[^\n]*?\1/g, protect)
+        .replace(/!?\[(?:\\.|[^\]\\\n])*\]\((?:\\.|[^)\\\n])*\)|https:\/\/[^\s<>()\[\]{}"'，。；：！？、]+/g, protect)
+        .replace(/^ {0,3}>[^\n]*/gm, protect)
+        .replace(/^(?:原文|原句|口语(?:转录|转写|输出)|输入(?:转录)?|Spoken(?:-form)?(?: transcript)?|Transcript|Input)\s*[:：][^\n]*/gmi, protect)
+        .replace(/^\s*\|\s*(?:(?:输入|口语输出|Input)[^|\n]*|(?:原文|原句)(?=\s*[|:：])[^|\n]*|Spoken(?:-form)?(?: transcript)?(?=[|\s:：])[^|\n]*)\|[^\n]*/gmi, protect)
+        .replace(/“[^”]*”/g, protect);
+    working = stripFullWidthPunctSpaces(spaceAfterClosingEmphasis(working));
+    return protectedSpans.reduceRight((value, original, index) => {
+        const token = `__PD_MD_PUNCT_PROTECTED_${index}__`;
+        if (/^“[^”]*”$/.test(original)) {
+            return restoreCurlyQuoteWithoutStraySpaces(value, token, original);
+        }
+        return value.replace(token, () => original);
+    }, working);
 }
 
 function normalizeReaderCurrencyAmounts(value, options = {}) {
@@ -1882,6 +2020,7 @@ module.exports = {
     relocateExplicitReaderTableExplanations,
     splitReaderLongParagraphs,
     normalizeReaderProseFormatting,
+    normalizeMarkdownEmphasisAndPunctuation,
     normalizeReaderCurrencyAmounts,
     separateApiReaderTableBlocks,
     validateApiReaderTableNarratives,

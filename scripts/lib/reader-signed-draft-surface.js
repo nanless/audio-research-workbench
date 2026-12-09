@@ -25,10 +25,17 @@ function reconstructReaderDraftSurface({paper, paperId}) {
         const formattedTerms = (bridge.terms || []).map(term =>
             normalizeReaderProseFormatting(String(term || '').trim(), [], proseFormatOptions)
         );
+        const strictFormattedTerms = (bridge.terms || []).map(term =>
+            normalizeReaderProseFormatting(String(term || '').trim(), [], { ...proseFormatOptions, strictMarkdownEmphasisAndPunct: true })
+        );
         const signedTerms = (bridge.terms || []).map(term => String(term || '').trim());
-        const prefixes = [...new Set([signedTerms,formattedTerms].flatMap(terms => {
+        const prefixes = [...new Set([signedTerms, formattedTerms, strictFormattedTerms].flatMap(terms => {
             const value = `**${terms.join(' × ')}：**`;
-            return [value,normalizeReaderProseFormatting(value, [], proseFormatOptions)];
+            return [
+                value,
+                normalizeReaderProseFormatting(value, [], proseFormatOptions),
+                normalizeReaderProseFormatting(value, [], { ...proseFormatOptions, strictMarkdownEmphasisAndPunct: true })
+            ];
         }))].filter(prefix => typeof bridge.explanation === 'string' && bridge.explanation.startsWith(prefix));
         if (prefixes.length !== 1) fail(`bridge ${index} lacks an unambiguous signed prefix`);
         const prefix = prefixes[0];

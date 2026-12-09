@@ -518,6 +518,204 @@ function analysisFailureMessage({
     return `深度分析集合未精确覆盖筛选结果：还缺 ${missing} 篇`;
 }
 
+const SCORECARD_THRESHOLDS = Object.freeze({
+    streamCutoffMinMs: 290_000,
+    streamCutoffHardMs: 295_000,
+    readerRetryRateWarnPct: 25,
+    readerMinRequests: 2,
+    accountSkewMaxShareWarnPct: 75,
+    accountSkewRatioWarn: 3,
+    accountSkewMinRequests: 4,
+    papersLedgerWarnBytes: 30 * 1024 * 1024
+});
+
+// 紧凑运行记分卡回归摘要：基于已有用量索引与 papers.json 体积做只读诊断。
+// 任何可选遥测缺失或不可读时平稳降级（available: false），绝不阻塞或污染完成状态。
+function buildCompactScorecardSummary(targetDate, options = {}) {
+    const thresholds = { ...SCORECARD_THRESHOLDS, ...(options.thresholds || {}) };
+    let events = null;
+    let source = 'unavailable';
+    if (Array.isArray(options.events)) {
+        events = options.events;
+        source = 'injected';
+    } else {
+        const usageDir = options.usageDir || Config.FILES.llmUsageDir;
+        const dailyIndexDir = usageDir
+            ? path.join(path.dirname(usageDir), `${path.basename(usageDir)}-daily`)
+            : null;
+        if (usageDir && (fs.existsSync(usageDir) || (dailyIndexDir && fs.existsSync(dailyIndexDir)))) {
+            try {
+                const { loadEventsForDates, resolveTargetDates } = require('./digest-scorecard.js');
+                const targetDates = resolveTargetDates({ batchDate: targetDate });
+                const loaded = loadEventsForDates(usageDir, targetDates, {
+                    fast: true,
+                    batchDate: targetDate,
+                    workflow: options.workflow || 'daily'
+                });
+                events = Array.isArray(loaded?.events) ? loaded.events : [];
+                source = loaded?.source || 'fast';
+            } catch (_error) {
+                events = null;
+                source = 'unavailable';
+            }
+        }
+    }
+
+    let papersLedgerBytes = null;
+    if (Number.isFinite(options.papersBytes) && options.papersBytes >= 0) {
+        papersLedgerBytes = Math.round(options.papersBytes);
+    } else {
+        const defaultPapersPath = path.join(Config.CURRENT_DIR, 'papers.json');
+        const papersFile = options.papersFile
+            || (fs.existsSync(defaultPapersPath) ? defaultPapersPath
+                : (Config.CURRENT_DIR === path.dirname(Config.FILES.papers) ? Config.FILES.papers : null));
+        if (papersFile) {
+            try {
+                const stat = fs.statSync(papersFile);
+                if (stat.isFile()) papersLedgerBytes = stat.size;
+            } catch (_error) {
+                papersLedgerBytes = null;
+            }
+        }
+    }
+    const papersLedgerMb = papersLedgerBytes !== null
+        ? Number((papersLedgerBytes / (1024 * 1024)).toFixed(2))
+        : null;
+
+    const warnings = [];
+    if (papersLedgerBytes !== null && papersLedgerBytes > thresholds.papersLedgerWarnBytes) {
+        warnings.push({
+            code: 'papers_ledger_oversize',
+            message: `papers.json 体积 ${papersLedgerMb} MB 超过 30 MB 阈值，建议运行 npm run papers:compact 压缩累积账本`
+        });
+    }
+
+    if (!Array.isArray(events) || events.length === 0) {
+        return {
+            available: papersLedgerBytes !== null,
+            telemetryAvailable: false,
+            source,
+            requests: 0,
+            completed: 0,
+            streamCutoff300sCount: 0,
+            readerRequests: 0,
+            readerRetries: 0,
+            readerRetryRatePct: null,
+            accountPoolSkew: null,
+            papersLedgerBytes,
+            papersLedgerMb,
+            warnings
+        };
+    }
+
+    let completed = 0;
+    let streamCutoff300sCount = 0;
+    let readerRequests = 0;
+    let readerRetries = 0;
+    const byAccountRaw = new Map();
+
+    for (const ev of events) {
+        if (!ev || typeof ev !== 'object') continue;
+        if (ev.outcome === 'completed') completed += 1;
+
+        const durationMs = Number(ev.durationMs);
+        const errorHint = `${String(ev.errorCode || '')} ${String(ev.errorMessage || ev.error || '')}`;
+        const isCutoffOutcome = ev.outcome === 'transport_error' || ev.outcome === 'incomplete';
+        if (isCutoffOutcome && Number.isFinite(durationMs) && (
+            durationMs >= thresholds.streamCutoffHardMs
+            || (durationMs >= thresholds.streamCutoffMinMs
+                && /ECONNRESET|CONNECTIONRESETERROR|STREAM_CUTOFF|BODY_TIMEOUT|TIMEOUT|ABORT/i.test(errorHint))
+        )) {
+            streamCutoff300sCount += 1;
+        }
+
+        const stage = String(ev.stage || '');
+        if (/reader/i.test(stage)) {
+            readerRequests += 1;
+            const isRetry = ev.outcome !== 'completed'
+                || /repair/i.test(stage)
+                || (Number.isInteger(ev.attempt) && ev.attempt > 1);
+            if (isRetry) readerRetries += 1;
+        }
+
+        if (typeof ev.accountId === 'string' && /^[a-f0-9]{64}$/i.test(ev.accountId)) {
+            const key = ev.accountId.toLowerCase();
+            byAccountRaw.set(key, (byAccountRaw.get(key) || 0) + 1);
+        }
+    }
+
+    if (streamCutoff300sCount > 0) {
+        warnings.push({
+            code: 'stream_cutoff_300s',
+            message: `检测到 ${streamCutoff300sCount} 次疑似 300s 流式断流（请检查代理超时、SSE 心跳或分段推理开销）`
+        });
+    }
+
+    const readerRetryRatePct = readerRequests > 0
+        ? Number(((readerRetries / readerRequests) * 100).toFixed(1))
+        : null;
+    if (readerRequests >= thresholds.readerMinRequests
+        && readerRetryRatePct !== null
+        && readerRetryRatePct >= thresholds.readerRetryRateWarnPct) {
+        warnings.push({
+            code: 'reader_retry_rate_high',
+            message: `Reader 重试率偏高 ${readerRetryRatePct}%（${readerRetries}/${readerRequests}，请检查表格/来源校验回归）`
+        });
+    }
+
+    let accountPoolSkew = null;
+    const accountCounts = [...byAccountRaw.values()].sort((a, b) => b - a);
+    if (accountCounts.length > 0) {
+        const totalAttributed = accountCounts.reduce((acc, n) => acc + n, 0);
+        const maxCount = accountCounts[0];
+        const minCount = accountCounts[accountCounts.length - 1];
+        const maxSharePct = totalAttributed > 0
+            ? Number(((maxCount / totalAttributed) * 100).toFixed(1))
+            : null;
+        const skewRatio = accountCounts.length >= 2 && minCount > 0
+            ? Number((maxCount / minCount).toFixed(2))
+            : null;
+        const distribution = Object.fromEntries(
+            accountCounts.map((count, idx) => [`acct#${idx + 1}`, count])
+        );
+        const skewed = accountCounts.length >= 2
+            && totalAttributed >= thresholds.accountSkewMinRequests
+            && (maxSharePct >= thresholds.accountSkewMaxShareWarnPct
+                || (skewRatio !== null && skewRatio >= thresholds.accountSkewRatioWarn));
+        accountPoolSkew = {
+            accountCount: accountCounts.length,
+            totalAttributed,
+            maxSharePct,
+            skewRatio,
+            skewed,
+            distribution
+        };
+        if (skewed) {
+            const distText = Object.entries(distribution).map(([slot, cnt]) => `${slot}=${cnt}`).join(', ');
+            warnings.push({
+                code: 'account_pool_skew',
+                message: `账号池负载偏斜（最高槽位占比 ${maxSharePct}%，分布 ${distText}，请核对账号额度与轮转策略）`
+            });
+        }
+    }
+
+    return {
+        available: true,
+        telemetryAvailable: true,
+        source,
+        requests: events.length,
+        completed,
+        streamCutoff300sCount,
+        readerRequests,
+        readerRetries,
+        readerRetryRatePct,
+        accountPoolSkew,
+        papersLedgerBytes,
+        papersLedgerMb,
+        warnings
+    };
+}
+
 function buildDigestRunReport(targetDate, options = {}) {
     const today = options.today || getBeijingISOString().slice(0, 10);
     const readProblems = [];
@@ -829,6 +1027,7 @@ function buildDigestRunReport(targetDate, options = {}) {
     const undecidedDecisionCount = (
         Number.isInteger(decidedTotal) && Number.isInteger(decidedCount)
     ) ? Math.max(0, decidedTotal - decidedCount) : null;
+    const scorecard = buildCompactScorecardSummary(targetDate, options.scorecard || {});
     return {
         // 未知计数与零分开记录；完成状态仍由各项实际核验决定。
         ...formats.recordHeader('digest-run-report', 'digest-run-report'),
@@ -926,7 +1125,8 @@ function buildDigestRunReport(targetDate, options = {}) {
                         ? cover.cover.status : 'incomplete')),
             complete: coverGateComplete,
             waived: visualsWaived
-        }
+        },
+        scorecard
     };
 }
 
@@ -969,6 +1169,22 @@ function formatDigestRunSummary(report) {
             ]
             : ['  本报告未核验网站上线：还须检查对应提交的构建和部署结果，以及全部目标网页的正式地址、HTTP 200 和标题；报告显示“完成”不表示网站已上线。'])
     ];
+    if (report.scorecard && (report.scorecard.available || (report.scorecard.warnings || []).length > 0)) {
+        const sc = report.scorecard;
+        const retryText = sc.readerRetryRatePct === null || sc.readerRetryRatePct === undefined
+            ? 'N/A'
+            : `${sc.readerRetryRatePct}% (${sc.readerRetries}/${sc.readerRequests})`;
+        const skewText = sc.accountPoolSkew && sc.accountPoolSkew.maxSharePct !== null
+            ? `${sc.accountPoolSkew.maxSharePct}% (${sc.accountPoolSkew.accountCount}槽${sc.accountPoolSkew.skewed ? '/偏斜' : ''})`
+            : 'N/A';
+        const ledgerText = sc.papersLedgerMb === null || sc.papersLedgerMb === undefined
+            ? 'N/A'
+            : `${sc.papersLedgerMb}MB`;
+        lines.push(`  记分卡 请求=${sc.requests ?? 0} | 300s断流=${sc.streamCutoff300sCount ?? 0} | Reader重试率=${retryText} | 账号最高占比=${skewText} | papers.json=${ledgerText}`);
+        for (const warning of sc.warnings || []) {
+            lines.push(`  记分卡告警 [${warning.code}]: ${warning.message}`);
+        }
+    }
     for (const error of report.errors) lines.push(`  错误: ${error}`);
     // 文件存在却读不出来时要说出来。文件不存在不会进这个数组，也不该报成错误。
     for (const problem of report.readProblems || []) {
@@ -1234,6 +1450,8 @@ module.exports = {
     productionSignedManualPaperComplete,
     llmApiPaperComplete,
     buildDigestRunReport,
+    buildCompactScorecardSummary,
+    SCORECARD_THRESHOLDS,
     formatDigestRunSummary,
     formatMarkdownDailyReport,
     analysisFailureMessage

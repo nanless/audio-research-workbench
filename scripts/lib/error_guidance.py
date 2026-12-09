@@ -793,6 +793,182 @@ def print_error_guidance(error, stage=None, logger=None):
     return guidance
 
 
+_FIGURE_ISSUE_RE = re.compile(
+    r'原图|插图|图片\s*\d*|论文图\s*\d*|图注|裁切|截断|像素|阴影|清晰度|'
+    r'Figure\s*\d+|figure-\d+\.png|SVG|栅格|完整原页|看图|多子图|子图|视觉',
+    re.IGNORECASE,
+)
+_FIGURE_GEOMETRY_RE = re.compile(
+    r'裁切|截断|像素|模糊|缺失|空白|重叠|损坏|SVG|栅格|完整原页|未显示|图号错|错图|阴影|清晰度|边界|被切|'
+    r'crop|truncat|clipp|overlap|blur|blank|missing\s+(?:figure|image|panel)',
+    re.IGNORECASE,
+)
+_DOC_SIGNED_CORRECTIONS = 'docs/reader-explicit-retry.md#已签稿的事实修正'
+_DOC_FIGURE_WRITING = 'docs/reader-writing.md#公式和图片帮助解释'
+
+
+def _extract_help_date(payload, source_path, file_entry=None):
+    for candidate in (
+        payload.get('batchDate'),
+        payload.get('date'),
+        source_path.name if source_path is not None else '',
+        (file_entry or {}).get('path') or '',
+    ):
+        if isinstance(candidate, str):
+            matched = _DATE_ANY_RE.search(candidate)
+            if matched:
+                normalized = _normalize_date(matched.group(1))
+                if normalized:
+                    return normalized
+    return None
+
+
+def _is_conference_page(file_entry):
+    page_path = str((file_entry or {}).get('path') or '')
+    paper_id = str((file_entry or {}).get('paperId') or '')
+    return '/conference-' in page_path or page_path.startswith('conference-') or paper_id.startswith('conference:')
+
+
+def _blog_review_help_guidance(file_entry, issue, batch_date=None):
+    """为 blog-review-help 的逐条阻断生成可执行的修复路由与命令。
+
+    已有专用规则（如表格粘连、列头单位、消融表缺失、仓库脏状态等）保持原匹配；
+    其余语义文本拒稿与图片拒稿不再落回通用兜底，直接路由到真实修复入口。
+    """
+    description = str(issue.get('description') or issue.get('message') or issue.get('issue') or '')
+    context_input = {'message': description}
+    if batch_date:
+        context_input['date'] = batch_date
+    matched_rule = rule_id_for(context_input, 'blog-review')
+    if matched_rule != 'generic-fallback':
+        guidance = guidance_for(context_input, 'blog-review')
+        steps = guidance.get('next_steps') or guidance.get('nextSteps') or ['检查该页并回到生成/Reader 阶段修正']
+        return {
+            'route': matched_rule,
+            'howToFix': steps[0],
+            'commands': list(guidance.get('commands') or []),
+            'docRef': guidance.get('doc_ref') or guidance.get('docRef') or _DOC_TROUBLESHOOTING,
+        }
+
+    date_token = batch_date or _DATE_PLACEHOLDER
+    stage = str(issue.get('stage') or (file_entry or {}).get('stage') or '').strip().lower()
+    issue_type = str(issue.get('type') or '').strip().lower()
+    is_batch = file_entry is None
+    is_conference = _is_conference_page(file_entry)
+
+    is_figure = (
+        stage in ('image', 'figure')
+        or 'image' in issue_type
+        or 'figure' in issue_type
+        or bool(_FIGURE_ISSUE_RE.search(description))
+    )
+
+    if is_figure:
+        is_geometry = bool(_FIGURE_GEOMETRY_RE.search(description))
+        if is_geometry:
+            if is_conference:
+                how_to_fix = (
+                    '该图片拒稿属于原图裁切/截断/像素展示问题：请使用认证 PDF 完整原页派生，'
+                    '先通过 npm run conference:figures:bind 绑定来源与图号路由清单，'
+                    '再运行 conference:publish:generate --figure-crop-manifest 派生完整原页并重新审查，禁止手改页面。'
+                )
+                commands = [
+                    'npm run conference:figures:bind -- --bind-routes <ROUTES_JSON> --out <BOUND_MANIFEST_JSON> --apply',
+                    'npm run conference:publish:generate -- --conference-id <CONFERENCE_ID> --process-id <PROCESS_UUID> --figure-crop-manifest <BOUND_MANIFEST_JSON> --figure-crop-base-sha <BASE_GEN_SHA>',
+                    'npm run conference:publish:review -- --conference-id <CONFERENCE_ID> --process-id <PROCESS_UUID>',
+                ]
+            else:
+                how_to_fix = (
+                    '该图片拒稿属于原图裁切/截断/像素或 SVG 异常：请改用认证 PDF 完整原页派生'
+                    '（准备绑定原 PDF 与图号的 PD_PUBLISH_FIGURE_PAGE_VIEW_FILE 或走 reader-sealed-pdf-page-asset-v1 原页派生），'
+                    f'随后依次重跑 npm run blog:generate -- --date {date_token} 与 npm run blog:review -- --date {date_token}；严禁手改已生成页面。'
+                )
+                commands = [
+                    f'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE=<FIGURE_PAGE_VIEW_JSON> npm run blog:generate -- --date {date_token}',
+                    f'npm run blog:review -- --date {date_token}',
+                ]
+            return {
+                'route': 'figure-pdf-page-derivation',
+                'howToFix': how_to_fix,
+                'commands': commands,
+                'docRef': _DOC_FIGURE_WRITING,
+            }
+
+        # 图片语义/图注与正文描述不一致
+        if is_conference:
+            how_to_fix = (
+                '该图片拒稿涉及图注或正文描述与真实原图不一致：若原图像素完整，请准备来源绑定维护清单'
+                '（npm run conference:maintenance:prepare）修正 Reader 描述；若原图本身存在裁切，改走认证 PDF 完整原页派生'
+                '（npm run conference:figures:bind）后重新生成并审查。'
+            )
+            commands = [
+                'npm run conference:maintenance:prepare -- --conference <CONFERENCE_ID> --process-id <PROCESS_UUID> --batch-sha <REVIEW_BATCH_SHA> --apply',
+                'npm run conference:figures:bind -- --bind-routes <ROUTES_JSON> --out <BOUND_MANIFEST_JSON> --apply',
+            ]
+        else:
+            how_to_fix = (
+                '该图片拒稿涉及图注/正文说明与原图不一致：核对封存原图与原文后，'
+                '通过已签稿事实修正（npm run batch -- --reader-signed-corrections <CORRECTIONS_JSON>）'
+                '或展示文本修正工作流（PD_PUBLISH_DISPLAY_CORRECTIONS_FILE）更新描述；'
+                '若原图本身缺损则同步改用认证 PDF 完整原页派生（PD_PUBLISH_FIGURE_PAGE_VIEW_FILE），再重跑 blog:generate 与 blog:review。'
+            )
+            commands = [
+                'npm run batch -- --reader-signed-corrections <CORRECTIONS_JSON>',
+                f'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE=<DISPLAY_CORRECTIONS_JSON> npm run blog:generate -- --date {date_token}',
+                f'npm run blog:review -- --date {date_token}',
+            ]
+        return {
+            'route': 'figure-prose-correction',
+            'howToFix': how_to_fix,
+            'commands': commands,
+            'docRef': _DOC_SIGNED_CORRECTIONS,
+        }
+
+    if not is_batch:
+        if is_conference:
+            how_to_fix = (
+                '该页为语义/事实文本拒稿：请对照认证封存原文准备来源绑定维护清单'
+                '（npm run conference:maintenance:prepare）并经 npm run conference:migrate-process 修订 Reader；'
+                '若需整篇重分析则用 npm run conference:reanalysis:prepare，完成后重新生成与审查。'
+            )
+            commands = [
+                'npm run conference:maintenance:prepare -- --conference <CONFERENCE_ID> --process-id <PROCESS_UUID> --batch-sha <REVIEW_BATCH_SHA> --apply',
+                'npm run conference:publish:run -- --conference <CONFERENCE_ID> --process-id <PROCESS_UUID> --apply',
+            ]
+        else:
+            how_to_fix = (
+                '该页为语义/事实文本拒稿：请对照封存原文逐字证据，优先通过已签稿事实修正'
+                '（npm run batch -- --reader-signed-corrections <CORRECTIONS_JSON>）'
+                '或展示/正文修正工作流（PD_PUBLISH_DISPLAY_CORRECTIONS_FILE；大范围重写用 api:reader:refresh）修订，'
+                f'再依次执行 npm run blog:generate -- --date {date_token} 与 npm run blog:review -- --date {date_token}。'
+            )
+            commands = [
+                'npm run batch -- --reader-signed-corrections <CORRECTIONS_JSON>',
+                f'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE=<DISPLAY_CORRECTIONS_JSON> npm run blog:generate -- --date {date_token}',
+                f'npm run blog:review -- --date {date_token}',
+            ]
+        return {
+            'route': 'semantic-text-correction',
+            'howToFix': how_to_fix,
+            'commands': commands,
+            'docRef': _DOC_SIGNED_CORRECTIONS,
+        }
+
+    return {
+        'route': 'blog-review-batch-remediation',
+        'howToFix': (
+            f'批次级阻断：请按阻断明细核对汇总页与单篇来源，修正对应已签稿（npm run batch -- --reader-signed-corrections <CORRECTIONS_JSON>）'
+            f'或重新生成博客（npm run blog:generate -- --date {date_token}）后重跑审查。'
+        ),
+        'commands': [
+            f'npm run blog:generate -- --date {date_token}',
+            f'npm run blog:review -- --date {date_token}',
+            f'npm run digest:status -- --date {date_token}',
+        ],
+        'docRef': _DOC_THREE_WORKFLOWS,
+    }
+
+
 def write_review_help(failure_path, help_path):
     """从博客审查失败集生成只读的人话修复建议（不修改原失败文件）。
 
@@ -816,31 +992,37 @@ def write_review_help(failure_path, help_path):
         return None
     entries = []
     for file in payload.get('files') or []:
+        batch_date = _extract_help_date(payload, source, file)
         for issue in file.get('issues') or []:
             severity = str(issue.get('severity') or issue.get('level') or '')
             if 'error' not in severity.lower():
                 continue
             description = str(issue.get('description') or issue.get('message') or issue.get('issue') or '')
-            guidance = guidance_for({'message': description}, 'blog-review')
+            routed = _blog_review_help_guidance(file, issue, batch_date=batch_date)
             entries.append({
                 'path': file.get('path'),
                 'pageSha256': file.get('sha256'),
                 'claim': description,
-                'howToFix': ((guidance.get('next_steps') or guidance.get('nextSteps') or ['检查该页并回到生成/Reader 阶段修正']))[0],
-                'docRef': guidance.get('doc_ref') or guidance.get('docRef')
+                'route': routed['route'],
+                'howToFix': routed['howToFix'],
+                'commands': routed['commands'],
+                'docRef': routed['docRef'],
             })
+    batch_date_global = _extract_help_date(payload, source, None)
     for issue in payload.get('issues') or []:
         severity = str(issue.get('severity') or issue.get('level') or '')
         if 'error' not in severity.lower():
             continue
         description = str(issue.get('description') or issue.get('message') or issue.get('issue') or '')
-        guidance = guidance_for({'message': description}, 'blog-review')
+        routed = _blog_review_help_guidance(None, issue, batch_date=batch_date_global)
         entries.append({
             'path': 'batch',
             'pageSha256': None,
             'claim': description,
-            'howToFix': ((guidance.get('next_steps') or guidance.get('nextSteps') or ['检查该批次并修复后重跑审查']))[0],
-            'docRef': guidance.get('doc_ref') or guidance.get('docRef')
+            'route': routed['route'],
+            'howToFix': routed['howToFix'],
+            'commands': routed['commands'],
+            'docRef': routed['docRef'],
         })
     target = Path(help_path)
     if not entries:

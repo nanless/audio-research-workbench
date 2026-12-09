@@ -593,7 +593,7 @@ class ConferencePageRenderTest(unittest.TestCase):
         self.assertIn('## 👥 作者与机构', result['markdown'])
         self.assertIn('测试大学', result['markdown'])
         self.assertIn('## 🔗 开源与复现资源', result['markdown'])
-        self.assertIn('可达状态仅表示本次链接检查结果', result['markdown'])
+        self.assertNotIn('可达状态仅表示本次链接检查结果', result['markdown'])
         self.assertIn('## ⚖️ 评分明细', result['markdown'])
         self.assertEqual(len(result['assets']), 4)
         self.assertTrue(all(asset['path'].startswith('static/client/papers/') for asset in result['assets']))
@@ -953,8 +953,8 @@ class ConferencePageRenderTest(unittest.TestCase):
         self.assertIn('paper_digest_conference_doi: "10.1109/ICASSP49660.2026.100001"', md)
         self.assertIn('> DOI：`10.1109/ICASSP49660.2026.100001`', md)
         self.assertIn('> Track：Speech Recognition & Enhancement', md)
-        self.assertIn('<details>\n<summary>📎 论文与评分元数据</summary>', md)
-        self.assertLess(md.index('<summary>📎 论文与评分元数据</summary>'), md.index('## ⚖️ 评分明细'))
+        self.assertNotIn('<summary>📎 论文与评分元数据</summary>', md)
+        self.assertNotIn('\n\n\n', md)
 
 
 if __name__ == '__main__':

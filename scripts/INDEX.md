@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**501** 个运行时文件（顶层 Node 94 · 顶层 Python 108 · `lib/` 内部库 299）。
+总计：**507** 个运行时文件（顶层 Node 100 · 顶层 Python 108 · `lib/` 内部库 299）。
 
-## 顶层 Node 入口与共享模块（94）
+## 顶层 Node 入口与共享模块（100）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -17,14 +17,20 @@
 | `batch-analyze.js` | Node 流程入口或共享模块 |
 | `calibrate-batch-scores.js` | Post-Batch Swiss-Tournament Bradley-Terry Relative Score Calibration CLI. |
 | `compact-papers-ledger.js` | Safe lossless compaction CLI for data/current/papers.json. |
+| `conference-audit-bind.js` | 标准化会议独立来源审查清单绑定器（替代临时 bind/rebind-*-source-audit.py）。 |
+| `conference-directory-register.js` | 标准化会议目录登记器（替代临时 prepare-conference-directory.cjs）。 |
 | `conference-discover.js` | 根据已有本地文件寻找来源候选，匹配结果仍须核验。传入 --apply 时， |
 | `conference-filter-evidence.js` | Node 流程入口或共享模块 |
 | `conference-filter-run.js` | Node 流程入口或共享模块 |
 | `conference-filter.js` | 受控的本地 CLI，用来准备、查看和应用已经做出的会议筛选决定。没有任何命令会调用 |
 | `conference-import.js` | 生产环境的会议导入只接受一份暂存清单和它的已核验凭证，并重新核对筛选与发现的 |
+| `conference-maintenance-prepare.js` | 标准化会议 Reader 审查维护清单准备器（替代临时 prepare-*-reader-feedback.cjs）。 |
+| `conference-maintenance-window.js` | 标准化会议 Reader 维护延续窗口准备器（替代临时 prepare-reader-maintenance-window.cjs）。 |
 | `conference-plan.js` | 只有在发现、筛选、暂存、导入这条凭证链完整时才创建 run。所有 CLI 文件参数都必须 |
 | `conference-process.js` | Node 流程入口或共享模块 |
+| `conference-publish-run.js` | 标准化幂等会议发布状态机编排器（替代 17 个 eccv/emnlp-publish-*.sh 临时脚本）。 |
 | `conference-queue.js` | Node 流程入口或共享模块 |
+| `conference-reanalysis-prepare.js` | 标准化会议审查失败受控重分析清单准备器（替代临时 build-*-second-review-recovery.cjs）。 |
 | `conference-staging.js` | 从一份已审阅的本地提取规格生成不可变、绑定筛选结果的导入清单。它不导入或复制 |
 | `conference-tools.js` | 私有会议来源状态的只读维护命令。它们有意只接受配置的运行根目录下的直接 JSON |
 | `conference-workspace.js` | 会议工作区的只读维护诊断。 |

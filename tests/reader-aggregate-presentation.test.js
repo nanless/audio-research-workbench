@@ -22,7 +22,8 @@ test('汇总共享展示真实有界桥只返回文本，不改原分析、计�
     assert.equal(output[0].summary, paper.apiReaderPlan.oneSentenceThesis);
     assert.match(output[0].scoreLine, /工程\/实践 \d\.\d\/1.5/);
     assert.match(output[0].scoringBlock, /系统判断/);
-    assert.match(output[0].resourceBlock, /不代表许可证/);
+    assert.match(output[0].resourceBlock, /本次未形成可展示的已核验资源记录/);
+    assert.doesNotMatch(output[0].resourceBlock, /不代表许可证/);
     assert.deepEqual(Object.keys(output[0]).sort(), ['paperKey', 'resourceBlock', 'scoreLine', 'scoringBlock', 'summary']);
     assert.equal(JSON.stringify(records), before);
 });

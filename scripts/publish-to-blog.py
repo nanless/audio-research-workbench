@@ -4931,7 +4931,13 @@ def normalize_digest_index_reader_surface(text):
             return match.group(0)
         return f'{numerator}/{denominator}'
 
+    zero_fixed_term_suffixes = frozenset({
+        '样本', '射击', '配置', '门槛', '开销', '延迟', '成本', '阶',
+    })
+
     def quantity(match):
+        if match.group(1) == '零' and match.group(2) in zero_fixed_term_suffixes:
+            return match.group(0)
         number = chinese_integer(match.group(1))
         return match.group(0) if number is None else f'{number} {match.group(2)}'
 
@@ -5680,7 +5686,8 @@ def render_verified_reader_resources(resources, *, paper=None):
         lines.append(f'- {label}：{url_text} — {status}')
     if not lines:
         lines.append('本次未形成可展示的已核验资源记录，开放状态尚未核实。')
-    lines.append('可达状态仅表示本次链接检查结果，不代表许可证、本文权重或运行复现已验证。')
+    else:
+        lines.append('可达状态仅表示本次链接检查结果，不代表许可证、本文权重或运行复现已验证。')
     return '\n\n'.join(lines)
 
 
@@ -5709,13 +5716,19 @@ def render_verified_reader_scoring_notes(paper, parsed=None):
     stages = (paper.get('analysisManifest') or {}).get('stages') or {}
     scoring = stages.get('scoringAudit') or {}
     rubric_version = paper.get('scoringRubricVersion') or parsed.get('scoringRubricVersion')
+    plumbing_meta_entries = []
     for label, value in (
             ('评分规则', rubric_version),
             ('评分模型', scoring.get('model')), ('评分请求协议', scoring.get('protocol'))):
         if isinstance(value, str) and value.strip():
             safe_value = html.escape(re.sub(r'\s+', ' ', value.strip()))
-            scoring_note_lines.append(f'- {label}：{safe_value}')
-    if _scoring.is_unified_rubric(rubric_version):
+            plumbing_meta_entries.append((label, safe_value))
+    is_unified = _scoring.is_unified_rubric(rubric_version)
+    if not is_unified:
+        scoring_note_lines.extend(
+            f'- {label}：{safe_value}' for label, safe_value in plumbing_meta_entries
+        )
+    if is_unified:
         audit = scoring.get('audit') if isinstance(scoring.get('audit'), dict) else {}
         doc_type = audit.get('documentType') or parsed.get('documentType')
         weights_summary = _scoring.format_document_type_weights_summary(doc_type)
@@ -5792,13 +5805,33 @@ def render_verified_reader_scoring_notes(paper, parsed=None):
                 pieces.append(text[pos:])
                 return ''.join(pieces)
 
+            def _space_cjk_ascii_plain(plain_text):
+                entities = []
+
+                def _stash_entity(match):
+                    entities.append(match.group(0))
+                    return f'\uE300{len(entities) - 1}\uE301'
+
+                spaced = re.sub(r'&(?:[A-Za-z]+|#\d+|#x[0-9A-Fa-f]+);', _stash_entity, plain_text)
+                spaced = re.sub(r'([\u3400-\u9fff])([A-Za-zα-ωΑ-Ω]|[-+]?\d)', r'\1 \2', spaced)
+                spaced = re.sub(r'([A-Za-z0-9%α-ωΑ-Ω])([\u3400-\u9fff])', r'\1 \2', spaced)
+                spaced = re.sub(
+                    r'(\d+(?:\.\d+)?)(?=(?:dB|ms|Hz|kHz|MHz|GB|MB|KB|FPS|kbps|Mbps)(?![A-Za-z0-9]))',
+                    r'\1 ',
+                    spaced,
+                )
+                for idx, ent in enumerate(entities):
+                    spaced = spaced.replace(f'\uE300{idx}\uE301', ent)
+                return spaced
+
             def _escape_raw_html_only(plain_text):
                 escaped = re.sub(
                     r'<!--[\s\S]*?-->|<![A-Za-z][^>]*>|<\?[^>]*\?>|</?[A-Za-z][^>]*>',
                     lambda m: m.group(0).replace('<', '&lt;').replace('>', '&gt;'),
                     plain_text,
                 )
-                return re.sub(r'<(?=[!/\?A-Za-z])', '&lt;', escaped)
+                escaped = re.sub(r'<(?=[!/\?A-Za-z])', '&lt;', escaped)
+                return _space_cjk_ascii_plain(escaped)
 
             def _escape_raw_html_in_math(math_text):
                 escaped = html_in_math_re.sub(
@@ -5874,6 +5907,14 @@ def render_verified_reader_scoring_notes(paper, parsed=None):
                         scoring_note_lines.append(
                             f'- {item_label}：{_apply_publication_scoring_corrections(safe_item, paper)}')
                         emitted += 1
+        if plumbing_meta_entries:
+            # 折叠区使用普通段落行而非 Markdown 列表项，确保「## ⚖️ 评分明细」内仅渲染单个 <ul>，
+            # 避免破坏门户端 reader_article_content.html 对单 <ul> 的 v2 评分卡片拆解条件。
+            scoring_note_lines.append(
+                '<details>\n<summary>评分审计元信息</summary>\n\n'
+                + '\n\n'.join(f'{label}：{safe_value}' for label, safe_value in plumbing_meta_entries)
+                + '\n\n</details>'
+            )
     return '\n\n'.join(scoring_note_lines)
 
 

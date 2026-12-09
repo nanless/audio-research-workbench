@@ -10,7 +10,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 用法:
-  ./run-daily-digest.sh YYYY-MM-DD [--from fetch|generate|review|push|visual] [--api] [--no-visuals] [--allow-empty-daily] [--previous-day-batch] [--official-oai-recovery] [--official-announcement-cutoff UTC] [--fetch-witness-recovery-manifest ABSOLUTE_PATH]
+  ./run-daily-digest.sh YYYY-MM-DD [--from fetch|generate|review|push|visual] [--api] [--no-visuals] [--allow-empty-daily] [--previous-day-batch] [--official-oai-recovery] [--official-announcement-cutoff UTC] [--fetch-witness-recovery-manifest ABSOLUTE_PATH] [--wait-deploy]
 
 运行 LLM/API 抓取、筛选、深度分析和博客审查。已退役整批 Manual 写作链；
 单篇受控人工修正与独立审查仍可用于三个流程的失败恢复。
@@ -21,7 +21,9 @@ usage() {
 确认当天确实没有新论文后，抓取阶段可加 --allow-empty-daily 放行零候选批次。
 脚本在真实发布后登记与本次提交绑定的不生图记录。成功结束后，还须确认
 对应提交的 GitHub Pages 构建和部署成功，逐页检查正式地址、HTTP 200 与标题，
-再重新读取 digest:status。论文原图仍正常展示和审查。
+再重新读取 digest:status。传入 --wait-deploy 可在登记不生图后自动串联
+等待 GitHub Pages 部署、verify:web --wait 逐页核验与最终 digest:status 闭环。
+论文原图仍正常展示和审查。
 EOF
 }
 
@@ -79,6 +81,7 @@ previous_day_batch=0
 official_oai_recovery=0
 official_announcement_cutoff=""
 fetch_witness_recovery_manifest=""
+wait_deploy=0
 if [ "${PD_DAILY_API_MODE:-1}" != "1" ]; then
   echo "整批 Manual 流程已退役，请使用日更 API 流程或受控单篇恢复。" >&2
   exit 2
@@ -156,6 +159,14 @@ while [ "$#" -gt 0 ]; do
         *) echo "旧获取见证恢复清单必须使用绝对路径。" >&2; exit 2 ;;
       esac
       shift 2
+      ;;
+    --wait-deploy)
+      if [ "$wait_deploy" -eq 1 ]; then
+        echo "--wait-deploy 不能重复使用" >&2
+        exit 2
+      fi
+      wait_deploy=1
+      shift
       ;;
     --manual)
       echo "整批 Manual 流程已退役，请使用日更 API 流程或受控单篇恢复。" >&2
@@ -264,5 +275,11 @@ fi
 run_stage 8 "登记日更不生图" node scripts/waive-post-publish-visuals.js --date "$target_date" --reason "用户已明确要求以后日更不再生图，本次发布沿用该持续设置。"
 echo "==> 已登记当前发布版本的视觉豁免；继续完成部署与逐页上线核验。"
 
-echo "==> 还须确认对应提交的 GitHub Pages 构建、部署成功，并逐页核对正式地址、HTTP 200 与标题。"
-echo "==> 登记不生图或后续推送后重新读取: npm run digest:status -- --date ${target_date}"
+if [ "$wait_deploy" -eq 1 ]; then
+  run_stage 9 "等待 GitHub Pages 部署并逐页核验上线" node scripts/verify-web.js --date "$target_date" --wait
+  run_stage 10 "重读最终日更状态报告" node scripts/digest-run-report.js --date "$target_date"
+  echo "==> 已完成日更 6 项上线闭环（含 GitHub Pages 部署等待、verify:web 逐页核验与最终 digest:status）。"
+else
+  echo "==> 还须确认对应提交的 GitHub Pages 构建、部署成功，并逐页核对正式地址、HTTP 200 与标题。"
+  echo "==> 登记不生图或后续推送后重新读取: npm run digest:status -- --date ${target_date}"
+fi
