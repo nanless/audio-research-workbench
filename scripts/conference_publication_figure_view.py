@@ -22,6 +22,8 @@ import protocol_codec as protocols
 
 CONTRACT = 'conference-publication-figure-view'
 CROP_CONTRACT = 'conference-publication-figure-crops'
+PER_PAGE_DERIVATION_VARIANT = 'per-page-bound-display-projection'
+RELOCATABLE_ACTION_PATH_FIELDS = frozenset({'derivedSourcePath', 'proofPath'})
 SHA = re.compile(r'^[a-f0-9]{64}$')
 OLD_REPO_DIRNAME = 'audio-paper-digest'
 NEW_REPO_DIRNAME = 'audio-research-workbench'
@@ -140,7 +142,7 @@ def _node_derivation_matches_relocated(expected_node, live_node):
                         or set(exp_item) != set(live_item):
                     return False
                 for field in exp_item:
-                    if field in {'derivedSourcePath', 'proofPath'}:
+                    if field in RELOCATABLE_ACTION_PATH_FIELDS:
                         if not matches_relocated_repo_path(exp_item[field], live_item[field]):
                             return False
                     elif exp_item[field] != live_item[field]:
@@ -283,6 +285,51 @@ def project_image_nodes(content, replacements, parse_images):
     return output
 
 
+def _validated_view_header(view_header=None):
+    header = protocols.record_header(CONTRACT, CONTRACT) if view_header is None else view_header
+    require(protocols.has_valid_header(header, CONTRACT)
+            and header == protocols.record_header(header['contract'], CONTRACT, header.get('schemaFingerprint')),
+            'publication view metadata format differs')
+    return header
+
+
+def page_derivation_sha256(actions):
+    """Canonical sorted path-independent SHA-256 over one page's derivations."""
+    require(isinstance(actions, list) and len(actions) > 0, 'page derivations missing')
+    normalized = []
+    seen = set()
+    for item in actions:
+        require(isinstance(item, dict), 'page derivation item must be an object')
+        paper_id = item.get('paperId')
+        figure_ordinal = item.get('figureOrdinal')
+        require(isinstance(paper_id, str) and bool(paper_id) and not any(ch.isspace() for ch in paper_id),
+                'page derivation paperId invalid')
+        require(type(figure_ordinal) is int and figure_ordinal > 0,
+                'page derivation figureOrdinal invalid')
+        key = (paper_id, figure_ordinal)
+        require(key not in seen, 'duplicate page derivation target')
+        seen.add(key)
+        require(isinstance(item.get('sha256'), str) and SHA.fullmatch(item['sha256']),
+                'page derivation sha256 invalid')
+        require(isinstance(item.get('proofSha256'), str) and SHA.fullmatch(item['proofSha256']),
+                'page derivation proofSha256 invalid')
+        normalized.append({k: v for k, v in item.items() if k not in RELOCATABLE_ACTION_PATH_FIELDS})
+    normalized.sort(key=lambda entry: (entry['paperId'], entry['figureOrdinal']))
+    return stable(normalized)
+
+
+def resolve_page_derivation_sha(actions, node_derivation_sha, view_header=None):
+    """Select per-page derivation binding for current format; keep batch SHA for legacy replay."""
+    require(isinstance(node_derivation_sha, str) and SHA.fullmatch(node_derivation_sha),
+            'node derivation byte identity missing')
+    header = _validated_view_header(view_header)
+    variant = protocols.format(header['contract'], CONTRACT, header.get('schemaFingerprint'))
+    if variant == PER_PAGE_DERIVATION_VARIANT:
+        return page_derivation_sha256(actions)
+    require(variant == 'exact-raw-to-display-projection', 'unknown publication view derivation variant')
+    return node_derivation_sha
+
+
 def page_metadata(content, raw_page_sha, derivation_sha, view_header=None):
     """Preserve original Reader signature; separately hash real publication body."""
     require(content.startswith('---\n'), 'canonical frontmatter required')
@@ -292,10 +339,7 @@ def page_metadata(content, raw_page_sha, derivation_sha, view_header=None):
     require('paper_digest_publication_view_' not in front, 'raw page is already a view')
     # Original signed Reader fields are untouched. The publication body is not a
     # new signed Reader, so its SHA uses its own explicit namespace.
-    view_header = protocols.record_header(CONTRACT, CONTRACT) if view_header is None else view_header
-    require(protocols.has_valid_header(view_header, CONTRACT)
-            and view_header == protocols.record_header(view_header["contract"], CONTRACT, view_header.get("schemaFingerprint")),
-            'publication view metadata format differs')
+    view_header = _validated_view_header(view_header)
     addition = '\n'.join([
         f'paper_digest_publication_view_contract: "{view_header["contract"]}"',
         *([f'paper_digest_publication_view_schema_fingerprint: "{view_header["schemaFingerprint"]}"']
@@ -309,18 +353,102 @@ def page_metadata(content, raw_page_sha, derivation_sha, view_header=None):
 
 def project_page_bytes(raw, raw_page_sha, actions, derivation_sha, parse_images, view_header=None):
     """Pure shared bytes projection; never grants authority to its input data."""
-    require(sha(raw) == raw_page_sha and SHA.fullmatch(str(derivation_sha)), 'page/derivation byte identity missing')
+    require(sha(raw) == raw_page_sha and isinstance(derivation_sha, str) and SHA.fullmatch(derivation_sha),
+            'page/derivation byte identity missing')
     if not actions:
         return raw
+    page_derivation_sha = resolve_page_derivation_sha(actions, derivation_sha, view_header)
     projected = project_image_nodes(raw.decode('utf-8'), actions, parse_images)
-    return page_metadata(projected, raw_page_sha, derivation_sha, view_header).encode('utf-8')
+    return page_metadata(projected, raw_page_sha, page_derivation_sha, view_header).encode('utf-8')
+
+
+class _ScopedFileReadMemo:
+    """Invocation-scoped memo for immutable staging/derived file reads.
+
+    Never persists across separate top-level materialize_view calls. Every file
+    whose cached digest or bytes were reused across cumulative levels is
+    re-read and SHA-verified (plus strict resolve where required) before the
+    top-level call returns.
+    """
+
+    def __init__(self, read_bytes):
+        self.read_bytes = read_bytes
+        self.pinned = {}
+        self.bytes_cache = {}
+        self.strict_paths = set()
+        self.reused = set()
+        self.aggregate_urls = {}
+
+    def _ensure_strict_resolve(self, path):
+        if path not in self.strict_paths:
+            require(path.resolve(strict=True) == path,
+                    'parent raw record escapes the canonical staging root')
+            self.strict_paths.add(path)
+
+    def stat_and_hash(self, path, *, require_strict_resolve=False, keep_bytes=False):
+        if require_strict_resolve:
+            self._ensure_strict_resolve(path)
+        entry = self.pinned.get(path)
+        if entry is not None:
+            self.reused.add(path)
+            if keep_bytes and path not in self.bytes_cache:
+                data = self.read_bytes(path)
+                require(len(data) == entry[0] and sha(data) == entry[1],
+                        'pinned file bytes changed during view materialization')
+                self.bytes_cache[path] = data
+            return entry
+        data = self.read_bytes(path)
+        entry = (len(data), sha(data))
+        self.pinned[path] = entry
+        if keep_bytes:
+            self.bytes_cache[path] = data
+        return entry
+
+    def read_pinned_bytes(self, path):
+        entry = self.pinned.get(path)
+        if entry is not None:
+            self.reused.add(path)
+            data = self.bytes_cache.get(path)
+            if data is None:
+                data = self.read_bytes(path)
+                require(len(data) == entry[0] and sha(data) == entry[1],
+                        'pinned file bytes changed during view materialization')
+                self.bytes_cache[path] = data
+            return data, entry[0], entry[1]
+        data = self.read_bytes(path)
+        entry = (len(data), sha(data))
+        self.pinned[path] = entry
+        self.bytes_cache[path] = data
+        return data, entry[0], entry[1]
+
+    def present_image_urls(self, path, digest, text, parse_images):
+        key = (id(parse_images), path, digest)
+        cached = self.aggregate_urls.get(key)
+        if cached is not None:
+            return cached
+        urls = frozenset(r['url'] for r in parse_images(text))
+        self.aggregate_urls[key] = urls
+        return urls
+
+    def verify_reused_unchanged(self):
+        for path in sorted(self.reused, key=str):
+            if path in self.strict_paths:
+                require(path.resolve(strict=True) == path,
+                        'parent raw record escapes the canonical staging root')
+            expected_size, expected_digest = self.pinned[path]
+            fresh = self.read_bytes(path)
+            require(len(fresh) == expected_size and sha(fresh) == expected_digest,
+                    'pinned file bytes changed during view materialization')
 
 
 def verify_parent_projection(outcome, *, root, conference_id, process_id,
-                             parse_images, read_bytes, write_exact):
+                             parse_images, read_bytes, write_exact, _read_memo=None):
     parent_view_sha = outcome.get('parentGenerationViewSha256')
     if parent_view_sha is None:
         return
+    owns_memo = _read_memo is None
+    if owns_memo:
+        _read_memo = _ScopedFileReadMemo(read_bytes)
     physical, semantic = outcome.get('baseGenerationFileSha256'), outcome.get('baseGenerationSha256')
     require(all(SHA.fullmatch(str(value)) for value in (parent_view_sha, physical, semantic)),
             'cumulative view does not bind both parent generation identities')
@@ -344,14 +472,20 @@ def verify_parent_projection(outcome, *, root, conference_id, process_id,
             and stable({k: v for k, v in view.items() if k != 'viewSha256'}) == parent_view_sha,
             'cumulative view must replay the exact parent view')
     original_files, original_images = records(view['rawFiles']), records(view['rawImageFiles'])
+    raw_derivations = view.get('nodeDerivation', {}).get('derivations') if isinstance(view.get('nodeDerivation'), dict) else None
+    active_paper_ids = {
+        item['paperId'] for item in raw_derivations
+        if isinstance(item, dict) and isinstance(item.get('paperId'), str)
+    } if isinstance(raw_derivations, list) else set()
     for row in original_files + original_images:
         require(row['kind'] in {'paper', 'aggregate', 'sidecar', 'asset'}, 'unexpected parent raw record kind')
         source_root = runtime / ('conference-aggregates' if row['kind'] == 'aggregate' else 'conference-page-staging')
         locator = relocate_path_within_root(row['sourcePath'], source_root)
-        require(locator is not None and locator != source_root and locator.resolve(strict=True) == locator,
+        require(locator is not None and locator != source_root,
                 'parent raw record escapes the canonical staging root')
-        data = read_bytes(locator)
-        require(len(data) == row['size'] and sha(data) == row['sourceSha256'], 'parent raw staging bytes differ')
+        keep_bytes = row['kind'] == 'aggregate' or (row['kind'] == 'paper' and row.get('paperId') in active_paper_ids)
+        size, digest = _read_memo.stat_and_hash(locator, require_strict_resolve=True, keep_bytes=keep_bytes)
+        require(size == row['size'] and digest == row['sourceSha256'], 'parent raw staging bytes differ')
     # Node has independently cold-replayed the historical source and image proofs.
     # Recompute the actual Markdown review surface as well, including old notes.
     original_bundle = {'completion': {'receiptSha256': parent['completionReceiptSha256']},
@@ -359,15 +493,18 @@ def verify_parent_projection(outcome, *, root, conference_id, process_id,
     projected = materialize_view(original_bundle, view['nodeDerivation'], root=root,
         conference_id=conference_id, process_id=process_id, manifest_path=view['manifestPath'],
         parse_images=parse_images, read_bytes=read_bytes, write_exact=write_exact,
-        expected_declaration=view, replay=True)
+        expected_declaration=view, replay=True, _read_memo=_read_memo)
     require(_records_match_relocated(records(parent['files']), projected['files'])
             and _records_match_relocated(records(parent['imageFiles']), projected['imageFiles']),
             'saved parent review surface is not the exact raw-to-view projection')
+    if owns_memo:
+        _read_memo.verify_reused_unchanged()
 
 
 def materialize_view(bundle, node_result, *, root, conference_id, process_id,
                      manifest_path, parse_images, read_bytes, write_exact,
-                     expected_declaration=None, replay=False, require_ready=False):
+                     expected_declaration=None, replay=False, require_ready=False,
+                     _read_memo=None):
     """Caller MUST supply result of fresh fixed Node derive/replay, never JSON input.
 
     `replay=True` does not write. Every view/image file is recomputed and compared
@@ -392,9 +529,13 @@ def materialize_view(bundle, node_result, *, root, conference_id, process_id,
         view_header = protocols.record_header(expected_declaration['contract'], CONTRACT, expected_declaration.get('schemaFingerprint'))
     else:
         view_header = protocols.record_header(CONTRACT, CONTRACT)
+    owns_memo = _read_memo is None
+    if owns_memo:
+        _read_memo = _ScopedFileReadMemo(read_bytes)
     root = Path(root)
     verify_parent_projection(node_result, root=root, conference_id=conference_id, process_id=process_id,
-                             parse_images=parse_images, read_bytes=read_bytes, write_exact=write_exact)
+                             parse_images=parse_images, read_bytes=read_bytes, write_exact=write_exact,
+                             _read_memo=_read_memo)
     view_root = root / 'data/runtime/conference-publications' / conference_id / process_id / 'figure-publication-views' / node_result['derivationSha256']
     cursor = view_root
     while cursor != root:
@@ -418,8 +559,8 @@ def materialize_view(bundle, node_result, *, root, conference_id, process_id,
         require(SHA.fullmatch(str(item.get('sha256', ''))) and type(item.get('size')) is int
                 and item['size'] > 0, 'derivative byte identity missing')
         derived_path = relocate_path_within_root(item['derivedSourcePath'], root) or Path(item['derivedSourcePath'])
-        data = read_bytes(derived_path)
-        require(sha(data) == item['sha256'] and len(data) == item['size'], 'derived PNG bytes changed')
+        size, digest = _read_memo.stat_and_hash(derived_path)
+        require(digest == item['sha256'] and size == item['size'], 'derived PNG bytes changed')
         actions_by_paper.setdefault(item['paperId'], []).append(item)
         images.append({'kind': 'asset', 'paperId': item['paperId'], 'path': item['newImagePath'],
                        'sourcePath': item['derivedSourcePath'], 'manifestSha256': item['proofSha256'],
@@ -430,18 +571,24 @@ def materialize_view(bundle, node_result, *, root, conference_id, process_id,
         if record['kind'] not in {'paper', 'aggregate'}:
             continue
         raw_path = relocate_path_within_root(record['sourcePath'], root) or Path(record['sourcePath'])
-        raw = read_bytes(raw_path)
-        require(sha(raw) == record['sourceSha256'] and len(raw) == record['size'], 'raw page changed')
-        text = raw.decode('utf-8')
         if record['kind'] == 'paper':
             actions = actions_by_paper.get(record['paperId'], [])
+            if not actions:
+                size, digest = _read_memo.stat_and_hash(raw_path)
+                require(digest == record['sourceSha256'] and size == record['size'], 'raw page changed')
+                continue
+            raw, size, digest = _read_memo.read_pinned_bytes(raw_path)
+            require(digest == record['sourceSha256'] and size == record['size'], 'raw page changed')
         else:
+            raw, size, digest = _read_memo.read_pinned_bytes(raw_path)
+            require(digest == record['sourceSha256'] and size == record['size'], 'raw page changed')
             # Summaries normally contain no images. Only exact actually present
             # nodes may be changed; prose URLs or unrelated summaries stay exact.
-            present = {r['url'] for r in parse_images(text)}
+            text = raw.decode('utf-8')
+            present = _read_memo.present_image_urls(raw_path, digest, text, parse_images)
             actions = [a for a in all_actions if a['originalUrl'] in present]
-        if not actions:
-            continue
+            if not actions:
+                continue
         data = project_page_bytes(raw, record['sourceSha256'], actions, node_result['derivationSha256'], parse_images, view_header)
         require(data != raw, 'view did not change actual publication bytes')
         filename = view_root / (sha(data) + '.md')
@@ -465,6 +612,8 @@ def materialize_view(bundle, node_result, *, root, conference_id, process_id,
         require(_declaration_matches_relocated(declaration, expected_declaration, bundle),
                 'publication view declaration differs from live replay')
         declaration = copy.deepcopy(expected_declaration)
+    if owns_memo:
+        _read_memo.verify_reused_unchanged()
     result = {**bundle, 'files': records(files), 'imageFiles': records(images), 'figurePublicationView': declaration}
     return result
 

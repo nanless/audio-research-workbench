@@ -300,7 +300,7 @@ generation 可从 current 或按完整物理 SHA 唯一匹配的 superseded 找�
 
 会议原 PDF 出版派生另保存于 `conference-publications/<conferenceId>/<processId>/figure-crop-derivations/`，原页视图位于 `figure-publication-views/`。
 
-`generation.figurePublicationView` 绑定完整原 rawFiles/rawImageFiles/原 bundle SHA、真实 Node derivation、原 generation 双 SHA、固定实现及实际 changedPages；新像素和出版 body SHA 不冒充原 Reader 签名。
+`generation.figurePublicationView` 绑定完整原 rawFiles/rawImageFiles/原 bundle SHA、真实 Node derivation、原 generation 双 SHA、固定实现及实际 changedPages；新像素和出版 body SHA 不冒充原 Reader 签名。当前 `per-page-bound-display-projection` 视图写入单页页首的 `paper_digest_publication_view_derivation_sha256` 仅按本页排序且去除仓库路径后的派生条目计算，批次级 `nodeDerivation.derivationSha256` 仍保存在视图声明中，避免累计轮次新增其他论文派生或调整批次元数据时改动未受影响页面的字节与审查通过缓存；已保存的 `conference-publication-figure-view-v1` 及归档 `exact-raw-to-display-projection` 旧视图冷重放时仍按原批次 `nodeDerivation.derivationSha256` 逐字核验。
 
 共享摘要显示对 `<unk>` 等论文控制词元作字面转义，原签摘要保持；合法完整图片 ALT 内的 Markdown 方括号转义仅在公式配对诊断副本中按字面处理，不改页面、ALT、URL 或图注，正文数学与 HTML 检查保持严格。
 

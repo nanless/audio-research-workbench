@@ -194,15 +194,33 @@ class PublicationFigureViewTests(unittest.TestCase):
         self.assertEqual(result['projectedPageSha256'],page['sourceSha256'])
         self.assertIs(result['doesNotGrantSourceOrReviewOrPublication'],True)
         projected=base64.b64decode(result['projectedPageBase64'])
+        expected_page_sha=view.page_derivation_sha256([self.item])
         self.assertIn(b'paper_digest_publication_view_schema_fingerprint:',projected)
-        old_format=protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection')
-        original=base64.b64decode(cli.transform({**value,'viewFormat':old_format})['projectedPageBase64'])
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{expected_page_sha}"'.encode(),projected)
+        self.assertNotIn(f'paper_digest_publication_view_derivation_sha256: "{self.outcome["derivationSha256"]}"'.encode(),projected)
+        with self.assertRaises(ValueError):
+            protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection')
+        v1_format=protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection', None)
+        archived_fp='ac79a977940c8e16d3275ff1fdbec1a412d4c933980f42b010f1149c955a812a'
+        archived_format=protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection', archived_fp)
+        original=base64.b64decode(cli.transform({**value,'viewFormat':v1_format})['projectedPageBase64'])
+        archived=base64.b64decode(cli.transform({**value,'viewFormat':archived_format})['projectedPageBase64'])
         self.assertNotIn(b'paper_digest_publication_view_schema_fingerprint:',original)
         self.assertIn(b'paper_digest_publication_view_contract: "conference-publication-figure-view-v1"',original)
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{self.outcome["derivationSha256"]}"'.encode(),original)
+        self.assertIn(f'paper_digest_publication_view_schema_fingerprint: "{archived_fp}"'.encode(),archived)
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{self.outcome["derivationSha256"]}"'.encode(),archived)
         self.assertEqual(original, projected.replace(
             b'paper_digest_publication_view_contract: "conference-publication-figure-view"',
             b'paper_digest_publication_view_contract: "conference-publication-figure-view-v1"').replace(
-            f'paper_digest_publication_view_schema_fingerprint: "{value["viewFormat"]["schemaFingerprint"]}"\n'.encode(),b''))
+            f'paper_digest_publication_view_schema_fingerprint: "{value["viewFormat"]["schemaFingerprint"]}"\n'.encode(),b'').replace(
+            f'paper_digest_publication_view_derivation_sha256: "{expected_page_sha}"'.encode(),
+            f'paper_digest_publication_view_derivation_sha256: "{self.outcome["derivationSha256"]}"'.encode()))
+        self.assertEqual(archived, projected.replace(
+            f'paper_digest_publication_view_schema_fingerprint: "{value["viewFormat"]["schemaFingerprint"]}"'.encode(),
+            f'paper_digest_publication_view_schema_fingerprint: "{archived_fp}"'.encode()).replace(
+            f'paper_digest_publication_view_derivation_sha256: "{expected_page_sha}"'.encode(),
+            f'paper_digest_publication_view_derivation_sha256: "{self.outcome["derivationSha256"]}"'.encode()))
         for bad in [{**value,'rawPageSha256':'0'*64},{**value,'kind':'asset'},
                     {**value,'path':'/arbitrary/path'},{**value,'nodeDerivation':{**self.outcome,'derivationSha256':'0'*64}}]:
             with self.assertRaises(ValueError):cli.transform(bad)
@@ -471,5 +489,473 @@ class PublicationFigureViewTests(unittest.TestCase):
                                          parse_images=parse, read_bytes=pub.read_bytes, write_exact=pub.write_exact,
                                          expected_declaration=old_decl, replay=True)
         self.assertEqual(replayed['figurePublicationView'], old_decl)
+
+    def _stage_canonical_bundle(self, bundle):
+        runtime = self.root / 'data/runtime'
+        for row in bundle['files'] + bundle['imageFiles']:
+            scope = runtime / ('conference-aggregates' if row['kind'] == 'aggregate' else 'conference-page-staging')
+            scope.mkdir(parents=True, exist_ok=True)
+            source = Path(row['sourcePath'])
+            if source.parent != scope:
+                destination = scope / source.name
+                source.rename(destination)
+                row['sourcePath'] = str(destination)
+        return runtime
+
+    def _save_generation(self, runtime, projected, completion_receipt_sha, *, supersede_previous=None):
+        pub_dir = runtime / 'conference-publications' / CONFERENCE / PROCESS
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        generation_path = pub_dir / 'generation.json'
+        if supersede_previous is not None and generation_path.exists():
+            generation_path.rename(pub_dir / ('generation.superseded-' + supersede_previous[:12] + '.json'))
+        body = {
+            'conferenceId': CONFERENCE, 'processId': PROCESS,
+            'files': projected['files'], 'imageFiles': projected['imageFiles'],
+            'figurePublicationView': projected['figurePublicationView'],
+            'completionReceiptSha256': completion_receipt_sha,
+        }
+        body['generationSha256'] = view.stable(body)
+        generation_path.write_text(json.dumps(body))
+        return body, view.sha(generation_path.read_bytes()), generation_path
+
+    def test_cumulative_round_keeps_untouched_derived_paper_byte_identical(self):
+        paper2_id = 'conference:interspeech:2026:conference-paper-id:second'
+        old2 = 'https://raw.githubusercontent.com/nanless/audio-paper-digest-images/main/interspeech-2026/444444444444/figure-1.png'
+        new2 = old2.replace('444444444444', '555555555555')
+        raw2 = '---\npaper_digest_api_reader_article_sha256: "' + '9' * 64 + '"\ntags: ["次标签"]\n---\n\n第二篇正文\n\n[![图2](' + old2 + ')](' + old2 + ')\n'
+        page2 = self.record('paper', paper2_id, 'content/posts/paper-2.md', raw2.encode())
+        image2 = self.record('asset', paper2_id, 'interspeech-2026/444444444444/figure-1.png', b'paper2 original bytes')
+        bundle = {
+            'completion': self.bundle['completion'], 'state': {},
+            'files': [self.page, page2, self.aggregate],
+            'imageFiles': [self.image, image2],
+        }
+        runtime = self._stage_canonical_bundle(bundle)
+        r1 = self.project(bundle=bundle, outcome=self.outcome)
+        r1_paper1 = next(r for r in r1['files'] if r.get('paperId') == self.paperid)
+        r1_bytes = Path(r1_paper1['sourcePath']).read_bytes()
+        expected_p1_sha = view.page_derivation_sha256([self.item])
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{expected_p1_sha}"'.encode(), r1_bytes)
+        gen1, gen1_phys, _ = self._save_generation(runtime, r1, bundle['completion']['receiptSha256'])
+
+        # Round 2A: cumulative round adds paper #2; paper #1 stays byte-identical despite new global derivationSha256.
+        p2_pixels = self.root / 'derived-paper2.png'
+        p2_pixels.write_bytes(b'paper2 derived pixels')
+        item2 = {
+            **self.item, 'paperId': paper2_id, 'figureOrdinal': 1, 'figureNumber': 1,
+            'originalImagePath': image2['path'], 'originalUrl': old2,
+            'newImagePath': 'interspeech-2026/555555555555/figure-1.png', 'newUrl': new2,
+            'derivedSourcePath': str(p2_pixels), 'sha256': view.sha(p2_pixels.read_bytes()),
+            'size': p2_pixels.stat().st_size, 'proofPath': str(self.root / 'proof-p2.json'),
+            'proofSha256': '7' * 64, 'sourceNote': '原论文 PDF 第 4 页 Figure 1（出版显示裁切）',
+            'reviewTarget': {
+                'displayMode': 'source-pdf-figure-crop-v1', 'pdfPage': 4,
+                'targetPrintedFigureNumber': 1, 'originalPdfSha256': '6' * 64,
+                'completeTargetCaption': 'Figure 1: Second paper.',
+            },
+        }
+        outcome_2a = self.outcome_for(
+            [self.item, item2],
+            baseGenerationSha256=gen1['generationSha256'],
+            baseGenerationFileSha256=gen1_phys,
+            parentGenerationViewSha256=r1['figurePublicationView']['viewSha256'],
+        )
+        self.assertNotEqual(outcome_2a['derivationSha256'], self.outcome['derivationSha256'])
+        r2a = self.project(bundle=bundle, outcome=outcome_2a)
+        r2a_paper1 = next(r for r in r2a['files'] if r.get('paperId') == self.paperid)
+        r2a_paper2 = next(r for r in r2a['files'] if r.get('paperId') == paper2_id)
+        self.assertEqual(r2a_paper1['sourceSha256'], r1_paper1['sourceSha256'])
+        self.assertEqual(Path(r2a_paper1['sourcePath']).read_bytes(), r1_bytes)
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{view.page_derivation_sha256([item2])}"'.encode(),
+                      Path(r2a_paper2['sourcePath']).read_bytes())
+        self.assertEqual(self.project(bundle=bundle, outcome=outcome_2a,
+                                      expected_declaration=r2a['figurePublicationView'], replay=True), r2a)
+
+        # Round 2B: 0 new crops, only manifestFileSha256 & deferredRoutes change; paper #1 still byte-identical.
+        outcome_2b = self.outcome_for(
+            [self.item],
+            manifestFileSha256='2' * 64,
+            deferredRoutes=[{'paperId': paper2_id, 'reason': 'deferred'}],
+            baseGenerationSha256=gen1['generationSha256'],
+            baseGenerationFileSha256=gen1_phys,
+            parentGenerationViewSha256=r1['figurePublicationView']['viewSha256'],
+        )
+        self.assertNotEqual(outcome_2b['derivationSha256'], self.outcome['derivationSha256'])
+        r2b = self.project(bundle=bundle, outcome=outcome_2b)
+        r2b_paper1 = next(r for r in r2b['files'] if r.get('paperId') == self.paperid)
+        self.assertEqual(r2b_paper1['sourceSha256'], r1_paper1['sourceSha256'])
+        self.assertEqual(Path(r2b_paper1['sourcePath']).read_bytes(), r1_bytes)
+        self.assertEqual(self.project(bundle=bundle, outcome=outcome_2b,
+                                      expected_declaration=r2b['figurePublicationView'], replay=True), r2b)
+
+    def test_changing_any_figure_on_paper_changes_derivation_sha_and_page_sha(self):
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        raw_two = self.raw + '\n[![第二图](' + old2 + ')](' + old2 + ')\n'
+        page_two = self.record('paper', self.paperid, 'content/posts/paper.md', raw_two.encode())
+        image2 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-2.png', b'second orig')
+        bundle = {'completion': self.bundle['completion'], 'state': {},
+                  'files': [page_two, self.aggregate], 'imageFiles': [self.image, image2]}
+
+        def project_and_extract(items):
+            out = self.outcome_for(items)
+            res = self.project(bundle=bundle, outcome=out)
+            rec = next(r for r in res['files'] if r['kind'] == 'paper')
+            text = Path(rec['sourcePath']).read_text()
+            m = re.search(r'paper_digest_publication_view_derivation_sha256: "([a-f0-9]{64})"', text)
+            self.assertIsNotNone(m)
+            return m.group(1), rec['sourceSha256']
+
+        base_deriv_sha, base_page_sha = project_and_extract([self.item])
+
+        # 1. crop -> complete-page
+        complete_item = copy.deepcopy(self.item)
+        complete_item['sourceNote'] = '原论文 PDF 第 2 页，本文讨论 Figure 3（完整原页）'
+        complete_item['reviewTarget']['displayMode'] = 'source-pdf-full-page-v1'
+        deriv_sha, page_sha = project_and_extract([complete_item])
+        self.assertNotEqual(deriv_sha, base_deriv_sha)
+        self.assertNotEqual(page_sha, base_page_sha)
+
+        # 2. adding 2nd figure on same paper
+        px2 = self.root / 'derived-fig2.png'
+        px2.write_bytes(b'second derived pixels')
+        item2 = {
+            **self.item, 'figureOrdinal': 2, 'figureNumber': 4,
+            'originalImagePath': image2['path'], 'originalUrl': old2,
+            'newImagePath': 'interspeech-2026/333333333333/figure-2.png', 'newUrl': new2,
+            'derivedSourcePath': str(px2), 'sha256': view.sha(px2.read_bytes()),
+            'size': px2.stat().st_size, 'proofSha256': '5' * 64,
+        }
+        deriv_sha, page_sha = project_and_extract([self.item, item2])
+        self.assertNotEqual(deriv_sha, base_deriv_sha)
+        self.assertNotEqual(page_sha, base_page_sha)
+
+        # 3. changing proofSha256
+        proof_changed = {**self.item, 'proofSha256': '8' * 64}
+        deriv_sha, page_sha = project_and_extract([proof_changed])
+        self.assertNotEqual(deriv_sha, base_deriv_sha)
+        self.assertNotEqual(page_sha, base_page_sha)
+
+        # 4. changing sourceNote
+        note_changed = {**self.item, 'sourceNote': '原论文 PDF 第 3 页 Figure 3（出版显示裁切）'}
+        deriv_sha, page_sha = project_and_extract([note_changed])
+        self.assertNotEqual(deriv_sha, base_deriv_sha)
+        self.assertNotEqual(page_sha, base_page_sha)
+
+        # 5. changing derived pixel bytes / sha256
+        px_alt = self.root / 'derived-alt.png'
+        px_alt.write_bytes(b'altered fixture pixels')
+        sha_changed = {**self.item, 'derivedSourcePath': str(px_alt),
+                       'sha256': view.sha(px_alt.read_bytes()), 'size': px_alt.stat().st_size}
+        deriv_sha, page_sha = project_and_extract([sha_changed])
+        self.assertNotEqual(deriv_sha, base_deriv_sha)
+        self.assertNotEqual(page_sha, base_page_sha)
+
+    def test_per_page_derivation_ordering_relocation_invariance_and_validation(self):
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        raw_two = (self.raw + '\n[![第二图](' + old2 + ')](' + old2 + ')\n').encode()
+        raw_sha = view.sha(raw_two)
+        item2 = {
+            **self.item, 'figureOrdinal': 2, 'figureNumber': 4,
+            'originalImagePath': 'interspeech-2026/111111111111/figure-2.png', 'originalUrl': old2,
+            'newImagePath': 'interspeech-2026/333333333333/figure-2.png', 'newUrl': new2,
+            'proofSha256': '5' * 64,
+        }
+        # Ordering invariance
+        self.assertEqual(view.page_derivation_sha256([self.item, item2]),
+                         view.page_derivation_sha256([item2, self.item]))
+        out_ab = view.project_page_bytes(raw_two, raw_sha, [self.item, item2], 'a' * 64, parse)
+        out_ba = view.project_page_bytes(raw_two, raw_sha, [item2, self.item], 'b' * 64, parse)
+        self.assertEqual(out_ab, out_ba)
+
+        # Path relocation invariance (derivedSourcePath & proofPath)
+        relocated_item = {
+            **self.item,
+            'derivedSourcePath': '/other/audio-paper-digest/data/runtime/derived.png',
+            'proofPath': '/other/audio-paper-digest/data/runtime/proof.json',
+        }
+        relocated_item2 = {
+            **item2,
+            'derivedSourcePath': '/other/audio-paper-digest/data/runtime/derived2.png',
+            'proofPath': '/other/audio-paper-digest/data/runtime/proof2.json',
+        }
+        self.assertEqual(view.page_derivation_sha256([self.item, item2]),
+                         view.page_derivation_sha256([relocated_item2, relocated_item]))
+        out_relocated = view.project_page_bytes(raw_two, raw_sha, [relocated_item2, relocated_item], 'c' * 64, parse)
+        self.assertEqual(out_ab, out_relocated)
+
+        # Input validation
+        for bad_actions in [
+            [], None, 'not-a-list', ['not-a-dict'],
+            [{**self.item, 'paperId': ''}],
+            [{**self.item, 'paperId': '   '}],
+            [{**self.item, 'paperId': 'has space'}],
+            [{**self.item, 'paperId': None}],
+            [{**self.item, 'figureOrdinal': 0}],
+            [{**self.item, 'figureOrdinal': -1}],
+            [{**self.item, 'figureOrdinal': True}],
+            [{**self.item, 'figureOrdinal': '1'}],
+            [self.item, copy.deepcopy(self.item)],
+            [{**self.item, 'sha256': 'short'}],
+            [{**self.item, 'sha256': 'A' * 64}],
+            [{**self.item, 'proofSha256': 'not-hex'}],
+            [{**self.item, 'proofSha256': None}],
+        ]:
+            with self.assertRaises(view.FigureViewRejected):
+                view.page_derivation_sha256(bad_actions)
+
+        with self.assertRaises(view.FigureViewRejected):
+            view.resolve_page_derivation_sha([self.item], 'not-a-sha')
+        with self.assertRaises(view.FigureViewRejected):
+            view.resolve_page_derivation_sha([self.item], 'a' * 64, {'contract': view.CONTRACT, 'schemaFingerprint': '0' * 64})
+
+    def test_cumulative_current_child_replays_archived_ac79_parent_generation(self):
+        archived_fp = 'ac79a977940c8e16d3275ff1fdbec1a412d4c933980f42b010f1149c955a812a'
+        archived_header = view.protocols.historical_header(view.CONTRACT, 'exact-raw-to-display-projection', archived_fp)
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        self.raw += '\n[![second](' + old2 + ')](' + old2 + ')\n'
+        self.page = self.record('paper', self.paperid, 'content/posts/paper.md', self.raw.encode())
+        image2 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-2.png', b'other original')
+        bundle = {'completion': self.bundle['completion'], 'state': {},
+                  'files': [self.page, self.aggregate], 'imageFiles': [self.image, image2]}
+        runtime = self._stage_canonical_bundle(bundle)
+
+        # Build an authentic archived ac79a977940c... parent generation on disk.
+        parent_outcome = self.outcome_for([self.item])
+        parent_view_root = (runtime / 'conference-publications' / CONFERENCE / PROCESS
+                            / 'figure-publication-views' / parent_outcome['derivationSha256'])
+        parent_bytes = view.project_page_bytes(
+            Path(self.page['sourcePath']).read_bytes(), self.page['sourceSha256'],
+            [self.item], parent_outcome['derivationSha256'], parse, archived_header,
+        )
+        self.assertIn(f'paper_digest_publication_view_schema_fingerprint: "{archived_fp}"'.encode(), parent_bytes)
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{parent_outcome["derivationSha256"]}"'.encode(), parent_bytes)
+        parent_page_sha = view.sha(parent_bytes)
+        parent_page_file = parent_view_root / (parent_page_sha + '.md')
+        pub.write_exact(parent_page_file, parent_bytes)
+        parent_files = view.records([
+            {**self.page, 'sourcePath': str(parent_page_file), 'sourceSha256': parent_page_sha, 'size': len(parent_bytes)},
+            self.aggregate,
+        ])
+        parent_images = view.records([
+            self.image, image2,
+            {'kind': 'asset', 'paperId': self.paperid, 'path': self.item['newImagePath'],
+             'sourcePath': self.item['derivedSourcePath'], 'manifestSha256': self.item['proofSha256'],
+             'sourceSha256': self.item['sha256'], 'size': self.item['size']},
+        ])
+        parent_decl = {
+            **archived_header, 'conferenceId': CONFERENCE, 'processId': PROCESS,
+            'manifestPath': str(self.root / 'manifest.json'), 'manifestFileSha256': parent_outcome['manifestFileSha256'],
+            'baseGenerationSha256': parent_outcome['baseGenerationSha256'],
+            'baseGenerationFileSha256': parent_outcome['baseGenerationFileSha256'],
+            'rawBundleSha256': view.raw_identity(bundle),
+            'rawFiles': view.records(bundle['files']), 'rawImageFiles': view.records(bundle['imageFiles']),
+            'nodeDerivation': parent_outcome,
+            'changedPages': [{'path': self.page['path'], 'paperId': self.paperid,
+                              'rawPageSha256': self.page['sourceSha256'], 'publicationViewSha256': parent_page_sha}],
+        }
+        parent_decl['viewSha256'] = view.stable(parent_decl)
+        parent_projected = {'files': parent_files, 'imageFiles': parent_images, 'figurePublicationView': parent_decl}
+        parent_gen, parent_phys, _ = self._save_generation(runtime, parent_projected, bundle['completion']['receiptSha256'])
+
+        # Child generation uses current per-page-bound-display-projection and replays archived parent cleanly.
+        px2 = self.root / 'derived-child.png'
+        px2.write_bytes(b'child derived pixels')
+        second = {
+            **self.item, 'figureOrdinal': 2, 'originalImagePath': image2['path'], 'originalUrl': old2,
+            'newImagePath': 'interspeech-2026/333333333333/figure-2.png', 'newUrl': new2,
+            'derivedSourcePath': str(px2), 'sha256': view.sha(px2.read_bytes()), 'size': px2.stat().st_size,
+        }
+        child_outcome = self.outcome_for(
+            [self.item, second],
+            baseGenerationSha256=parent_gen['generationSha256'],
+            baseGenerationFileSha256=parent_phys,
+            parentGenerationViewSha256=parent_decl['viewSha256'],
+        )
+        child = self.project(bundle=bundle, outcome=child_outcome)
+        self.assertEqual(child['figurePublicationView']['schemaFingerprint'],
+                         view.protocols.schema_fingerprint(view.CONTRACT))
+        child_page = next(r for r in child['files'] if r['kind'] == 'paper')
+        child_bytes = Path(child_page['sourcePath']).read_bytes()
+        expected_child_page_sha = view.page_derivation_sha256([self.item, second])
+        self.assertIn(f'paper_digest_publication_view_derivation_sha256: "{expected_child_page_sha}"'.encode(), child_bytes)
+        self.assertNotIn(f'paper_digest_publication_view_derivation_sha256: "{child_outcome["derivationSha256"]}"'.encode(), child_bytes)
+
+        # Supersede parent generation and verify cold replay of child still succeeds.
+        self._save_generation(runtime, child, bundle['completion']['receiptSha256'], supersede_previous=parent_phys)
+        replayed = self.project(bundle=bundle, outcome=child_outcome,
+                                expected_declaration=child['figurePublicationView'], replay=True)
+        self.assertEqual(replayed, child)
+
+        # Tampering with archived parent bytes must still be caught.
+        parent_page_file.write_bytes(b'corrupted archived view')
+        with self.assertRaisesRegex(view.FigureViewRejected, 'recomputation'):
+            self.project(bundle=bundle, outcome=child_outcome,
+                         expected_declaration=child['figurePublicationView'], replay=True)
+
+    def test_replay_cli_transform_matches_materialize_view_across_all_three_headers(self):
+        cli = load('view_pure_transform_all_headers', SCRIPTS / 'conference_publication_figure_view_replay.py')
+        protocol = view.protocols
+        input_family = 'conference-publication-figure-view-transform-input'
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        raw_paper = self.raw + '\n[![第二图](' + old2 + ')](' + old2 + ')\n'
+        raw_agg = '---\ntitle: summary\n---\n\n![汇总图](' + self.oldurl + ')\n'
+        page_rec = self.record('paper', self.paperid, 'content/posts/paper.md', raw_paper.encode())
+        agg_rec = self.record('aggregate', None, 'content/posts/summary.md', raw_agg.encode())
+        image2 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-2.png', b'orig fig2')
+        px2 = self.root / 'derived-all-headers-2.png'
+        px2.write_bytes(b'derived fig2 pixels')
+        item2 = {
+            **self.item, 'figureOrdinal': 2, 'figureNumber': 4,
+            'originalImagePath': image2['path'], 'originalUrl': old2,
+            'newImagePath': 'interspeech-2026/333333333333/figure-2.png', 'newUrl': new2,
+            'derivedSourcePath': str(px2), 'sha256': view.sha(px2.read_bytes()), 'size': px2.stat().st_size,
+        }
+        bundle = {'completion': self.bundle['completion'], 'state': {},
+                  'files': [page_rec, agg_rec], 'imageFiles': [self.image, image2]}
+        # Intentionally pass derivations out of figureOrdinal order to verify both paths match identically.
+        outcome = self.outcome_for([item2, self.item])
+        headers = [
+            protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection', None),
+            protocol.historical_header(view.CONTRACT, 'exact-raw-to-display-projection',
+                                       'ac79a977940c8e16d3275ff1fdbec1a412d4c933980f42b010f1149c955a812a'),
+            protocol.record_header(view.CONTRACT, view.CONTRACT),
+        ]
+        for header in headers:
+            with self.subTest(header=header):
+                if header == protocol.record_header(view.CONTRACT, view.CONTRACT):
+                    materialized = self.project(bundle=bundle, outcome=outcome)
+                else:
+                    # Write projected files under view_root and verify through materialize_view(..., replay=True).
+                    view_root = (self.root / 'data/runtime/conference-publications' / CONFERENCE / PROCESS
+                                 / 'figure-publication-views' / outcome['derivationSha256'])
+                    changed = []
+                    for rec, acts in ((page_rec, [item2, self.item]), (agg_rec, [self.item])):
+                        raw_bytes = Path(rec['sourcePath']).read_bytes()
+                        proj_bytes = view.project_page_bytes(raw_bytes, rec['sourceSha256'], acts,
+                                                             outcome['derivationSha256'], parse, header)
+                        pub.write_exact(view_root / (view.sha(proj_bytes) + '.md'), proj_bytes)
+                        changed.append({'path': rec['path'], 'paperId': rec.get('paperId'),
+                                        'rawPageSha256': rec['sourceSha256'],
+                                        'publicationViewSha256': view.sha(proj_bytes)})
+                    # Records in materialize_view are iterated in path-sorted order ('paper.md' before 'summary.md').
+                    decl = {
+                        **header, 'conferenceId': CONFERENCE, 'processId': PROCESS,
+                        'manifestPath': str(self.root / 'manifest.json'), 'manifestFileSha256': outcome['manifestFileSha256'],
+                        'baseGenerationSha256': outcome['baseGenerationSha256'],
+                        'baseGenerationFileSha256': outcome['baseGenerationFileSha256'],
+                        'rawBundleSha256': view.raw_identity(bundle),
+                        'rawFiles': view.records(bundle['files']), 'rawImageFiles': view.records(bundle['imageFiles']),
+                        'nodeDerivation': outcome, 'changedPages': changed,
+                    }
+                    decl['viewSha256'] = view.stable(decl)
+                    materialized = self.project(bundle=bundle, outcome=outcome,
+                                                expected_declaration=decl, replay=True)
+                for rec in (page_rec, agg_rec):
+                    mat_rec = next(r for r in materialized['files'] if r['path'] == rec['path'])
+                    mat_bytes = Path(mat_rec['sourcePath']).read_bytes()
+                    raw_bytes = Path(rec['sourcePath']).read_bytes()
+                    cli_out = cli.transform({
+                        **protocol.record_header(input_family, input_family),
+                        'viewFormat': header,
+                        'rawPageBase64': base64.b64encode(raw_bytes).decode(),
+                        'rawPageSha256': rec['sourceSha256'],
+                        'kind': rec['kind'], 'paperId': rec['paperId'],
+                        'nodeDerivation': outcome,
+                    })
+                    self.assertEqual(base64.b64decode(cli_out['projectedPageBase64']), mat_bytes)
+                    self.assertEqual(cli_out['projectedPageSha256'], mat_rec['sourceSha256'])
+
+    def test_cumulative_parent_memoization_reduces_reads_and_catches_mid_run_drift(self):
+        untouched_id = 'conference:interspeech:2026:conference-paper-id:untouched'
+        untouched_page = self.record('paper', untouched_id, 'content/posts/untouched.md',
+                                     b'---\ntitle: untouched\n---\n\nno figures changed\n')
+        sidecar = self.record('sidecar', self.paperid, 'static/data/papers/fixture/citation.json', b'{"ok":true}')
+        old2 = self.oldurl.replace('figure-1.png', 'figure-2.png')
+        new2 = old2.replace('111111111111', '333333333333')
+        old3 = self.oldurl.replace('figure-1.png', 'figure-3.png')
+        new3 = old3.replace('111111111111', '444444444444')
+        raw_three = self.raw + '\n[![f2](' + old2 + ')](' + old2 + ')\n\n[![f3](' + old3 + ')](' + old3 + ')\n'
+        self.page = self.record('paper', self.paperid, 'content/posts/paper.md', raw_three.encode())
+        image2 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-2.png', b'orig2')
+        image3 = self.record('asset', self.paperid, 'interspeech-2026/111111111111/figure-3.png', b'orig3')
+        bundle = {'completion': self.bundle['completion'], 'state': {},
+                  'files': [self.page, untouched_page, self.aggregate, sidecar],
+                  'imageFiles': [self.image, image2, image3]}
+        runtime = self._stage_canonical_bundle(bundle)
+
+        px2 = self.root / 'memo-derived2.png'; px2.write_bytes(b'derived 2')
+        px3 = self.root / 'memo-derived3.png'; px3.write_bytes(b'derived 3')
+        item2 = {**self.item, 'figureOrdinal': 2, 'originalImagePath': image2['path'], 'originalUrl': old2,
+                 'newImagePath': 'interspeech-2026/333333333333/figure-2.png', 'newUrl': new2,
+                 'derivedSourcePath': str(px2), 'sha256': view.sha(px2.read_bytes()), 'size': px2.stat().st_size}
+        item3 = {**self.item, 'figureOrdinal': 3, 'originalImagePath': image3['path'], 'originalUrl': old3,
+                 'newImagePath': 'interspeech-2026/444444444444/figure-3.png', 'newUrl': new3,
+                 'derivedSourcePath': str(px3), 'sha256': view.sha(px3.read_bytes()), 'size': px3.stat().st_size}
+
+        # Build 3 cumulative levels: gen0 -> gen1 -> gen2.
+        o0 = self.outcome_for([self.item])
+        r0 = self.project(bundle=bundle, outcome=o0)
+        g0, g0_phys, _ = self._save_generation(runtime, r0, bundle['completion']['receiptSha256'])
+
+        o1 = self.outcome_for([self.item, item2], baseGenerationSha256=g0['generationSha256'],
+                              baseGenerationFileSha256=g0_phys,
+                              parentGenerationViewSha256=r0['figurePublicationView']['viewSha256'])
+        r1 = self.project(bundle=bundle, outcome=o1)
+        g1, g1_phys, _ = self._save_generation(runtime, r1, bundle['completion']['receiptSha256'], supersede_previous=g0_phys)
+
+        o2 = self.outcome_for([self.item, item2, item3], baseGenerationSha256=g1['generationSha256'],
+                              baseGenerationFileSha256=g1_phys,
+                              parentGenerationViewSha256=r1['figurePublicationView']['viewSha256'])
+        r2 = self.project(bundle=bundle, outcome=o2)
+        self._save_generation(runtime, r2, bundle['completion']['receiptSha256'], supersede_previous=g1_phys)
+
+        # Count reads across 3-level replay: shared raw files & derived PNGs read exactly 2x (entry + exit), never 5x+.
+        counts = {}
+        def counting_read(path):
+            key = str(Path(path))
+            counts[key] = counts.get(key, 0) + 1
+            return pub.read_bytes(path)
+
+        replayed = view.materialize_view(
+            bundle, o2, root=self.root, conference_id=CONFERENCE, process_id=PROCESS,
+            manifest_path=str(self.root / 'manifest.json'), parse_images=parse,
+            read_bytes=counting_read, write_exact=pub.write_exact,
+            expected_declaration=r2['figurePublicationView'], replay=True,
+        )
+        self.assertEqual(replayed, r2)
+        for shared_path in (self.page['sourcePath'], untouched_page['sourcePath'], self.aggregate['sourcePath'],
+                            sidecar['sourcePath'], self.image['sourcePath'], str(self.pixels), str(px2)):
+            self.assertEqual(counts[shared_path], 2, f'expected entry+exit read only for {shared_path}, got {counts[shared_path]}')
+
+        # Mid-run drift on a memoized raw staging file must be caught at exit.
+        target_path = Path(untouched_page['sourcePath'])
+        original_untouched = target_path.read_bytes()
+        mutated = False
+        def drifting_read(path):
+            nonlocal mutated
+            data = pub.read_bytes(path)
+            if not mutated and Path(path) == target_path:
+                mutated = True
+                target_path.write_bytes(original_untouched[:-1] + b'X')
+            return data
+
+        with self.assertRaisesRegex(view.FigureViewRejected, 'pinned file bytes changed'):
+            view.materialize_view(
+                bundle, o2, root=self.root, conference_id=CONFERENCE, process_id=PROCESS,
+                manifest_path=str(self.root / 'manifest.json'), parse_images=parse,
+                read_bytes=drifting_read, write_exact=pub.write_exact,
+                expected_declaration=r2['figurePublicationView'], replay=True,
+            )
+
+        # No cross-call memoization leakage: subsequent call sees mutated bytes immediately.
+        with self.assertRaisesRegex(view.FigureViewRejected, 'staging bytes differ'):
+            self.project(bundle=bundle, outcome=o2, expected_declaration=r2['figurePublicationView'], replay=True)
+        target_path.write_bytes(original_untouched)
+        self.assertEqual(self.project(bundle=bundle, outcome=o2,
+                                      expected_declaration=r2['figurePublicationView'], replay=True), r2)
 
 if __name__=='__main__':unittest.main(verbosity=2)

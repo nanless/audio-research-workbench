@@ -6231,11 +6231,12 @@
     },
     {
       "name": "conference-publication-figure-view",
-      "currentVariant": "exact-raw-to-display-projection",
+      "currentVariant": "per-page-bound-display-projection",
       "currentSchema": {
         "source": "exact raw Markdown and image bundle",
         "result": "canonical displayed page bytes separate from original Reader signature",
-        "required": "actual private crop source replay before use"
+        "required": "actual private crop source replay before use",
+        "pageDerivationBinding": "per-page-canonical-derivations-sha256"
       },
       "historical": [
         {
@@ -6244,6 +6245,19 @@
           "header": {
             "contract": "conference-publication-figure-view-v1",
             "version": 1
+          }
+        },
+        {
+          "tag": "conference-publication-figure-view",
+          "variant": "exact-raw-to-display-projection",
+          "header": {
+            "contract": "conference-publication-figure-view",
+            "schemaFingerprint": "ac79a977940c8e16d3275ff1fdbec1a412d4c933980f42b010f1149c955a812a"
+          },
+          "schema": {
+            "source": "exact raw Markdown and image bundle",
+            "result": "canonical displayed page bytes separate from original Reader signature",
+            "required": "actual private crop source replay before use"
           }
         }
       ]
