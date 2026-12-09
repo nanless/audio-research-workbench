@@ -105,13 +105,42 @@ function isAllowedReaderNarrativeNumeralIssue(issue, article = '', evidence = nu
     const articleText = String(article);
     // 普通计数的中文写法不是事实错误。只保留无混写的简单数量和整十/百/千
     // 计数；百分比、小数、范围、配比、物理单位和混合数字仍走原有校验。
-    const naturalCount = /^(?:[一二两三四五六七八九]|[一二两三四五六七八九]?[十百千])\s*(?:个数据集|数据集|层|次|核|步)$/u;
+    // 注：「一个任务」「一个条件」仍由下方的 isDiscourseTaskConditionNumeral 精确守卫；
+    // 已封存历史/冷回放草稿保留原有窄集合，避免改写已签名字节的归一化结果。
+    const isParseOptionsObject = Boolean(
+        evidence && typeof evidence === 'object' && (
+            Object.hasOwn(evidence, 'arxivId')
+            || Object.hasOwn(evidence, 'requireSourceBindings')
+            || Object.hasOwn(evidence, 'requireIntegratedTables')
+            || Object.hasOwn(evidence, 'compileCurrent')
+            || Object.hasOwn(evidence, 'requiredVersion')
+            || Object.hasOwn(evidence, 'compiledPlanHeader')
+        )
+    );
+    const isSealedOrLegacyReplay = Boolean(
+        evidence && typeof evidence === 'object' && (
+            evidence.legacyNarrativeNumeralReplay === true
+            || evidence.legacyNaturalCountReplay === true
+            || evidence.requiredVersion === 3
+            || evidence.compileCurrent === false
+            || Boolean(evidence.compiledPlanHeader)
+            || (isParseOptionsObject && evidence.compileCurrent !== true)
+        )
+    );
+    const naturalCount = isSealedOrLegacyReplay
+        ? /^(?:[一二两三四五六七八九]|[一二两三四五六七八九]?[十百千])\s*(?:个数据集|数据集|层|次|核|步)$/u
+        : /^(?:[一二两三四五六七八九]|[一二两三四五六七八九]?[十百千])\s*(?:个?(?:数据集|模型|任务|场景|设置|配置|阶段|部分|维度|视角|指标|步骤|模块|分支|通道|基准)|组|类|层|套|个|项|次|核|步)$/u;
+    const effectiveMatch = (!isSealedOrLegacyReplay && Number.isInteger(issue.index) && issue.index >= 0
+        && match.endsWith('维') && articleText[issue.index + match.length] === '度')
+        ? `${match}度`
+        : match;
     if (['measured_simple_integer', 'measured_large_integer'].includes(issue.reason)
-        && naturalCount.test(match)
+        && effectiveMatch !== '一个任务' && effectiveMatch !== '一个条件'
+        && naturalCount.test(effectiveMatch)
         && Number.isInteger(issue.index) && issue.index >= 0
-        && articleText.slice(issue.index, issue.index + match.length) === match
+        && articleText.slice(issue.index, issue.index + effectiveMatch.length) === effectiveMatch
         && !/[零〇一二两三四五六七八九十百千万亿点\d]$/u.test(articleText.slice(0, issue.index))
-        && !/^[零〇一二两三四五六七八九十百千万亿点\d]/u.test(articleText.slice(issue.index + match.length))) return true;
+        && !/^[零〇一二两三四五六七八九十百千万亿点\d]/u.test(articleText.slice(issue.index + effectiveMatch.length))) return true;
     if (match === '一对' && Number.isInteger(issue.index)
         && /^一对一(?:分配|匹配|映射|对应|关联|对齐|约束|配对)/u.test(
             articleText.slice(issue.index))) return true;
@@ -1239,7 +1268,10 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
                 ? value : replacement);
     for (const issue of quantitativeIssues) {
         if (issue?.code !== 'quantitative_chinese_numeral'
-            || isAllowedReaderNarrativeNumeralIssue(issue, text)) continue;
+            || isAllowedReaderNarrativeNumeralIssue(issue, text, {
+                ...options,
+                legacyNaturalCountReplay: options?.expandedNaturalCount !== true
+            })) continue;
         const match = String(issue.match || '').trim();
         if (!match) continue;
         // 显式的混合量级上面已经整段处理过。不支持的复合量级保留原文，交给后续定量检查拒绝。
@@ -1396,6 +1428,9 @@ function normalizeReaderProseFormatting(text, quantitativeIssues = [], options =
         // 同时清理全角中文标点两侧多余水平空格（跳过代码块、引用块、原文转录与表格竖线留白）。
         normalized = stripFullWidthPunctSpaces(spaceAfterClosingEmphasis(normalized));
     }
+    if (options?.normalizeSmallChineseNumerals === true) {
+        normalized = applySmallChineseNumeralClassifiersToMasked(normalized);
+    }
     // 不要推断缺失的 %，也不要把后面的单位搬到前面的数值上。这些语义由作者和原文校验
     // 决定，不由排版决定。
     const restoredMarkdown = protectedMarkdown.reduceRight(
@@ -1492,6 +1527,73 @@ function restoreCurlyQuoteWithoutStraySpaces(value, token, original) {
         );
         return lead + body;
     }).join('\n');
+}
+
+const SMALL_CHINESE_NUMERAL_VALUES = Object.freeze({
+    二: '2', 两: '2', 三: '3', 四: '4', 五: '5', 六: '6', 七: '7', 八: '8', 九: '9', 十: '10'
+});
+const SMALL_CHINESE_CLASSIFIERS_SRC = '(?:个(?:数据集|模型|任务|场景|设置|配置|阶段|部分|维度|视角|指标|步骤|模块|分支|通道|基准)|组|类|层|套|个|项|阶段|部分|维度|视角|指标|步骤|模块|分支|通道|基准|数据集|模型|任务|场景|设置|配置)';
+const SMALL_CHINESE_NUMERAL_CLASSIFIER_RE = new RegExp(
+    `([二两三四五六七八九十])(${SMALL_CHINESE_CLASSIFIERS_SRC})`,
+    'gu'
+);
+
+function applySmallChineseNumeralClassifiersToMasked(value) {
+    let fence = null;
+    return String(value || '').split('\n').map(line => {
+        const fenceMarker = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMarker) {
+            if (!fence) fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+            else if (fenceMarker[1][0] === fence.char && fenceMarker[1].length >= fence.length && !fenceMarker[2].trim()) fence = null;
+            return line;
+        }
+        if (fence || isProtectedNonProseLine(line) || /^\s*\|/.test(line)) return line;
+        return line.replace(SMALL_CHINESE_NUMERAL_CLASSIFIER_RE, (full, numChar, classifier, offset, whole) => {
+            const before = whole.slice(0, offset);
+            const after = whole.slice(offset + full.length);
+            // Guard against ordinals, demonstratives, compound numerals, approximate phrases, and idioms.
+            if (/[第每上下这那另哪同唯统单最零〇一二两三四五六七八九十百千万亿\d几数约近超余前后分]$/u.test(before)) {
+                return full;
+            }
+            if (/^[零〇一二两三四五六七八九十百千万亿\d余多半]/u.test(after)) return full;
+            if (numChar === '十' && /^[分之足全]/.test(classifier + after)) return full;
+            if (numChar === '二' && /^分之/.test(classifier + after)) return full;
+            // Avoid rewriting idioms like "两两" / "三三两两" / "五花八门" / "四面八方" / "两组" ok.
+            if (/[一二两三四五六七八九十]$/.test(before.slice(-2, -1)) && /^[一二两三四五六七八九十]/.test(before.slice(-1))) {
+                return full;
+            }
+            const digit = SMALL_CHINESE_NUMERAL_VALUES[numChar];
+            if (!digit) return full;
+            const needLeadSpace = before.length > 0 && /[\u3400-\u9fff\uE201A-Za-z0-9]$/.test(before);
+            return `${needLeadSpace ? ' ' : ''}${digit} ${classifier}`;
+        });
+    }).join('\n');
+}
+
+/**
+ * 显式启用的小中文数词+学术量词规范化入口（如「三组」→「3 组」、「四个模块」→「4 个模块」）。
+ * 绝不影响默认历史冷回放路径；完整保护代码块、行内代码、URL、LaTeX 公式、引用块、引号、逐字行与表格。
+ */
+function normalizeSmallChineseNumeralClassifiers(text) {
+    const protectedSpans = [];
+    const protect = value => {
+        const token = `__PD_SMALL_CN_NUM_PROTECTED_${protectedSpans.length}__`;
+        protectedSpans.push(value);
+        return token;
+    };
+    let working = String(text || '')
+        .replace(/^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]{0,3}\1[`~]*[ \t]*(?=\n|$)/gm, protect)
+        .replace(/\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|(?<!\\)\$(?!\$)[^\n$]*?(?<!\\)\$/g, protect)
+        .replace(/(`+)[^\n]*?\1/g, protect)
+        .replace(/!?\[(?:\\.|[^\]\\\n])*\]\((?:\\.|[^)\\\n])*\)|https:\/\/[^\s<>()\[\]{}"'，。；：！？、]+/g, protect)
+        .replace(/^ {0,3}>[^\n]*/gm, protect)
+        .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)/g, protect)
+        .replace(/^(?:原文|原句|口语(?:转录|转写|输出)|输入(?:转录)?|Spoken(?:-form)?(?: transcript)?|Transcript|Input)\s*[:：][^\n]*/gmi, protect)
+        .replace(/^\s*\|[^\n]*$/gm, protect);
+    working = applySmallChineseNumeralClassifiersToMasked(working);
+    return protectedSpans.reduceRight((value, original, index) => (
+        value.replace(`__PD_SMALL_CN_NUM_PROTECTED_${index}__`, () => original)
+    ), working);
 }
 
 /**
@@ -2021,6 +2123,7 @@ module.exports = {
     splitReaderLongParagraphs,
     normalizeReaderProseFormatting,
     normalizeMarkdownEmphasisAndPunctuation,
+    normalizeSmallChineseNumeralClassifiers,
     normalizeReaderCurrencyAmounts,
     separateApiReaderTableBlocks,
     validateApiReaderTableNarratives,

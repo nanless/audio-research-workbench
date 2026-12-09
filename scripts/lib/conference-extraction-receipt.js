@@ -33,7 +33,8 @@ const EXTRACTOR_ENHANCED_DEPENDENCY_FILES = Object.freeze([
     'conference_layout_extractor.py',
     'conference_extractor.py',
     'pdf_figure_table_extract.py',
-    'pdf_author_extract.py'
+    'pdf_author_extract.py',
+    'figure_crop_quality_gate.py'
 ]);
 const EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S = Object.freeze(Object.fromEntries(
     EXTRACTOR_ENHANCED_DEPENDENCY_FILES.map(name => [
@@ -535,8 +536,15 @@ function normalizeReceipt(value) {
     if (enhanced) {
         exact(value.extractor, ['contract', 'name', 'implementationSha256', 'dependencySha256s', 'backend'], 'receipt.extractor');
         exact(value.extractor.backend, ['name', 'version'], 'receipt.extractor.backend');
-        exact(value.extractor.dependencySha256s, EXTRACTOR_ENHANCED_DEPENDENCY_FILES, 'receipt.extractor.dependencySha256s');
-        if (value.extractor.contract !== EXTRACTOR_ENHANCED_CONTRACT
+        if (!plain(value.extractor.dependencySha256s)) {
+            fail('增强布局抽取器或其依赖实现、底层程序的名称、版本与指定实现不同');
+        }
+        const actualDepKeys = Object.keys(value.extractor.dependencySha256s).sort();
+        const expectedDepKeys = [...EXTRACTOR_ENHANCED_DEPENDENCY_FILES].sort();
+        const depKeysMatch = actualDepKeys.length === expectedDepKeys.length
+            && actualDepKeys.every((key, index) => key === expectedDepKeys[index]);
+        if (!depKeysMatch
+            || value.extractor.contract !== EXTRACTOR_ENHANCED_CONTRACT
             || value.extractor.name !== EXTRACTOR_ENHANCED_NAME
             || value.extractor.implementationSha256 !== EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256
             || stableHash(value.extractor.dependencySha256s) !== EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256

@@ -102,7 +102,8 @@ test('private author and maintenance replays overlap under network/model denial 
     const proof = JSON.parse(result.stdout);
     assert.equal(proof.verified, true);
     assert.deepEqual(proof.papers.map(row => row.paperId), paperIds);
-    assert.equal(new Set(proof.papers.map(row => row.threadId)).size, Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2))));
+    const expectedLanes = Math.min(paperIds.length, Math.min(8, Math.max(4, Math.floor(os.cpus().length / 2))));
+    assert.equal(new Set(proof.papers.map(row => row.threadId)).size, expectedLanes);
     assert.ok(proof.papers.every(row => row.synthetic));
     for (const step of ['maintenance', 'authors', 'total']) assert.match(result.stderr, new RegExp(step + 'Ms=\\d+'));
 });

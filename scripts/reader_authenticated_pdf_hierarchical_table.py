@@ -18,6 +18,9 @@ UNIT = r'%|dB|ms|s|h|Hz|kHz|MHz|GB|MB|KB|pp'
 DECLARATION = re.compile(r'(.+?)\s*(?:\(\s*(' + UNIT + r')\s*\)|\[\s*(' + UNIT + r')\s*\])\Z', re.I)
 COMPLETE_DECLARATION = re.compile(r'(.+?)\s*(?:\(\s*(' + UNIT + r'|M|B)\s*\)|\[\s*(' + UNIT + r'|M|B)\s*\])\Z', re.I)
 COMPLETE_NUMBER = re.compile(r'[∼~]?[+−-]?\d+(?:\.\d+)?\Z')
+DELTA_TOKEN = re.compile(r'\([+−-]?\d+(?:\.\d+)?%?\)\Z')
+GENERALIZED_NUMBER = re.compile(r'[∼~]?[+−-]?\d+(?:\.\d+)?%?(?:±\d+(?:\.\d+)?%?)?\Z')
+GENERALIZED_ATTACHED_DELTA = re.compile(r'([∼~]?[+−-]?\d+(?:\.\d+)?%?(?:±\d+(?:\.\d+)?%?)?)(\([+−-]?\d+(?:\.\d+)?%?\))\Z')
 TABLE_NUMBER = r'(?:\d+|(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))'
 TABLE_CAPTION = re.compile(r'^\s*Table\s+' + TABLE_NUMBER + r'\s*[:.]', re.I)
 NEXT_CAPTION = re.compile(r'^\s*(?:Table|Figure|Fig\.)\s*' + TABLE_NUMBER + r'\s*[:.]', re.I)
@@ -37,6 +40,419 @@ def numeric_surface(value):
     # Normal Reader typography spaces the plus/minus operator. Retain every
     # digit and decimal place; this permits no precision, unit or value change.
     return re.sub(r'(?<=\d)\s*±\s*(?=[+−-]?\d)', '±', surface(value))
+
+
+def merge_split_parenthetical_tokens(words):
+    """Merge PDF-split parenthetical delta tokens such as ['(', '+0.5%', ')'] on one line."""
+    merged, i = [], 0
+    while i < len(words):
+        w = words[i]
+        if w[4].startswith('(') and not w[4].endswith(')'):
+            j, parts = i + 1, [w]
+            while j < len(words) and j - i <= 3:
+                parts.append(words[j])
+                joined = ''.join(p[4] for p in parts)
+                if DELTA_TOKEN.fullmatch(joined):
+                    merged.append([min(p[0] for p in parts), min(p[1] for p in parts),
+                                   max(p[2] for p in parts), max(p[3] for p in parts), joined])
+                    i = j + 1
+                    break
+                if words[j][4].endswith(')'):
+                    break
+                j += 1
+            else:
+                merged.append(w)
+                i += 1
+            continue
+        merged.append(w)
+        i += 1
+    return merged
+
+
+def generalized_numeric_row(words):
+    """Read a numeric suffix supporting inline parenthetical relative deltas like 68.4 (+0.5%) or 68.4(+0.5%)."""
+    tokens = merge_split_parenthetical_tokens(words)
+    index, cells = len(tokens), []
+    while index:
+        word = tokens[index - 1]
+        if DELTA_TOKEN.fullmatch(word[4]):
+            if index < 2 or not GENERALIZED_NUMBER.fullmatch(tokens[index - 2][4]):
+                return None
+            pair = tokens[index - 2:index]
+            cells.insert(0, [min(w[0] for w in pair), min(w[1] for w in pair),
+                             max(w[2] for w in pair), max(w[3] for w in pair), literal(pair)])
+            index -= 2
+        elif GENERALIZED_ATTACHED_DELTA.fullmatch(word[4]) or GENERALIZED_NUMBER.fullmatch(word[4]):
+            cells.insert(0, word)
+            index -= 1
+        else:
+            break
+    return (tokens[:index], cells) if index and len(cells) >= 2 else None
+
+
+def extract_horizontal_rules(page):
+    """Collect horizontal line and thin-rectangle rules from page drawings."""
+    rules = []
+    for drawing in page.get_drawings():
+        for item in drawing['items']:
+            if item[0] == 'l' and abs(item[1].y - item[2].y) < .02:
+                x0, x1 = sorted([item[1].x, item[2].x])
+                if x1 - x0 > 40:
+                    rules.append([x0, item[1].y, x1])
+            elif item[0] == 're':
+                rect = item[1]
+                if abs(rect.y1 - rect.y0) <= 2.5 and rect.x1 - rect.x0 > 40:
+                    rules.append([rect.x0, (rect.y0 + rect.y1) / 2, rect.x1])
+    return rules
+
+
+def locate_table_rules(page, cap, rules, allow_bottom_caption=False):
+    """Locate enclosing top/bottom/full rules below a top caption or above a bottom caption."""
+    tops = [r for r in rules if 0 <= r[1] - cap[3] <= 40 and r[0] <= (cap[0] + cap[2]) / 2 <= r[2]]
+    if tops:
+        top = min(tops, key=lambda r: r[1])
+        following = [b[1] for b in page.get_text('blocks') if NEXT_CAPTION.match(b[4])
+                     and b[1] > cap[3] and max(b[0], top[0]) < min(b[2], top[2])]
+        limit = min(following or [page.rect.height])
+        full_rules = sorted(set(r[1] for r in rules if abs(r[0] - top[0]) < .1 and abs(r[2] - top[2]) < .1
+                                and top[1] <= r[1] < limit))
+        need(len(full_rules) >= 3, 'complete_table_rules_missing')
+        return top, full_rules[-1], full_rules, 'top'
+    if not allow_bottom_caption:
+        need(False, 'table_top_rule_missing')
+    bottoms = [r for r in rules if 0 <= cap[1] - r[1] <= 45
+               and (r[0] <= (cap[0] + cap[2]) / 2 <= r[2] or max(cap[0], r[0]) < min(cap[2], r[2]))]
+    need(bottoms, 'table_bottom_rule_missing')
+    bottom_rule = max(bottoms, key=lambda r: r[1])
+    preceding = [b[3] for b in page.get_text('blocks') if NEXT_CAPTION.match(b[4])
+                 and b[3] < cap[1] and max(b[0], bottom_rule[0]) < min(b[2], bottom_rule[2])]
+    upper_limit = max(preceding or [0.0])
+    candidate_rules = sorted(set(r[1] for r in rules
+                                 if abs(r[0] - bottom_rule[0]) < .1 and abs(r[2] - bottom_rule[2]) < .1
+                                 and upper_limit <= r[1] <= bottom_rule[1]))
+    # Walk upward from bottom_rule and stop at any blank inter-table gap (or prose block)
+    # separating a preceding top-captioned table from this bottom-captioned table.
+    page_words = [w for w in page.get_text('words', sort=False, flags=fitz.TEXTFLAGS_TEXT)
+                  if bottom_rule[0] <= cx(w) <= bottom_rule[2] and upper_limit <= cy(w) <= bottom_rule[1]]
+    page_blocks = [b for b in page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT)
+                   if b[3] > upper_limit and b[1] < bottom_rule[1]
+                   and max(b[0], bottom_rule[0]) < min(b[2], bottom_rule[2])]
+    start_idx = len(candidate_rules) - 1
+    while start_idx > 0:
+        r_prev, r_curr = candidate_rules[start_idx - 1], candidate_rules[start_idx]
+        if r_curr - r_prev > 6.0:
+            band_words = [w for w in page_words if r_prev < cy(w) < r_curr]
+            if not band_words:
+                break
+            has_prose_block = any(
+                r_prev < (b[1] + b[3]) / 2 < r_curr
+                and not NEXT_CAPTION.match(b[4])
+                and re.search(r'[a-z]{3,}\.\s+[A-Z]', b[4])
+                for b in page_blocks
+            )
+            if has_prose_block:
+                break
+        start_idx -= 1
+    full_rules = candidate_rules[start_idx:]
+    need(len(full_rules) >= 3, 'complete_table_rules_missing')
+    top = [bottom_rule[0], full_rules[0], bottom_rule[2]]
+    return top, full_rules[-1], full_rules, 'bottom'
+
+
+def generalized_table_grid(page, caption, document):
+    """Generalized 2D PDF table grid supporting bottom captions, wrapped col-0 labels,
+    inline/wrapped parenthetical relative deltas, and sub-group horizontal divider rows."""
+    cap = caption[:4]
+    rules = extract_horizontal_rules(page)
+    top, bottom, full_rules, caption_position = locate_table_rules(page, cap, rules, allow_bottom_caption=True)
+    words = [list(w[:5]) for w in page.get_text('words', sort=False, flags=fitz.TEXTFLAGS_TEXT)
+             if top[0] < cx(w) < top[2] and top[1] < cy(w) < bottom]
+    lines = rows_of(words)
+    data = [(y, ws, generalized_numeric_row(ws)) for y, ws in lines if generalized_numeric_row(ws)]
+    need(2 <= len(data) <= 64, 'complete_numeric_rows_missing')
+    width = len(data[0][2][1])
+    need(2 <= width <= 15 and all(len(r[2][1]) == width for r in data), 'data_columns_incomplete')
+    first_y = data[0][0]
+    label_words = [w for _, _, row in data for w in row[0]]
+    column_words = [[row[1][c] for _, _, row in data] for c in range(width)]
+    min_col0_x = min(w[0] for w in column_words[0])
+    need(max(w[2] for w in label_words) < min_col0_x, 'row_labels_overlap_data')
+    bounds = [top[0], (max(w[2] for w in label_words) + min_col0_x) / 2]
+    for a, b in zip(column_words, column_words[1:]):
+        hi, lo = max(w[2] for w in a), min(w[0] for w in b)
+        need(hi < lo, 'numeric_columns_overlap')
+        bounds.append((hi + lo) / 2)
+    bounds.append(top[2])
+
+    header_rows = []
+    for y, ws in lines:
+        if y >= first_y:
+            continue
+        cells = [[w for w in ws if bounds[c + 1] < cx(w) < bounds[c + 2]] for c in range(width)]
+        if all(cells):
+            header_rows.append((y, cells))
+    if not header_rows:
+        glyphs = complete_glyphs(page, words, [top[0], top[1], top[2], bottom])
+        for y, ws in lines:
+            if y >= first_y:
+                continue
+            chars = [g for g in glyphs if abs((g['bbox'][1] + g['bbox'][3]) / 2 - y) <= 1.25]
+            cells = []
+            for c in range(width):
+                group = [g for g in chars if bounds[c + 1] < (g['bbox'][0] + g['bbox'][2]) / 2 < bounds[c + 2]]
+                if not group:
+                    break
+                group.sort(key=lambda g: g['bbox'][0])
+                cells.append([[min(g['bbox'][0] for g in group), min(g['bbox'][1] for g in group),
+                               max(g['bbox'][2] for g in group), max(g['bbox'][3] for g in group),
+                               ''.join(g['char'] for g in group)]])
+            if len(cells) == width:
+                need(all(sum(1 for c in range(width) if bounds[c + 1] < (g['bbox'][0] + g['bbox'][2]) / 2 < bounds[c + 2]) == 1
+                         for g in chars if (g['bbox'][0] + g['bbox'][2]) / 2 > bounds[1]), 'uncovered_flat_header_glyph')
+                header_rows.append((y, cells))
+    need(header_rows, 'complete_leaf_headers_missing')
+    leaf_y, leaves = header_rows[-1]
+    need(all(not NUMBER.fullmatch(literal(cell)) for cell in leaves), 'leaf_header_is_numeric')
+    need(all(bounds[c + 1] < cx(cell[0]) < bounds[c + 2] for c, cell in enumerate(leaves)), 'leaf_headers_cross_column')
+
+    parents = raw_header_items(page, top[1], leaf_y, bounds[1], top[2])
+    levels = []
+    for _, items in rows_of(parents):
+        need(len(levels) < 3, 'header_depth_exceeded')
+        try:
+            level = assign_level(items, leaves)
+        except ValueError:
+            level = assign_partial_level(items, leaves)
+        if levels:
+            need(all(any(p['startColumn'] <= child['startColumn'] and child['endColumn'] <= p['endColumn']
+                         for p in levels[-1]) for child in level), 'crossing_header_levels')
+        levels.append(level)
+
+    label_header = [w for w in words if cy(w) <= leaf_y + 2 and cx(w) < bounds[1]]
+    need(label_header and all(w[2] <= bounds[1] for w in label_header), 'row_label_header_missing_or_overlapping')
+    parent_words = [w for w in words if cy(w) < leaf_y - 2 and cx(w) > bounds[1]]
+    for w in parent_words:
+        need(sum(1 for level in levels for p in level if p['bbox'][0] - .1 <= w[0] and w[2] <= p['bbox'][2] + .1
+                 and p['bbox'][1] - .1 <= w[1] and w[3] <= p['bbox'][3] + .1) == 1, 'uncovered_parent_glyph')
+
+    caption_text = normalize_quote(caption[4])
+    caption_proof = quote_evidence(document, caption_text)
+    source_columns = []
+    for c, cell in enumerate(leaves):
+        value = surface(literal(cell))
+        decl = COMPLETE_DECLARATION.fullmatch(value)
+        metric = surface(decl[1] if decl else value)
+        unit = (decl[2] or decl[3]).lower() if decl else None
+        origin = {'kind': 'leaf', 'words': cell} if decl else None
+        unit, origin = caption_metric_unit(metric, unit, origin, caption_text)
+        groups = [p['text'] for level in levels for p in level if p['startColumn'] <= c < p['endColumn']]
+        source_columns.append({'sourceColumn': c + 1, 'groups': groups, 'metric': metric, 'unit': unit,
+                               'unitOrigin': origin, 'leafWords': cell})
+    identities = [tuple([*c['groups'], compact(c['metric'])]) for c in source_columns]
+    need(len(set(identities)) == width, 'duplicate_full_header_identity')
+
+    # Compute typical line height from primary data rows for wrapped-label & wrapped-delta geometry.
+    row_heights = sorted(max(w[3] - w[1] for w in ws) for _, ws, _ in data)
+    line_h = row_heights[len(row_heights) // 2]
+    wide_rules = sorted(set(
+        r[1] for r in rules
+        if r[1] > leaf_y + 1 and r[1] <= bottom + .1
+        and (r[2] - r[0]) >= (top[2] - top[0]) * 0.5
+        and r[0] <= bounds[1] + 5 and r[2] >= bounds[-2] - 5
+    ))
+
+    def has_rule_between(y_a, y_b):
+        lo_y, hi_y = (y_a, y_b) if y_a <= y_b else (y_b, y_a)
+        return any(lo_y < ry < hi_y for ry in wide_rules)
+
+    def align_wrapped_deltas(right_ws):
+        if not right_ws or not all(DELTA_TOKEN.fullmatch(w[4]) for w in right_ws):
+            return None
+        aligned = {}
+        for dw in right_ws:
+            cols = [c for c in range(width) if bounds[c + 1] < cx(dw) < bounds[c + 2]]
+            if len(cols) != 1 or cols[0] in aligned:
+                return None
+            aligned[cols[0]] = dw
+        return aligned
+
+    body_lines = [(y, ws) for y, ws in lines if y > leaf_y + 2]
+    parsed_body = [(y, ws, generalized_numeric_row(ws)) for y, ws in body_lines]
+    data_ys = [y for y, _, p in parsed_body if p is not None]
+
+    # Classify each body line: data row, sub-group horizontal divider, or wrapped label/delta continuation.
+    records = []
+    sub_group_dividers = []
+    active_condition = []
+    pending_prefix_labels = []
+
+    for idx, (y, ws, parsed) in enumerate(parsed_body):
+        if parsed is not None:
+            label, values = parsed
+            need(all(bounds[c + 1] < cx(w) < bounds[c + 2] for c, w in enumerate(values)), 'row_column_geometry_changed')
+            all_label_words = []
+            wrapped_lines = []
+            absorbed_raw_lines = []
+            if pending_prefix_labels:
+                for py, pws in pending_prefix_labels:
+                    need(0 < y - py <= 1.6 * line_h and not has_rule_between(py, y), 'wrapped_prefix_label_gap_exceeded')
+                    all_label_words.extend(pws)
+                    wrapped_lines.append(literal(pws))
+                    absorbed_raw_lines.append(pws)
+                pending_prefix_labels = []
+            all_label_words.extend(label)
+            rec = {
+                'primaryY': y,
+                'lastY': y,
+                'primaryWords': ws,
+                'labelWords': all_label_words,
+                'wrappedLabelLines': wrapped_lines,
+                'absorbedLines': absorbed_raw_lines,
+                'conditionPath': list(active_condition),
+                'cells': [{'text': w[4], 'bbox': list(w[:4])} for w in values],
+                'hasWrappedDelta': [False] * width
+            }
+            records.append(rec)
+            continue
+
+        # Non-data line in table body: check wrapped delta, sub-group divider, or wrapped col-0 label.
+        left_ws = [w for w in ws if cx(w) < bounds[1]]
+        right_ws = merge_split_parenthetical_tokens([w for w in ws if cx(w) >= bounds[1]])
+        aligned_deltas = align_wrapped_deltas(right_ws) if right_ws else {}
+        is_pure_or_with_deltas = (not right_ws) or (aligned_deltas is not None)
+        next_data_y = next((dy for dy in data_ys if dy > y), None)
+        prev_rec = records[-1] if records else None
+
+        # Sub-group horizontal divider detection (d):
+        # 1) Non-delta text spanning past col-0 into numeric columns (cross-column banner), OR
+        # 2) Starts a new horizontal-rule band before subsequent data rows, OR
+        # 3) Isolated sub-group label sitting before the first data row with gap > 1.6 * line_h or centered.
+        line_x0, line_x1 = min(w[0] for w in ws), max(w[2] for w in ws)
+        is_cross_col_banner = bool(right_ws) and aligned_deltas is None
+        is_rule_band_header = (
+            next_data_y is not None
+            and not has_rule_between(y, next_data_y)
+            and (prev_rec is None or has_rule_between(prev_rec['lastY'], y))
+            and not right_ws
+            and (prev_rec is not None or (next_data_y - y > 1.6 * line_h) or abs((line_x0 + line_x1) / 2 - (top[0] + top[2]) / 2) <= 15)
+        )
+        # Also detect an indented/left-aligned sub-group header right below the header midrule when
+        # it has a clear gap before row 1 OR when there is a rule directly under it before row 1.
+        is_rule_bounded_divider = (
+            next_data_y is not None
+            and has_rule_between(y, next_data_y)
+            and (prev_rec is None or has_rule_between(prev_rec['lastY'], y))
+        )
+        if is_cross_col_banner or is_rule_band_header or is_rule_bounded_divider:
+            need(next_data_y is not None, 'subgroup_divider_without_following_rows')
+            need(not pending_prefix_labels, 'dangling_prefix_label_before_divider')
+            before_rules = [ry for ry in [top[1], *wide_rules] if ry < y]
+            after_rules = [ry for ry in [*wide_rules, bottom] if ry > y]
+            divider = {
+                'kind': 'subgroup_divider',
+                'text': literal(ws),
+                'words': ws,
+                'bbox': [line_x0, min(w[1] for w in ws), line_x1, max(w[3] for w in ws)],
+                'y': y,
+                'top': max(before_rules) if before_rules else top[1],
+                'bottom': min(after_rules) if after_rules else bottom
+            }
+            sub_group_dividers.append(divider)
+            active_condition = [divider]
+            continue
+
+        # Wrapped col-0 multi-line label (b) and/or wrapped parenthetical deltas (c):
+        need(is_pure_or_with_deltas, 'unparsed_generalized_body_line')
+        can_attach_prev = False
+        if prev_rec is not None and not has_rule_between(prev_rec['lastY'], y):
+            gap_prev = y - prev_rec['lastY']
+            max_gap = 1.6 * line_h if left_ws else 1.8 * line_h
+            delta_ok = (not aligned_deltas) or all(not prev_rec['hasWrappedDelta'][c] for c in aligned_deltas)
+            label_ok = (not left_ws) or all(cx(w) < bounds[1] and w[2] < min_col0_x for w in left_ws)
+            if 0 < gap_prev <= max_gap and delta_ok and label_ok:
+                # If a next data row is much closer and this line is pure col-0 text with no deltas, prefer prefix attach.
+                if left_ws and not aligned_deltas and next_data_y is not None and not has_rule_between(y, next_data_y):
+                    gap_next = next_data_y - y
+                    can_attach_prev = gap_prev <= gap_next
+                else:
+                    can_attach_prev = True
+
+        if can_attach_prev:
+            if left_ws:
+                prev_rec['labelWords'].extend(left_ws)
+                prev_rec['wrappedLabelLines'].append(literal(left_ws))
+            if aligned_deltas:
+                for col_idx, dw in aligned_deltas.items():
+                    cell = prev_rec['cells'][col_idx]
+                    cell['baseText'] = cell['text']
+                    cell['deltaText'] = dw[4]
+                    cell['deltaBbox'] = list(dw[:4])
+                    cell['text'] = f"{cell['text']} {dw[4]}"
+                    cell['bbox'] = [
+                        min(cell['bbox'][0], dw[0]), min(cell['bbox'][1], dw[1]),
+                        max(cell['bbox'][2], dw[2]), max(cell['bbox'][3], dw[3])
+                    ]
+                    prev_rec['hasWrappedDelta'][col_idx] = True
+            prev_rec['absorbedLines'].append(ws)
+            prev_rec['lastY'] = y
+            continue
+
+        # Top-line prefix of a wrapped col-0 label immediately preceding a data row (bottom-aligned numbers).
+        if left_ws and not right_ws and next_data_y is not None and not has_rule_between(y, next_data_y):
+            gap_next = next_data_y - y
+            if 0 < gap_next <= 1.6 * line_h and all(cx(w) < bounds[1] and w[2] < min_col0_x for w in left_ws):
+                pending_prefix_labels.append((y, left_ws))
+                continue
+
+        need(False, 'unparsed_generalized_body_line')
+
+    need(not pending_prefix_labels, 'dangling_prefix_label_at_table_end')
+    need(len(records) == len(data), 'incomplete_source_rows')
+
+    source_rows = []
+    for idx, rec in enumerate(records, 1):
+        ordered_lines = [rec['primaryWords'], *rec['absorbedLines']]
+        ordered_lines.sort(key=lambda lws: min(cy(w) for w in lws))
+        combined_text = ' '.join(literal(lws) for lws in ordered_lines)
+        absorbed_proofs = []
+        try:
+            row_proof = quote_evidence(document, combined_text)
+        except ValueError:
+            row_proof = quote_evidence(document, literal(rec['primaryWords']))
+            for extra_ws in rec['absorbedLines']:
+                absorbed_proofs.append(quote_evidence(document, literal(extra_ws)))
+        source_rows.append({
+            'sourceRow': idx,
+            'rowLabel': literal(rec['labelWords']),
+            'conditionPath': rec['conditionPath'],
+            'labelWords': rec['labelWords'],
+            **({'wrappedLabelLines': rec['wrappedLabelLines']} if rec['wrappedLabelLines'] else {}),
+            'cells': rec['cells'],
+            'quoteEvidence': row_proof,
+            **({'absorbedLineQuoteEvidence': absorbed_proofs} if absorbed_proofs else {})
+        })
+
+    row_ids = [(tuple(p['text'] for p in row['conditionPath']), row['rowLabel']) for row in source_rows]
+    need(len(set(row_ids)) == len(row_ids), 'duplicate_row_within_condition')
+    box = [top[0], top[1], top[2], bottom]
+    return {
+        'page': page.number + 1,
+        'bbox': box,
+        'captionPosition': caption_position,
+        'captionEvidence': caption_proof,
+        'headerKind': 'generalized-2d-hierarchical-v1',
+        'subGroupDividers': sub_group_dividers,
+        'columnBoundaries': bounds,
+        'fullHorizontalRules': full_rules,
+        'levels': levels,
+        'sourceColumns': source_columns,
+        'sourceRows': source_rows,
+        'labelHeaderWords': label_header,
+        'wordBoxCount': len(words),
+        'words': words,
+        'glyphs': complete_glyphs(page, words, box),
+        'rawWordsSha256': stable(words)
+    }
 
 
 def complete_numeric_row(words):
@@ -476,7 +892,7 @@ def map_view(grid, table, quotes, document):
             need(len(matching_conditions) == 1, 'rendered_condition_header_not_unique')
             condition_columns.append((i, matching_conditions[0]['header']))
             continue
-        declaration = COMPLETE_DECLARATION if grid.get('headerKind') == 'complete-flat-or-partial-header-v1' else DECLARATION
+        declaration = COMPLETE_DECLARATION if grid.get('headerKind') in ('complete-flat-or-partial-header-v1', 'generalized-2d-hierarchical-v1') else DECLARATION
         decl = declaration.fullmatch(surface(header))
         metric = compact(decl[1] if decl else header)
         unit = (decl[2] or decl[3]).lower() if decl else None
@@ -500,14 +916,22 @@ def map_view(grid, table, quotes, document):
             # The already source-bound complete original row quote locates the
             # physical condition band; equal selected numbers alone never do.
             q = original['quoteEvidence']
+            extra_proofs = original.get('absorbedLineQuoteEvidence', [])
             label_matches = all(compact(row[i]) == compact(original['labelCells'][j]) for j, (i, _) in enumerate(label_columns)) if label_columns else compact(row[label_index]) == compact(original['rowLabel'])
-            if not label_matches or not any(p['rawStartCodePoint'] <= q['rawStartCodePoint']
-                    and q['rawEndCodePoint'] <= p['rawEndCodePoint'] for p in quote_proofs):
+            quote_covered = any(p['rawStartCodePoint'] <= q['rawStartCodePoint']
+                    and q['rawEndCodePoint'] <= p['rawEndCodePoint'] for p in quote_proofs)
+            extra_covered = all(
+                any(p['rawStartCodePoint'] <= eq['rawStartCodePoint']
+                    and eq['rawEndCodePoint'] <= p['rawEndCodePoint'] for p in quote_proofs)
+                for eq in extra_proofs
+            )
+            if not label_matches or not quote_covered or not extra_covered:
                 continue
             if any(sum(p.get('header') == header and surface(row[i]) == p['text'] for p in original['conditionPath']) != 1
                    for i, header in condition_columns):
                 continue
-            numeric = lambda value: re.sub(r'\s+(?=\()', '', numeric_surface(value)) if label_columns else numeric_surface(value)
+            compact_delta = bool(label_columns) or grid.get('headerKind') == 'generalized-2d-hierarchical-v1'
+            numeric = lambda value: re.sub(r'\s+(?=\()', '', numeric_surface(value)) if compact_delta else numeric_surface(value)
             if label_columns or all(numeric(row[i]) == numeric(original['cells'][c['sourceColumn'] - 1]['text']) for i, c in all_columns):
                 matches.append(original)
         need(len(matches) == 1, 'rendered_row_not_uniquely_quoted_complete_original')
@@ -617,7 +1041,12 @@ def prove_pdf_bytes(raw, table, quotes):
                                 columns, rows = map_view(grid, table, quotes, document)
                                 candidates.append({'grid': grid, 'columns': columns, 'rows': rows})
                             except ValueError:
-                                continue
+                                try:
+                                    grid = generalized_table_grid(page, block, document)
+                                    columns, rows = map_view(grid, table, quotes, document)
+                                    candidates.append({'grid': grid, 'columns': columns, 'rows': rows})
+                                except ValueError:
+                                    continue
         if not candidates and pdf_sha == VGGSOUND_ABLATION_PDF_SHA256:
             candidates.append(vggsound_ablation_view(doc, table, quotes, document))
     need(len(candidates) == 1, 'complete_hierarchical_table_not_unique:' + str(len(candidates)))

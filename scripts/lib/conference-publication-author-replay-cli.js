@@ -12,7 +12,8 @@ require('./publish-node-replay-worker').installPermanentNetworkDenial();
 const stop = require('./analysis-stop-control');
 const source = require('./conference-publication-author-source.js');
 const MAX_INPUT_BYTES = 128 * 1024 * 1024;
-const MAX_LANES_PER_REPLAY = Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2)));
+const MAX_LANES_PER_REPLAY = Math.min(8, Math.max(4, Math.floor(os.cpus().length / 2)));
+const MAX_MAINTENANCE_LANES_PER_REPLAY = Math.min(4, MAX_LANES_PER_REPLAY);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 function readProcessFence(input, processDirectory) {
@@ -48,7 +49,13 @@ function runWorker({ operation, input }) {
             return require('./conference-reader-review-maintenance').assertPublicationMaintenanceBatches(
                 input.maintenanceInput, input.registry, input.batchIds);
         }
-        if (operation === 'authors') return input.map(source.verifyPublicationAuthorSource);
+        if (operation === 'authors') {
+            if (input && !Array.isArray(input) && Array.isArray(input.prefetchedPdfPage1) && input.prefetchedPdfPage1.length > 0) {
+                require('./reader-author-parser.js').primePdfPage1AuthorCache(input.prefetchedPdfPage1);
+            }
+            const tasks = Array.isArray(input) ? input : (input?.tasks || []);
+            return tasks.map(source.verifyPublicationAuthorSource);
+        }
         throw new Error('未知会议发布只读任务');
     });
 }
@@ -83,10 +90,27 @@ async function waitForReplays(tasks) {
 }
 
 async function replayAuthors(active, tasks) {
+    const prefetched = typeof source.prefetchPublicationAuthorPdfPage1 === 'function'
+        ? source.prefetchPublicationAuthorPdfPage1(tasks)
+        : new Map();
     const count = Math.min(tasks.length, MAX_LANES_PER_REPLAY);
     const groups = Array.from({ length: count }, () => []);
     tasks.forEach((task, index) => groups[index % count].push(task));
-    const batches = await waitForReplays(groups.map(group => runInWorker(active, 'authors', group)));
+    const batches = await waitForReplays(groups.map(group => {
+        if (prefetched.size === 0) return runInWorker(active, 'authors', group);
+        const seenShas = new Set();
+        const prefetchedPdfPage1 = [];
+        for (const task of group) {
+            const pdfSha = task?.replay?.match?.candidates?.[0]?.sha256;
+            if (!pdfSha || seenShas.has(pdfSha)) continue;
+            const entry = prefetched.get(pdfSha);
+            if (entry) {
+                seenShas.add(pdfSha);
+                prefetchedPdfPage1.push(entry);
+            }
+        }
+        return runInWorker(active, 'authors', { tasks: group, prefetchedPdfPage1 });
+    }));
     return tasks.map((task, index) => {
         const result = batches[index % count]?.[Math.floor(index / count)];
         if (result?.paperId !== task.paperId || batches[index % count].length !== groups[index % count].length) {
@@ -118,7 +142,7 @@ async function main() {
         const [maintained, papers] = await waitForReplays([
             timed('maintenance', () => registry
                 ? require('./conference-publication-maintenance-pool').checkPublicationMaintenanceInParallel(
-                    maintenanceInput, lane => runInWorker(active, 'maintenance-batches', lane), MAX_LANES_PER_REPLAY)
+                    maintenanceInput, lane => runInWorker(active, 'maintenance-batches', lane), MAX_MAINTENANCE_LANES_PER_REPLAY)
                 : runInWorker(active, 'maintenance', maintenanceInput)),
             timed('authors', () => stop.withModelRequestsForbidden(async () =>
                 replayAuthors(active, source.preparePublicationAuthorSources(input))))

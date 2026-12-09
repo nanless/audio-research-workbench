@@ -91,13 +91,69 @@ def _portal_rename_remote_url_aliases(remote_url):
     return tuple(aliases)
 
 
+_GITHUB_SLUG_PART_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
+def _parse_canonical_github_slug(remote_url):
+    """提取规范 GitHub 仓库的 (owner, repo)；仅接受 github.com 的 HTTPS 或 SSH。"""
+    if not isinstance(remote_url, str) or not remote_url:
+        return None
+    slug = None
+    scp_match = re.fullmatch(r'git@([Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]):([^/\s]+)/([^/\s]+?)(\.git)?', remote_url)
+    if scp_match:
+        owner, repo = scp_match.group(2), scp_match.group(3)
+        slug = (owner, repo)
+    else:
+        parsed = urlsplit(remote_url)
+        if parsed.query or parsed.fragment or not parsed.netloc:
+            return None
+        host = (parsed.hostname or '').lower()
+        if host != 'github.com':
+            return None
+        if parsed.scheme == 'https':
+            if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+                return None
+        elif parsed.scheme == 'ssh':
+            if parsed.username != 'git' or parsed.password is not None or parsed.port not in (None, 443):
+                return None
+        else:
+            return None
+        path_match = re.fullmatch(r'/([^/\s]+)/([^/\s]+?)(\.git)?', parsed.path)
+        if not path_match:
+            return None
+        slug = (path_match.group(1), path_match.group(2))
+    owner, repo = slug
+    if owner in {'.', '..'} or repo in {'.', '..'} or repo.lower().endswith('.git') \
+            or not _GITHUB_SLUG_PART_RE.fullmatch(owner) or not _GITHUB_SLUG_PART_RE.fullmatch(repo):
+        return None
+    return f'{owner}/{repo}'
+
+
+def _github_transport_url_aliases(remote_url):
+    """同一 github.com owner/repo 在规范 HTTPS 与 SSH 传输形式之间视为等价。"""
+    slug = _parse_canonical_github_slug(remote_url)
+    if not slug:
+        return ()
+    return (
+        f'https://github.com/{slug}',
+        f'https://github.com/{slug}.git',
+        f'git@github.com:{slug}',
+        f'git@github.com:{slug}.git',
+        f'ssh://git@github.com/{slug}',
+        f'ssh://git@github.com/{slug}.git',
+        f'ssh://git@github.com:443/{slug}',
+        f'ssh://git@github.com:443/{slug}.git',
+    )
+
+
 def remote_identity_matches(snapshot, expected_identity):
     if not isinstance(snapshot, dict) or not isinstance(expected_identity, str):
         return False
     if snapshot.get('remoteIdentitySha256') == expected_identity:
         return True
     remote_url = snapshot.get('remoteUrl')
-    for alias_url in _portal_rename_remote_url_aliases(remote_url):
+    for alias_url in (*_portal_rename_remote_url_aliases(remote_url),
+                      *_github_transport_url_aliases(remote_url)):
         if sha_bytes(alias_url.encode('utf-8')) == expected_identity:
             return True
     return False
@@ -255,13 +311,33 @@ def read_bytes(filename):
         raise ConferencePublicationError(f'缺少文件: {filename}') from exc
 
 
-def write_exact(filename, data, mode=0o600):
+def write_exact(filename, data, mode=0o600, *, sync=True):
     filename = Path(filename)
     filename.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if filename.exists():
         if read_bytes(filename) != data:
             raise ConferencePublicationError(f'拒绝覆盖不同字节: {filename}')
         return False
+    if not sync:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(filename, flags, mode)
+        except FileExistsError:
+            if read_bytes(filename) != data:
+                raise ConferencePublicationError(f'并发写入产生不同字节: {filename}')
+            return False
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                count = os.write(fd, view[written:])
+                if count <= 0:
+                    raise ConferencePublicationError(f'临时目标短写: {filename}')
+                written += count
+        finally:
+            os.close(fd)
+        return True
     # 先把完整内容写入临时 inode 并 fsync，再原子地链接到位。这样临时写入
     # 失败时最终凭证或 PNG 不会留下半成品；O_NOFOLLOW 与不覆盖的链接方式
     # 同时守住了可信边界。
@@ -292,6 +368,30 @@ def write_exact(filename, data, mode=0o600):
         finally:
             os.close(directory_fd)
     return True
+
+
+def _write_transient_stream(target, source_stream, *, mode=0o644):
+    """向临时目录流式写入普通文件：保留 O_CREAT|O_EXCL|O_NOFOLLOW，跳过无意义 fsync。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(target, flags, mode)
+    except FileExistsError as exc:
+        raise ConferencePublicationError(f'Hugo 基线包含重复归档路径: {target.name}') from exc
+    try:
+        os.fchmod(fd, mode)
+        while True:
+            chunk = source_stream.read(262144)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(chunk):
+                count = os.write(fd, view[written:])
+                if count <= 0:
+                    raise ConferencePublicationError(f'Hugo 基线流式写入短写: {target.name}')
+                written += count
+    finally:
+        os.close(fd)
 
 
 def rewrite_unpublished_receipt(filename, data, label, invariant):
@@ -365,7 +465,28 @@ def _git_process_runtime():
     return load_publish_to_blog()
 
 
-def git(repo, *args, check=True, binary=False):
+def _drain_stream_bounded(stream, limit=65536):
+    chunks = []
+    remaining = limit
+    try:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                break
+            if remaining > 0:
+                chunks.append(data[:remaining])
+                remaining -= len(data[:remaining])
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return b''.join(chunks)
+
+
+def git(repo, *args, check=True, binary=False, stream_handler=None):
     env = build_child_process_env(allowed_keys=VCS_CHILD_ENV_KEYS)
     runtime = _git_process_runtime()
     kind = 'ARCHIVE' if args[0] == 'archive' else 'COMMIT' if args[0] == 'commit' else 'NETWORK' if args[0] in (
@@ -374,6 +495,75 @@ def git(repo, *args, check=True, binary=False):
         f'PD_GIT_{kind}_TIMEOUT_SECONDS', 180 if kind == 'ARCHIVE' else getattr(runtime, f'GIT_{kind}_TIMEOUT_SECONDS'),
         5 if kind == 'LOCAL' else 10, 300 if kind == 'LOCAL' else 900)
     command = ['git', '-C', str(repo), *args]
+    if stream_handler is not None:
+        timed_out = threading.Event()
+        stderr_chunks = []
+        try:
+            proc = subprocess.Popen(
+                command, cwd=ROOT, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ConferencePublicationError('Git 子进程无法完整执行') from None
+
+        def _kill_on_timeout():
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        stderr_thread = threading.Thread(
+            target=lambda: stderr_chunks.append(_drain_stream_bounded(proc.stderr)),
+            daemon=True,
+        )
+        stderr_thread.start()
+        handler_error = None
+        try:
+            stream_handler(proc.stdout)
+        except BaseException as exc:
+            handler_error = exc
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            if handler_error is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    proc.wait()
+            else:
+                try:
+                    proc.wait(timeout=max(1, timeout))
+                except subprocess.TimeoutExpired:
+                    _kill_on_timeout()
+                    proc.wait()
+            timer.cancel()
+            stderr_thread.join(timeout=5)
+        if isinstance(handler_error, ConferencePublicationError):
+            raise handler_error
+        if timed_out.is_set() or type(proc.returncode) is not int or proc.returncode < 0:
+            raise ConferencePublicationError('Git 子进程未完整正常退出（期限、信号或输出限制）')
+        if check and proc.returncode != 0:
+            raise ConferencePublicationError(f'Git {args[0]} 失败（exit {proc.returncode}）')
+        if handler_error is not None:
+            raise handler_error
+        stderr_bytes = stderr_chunks[0] if stderr_chunks else b''
+        stderr_out = stderr_bytes if binary else io.TextIOWrapper(io.BytesIO(stderr_bytes)).read()
+        return subprocess.CompletedProcess(command, proc.returncode, b'' if binary else '', stderr_out)
     delays = (30, 60, 60, None) if args[0] == 'ls-remote' else (None,)
     for delay in delays:
         try:
@@ -399,6 +589,174 @@ def git(repo, *args, check=True, binary=False):
     return result
 
 
+def _tree_entries(repo, tree):
+    """单次 git ls-tree -r -t -z 列出整棵树的 (mode, kind, oid) 映射。"""
+    raw = git(repo, 'ls-tree', '-r', '-t', '-z', tree, binary=True).stdout
+    entries = {}
+    for item in raw.split(b'\0'):
+        if not item:
+            continue
+        tab = item.find(b'\t')
+        if tab < 0:
+            raise ConferencePublicationError(f'Git ls-tree 记录格式非法: {tree}')
+        meta = item[:tab].decode('ascii', 'strict').split(' ')
+        if len(meta) != 3:
+            raise ConferencePublicationError(f'Git ls-tree 元数据格式非法: {tree}')
+        rel_path = item[tab + 1:].decode('utf-8', 'surrogateescape')
+        entries[rel_path] = (meta[0], meta[1], meta[2])
+    return entries
+
+
+def _batch_blob_sha256s(repo, object_specs):
+    """单次流式 git cat-file --batch 批量计算 blob SHA-256，不把大文件整批缓存在内存。"""
+    unique_specs = []
+    seen = set()
+    for spec in object_specs:
+        if not isinstance(spec, str) or not spec or '\n' in spec or '\r' in spec or '\0' in spec:
+            raise ConferencePublicationError('Git cat-file 批量对象标识非法')
+        if spec not in seen:
+            seen.add(spec)
+            unique_specs.append(spec)
+    if not unique_specs:
+        return {}
+    env = build_child_process_env(allowed_keys=VCS_CHILD_ENV_KEYS)
+    runtime = _git_process_runtime()
+    timeout = runtime._bounded_positive_seconds(
+        'PD_GIT_LOCAL_TIMEOUT_SECONDS', getattr(runtime, 'GIT_LOCAL_TIMEOUT_SECONDS', 30), 5, 300)
+    command = ['git', '-C', str(repo), 'cat-file', '--batch']
+    timed_out = threading.Event()
+    stderr_chunks = []
+    write_errors = []
+    try:
+        proc = subprocess.Popen(
+            command, cwd=ROOT, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ConferencePublicationError('Git cat-file --batch 子进程无法启动') from None
+
+    def _kill_on_timeout():
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def _write_specs():
+        try:
+            for spec in unique_specs:
+                proc.stdin.write((spec + '\n').encode('utf-8'))
+            proc.stdin.flush()
+        except OSError as exc:
+            write_errors.append(exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    timer = threading.Timer(timeout, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    writer_thread = threading.Thread(target=_write_specs, daemon=True)
+    stderr_thread = threading.Thread(
+        target=lambda: stderr_chunks.append(_drain_stream_bounded(proc.stderr)),
+        daemon=True,
+    )
+    writer_thread.start()
+    stderr_thread.start()
+    results = {}
+    parse_error = None
+    terminated_by_parser = False
+    try:
+        stdout = proc.stdout
+        for spec in unique_specs:
+            header = stdout.readline()
+            if not header or not header.endswith(b'\n'):
+                raise ConferencePublicationError('Git cat-file --batch 响应提前截断')
+            trimmed = header[:-1]
+            if trimmed.endswith(b' missing') or trimmed.endswith(b' ambiguous'):
+                results[spec] = None
+                continue
+            parts = trimmed.split(b' ')
+            if len(parts) != 3:
+                raise ConferencePublicationError('Git cat-file --batch 响应头格式非法')
+            _, obj_type, size_bytes = parts
+            try:
+                size = int(size_bytes)
+            except ValueError as exc:
+                raise ConferencePublicationError('Git cat-file --batch 对象长度非法') from exc
+            if size < 0:
+                raise ConferencePublicationError('Git cat-file --batch 对象长度非法')
+            hasher = hashlib.sha256()
+            remaining = size
+            while remaining > 0:
+                chunk = stdout.read(min(remaining, 262144))
+                if not chunk:
+                    raise ConferencePublicationError('Git cat-file --batch 对象正文提前截断')
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            trailer = stdout.read(1)
+            if trailer != b'\n':
+                raise ConferencePublicationError('Git cat-file --batch 对象尾换行缺失')
+            results[spec] = hasher.hexdigest() if obj_type == b'blob' else None
+    except BaseException as exc:
+        parse_error = exc
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        if parse_error is not None and proc.poll() is None:
+            terminated_by_parser = True
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=max(1, timeout))
+        except subprocess.TimeoutExpired:
+            _kill_on_timeout()
+            proc.wait()
+        timer.cancel()
+        writer_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+    if timed_out.is_set() or (not terminated_by_parser and (type(proc.returncode) is not int or proc.returncode < 0)):
+        raise ConferencePublicationError('Git 子进程未完整正常退出（期限、信号或输出限制）')
+    if write_errors and (parse_error is None or '提前截断' in str(parse_error)):
+        raise ConferencePublicationError(f'Git cat-file --batch 输入写入失败: {write_errors[0]}')
+    if parse_error is not None:
+        raise parse_error
+    if proc.returncode != 0:
+        raise ConferencePublicationError(f'Git cat-file 失败（exit {proc.returncode}）')
+    return results
+
+
+def _batch_blobs_match(repo, tree, records):
+    """批量校验一组记录在目标 tree 中是否均为 100644 blob 且 SHA-256 一致。"""
+    if not records:
+        return {}
+    entries = _tree_entries(repo, tree)
+    candidate_oids = []
+    for record in records:
+        entry = entries.get(record['path'])
+        if entry is not None and entry[0] == '100644' and entry[1] == 'blob':
+            candidate_oids.append(entry[2])
+    oid_shas = _batch_blob_sha256s(repo, candidate_oids)
+    matched = {}
+    for record in records:
+        path = record['path']
+        entry = entries.get(path)
+        matched[path] = (
+            entry is not None
+            and entry[0] == '100644'
+            and entry[1] == 'blob'
+            and oid_shas.get(entry[2]) == record['sourceSha256']
+        )
+    return matched
+
+
 def blob_sha(repo, revision, path):
     """对 Git 里的字节求哈希，不碰可能不一致的工作区文件（PNG 同样适用）。"""
     result = git(repo, 'show', f'{revision}:{path}', check=False, binary=True)
@@ -408,8 +766,33 @@ def blob_sha(repo, revision, path):
 
 
 def verify_blobs(repo, revision, records):
+    if not records:
+        return
+    if revision == '':
+        specs = [f':{record["path"]}' for record in records]
+        shas = _batch_blob_sha256s(repo, specs)
+        for record in records:
+            actual = shas.get(f':{record["path"]}')
+            if actual is None:
+                raise ConferencePublicationError(f'Git blob 不可读: {revision}:{record["path"]}')
+            if actual != record['sourceSha256']:
+                raise ConferencePublicationError(
+                    f'Git {revision} blob SHA 不一致: {record["path"]}，实际 {actual}，'
+                    f'期望 {record["sourceSha256"]}')
+        return
+    entries = _tree_entries(repo, revision)
+    oids = []
     for record in records:
-        actual = blob_sha(repo, revision, record['path'])
+        entry = entries.get(record['path'])
+        if entry is None or entry[1] != 'blob':
+            raise ConferencePublicationError(f'Git blob 不可读: {revision}:{record["path"]}')
+        oids.append(entry[2])
+    shas = _batch_blob_sha256s(repo, oids)
+    for record in records:
+        entry = entries[record['path']]
+        actual = shas.get(entry[2])
+        if actual is None:
+            raise ConferencePublicationError(f'Git blob 不可读: {revision}:{record["path"]}')
         if actual != record['sourceSha256']:
             raise ConferencePublicationError(
                 f'Git {revision} blob SHA 不一致: {record["path"]}，实际 {actual}，'
@@ -433,7 +816,7 @@ def verify_own_commit(repo, commit, base, records):
 
 def commit_exact_delta(repo, records, base, remote_before, identity, message):
     snapshot = remote_snapshot(repo)
-    if snapshot['remoteIdentitySha256'] != identity:
+    if not remote_identity_matches(snapshot, identity):
         raise ConferencePublicationError('remote identity 漂移')
     head = snapshot['head']
     delta = sorted(expected_delta(repo, base, records))
@@ -459,14 +842,14 @@ def commit_exact_delta(repo, records, base, remote_before, identity, message):
         head = git(repo, 'rev-parse', 'HEAD').stdout.strip().lower()
     verify_own_commit(repo, head, base, records)
     before_push = remote_snapshot(repo)
-    if before_push['head'] != head or before_push['remoteIdentitySha256'] != identity \
+    if before_push['head'] != head or not remote_identity_matches(before_push, identity) \
             or before_push['remoteMain'] not in (remote_before, head):
         raise ConferencePublicationError('推送前远端或 HEAD 漂移')
     if before_push['remoteMain'] != head:
         git(repo, 'push', 'origin', 'HEAD:main')
     after = remote_snapshot(repo)
     if after['head'] != head or after['remoteMain'] != head \
-            or after['remoteIdentitySha256'] != identity:
+            or not remote_identity_matches(after, identity):
         raise ConferencePublicationError('推送后远端 OID 或 identity 不匹配')
     verify_own_commit(repo, head, base, records)
     return {'commit': head, 'snapshot': after, 'deltaPaths': delta}
@@ -805,7 +1188,7 @@ def process_bundle(conference_id, process_id):
     if not isinstance(aggregate_proof, dict):
         raise ConferencePublicationError('会议缺少 aggregate proof')
     aggregate_path = find_manifest(AGGREGATE_ROOT / conference_id,
-                                   aggregate_proof.get('manifestSha256'), 'aggregate')
+                                   aggregate_proof.get('manifestSha256'), 'aggregate', max_depth=3)
     aggregate_manifest = read_json(aggregate_path)
     aggregate_dir = aggregate_path.parent
     aggregate_md = aggregate_dir / 'aggregate.md'
@@ -832,7 +1215,13 @@ def process_bundle(conference_id, process_id):
         proof = item.get('pageProof')
         if not isinstance(proof, dict):
             raise ConferencePublicationError(f'论文缺少 page proof: {paper_id}')
-        manifest_path = find_manifest(PAGE_ROOT, proof.get('manifestSha256'), paper_id)
+        run_id = item.get('analysisRunId')
+        if run_id:
+            safe_uuid(run_id, f'{paper_id} analysisRunId')
+            manifest_root = under(PAGE_ROOT, run_id, f'{paper_id} staging')
+            manifest_path = find_manifest(manifest_root, proof.get('manifestSha256'), paper_id, max_depth=3)
+        else:
+            manifest_path = find_manifest(PAGE_ROOT, proof.get('manifestSha256'), paper_id)
         manifest = read_json(manifest_path)
         page_path = safe_relative(manifest.get('pagePath'), f'{paper_id} pagePath')
         page_bytes = read_bytes(manifest_path.parent / 'page.md')
@@ -943,38 +1332,75 @@ def manifest_sha(manifest):
 
 
 _MANIFEST_INDEX = {}
+_MANIFEST_INDEX_LOCK = threading.Lock()
 
 
-def find_manifest(root, expected_sha, label):
+def _iter_manifest_files(root, max_depth=None):
+    stack = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name == 'assets':
+                                continue
+                            if max_depth is None or depth < max_depth:
+                                stack.append((Path(entry.path), depth + 1))
+                        elif entry.name == 'manifest.json' and entry.is_file(follow_symlinks=False):
+                            yield Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def find_manifest(root, expected_sha, label, *, max_depth=None):
     if not SHA_RE.fullmatch(str(expected_sha or '')):
         raise ConferencePublicationError(f'{label} manifest SHA 非法')
     root = Path(root)
-    if not root.is_dir() or root.is_symlink():
+    try:
+        root_info = root.lstat()
+    except OSError as exc:
+        raise ConferencePublicationError(f'{label} staging 根目录不存在或不安全: {root}') from exc
+    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
         raise ConferencePublicationError(f'{label} staging 根目录不存在或不安全: {root}')
-    key = str(root)
-    index = _MANIFEST_INDEX.get(key)
+    key = (str(root), max_depth)
+    with _MANIFEST_INDEX_LOCK:
+        index = _MANIFEST_INDEX.get(key)
     if index is None:
-        # 每个进程、每个根目录只遍历一次。发布阶段页面与汇总暂存目录是只读的，
-        # 用一张 manifestSha256 → 路径的映射，逐篇查找就从整目录重扫
-        # （Interspeech 2026 实测 3.4 秒 × 1354 篇 ≈ 77 分钟）变成一次约 3 秒
-        # 的建表加 O(1) 命中。SHA 重复时仍以多值列表呈现；逐文件的符号链接和
-        # JSON 失败处理与下面的扫描保持一致。
-        index = {}
-        for filename in root.rglob('manifest.json'):
+        # 锚定到 executionId / conferenceId 子树并限制深度（跳过 assets/），
+        # 逐文件检查 lstat/普通单链接文件并索引 manifestSha256 → 路径列表，
+        # 保持唯一性与防符号链接语义不变。
+        built = {}
+        for filename in _iter_manifest_files(root, max_depth=max_depth):
             try:
-                if filename.is_symlink() or not filename.is_file():
+                info = filename.lstat()
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     continue
                 value = read_json(filename)
                 sha = value.get('manifestSha256')
                 if isinstance(sha, str):
-                    index.setdefault(sha, []).append(filename)
-            except ConferencePublicationError:
+                    built.setdefault(sha, []).append(filename)
+            except (ConferencePublicationError, OSError):
                 continue
-        _MANIFEST_INDEX[key] = index
+        with _MANIFEST_INDEX_LOCK:
+            _MANIFEST_INDEX[key] = built
+            index = built
     matches = index.get(str(expected_sha), [])
     if len(matches) != 1:
         raise ConferencePublicationError(f'{label} manifest 未能唯一定位: {expected_sha}, matches={len(matches)}')
-    return matches[0]
+    match = matches[0]
+    try:
+        info = match.lstat()
+    except OSError as exc:
+        raise ConferencePublicationError(f'{label} manifest 无法核验: {match}') from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ConferencePublicationError(f'{label} manifest 必须是普通单链接文件: {match}')
+    return match
 
 
 def publication_dir(conference_id, process_id):
@@ -1120,23 +1546,24 @@ def changed_paths(repo, base, tree):
 
 
 def blob_matches(repo, tree, record):
-    entry = git(repo, 'ls-tree', tree, '--', record['path']).stdout.strip().split(None, 3)
-    if len(entry) != 4 or entry[0] != '100644' or entry[1] != 'blob':
-        return False
-    return sha_bytes(git(repo, 'cat-file', 'blob', entry[2], binary=True).stdout) == record['sourceSha256']
+    return _batch_blobs_match(repo, tree, [record]).get(record['path'], False)
 
 
 def expected_delta(repo, base, records):
-    return {record['path'] for record in records if not blob_matches(repo, base, record)}
+    matches = _batch_blobs_match(repo, base, records)
+    return {record['path'] for record in records if not matches.get(record['path'], False)}
 
 
 def verify_tree(repo, base, tree, records):
-    if changed_paths(repo, base, tree) != expected_delta(repo, base, records):
+    actual_changed = changed_paths(repo, base, tree)
+    want_delta = expected_delta(repo, base, records)
+    if actual_changed != want_delta:
         raise ConferencePublicationError(
-            f'Git tree 包含非本次精确 delta：实际 {sorted(changed_paths(repo, base, tree))}，'
-            f'期望 {sorted(expected_delta(repo, base, records))}')
+            f'Git tree 包含非本次精确 delta：实际 {sorted(actual_changed)}，'
+            f'期望 {sorted(want_delta)}')
+    matches = _batch_blobs_match(repo, tree, records)
     for record in records:
-        if not blob_matches(repo, tree, record):
+        if not matches.get(record['path'], False):
             raise ConferencePublicationError(
                 f'Git tree 实际 blob/模式不匹配: {record["path"]}，期望 blob {record["sourceSha256"]} 且模式 100644')
 
@@ -1225,8 +1652,10 @@ def validate_unpublished_rebase(repo, images, previous, snapshot, image_snapshot
             if git(repository, 'merge-base', '--is-ancestor', base, current,
                      check=False).returncode:
                 raise ConferencePublicationError(f'旧 generation {label} 基线不是当前 HEAD 祖先')
-            for path in rebase_target_changes(repository, base, current, set(by_path), label):
-                if not blob_matches(repository, current, by_path[path]):
+            touched = rebase_target_changes(repository, base, current, set(by_path), label)
+            touched_matches = _batch_blobs_match(repository, current, [by_path[p] for p in touched]) if touched else {}
+            for path in touched:
+                if not touched_matches.get(path, False):
                     # 有主放行：间涉提交虽改了 HEAD 字节，但工作区目标已回到本次
                     # staged 源字节（push 的精确 delta 提交将以工作区字节覆盖），
                     # 迁移未保留任何非本次权威内容 → 放行；否则照旧 fail-closed。
@@ -1240,9 +1669,10 @@ def validate_unpublished_rebase(repo, images, previous, snapshot, image_snapshot
                             owned = False
                     if not owned:
                         raise ConferencePublicationError(f'{label}目标在基线迁移期间发生字节变化: {path}')
+        base_entries = _tree_entries(repository, base)
         for path, record in by_path.items():
-            entry = git(repository, 'ls-tree', base, '--', path).stdout.strip().split(None, 3)
-            if entry and (len(entry) != 4 or entry[:2] != ['100644', 'blob']):
+            entry = base_entries.get(path)
+            if entry is not None and entry[:2] != ('100644', 'blob'):
                 raise ConferencePublicationError(f'{label}旧基线目标模式非法: {path}')
             target = under(repository, path, f'{label}目标')
             data = read_bytes(target)
@@ -1273,9 +1703,11 @@ def verify_index(repo, base, records, *, complete=False):
     staged = changed_paths(repo, 'HEAD', tree)
     if not staged <= set(by_path):
         raise ConferencePublicationError('暂存区包含非会议文件')
-    for path in staged:
-        if not blob_matches(repo, tree, by_path[path]):
-            raise ConferencePublicationError(f'暂存区实际 blob/模式不匹配: {path}')
+    if staged:
+        matches = _batch_blobs_match(repo, tree, [by_path[path] for path in staged])
+        for path in staged:
+            if not matches.get(path, False):
+                raise ConferencePublicationError(f'暂存区实际 blob/模式不匹配: {path}')
     if complete:
         verify_tree(repo, base, tree, records)
     return tree
@@ -1379,12 +1811,9 @@ def validate_conference_tag_catalogs(repo, files):
 
 
 
-def _publication_figure_view_bundle(bundle, conference_id, process_id, *,
-                                    selection=None, expected=None, replay=False):
-    """Only called after ordinary process_bundle has authenticated all raw bytes."""
-    if selection is None and expected is None:
-        return bundle
-    from conference_publication_figure_view import materialize_view, FigureViewRejected
+def _run_figure_crop_replay_node(conference_id, process_id, *,
+                                   selection=None, expected=None, replay=False):
+    """Run read-only Node figure crop derivation/replay without depending on Python bundle state."""
     if expected is not None:
         if not protocols.has_valid_header(expected, 'conference-publication-figure-view'):
             raise ConferencePublicationError('出版图片视图声明非法')
@@ -1423,15 +1852,37 @@ def _publication_figure_view_bundle(bundle, conference_id, process_id, *,
     if result.returncode != 0 or result.timed_out or result.output_truncated:
         raise ConferencePublicationError('出版图片未通过真实 Node 来源冷重放：' + str(result.stderr[-2000:]))
     try:
+        outcome = json.loads(result.stdout)
+    except (ValueError, TypeError) as error:
+        raise ConferencePublicationError('出版图片视图重建失败：' + str(error)) from error
+    return selection, outcome
+
+
+def _publication_figure_view_bundle(bundle, conference_id, process_id, *,
+                                    selection=None, expected=None, replay=False,
+                                    precomputed_outcome=None):
+    """Only called after ordinary process_bundle has authenticated all raw bytes."""
+    if selection is None and expected is None:
+        return bundle
+    from conference_publication_figure_view import materialize_view, FigureViewRejected
+    if precomputed_outcome is not None:
+        selection, outcome = precomputed_outcome
+    else:
+        selection, outcome = _run_figure_crop_replay_node(
+            conference_id, process_id, selection=selection, expected=expected, replay=replay)
+    module = load_publish_to_blog()
+    try:
         # Node returns the complete authority-bound derivation, not an arbitrary
         # self-hashed JSON file selected by Python.
-        outcome = json.loads(result.stdout)
         return materialize_view(bundle, outcome, root=ROOT, conference_id=conference_id,
             process_id=process_id, manifest_path=selection['manifestPath'],
             parse_images=module.parse_markdown_images, read_bytes=read_bytes,
             write_exact=write_exact, expected_declaration=expected, replay=replay)
     except (ValueError, KeyError, TypeError, FigureViewRejected) as error:
         raise ConferencePublicationError('出版图片视图重建失败：' + str(error)) from error
+
+
+_REAL_PUBLICATION_FIGURE_VIEW_BUNDLE = _publication_figure_view_bundle
 
 
 def require_publication_figure_view_ready(generation):
@@ -1699,15 +2150,40 @@ def validate_generation(conference_id, process_id, repo, images, *,
             or generation.get('implementationSha256') == gate_fingerprint()):
         validate_conference_tag_catalogs(repo, generation['files'])
     if verify_author_sources:
-        bundle = process_bundle(conference_id, process_id)
-        if generation.get('figurePublicationView') is not None:
-            if not external_image_generation(generation):
-                raise ConferencePublicationError('出版图片视图只支持真实外部图片 v2 generation')
-            bundle = _publication_figure_view_bundle(bundle, conference_id, process_id,
-                expected=generation['figurePublicationView'], replay=True)
+        figure_view = generation.get('figurePublicationView')
+        if figure_view is not None and not external_image_generation(generation):
+            raise ConferencePublicationError('出版图片视图只支持真实外部图片 v2 generation')
+        if figure_view is not None and _publication_figure_view_bundle is _REAL_PUBLICATION_FIGURE_VIEW_BUNDLE:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='conference-validate-replay') as pool:
+                future_bundle = pool.submit(process_bundle, conference_id, process_id)
+                future_figure = pool.submit(
+                    _run_figure_crop_replay_node, conference_id, process_id,
+                    expected=figure_view, replay=True,
+                )
+                bundle_exc = future_bundle.exception()
+                figure_exc = future_figure.exception()
+                if bundle_exc is not None:
+                    raise bundle_exc
+                if figure_exc is not None:
+                    raise figure_exc
+                bundle = future_bundle.result()
+                precomputed = future_figure.result()
+            bundle = _publication_figure_view_bundle(
+                bundle, conference_id, process_id,
+                expected=figure_view, replay=True,
+                precomputed_outcome=precomputed,
+            )
             if not records_match_relocated(generation.get('files'), bundle['files']) \
                     or not records_match_relocated(generation.get('imageFiles'), bundle['imageFiles']):
                 raise ConferencePublicationError('出版图片视图逐记录重算与 generation 不一致')
+        else:
+            bundle = process_bundle(conference_id, process_id)
+            if figure_view is not None:
+                bundle = _publication_figure_view_bundle(bundle, conference_id, process_id,
+                    expected=figure_view, replay=True)
+                if not records_match_relocated(generation.get('files'), bundle['files']) \
+                        or not records_match_relocated(generation.get('imageFiles'), bundle['imageFiles']):
+                    raise ConferencePublicationError('出版图片视图逐记录重算与 generation 不一致')
         if generation.get('completionReceiptSha256') != bundle['completion']['receiptSha256'] \
                 or saved_files != publication_record_identities(bundle['files']) \
                 or saved_images != publication_record_identities(bundle['imageFiles'], images=True):
@@ -1768,6 +2244,7 @@ def gate_fingerprint():
                     'tag_presentation.py', 'tag_catalog_publication.py', 'tag_catalog.py',
                     'conference_publication_figure_view.py', 'conference_publication_figure_crop.py',
                     'conference_publication_figure_crop_batch.py',
+                    'pdf_author_extract_batch.py', 'lib/reader-author-parser.js',
                     'reader_pdf_page_geometry.py', 'conference_publication_figure_view_replay.py',
                     'lib/conference-publication-figure-crop.js',
                     'lib/conference-publication-figure-crop-replay-cli.js',
@@ -1821,24 +2298,59 @@ def export_baseline(repo, base, destination, *, _ancestors=()):
     对外集成接口：export_baseline(repo, commit_oid, empty_temp_dir)。
     """
     repo, destination = Path(repo), Path(destination)
+    if destination.is_symlink() or not destination.is_dir():
+        raise ConferencePublicationError('Hugo 基线导出目标目录不安全')
     identity = (str(repo.resolve()), base)
     if identity in _ancestors or len(_ancestors) >= 8:
         raise ConferencePublicationError('Hugo submodule 递归超限/循环')
     if git(repo, 'cat-file', '-e', f'{base}^{{commit}}', check=False).returncode:
         raise ConferencePublicationError(f'Hugo 本地缺少固定提交 {base}；不会自动联网拉取')
-    raw = git(repo, 'archive', '--format=tar', base, binary=True).stdout
-    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
-        for member in archive.getmembers():
-            relative = Path(member.name)
-            if relative.is_absolute() or '..' in relative.parts or not (member.isdir() or member.isfile()):
+
+    def _safe_mkdirs(root_dir, relative_parts):
+        cursor = root_dir
+        for part in relative_parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
                 raise ConferencePublicationError('Hugo 基线包含不安全归档路径/链接')
-            target = destination / relative
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as source:
-                    write_exact(target, source.read(), mode=0o644)
+            if not cursor.exists():
+                cursor.mkdir(mode=0o755)
+            elif not cursor.is_dir():
+                raise ConferencePublicationError('Hugo 基线归档目录冲突')
+        return cursor
+
+    def _extract_archive(stdout):
+        try:
+            with tarfile.open(fileobj=stdout, mode='r|') as archive:
+                for member in archive:
+                    raw_name = member.name
+                    if not isinstance(raw_name, str) or not raw_name or '\x00' in raw_name \
+                            or raw_name.startswith('/') or raw_name.startswith('\\'):
+                        raise ConferencePublicationError('Hugo 基线包含不安全归档路径/链接')
+                    relative = Path(raw_name)
+                    if relative.is_absolute() or '..' in relative.parts \
+                            or member.issym() or member.islnk() \
+                            or not (member.isdir() or member.isreg()):
+                        raise ConferencePublicationError('Hugo 基线包含不安全归档路径/链接')
+                    if member.isdir():
+                        if relative.parts:
+                            _safe_mkdirs(destination, relative.parts)
+                    else:
+                        if not relative.parts:
+                            raise ConferencePublicationError('Hugo 基线包含不安全归档路径/链接')
+                        parent_dir = _safe_mkdirs(destination, relative.parts[:-1])
+                        target = parent_dir / relative.parts[-1]
+                        source = archive.extractfile(member)
+                        if source is None:
+                            raise ConferencePublicationError('Hugo 基线归档成员不可读')
+                        with source:
+                            _write_transient_stream(target, source, mode=0o644)
+            # 读尽 tar 尾部填充字节，避免提前关闭 stdout 触发 git archive SIGPIPE 竞态。
+            while stdout.read(65536):
+                pass
+        except tarfile.TarError as exc:
+            raise ConferencePublicationError('Hugo 基线归档流读取失败') from exc
+
+    git(repo, 'archive', '--format=tar', base, stream_handler=_extract_archive)
     entries = git(repo, 'ls-tree', '-r', '-z', base).stdout.split('\0')
     for entry in filter(None, entries):
         metadata, relative = entry.split('\t', 1)
@@ -1863,7 +2375,7 @@ def export_baseline(repo, base, destination, *, _ancestors=()):
         common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
         git(destination, 'init', '-q')
         write_exact(destination / '.git/objects/info/alternates',
-                    (str(common / 'objects') + '\n').encode())
+                    (str(common / 'objects') + '\n').encode(), sync=False)
         git(destination, '-c', 'core.logAllRefUpdates=false', 'update-ref', '--no-deref', 'HEAD', base)
 
 
@@ -1891,7 +2403,7 @@ def run_hugo(repo, generation, *, minify=True):
             if target.exists():
                 replace_exact(target, data)
             else:
-                write_exact(target, data, mode=0o644)
+                write_exact(target, data, mode=0o644, sync=False)
         # 与日更相同，只构建当批内容；完整固定提交仍保留在 source/content，
         # 供站点模板逐字读取历史分类证明。不能删除旧页或混入未审工作区内容。
         content = root / 'staged-content'
@@ -1899,7 +2411,7 @@ def run_hugo(repo, generation, *, minify=True):
         posts.mkdir(parents=True)
         for record in publication_page_files(generation):
             write_exact(posts / Path(record['path']).name,
-                        read_bytes(source / record['path']), mode=0o644)
+                        read_bytes(source / record['path']), mode=0o644, sync=False)
         for record in image_files:
             tree = generation.get('renderImageTree')
             data = (git(image_repo(), 'show', f'{tree}:{record["path"]}', binary=True).stdout
@@ -2687,13 +3199,51 @@ def _conference_aggregate_text_scopes(chunks):
     return notes
 
 
-def review_pages(repo, records, workers=None, *, figure_review_contexts=None, source_audit=None, generation_sha256=None):
+def _validate_bounded_concurrency(value, *, label, low, high):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConferencePublicationError(f'{label} 必须是 {low}–{high} 的整数')
+    return value
+
+
+def _resolve_image_concurrency(explicit_image_concurrency, workers, *, is_aggregate, phase_page_count):
+    if explicit_image_concurrency is not None:
+        return _validate_bounded_concurrency(
+            explicit_image_concurrency, label='image_concurrency', low=1, high=5)
+    raw_env = os.environ.get('PD_BLOG_REVIEW_IMAGE_CONCURRENCY', '').strip()
+    if raw_env:
+        try:
+            return max(1, min(int(raw_env), 5))
+        except ValueError:
+            pass
+    if workers <= 1:
+        return 1
+    if is_aggregate:
+        return min(5, workers)
+    effective_pages = max(1, min(workers, max(1, phase_page_count)))
+    if effective_pages <= 4:
+        return 4
+    return max(2, min(4, 16 // effective_pages))
+
+
+def review_pages(repo, records, workers=None, *, image_concurrency=None,
+                 figure_review_contexts=None, source_audit=None, generation_sha256=None):
     """只复用「路径 + 字节」都通过的证据；确定性检查每次都要重跑。
 
     只补派已完成任务空出的并发位置；运行级账号错误立即停止新任务。
     在途页面仍可保存自己的通过记录，然后将原错误交回调用方。
     """
     from markdown_hugo_gate import parse_frontmatter_content, validate_markdown_format_gate
+    if workers is not None:
+        workers = _validate_bounded_concurrency(workers, label='concurrency', low=1, high=32)
+    else:
+        try:
+            workers = int(os.environ.get('PD_BLOG_REVIEW_CONCURRENCY', '5').strip() or '5')
+        except (TypeError, ValueError):
+            workers = 5
+        workers = max(1, min(int(workers), 32))
+    if image_concurrency is not None:
+        image_concurrency = _validate_bounded_concurrency(
+            image_concurrency, label='image_concurrency', low=1, high=5)
     audits_by_page = {}
     if source_audit is not None:
         audits = source_audit if isinstance(source_audit, tuple) else (source_audit,)
@@ -2718,8 +3268,13 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
     chunk_accepts_source_note = 'source_figure_note' in chunk_sig
     img_accepts_passed_registry = 'passed_image_registry' in img_sig
     img_accepts_verified_images = 'verified_paper_images' in img_sig
+    img_accepts_image_concurrency = 'image_concurrency' in img_sig
     passed_images_lock = threading.Lock()
     zero_warning_paper_images = {}
+    ordered_records = sorted(enumerate(records), key=lambda pair: (pair[1].get('kind') == 'aggregate', pair[0]))
+    non_aggregate_pairs = [pair for pair in ordered_records if pair[1].get('kind') != 'aggregate']
+    aggregate_pairs = [pair for pair in ordered_records if pair[1].get('kind') == 'aggregate']
+    paper_phase_count = len(non_aggregate_pairs)
 
     # 会议页支持与日更一致的 1–32 并发范围，每页自行保存内容审查记录，并跨页复用零警告已审图片。
     def _review_one(record):
@@ -2791,14 +3346,21 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 message = ('同一字节的内容拒稿须先修正页面或变更有效审查协议；'
                            f'失败原因记录: {failure_path}')
                 raise ConferenceContentReviewFailure(message, {**previous, 'message': message})
-        aggregate_scopes = _conference_aggregate_text_scopes(chunks) if record.get('kind') == 'aggregate' else None
-        found = []
+        is_aggregate = record.get('kind') == 'aggregate'
+        aggregate_scopes = _conference_aggregate_text_scopes(chunks) if is_aggregate else None
+        chunk_findings_by_index = {}
+        pending_chunks = []
         for index, chunk in enumerate(chunks):
-            chunk_sha = sha_bytes(chunk.encode('utf-8'))
             saved_unit = saved_units[index]
             if saved_unit is not None:
-                found.extend(saved_unit['issues'])
-                continue
+                chunk_findings_by_index[index] = saved_unit['issues']
+            else:
+                pending_chunks.append((index, chunk, sha_bytes(chunk.encode('utf-8'))))
+
+        def _run_text_chunk(entry, cancel_event=None):
+            index, chunk, chunk_sha = entry
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             chunk_kwargs = {'required': True, 'chunk_label': f'{index + 1}/{len(chunks)}'}
             if chunk_accepts_source_note:
                 scope = aggregate_scopes[index] if aggregate_scopes else ''
@@ -2813,19 +3375,55 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                 passed, findings, proposed = interpret_readonly_text_unit(chunk,
                     module._llm_review_post_chunk(chunk, title, **chunk_kwargs))
             if passed is not True or proposed != chunk:
-                raise_content_review_failure(
-                    record, digest, protocol, 'text', findings,
-                    f'正文语义 review 未通过或建议修改: {relative}',
-                    chunkIndex=index + 1, chunkCount=len(chunks),
-                    proposedChanged=proposed != chunk)
+                if cancel_event is not None:
+                    cancel_event.set()
+                return {'ok': False, 'index': index, 'findings': findings,
+                        'message': f'正文语义 review 未通过或建议修改: {relative}',
+                        'details': {'chunkIndex': index + 1, 'chunkCount': len(chunks),
+                                    'proposedChanged': proposed != chunk}}
             if module.count_blocking_review_issues(findings):
-                raise_content_review_failure(record, digest, protocol, 'text', findings,
-                    f'正文分块 review 存在阻断问题: {relative}',
-                    chunkIndex=index + 1, chunkCount=len(chunks))
+                if cancel_event is not None:
+                    cancel_event.set()
+                return {'ok': False, 'index': index, 'findings': findings,
+                        'message': f'正文分块 review 存在阻断问题: {relative}',
+                        'details': {'chunkIndex': index + 1, 'chunkCount': len(chunks)}}
             if sha_bytes(target_bytes(repo, record)) != digest:
                 raise ConferencePublicationError(f'只读 review 期间页面变化: {relative}')
             text_review_unit_pass(record, digest, index, chunk_sha, issues=findings, protocol=protocol)
-            found.extend(findings)
+            return {'ok': True, 'index': index, 'findings': findings}
+
+        if is_aggregate and len(pending_chunks) > 1 and workers > 1:
+            chunk_failed = threading.Event()
+            chunk_outcomes = run_bounded_llm_tasks(
+                pending_chunks,
+                lambda item: _run_text_chunk(item, cancel_event=chunk_failed),
+                workers,
+            )
+            if len(chunk_outcomes) != len(pending_chunks):
+                raise ConferencePublicationError(f'汇总正文分块审查返回集合不完整: {relative}')
+            failed_outcomes = [outcome for outcome in chunk_outcomes
+                               if isinstance(outcome, dict) and not outcome.get('ok')]
+            if failed_outcomes:
+                first_failure = min(failed_outcomes, key=lambda item: item['index'])
+                raise_content_review_failure(
+                    record, digest, protocol, 'text', first_failure['findings'],
+                    first_failure['message'], **first_failure['details'])
+            for outcome in chunk_outcomes:
+                if not isinstance(outcome, dict) or not outcome.get('ok'):
+                    raise ConferencePublicationError(f'汇总正文分块审查结果缺失: {relative}')
+                chunk_findings_by_index[outcome['index']] = outcome['findings']
+        else:
+            for entry in pending_chunks:
+                outcome = _run_text_chunk(entry)
+                if not outcome['ok']:
+                    raise_content_review_failure(
+                        record, digest, protocol, 'text', outcome['findings'],
+                        outcome['message'], **outcome['details'])
+                chunk_findings_by_index[outcome['index']] = outcome['findings']
+
+        found = []
+        for index in range(len(chunks)):
+            found.extend(chunk_findings_by_index[index])
         matches = module.parse_markdown_images(content)
         if matches:
             from conference_publication_figure_view import review_contexts_for_page
@@ -2843,6 +3441,12 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
                     known_images = dict(zero_warning_paper_images)
                 if known_images:
                     img_kwargs['verified_paper_images'] = known_images
+            if img_accepts_image_concurrency:
+                img_kwargs['image_concurrency'] = _resolve_image_concurrency(
+                    image_concurrency, workers,
+                    is_aggregate=is_aggregate,
+                    phase_page_count=1 if is_aggregate else paper_phase_count,
+                )
             with with_llm_usage_context({
                 'stage': 'publish.figure',
                 'paperId': record.get('paperId') or relative,
@@ -2870,13 +3474,6 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
         write_exact(cache, json_bytes(result))
         return result
 
-    try:
-        workers = int(workers if workers is not None
-                      else os.environ.get('PD_BLOG_REVIEW_CONCURRENCY', '5').strip() or '5')
-    except (TypeError, ValueError):
-        workers = 5
-    # 支持 1–32 并发范围（与日更一致），默认保持 5。
-    workers = max(1, min(int(workers), 32))
     def _collect_page(record):
         for delay in (45, 60, None):
             try:
@@ -2898,9 +3495,6 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
     # Review paper pages BEFORE aggregate pages so zero-warning passed images
     # populate verified_paper_images for aggregate deduplication.
     # Restore original generation order before receipts/full-batch SHA construction.
-    ordered_records = sorted(enumerate(records), key=lambda pair: (pair[1].get('kind') == 'aggregate', pair[0]))
-    non_aggregate_pairs = [pair for pair in ordered_records if pair[1].get('kind') != 'aggregate']
-    aggregate_pairs = [pair for pair in ordered_records if pair[1].get('kind') == 'aggregate']
     indexed_results = {}
     for phase_pairs in (non_aggregate_pairs, aggregate_pairs):
         if not phase_pairs:
@@ -2924,7 +3518,12 @@ def review_pages(repo, records, workers=None, *, figure_review_contexts=None, so
     return {'status': 'passed', 'protocol': protocol, 'pages': results}
 
 
-def review(conference_id, process_id, *, source_audit_manifest=None):
+def review(conference_id, process_id, *, source_audit_manifest=None,
+           workers=None, image_concurrency=None):
+    if workers is not None:
+        _validate_bounded_concurrency(workers, label='concurrency', low=1, high=32)
+    if image_concurrency is not None:
+        _validate_bounded_concurrency(image_concurrency, label='image_concurrency', low=1, high=5)
     repo, images = blog_repo(), image_repo()
     with shared_publication_repository_locks(
             repo, images,
@@ -2936,8 +3535,11 @@ def review(conference_id, process_id, *, source_audit_manifest=None):
             result = publication_state(conference_id, process_id)
             print(json.dumps(result, ensure_ascii=False))
             return result
-        _, receipt = _review_generation_locked(conference_id, process_id, repo, images,
-                                               source_audit_manifest=source_audit_manifest)
+        _, receipt = _review_generation_locked(
+            conference_id, process_id, repo, images,
+            source_audit_manifest=source_audit_manifest,
+            workers=workers, image_concurrency=image_concurrency,
+        )
         print(json.dumps({'status': 'reviewed', 'reviewSha256': receipt['reviewSha256']}))
 
 
@@ -3041,7 +3643,8 @@ def _snapshot_review_source_pins(conference_id, process_id, generation):
 
 
 def _review_generation_locked(conference_id, process_id, repo, images, *,
-                              source_audit_manifest=None, allow_committed=True):
+                              source_audit_manifest=None, allow_committed=True,
+                              workers=None, image_concurrency=None):
     generation, blog_snapshot, image_snapshot = validate_generation(
         conference_id, process_id, repo, images, allow_committed=allow_committed)
     entry_source_pins = _snapshot_review_source_pins(conference_id, process_id, generation)
@@ -3084,6 +3687,8 @@ def _review_generation_locked(conference_id, process_id, repo, images, *,
     hugo = run_hugo(repo, generation)
     from conference_publication_figure_view import review_contexts_from_generation
     content_review = review_pages(repo, publication_page_files(generation),
+        workers=workers,
+        **({'image_concurrency': image_concurrency} if image_concurrency is not None else {}),
         figure_review_contexts=review_contexts_from_generation(generation),
         generation_sha256=generation.get('generationSha256'),
         **({'source_audit': audit} if audit else {}))
@@ -3454,8 +4059,13 @@ def verify_published_tree(repo, commit, identity, records):
     if not re.fullmatch(r'[0-9a-f]{40}', str(commit or '')) \
             or git(repo, 'merge-base', '--is-ancestor', commit, snapshot['remoteMain'], check=False).returncode:
         raise ConferencePublicationError('已发布提交不是当前远端 main 的可验证祖先')
+    commit_matches = _batch_blobs_match(repo, commit, records)
+    remote_matches = (
+        commit_matches if snapshot['remoteMain'] == commit
+        else _batch_blobs_match(repo, snapshot['remoteMain'], records)
+    )
     for record in records:
-        if not blob_matches(repo, commit, record) or not blob_matches(repo, snapshot['remoteMain'], record):
+        if not commit_matches.get(record['path'], False) or not remote_matches.get(record['path'], False):
             raise ConferencePublicationError(f'已发布目标在当前远端发生字节变化: {record["path"]}')
     return snapshot
 
@@ -3836,11 +4446,16 @@ def wait_for_pages_deploy(repo, commit_oid, *, timeout_seconds=None, poll_interv
 
 
 def push(conference_id, process_id, *, dry_run=False, wait_deploy=True,
-         review_first=False, source_audit_manifest=None):
+         review_first=False, source_audit_manifest=None,
+         workers=None, image_concurrency=None):
     if review_first and dry_run:
         raise ConferencePublicationError('--review-first 不能与 --dry-run 同用')
     if source_audit_manifest and not review_first:
         raise ConferencePublicationError('推送的独立来源审查清单须配合 --review-first')
+    if workers is not None:
+        _validate_bounded_concurrency(workers, label='concurrency', low=1, high=32)
+    if image_concurrency is not None:
+        _validate_bounded_concurrency(image_concurrency, label='image_concurrency', low=1, high=5)
     repo, images = blog_repo(), image_repo()
     published_file = publication_dir(conference_id, process_id) / 'publish.json'
     if published_file.exists():
@@ -3884,7 +4499,8 @@ def push(conference_id, process_id, *, dry_run=False, wait_deploy=True,
                 raise ConferencePublicationError('等待共享锁时会议已推送，请按现有发布凭证续做核验')
             generation, closing_review = _review_generation_locked(
                 conference_id, process_id, repo, images,
-                source_audit_manifest=source_audit_manifest, allow_committed=False)
+                source_audit_manifest=source_audit_manifest, allow_committed=False,
+                workers=workers, image_concurrency=image_concurrency)
             # 审查的末次核验已使用推送门禁。持同一锁继续，重读封存的审查凭证。
             for lock_path in locks:
                 assert_blog_lock_held(lock_path, require_active=True)
@@ -3976,6 +4592,8 @@ def main():
     parser.add_argument('--figure-crop-manifest')
     parser.add_argument('--figure-crop-base-sha')
     parser.add_argument('--source-audit-manifest')
+    parser.add_argument('--concurrency', type=int)
+    parser.add_argument('--image-concurrency', type=int)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--review-first', action='store_true')
     parser.add_argument('--no-wait-deploy', action='store_true')
@@ -3988,6 +4606,13 @@ def main():
             raise ConferencePublicationError('出版裁切清单只允许 generate；review/push 从 generation 冷重放')
         if args.action != 'review' and not (args.action == 'push' and args.review_first) and args.source_audit_manifest:
             raise ConferencePublicationError('独立来源审查清单需要 review 或 push --review-first')
+        if args.action != 'review' and not (args.action == 'push' and args.review_first) and (
+                args.concurrency is not None or args.image_concurrency is not None):
+            raise ConferencePublicationError('--concurrency 与 --image-concurrency 仅支持 review 或 push --review-first')
+        if args.concurrency is not None:
+            _validate_bounded_concurrency(args.concurrency, label='--concurrency', low=1, high=32)
+        if args.image_concurrency is not None:
+            _validate_bounded_concurrency(args.image_concurrency, label='--image-concurrency', low=1, high=5)
         if args.action != 'push' and (args.dry_run or args.review_first or args.no_wait_deploy):
             raise ConferencePublicationError('--dry-run、--review-first 与 --no-wait-deploy 仅支持 push 动作')
         if args.action == 'generate':
@@ -3996,9 +4621,12 @@ def main():
         elif args.action == 'push':
             result = push(args.conference_id, args.process_id,
                           dry_run=args.dry_run, wait_deploy=not args.no_wait_deploy,
-                          review_first=args.review_first, source_audit_manifest=args.source_audit_manifest)
+                          review_first=args.review_first, source_audit_manifest=args.source_audit_manifest,
+                          workers=args.concurrency, image_concurrency=args.image_concurrency)
         elif args.action == 'review':
-            result = review(args.conference_id, args.process_id, source_audit_manifest=args.source_audit_manifest)
+            result = review(args.conference_id, args.process_id,
+                            source_audit_manifest=args.source_audit_manifest,
+                            workers=args.concurrency, image_concurrency=args.image_concurrency)
         else:
             result = {'status': status, 'verify': verify}[args.action](
                 args.conference_id, args.process_id)

@@ -2073,6 +2073,25 @@ function findMissingComparisonUnits(text, options = {}) {
                     }
                 );
         }
+        const clauseNonPercentMetricRe = /(?<![A-Za-z0-9_.-])(?:UTMOS|DNSMOS|NISQA|ViSQOL|WV-MOS|WVMOS|SMOS|CMOS|DMOS|NMOS|PMOS|QMOS|OMOS|PESQ|MOS|SI-SDRi?|SDRi?|SNRi?|SAR|SIR|STOI|ESTOI|FAD|FVD|FID|JEDi|CLAP|RTF|TTFA|TTFT|MCD|LSD|SIM|SECS|CIDEr|SPIDEr|METEOR|SPICE|BLEU(?:-[1-4])?|ROUGE(?:-[12L])?|FENSE|PSNR|SSIM|LPIPS|PPL|Perplexity|NLL|KL|KLD|MAE|MSE|RMSE|NMSE|ELBO|CCC|PCC|ICC|Spearman|Pearson|Kendall|Cohen(?:'s|’s)?\s*(?:κ|kappa)|G-Eval|BERTScore|VMAF|ERLE|L[12]\s*(?:loss|误差|损失)|Loss)(?![A-Za-z0-9_.-])|(?:峰值信噪比|结构相似度|困惑度|负对数似然|均方根误差|均方误差|平均绝对误差|信噪比|失真|延迟|时延|首包延迟|实时率|吞吐量?|显存|内存|参数量|码率|比特率|采样率|帧率|帧数|平均(?:主观)?意见分|主观评分|客观评分|相关系数|相似度|编辑距离|分布距离|损失值?|能耗|功耗)/giu;
+        const nearestClauseMetricOwner = (surface, offset) => {
+            const before = String(surface || '').slice(0, offset);
+            const clauseStart = Math.max(
+                before.lastIndexOf('，'), before.lastIndexOf(','),
+                before.lastIndexOf('；'), before.lastIndexOf(';'),
+                before.lastIndexOf('。'), before.lastIndexOf('\n')
+            ) + 1;
+            const clauseBefore = before.slice(clauseStart);
+            const percentHits = [...clauseBefore.matchAll(new RegExp(metricTokenSrc, 'giu'))]
+                .filter(m => !modelQualifierFollowingRe.test(clauseBefore.slice(m.index + m[0].length)))
+                .map(m => ({ kind: 'percent', index: m.index, end: m.index + m[0].length, keys: canonicalBarePercentMetricKeys(m[0]), text: m[0] }));
+            const nonPercentHits = [...clauseBefore.matchAll(new RegExp(clauseNonPercentMetricRe.source, 'giu'))]
+                .filter(m => !modelQualifierFollowingRe.test(clauseBefore.slice(m.index + m[0].length)))
+                .map(m => ({ kind: 'non_percent', index: m.index, end: m.index + m[0].length, text: m[0] }));
+            const allHits = [...percentHits, ...nonPercentHits]
+                .sort((a, b) => a.end - b.end || (b.end - b.index) - (a.end - a.index));
+            return allHits.at(-1) || null;
+        };
         if (hasSentenceExplicitScoreUnit) {
             // 同句他处出现的条件百分数（如“在 100% 干净语音条件下”）不能掩盖
             // 后续百分比指标变化区间（如“WER 从 12.4 降至 8.3”）自身缺失单位。
@@ -2083,8 +2102,12 @@ function findMissingComparisonUnits(text, options = {}) {
                         || (raw.includes('点') && !/^[负正]?零点/.test(raw))
             );
             const nonPctFollowingUnitRe = /^\s*(?:%|个百分点|pp(?![A-Za-z])|点|分|倍|个|条|段|篇|张|种|类|组|套|块|步|轮|层|题|份|例|名|人|台|所|对|阶段|数据集|测试集|验证集|时|小时|路|模型|系统|骨干|样本|片段|词元|接口|分支|特征|维度|维|模态|bins?|位小数|句(?=$|[^A-Za-z0-9_.])|位\s*(?:评分者|评审者|受试者))/iu;
-            const otherNonPercentMetricRe = /\b(?:UTMOS|DNSMOS|NISQA|ViSQOL|WV-MOS|SMOS|CMOS|DMOS|PESQ|MOS|SI-SDRi?|SDR|SNR|STOI|ESTOI|FAD|CLAP|RTF|TTFA|MCD|LSD|SIM|SECS|CIDEr|SPIDEr|METEOR|SPICE|BLEU(?:-[1-4])?|ROUGE(?:-[12L])?|FENSE)\b/i;
+            const otherNonPercentMetricRe = new RegExp(clauseNonPercentMetricRe.source, 'iu');
             const activePercentMetricKeysAt = offset => {
+                const nearestInClause = nearestClauseMetricOwner(numericText, offset);
+                if (nearestInClause) {
+                    return nearestInClause.kind === 'percent' ? nearestInClause.keys : new Set();
+                }
                 const beforeDelta = numericText.slice(0, offset);
                 const pickMetricKeys = segment => {
                     const matches = [...segment.matchAll(new RegExp(metricTokenSrc, 'giu'))];
@@ -2093,9 +2116,6 @@ function findMissingComparisonUnits(text, options = {}) {
                     const target = (nonQual.length ? nonQual : matches).at(-1);
                     return { match: target, keys: canonicalBarePercentMetricKeys(target[0]) };
                 };
-                const clausePrefix = beforeDelta.split(/[，,；;]/u).at(-1);
-                const clausePick = pickMetricKeys(clausePrefix);
-                if (clausePick) return clausePick.keys;
                 const semiSeg = beforeDelta.split(/[；;]/u).at(-1);
                 const semiPick = pickMetricKeys(semiSeg);
                 if (!semiPick) return new Set();
@@ -2192,6 +2212,8 @@ function findMissingComparisonUnits(text, options = {}) {
         };
         const comparisonPattern = new RegExp(`从\\s*(${quantity})\\s*(?:提高到|提升到|增加到|下降到|降低到|减少到|降至|升至|到|至)\\s*(${quantity})`, 'gu');
         for (const comparison of numericText.matchAll(comparisonPattern)) {
+            const nearestOwner = nearestClauseMetricOwner(numericText, comparison.index);
+            if (nearestOwner && nearestOwner.kind === 'non_percent') continue;
             const prefix = numericText.slice(0, comparison.index).split(/[，,；;]/).at(-1);
             if (!percentMetricsRe.test(prefix)) continue;
             const first = comparison.index + comparison[0].indexOf(comparison[1]);
@@ -2201,6 +2223,8 @@ function findMissingComparisonUnits(text, options = {}) {
         }
         const resultPattern = new RegExp(`(?:提高到|提升至|提升到|升至|降低到|下降到|降至)\\s*(${quantity})`, 'gu');
         for (const result of numericText.matchAll(resultPattern)) {
+            const nearestOwner = nearestClauseMetricOwner(numericText, result.index);
+            if (nearestOwner && nearestOwner.kind === 'non_percent') continue;
             const prefix = numericText.slice(0, result.index).split(/[，,；;]/).at(-1);
             if (percentMetricsRe.test(prefix)) {
                 addComparisonOwner(result.index + result[0].lastIndexOf(result[1]), prefix);
@@ -2244,13 +2268,29 @@ function findMissingComparisonUnits(text, options = {}) {
                 numericText.length,
                 metricMatch.index + metricMatch[0].length + 12
             );
-            // 就近绑定必须使用同一组已筛出的裸数值；不能把远处的数字与
-            // 指标旁的型号、计数或设置拼成一条缺单位诊断。
-            const nearbyMatchObjs = bareMatches.filter(match => (
-                (match.index < end && match.index + match[0].length > start)
-                || (explicitComparisonValueOwners.has(match.index)
-                    && [...explicitComparisonValueOwners.get(match.index)].some(k => governingKeys.has(k)))
-            ));
+            // 就近绑定必须使用同一组已筛出的裸数值，并按分句内最近前序指标归属：
+            // 若该数值所在分句内更近的前序指标是 PSNR/FID/PPL/MOS/延迟 等非百分比指标，
+            // 则不得将其误归给前面出现过的准确率/WER。
+            const nearbyMatchObjs = bareMatches.filter(match => {
+                const inWindow = match.index < end && match.index + match[0].length > start;
+                const inExplicit = explicitComparisonValueOwners.has(match.index)
+                    && [...explicitComparisonValueOwners.get(match.index)].some(k => governingKeys.has(k));
+                if (!inWindow && !inExplicit) return false;
+                const ownerAtMatch = nearestClauseMetricOwner(numericText, match.index);
+                if (ownerAtMatch && ownerAtMatch.kind === 'non_percent') return false;
+                if (match.index < metricMatch.index) {
+                    const between = numericText.slice(match.index + match[0].length, metricMatch.index);
+                    if (/[，,；;]/u.test(between) && (!ownerAtMatch || ownerAtMatch.kind !== 'percent')) {
+                        return false;
+                    }
+                } else {
+                    const between = numericText.slice(metricMatch.index + metricMatch[0].length, match.index);
+                    if (/[，,；;]/u.test(between) && ownerAtMatch && ownerAtMatch.kind === 'non_percent') {
+                        return false;
+                    }
+                }
+                return true;
+            });
             const pctScaleNearbyMatches = nearbyMatchObjs.filter(match => isBarePctScale(match[0]));
             if (!pctScaleNearbyMatches.length) return false;
             // 若同节 Markdown 表格中对应指标列本身以无 % 裸数报告（与原文一致），

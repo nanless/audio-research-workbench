@@ -513,7 +513,7 @@ class Wave13Track132ConferenceParityTests(unittest.TestCase):
             tables = layout_extractor.extract_tables_enhanced(opened, layout_extractor.sha256_bytes(pdf_bytes))
         self.assertEqual(tables, [])
 
-        # 2. Malformed non-dict author entries must not crash and dependencySha256s covers all 4 modules
+        # 2. Malformed non-dict author entries must not crash and dependencySha256s covers all 5 modules
         malformed = {"authors": [123, ["bad"], "Alice Zhang"], "authorAffiliations": {"Alice Zhang": ["MIT"]}}
         extracted = layout_extractor.extract_official_metadata_authors(malformed, "f" * 64)
         self.assertIsNotNone(extracted)
@@ -526,6 +526,7 @@ class Wave13Track132ConferenceParityTests(unittest.TestCase):
                 "conference_extractor.py",
                 "pdf_figure_table_extract.py",
                 "pdf_author_extract.py",
+                "figure_crop_quality_gate.py",
             },
         )
 

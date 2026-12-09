@@ -6,7 +6,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const recovery = require('./conference-process-recovery.js');
 const { writeImmutableFile } = require('./immutable-file.js');
 const promptTextVersions = require('./prompt-contracts.js');
@@ -26,6 +26,27 @@ const TAG_REVIEW_QUEUE_FILE = 'tag-review-queue.json';
 const LEGACY_TAG_REVIEW_QUEUE_FILE = 'taxonomy-review-queue.json';
 const DEEP_EXECUTION_CONFIG_CONTRACT = codec.contract('conference-deep-execution-config');
 const MAX_CONCURRENCY = 60;
+const DEFAULT_EXTRACT_CONCURRENCY = 4;
+const MAX_EXTRACT_CONCURRENCY = 8;
+
+function resolveExtractConcurrency(explicitConcurrency, env = process.env) {
+    if (explicitConcurrency !== undefined && explicitConcurrency !== null) {
+        if (!Number.isSafeInteger(explicitConcurrency) || explicitConcurrency < 1 || explicitConcurrency > MAX_EXTRACT_CONCURRENCY) {
+            throw new Error(`会议来源抽取并发必须在 1..${MAX_EXTRACT_CONCURRENCY} 之间：实际 ${JSON.stringify(explicitConcurrency)}`);
+        }
+        return explicitConcurrency;
+    }
+    const raw = String(env?.PD_CONFERENCE_EXTRACT_CONCURRENCY ?? '').trim();
+    if (!raw) return DEFAULT_EXTRACT_CONCURRENCY;
+    if (!/^\d+$/.test(raw)) {
+        throw new Error(`PD_CONFERENCE_EXTRACT_CONCURRENCY 必须是整数：实际 ${JSON.stringify(raw)}`);
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_EXTRACT_CONCURRENCY) {
+        throw new Error(`PD_CONFERENCE_EXTRACT_CONCURRENCY 必须在 1..${MAX_EXTRACT_CONCURRENCY} 之间：实际 ${parsed}`);
+    }
+    return parsed;
+}
 const DEEP_EXECUTION_LIMIT_FIELDS = Object.freeze([
     'apiOverallTimeoutMs',
     'apiReaderOverallTimeoutMs',
@@ -761,10 +782,54 @@ function sourceCacheRoot(context) {
     }
     return path.join(base, `generation-${implementation}`);
 }
-function sealOneSource(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
+function execFilePromise(execFileFn, command, args, options) {
+    return new Promise((resolve, reject) => {
+        execFileFn(command, args, options, (error, stdout, stderr) => {
+            if (error) {
+                if (stderr !== undefined && error.stderr === undefined) error.stderr = stderr;
+                if (stdout !== undefined && error.stdout === undefined) error.stdout = stdout;
+                return reject(error);
+            }
+            return resolve({ stdout, stderr });
+        });
+    });
+}
+const ASYNC_VERIFY_ALLOWED_ENV_KEYS = Object.freeze([
+    'CODEX_SANDBOX',
+    'PD_PYTHON_RUNTIME_VERIFIED_BIN',
+    'PD_PYTHON_RUNTIME_DISABLE_VENV',
+    'AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE',
+    'AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE',
+    'PD_WORKSPACE_ALLOW_CROSS_ROLE'
+]);
+async function verifyWithPinnedPythonAsync(sourceRoot, requestName, execFileFn = execFile) {
+    const { buildChildProcessEnv } = require('../env-loader.js');
+    const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
+    const script = path.resolve(__dirname, '..', 'conference-extract.py');
+    let stdout;
+    try {
+        ({ stdout } = await execFilePromise(execFileFn, 'bash',
+            [runtime, script, '--verify', '--manifest', requestName, '--source-root', sourceRoot], {
+                cwd: path.resolve(__dirname, '..', '..'), encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+                timeout: 45 * 60 * 1000, env: buildChildProcessEnv({}, ASYNC_VERIFY_ALLOWED_ENV_KEYS)
+            }));
+    } catch (error) {
+        const stderr = String(error?.stderr || '').trim().split(/\r?\n/).at(-1) || error.message;
+        const { ConferenceExtractionReceiptError } = require('./conference-extraction-receipt.js');
+        throw new ConferenceExtractionReceiptError(`会议抽取凭证拒绝使用：使用指定 Python 程序重新核验抽取结果失败：${stderr}`);
+    }
+    try { return JSON.parse(String(stdout).trim()); }
+    catch {
+        const { ConferenceExtractionReceiptError } = require('./conference-extraction-receipt.js');
+        throw new ConferenceExtractionReceiptError('会议抽取凭证拒绝使用：指定 Python 程序没有返回一个有效的 JSON 核验结果');
+    }
+}
+function prepareOneSourceExtraction(context, member, deps, createdAt, { replay: suppliedReplay = null } = {}) {
     const { discovery, discoveryHandle, files } = context;
     const replay = suppliedReplay || deps.discovery.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
-    let names = sourceNames(member.paperId, context.authority.implementationSha256); const root = files.conferenceStagingSourceDir; fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    let names = sourceNames(member.paperId, context.authority.implementationSha256);
+    const root = files.conferenceStagingSourceDir;
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const extraction = deps.extraction || require('./conference-extraction-receipt.js');
     const record = { ...replay.metadataRecord, conferenceId: replay.conference.id, year: replay.conference.year,
         identity: clone(replay.identity) };
@@ -842,25 +907,103 @@ function sealOneSource(context, member, deps, createdAt, { replayExisting = true
         options: extractionOptions };
     exactFile(path.join(root, names.request), canonicalBytes(request));
     const hadReceipt = fs.existsSync(path.join(root, names.receipt));
-    if (!hadReceipt) {
-        deps.execFileSync('bash', [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
-            '--apply', '--manifest', names.request], { cwd: path.join(__dirname, '..', '..'), stdio: 'pipe', timeout: 300_000 });
-    }
-    const snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
-        { replay: !hadReceipt || replayExisting }));
+    return { extraction, names, root, hadReceipt, upgradedFrom };
+}
+function formatSealedSourceResult(member, names, upgradedFrom, snapshot) {
     return { paperId: member.paperId, sourceIdentity: member.sourceIdentity, receiptName: names.receipt,
         ...(upgradedFrom ? { upgradedFrom } : {}),
         proof: { requestSha256: snapshot.verification.requestSha256, receiptSha256: snapshot.receipt.receiptSha256,
             verificationSha256: snapshot.verification.verificationSha256, textSha256: snapshot.text.sha256,
             artifactsSha256: snapshot.artifacts.sha256, pdfSha256: snapshot.pdf.sha256 } };
 }
-function prepareShared(context, deps, createdAt) {
+function sealOneSource(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
+    const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
+        context, member, deps, createdAt, { replay: suppliedReplay }
+    );
+    if (!hadReceipt) {
+        deps.execFileSync('bash', [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
+            '--apply', '--manifest', names.request], { cwd: path.join(__dirname, '..', '..'), stdio: 'pipe', timeout: 300_000 });
+    }
+    const snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
+        { replay: !hadReceipt || replayExisting }));
+    return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+}
+async function sealOneSourceAsync(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
+    const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
+        context, member, deps, createdAt, { replay: suppliedReplay }
+    );
+    const defaultExtractionModule = require('./conference-extraction-receipt.js');
+    const customExecFile = typeof deps.execFile === 'function' ? deps.execFile : null;
+    const useAsyncSubprocess = Boolean(customExecFile || !deps.execFileSync || deps.execFileSync === execFileSync);
+    const execFileFn = customExecFile || execFile;
+    if (!hadReceipt) {
+        const applyArgs = [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
+            '--apply', '--manifest', names.request];
+        const applyOpts = { cwd: path.join(__dirname, '..', '..'), maxBuffer: 8 * 1024 * 1024, timeout: 300_000 };
+        if (useAsyncSubprocess) {
+            await execFilePromise(execFileFn, 'bash', applyArgs, applyOpts);
+        } else {
+            deps.execFileSync('bash', applyArgs, { cwd: applyOpts.cwd, stdio: 'pipe', timeout: applyOpts.timeout });
+        }
+    }
+    const needReplay = !hadReceipt || replayExisting;
+    let snapshot;
+    if (needReplay && useAsyncSubprocess && extraction === defaultExtractionModule) {
+        const verified = await verifyWithPinnedPythonAsync(root, names.request, execFileFn);
+        const boundSnapshot = extraction.extractionHandleSnapshot(
+            extraction.loadExtractionHandle(root, names.receipt, { replay: false })
+        );
+        if (stableHash(verified) !== stableHash(boundSnapshot.verification)) {
+            throw new extraction.ConferenceExtractionReceiptError(
+                '会议抽取凭证拒绝使用：异步 Python 重放核验结果与本地凭证绑定不一致'
+            );
+        }
+        snapshot = boundSnapshot;
+    } else {
+        snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
+            { replay: needReplay }));
+    }
+    return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+}
+async function sealSourcesParallel(context, deps, createdAt, {
+    concurrency,
+    replayExisting = false,
+    replayedByIdentity = null
+} = {}) {
+    const members = Array.isArray(context.members) ? context.members : [];
+    if (!members.length) return [];
+    const maxWorkers = Math.min(members.length, resolveExtractConcurrency(concurrency, deps?.env || process.env));
+    const sealFn = typeof deps?.sealOneSource === 'function' ? deps.sealOneSource : sealOneSourceAsync;
+    const results = new Array(members.length);
+    const errors = new Array(members.length);
+    let nextIndex = 0;
+    let hasError = false;
+    async function worker() {
+        while (true) {
+            if (hasError) return;
+            const index = nextIndex;
+            if (index >= members.length) return;
+            nextIndex += 1;
+            const member = members[index];
+            try {
+                results[index] = await sealFn(context, member, deps, createdAt, {
+                    replayExisting,
+                    replay: replayedByIdentity?.get(member.sourceIdentity) || null
+                });
+            } catch (error) {
+                errors[index] = error;
+                hasError = true;
+                return;
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
+    const firstError = errors.find(Boolean);
+    if (firstError) throw firstError;
+    return results;
+}
+function finalizePreparedShared(context, deps, createdAt, sealed) {
     const files = context.files;
-    const replayedByIdentity = replayDiscoveryIndex(deps.discovery, context.discoveryHandle);
-    const sealed = context.members.map(member => sealOneSource(context, member, deps, createdAt, {
-        replayExisting: false,
-        replay: replayedByIdentity?.get(member.sourceIdentity) || null
-    }));
     // 来源升级会另建一套不可变的暂存/导入/计划命名空间。
     // 已有的来源包和分析执行在这里绝不重写。
     const generationContext = sealed.some(item => item.upgradedFrom) ? { ...context, authority: {
@@ -948,6 +1091,23 @@ function prepareShared(context, deps, createdAt) {
     return { planHandle, names, sealed, sourceCacheRoot: cacheRoot,
         sourceGenerationChanged: sealed.some(item => item.upgradedFrom),
         planReceiptSha256: deps.plan.planHandleSnapshot(planHandle).receipt.receiptSha256 };
+}
+function prepareShared(context, deps, createdAt) {
+    const replayedByIdentity = replayDiscoveryIndex(deps.discovery, context.discoveryHandle);
+    const sealed = context.members.map(member => sealOneSource(context, member, deps, createdAt, {
+        replayExisting: false,
+        replay: replayedByIdentity?.get(member.sourceIdentity) || null
+    }));
+    return finalizePreparedShared(context, deps, createdAt, sealed);
+}
+async function prepareSharedAsync(context, deps, createdAt, { concurrency } = {}) {
+    const replayedByIdentity = replayDiscoveryIndex(deps.discovery, context.discoveryHandle);
+    const sealed = await sealSourcesParallel(context, deps, createdAt, {
+        concurrency,
+        replayExisting: false,
+        replayedByIdentity
+    });
+    return finalizePreparedShared(context, deps, createdAt, sealed);
 }
 
 async function processOne(context, shared, item, deps, readerRetryGuidance) {
@@ -1156,7 +1316,7 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
         && Object.values(state.items).every(item => item.status === 'complete');
     const shared = retainCompletedSources
         ? require('./conference-retained-source-replay').replayCompletedPromotedShared({ context, state, directory }, deps)
-        : await (deps.prepareShared || prepareShared)(sourceContext, deps, state.createdAt);
+        : await (deps.prepareShared || prepareSharedAsync)(sourceContext, deps, state.createdAt);
     assertSourceContinuity(state, shared);
     const sourceByPaper = new Map(shared.sealed.map(item => [item.paperId, item.proof]));
     let stopped = false;
@@ -1391,13 +1551,14 @@ async function runConferenceProcess(options, overrides = {}) {
 module.exports = { CONTRACT, COMPLETION_CONTRACT,
     processFormat, processIdentityDomain, authorityForComparison, authorityWithoutTagCatalog, authorityForExistingState,
     TAG_REVIEW_QUEUE_CONTRACT, TAG_REVIEW_QUEUE_FILE,
-    MAX_CONCURRENCY, stableHash, deterministicUuid, canonicalBytes,
+    MAX_CONCURRENCY, DEFAULT_EXTRACT_CONCURRENCY, MAX_EXTRACT_CONCURRENCY, resolveExtractConcurrency,
+    stableHash, deterministicUuid, canonicalBytes,
     DEEP_EXECUTION_CONFIG_CONTRACT, DEEP_EXECUTION_LIMIT_FIELDS,
     deepExecutionConfigIdentity, assertDeepExecutionConfigIdentity, currentDeepExecutionConfigIdentity,
     assertRuntimeAuthorityUnchanged,
     stateDigest, assertState, completionBodyFor, validateCompletionReceipt, buildTagReviewQueue,
     writeTagReviewQueue, buildTagReviewQueueFields, defaultDependencies, loadAuthority,
-    namesFor, sourceNames, sealOneSource, prepareShared,
+    namesFor, sourceNames, sealOneSource, sealOneSourceAsync, sealSourcesParallel, prepareShared, prepareSharedAsync,
     IMPLEMENTATION_FILES, IMPLEMENTATION_PROFILES, SOURCE_VERIFICATION_FILES, currentImplementationFiles,
     implementationSha256, processOne, runWorkers, assertSourceContinuity,
     runConferenceProcessLocked, runConferenceProcess, safeProcessDirectory, exactFile };

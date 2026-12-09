@@ -268,6 +268,16 @@ function createRetainedSourceReplay(context, deps) {
 }
 
 const RETAINED_ENHANCED_EXTRACTOR_PROFILES = Object.freeze([
+    // Pre-Phase-C (commit 90d3ec5c) enhanced layout extractor before Phase C-2 layout/table extractor updates.
+    Object.freeze({
+        implementationSha256: '68bac4004ffae403a6f8fb9e802a8e5c1773f549bb1901a68c3b6174f7fa26a8',
+        dependencySha256s: Object.freeze({
+            'conference_layout_extractor.py': '89eb43d6d38e8c4b54589a0657adf8efbd4be57e2e49fe032ca4a8aa5adc31bd',
+            'conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
+            'pdf_figure_table_extract.py': '9ac8020f84599216c6123c4a56110c3d012d5863bb872927fa7ca2a7c306ea76',
+            'pdf_author_extract.py': 'f3e91f2c5f718a48c8998dc88a631c3386ae087a257a0483c926db7d75443deb'
+        })
+    }),
     // Pre-38250016 (commit 1458254f) enhanced layout extractor before pdf_author_extract.py Mode F / header-boundary fix.
     Object.freeze({
         implementationSha256: 'e34d76ec0eecc776c4e0b6cce625f148d49638729b946f2a842ec1d1dee8e819',

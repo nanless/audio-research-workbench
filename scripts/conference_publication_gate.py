@@ -1604,17 +1604,38 @@ def fetch_public(url):
     raise ValueError('URL 重定向次数过多')
 
 
-def verify_publication_urls(pages, image_records, image_base):
-    # 会议批次可能有几百个页面、几千张不变的 PNG。传输层校验仍留在
-    # fetch_public()，这里只用一个小规模有界线程池发独立 GET。
-    # executor.map 保持输入顺序，验收记录里的字节顺序因此是确定的。
+DEFAULT_URL_VERIFY_CONCURRENCY = 8
+MAX_URL_VERIFY_CONCURRENCY = 16
+
+
+def resolve_url_verify_concurrency():
+    raw_primary = os.environ.get('PD_CONFERENCE_URL_VERIFY_CONCURRENCY')
+    if raw_primary is not None and raw_primary.strip() != '':
+        env_name = 'PD_CONFERENCE_URL_VERIFY_CONCURRENCY'
+        raw = raw_primary.strip()
+    else:
+        raw_legacy = os.environ.get('PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY')
+        if raw_legacy is not None and raw_legacy.strip() != '':
+            env_name = 'PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY'
+            raw = raw_legacy.strip()
+        else:
+            return DEFAULT_URL_VERIFY_CONCURRENCY
     try:
-        concurrency = int(os.environ.get(
-            'PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY', '4'))
+        concurrency = int(raw)
     except ValueError:
-        raise ValueError(f"会议线上验收并发必须是整数：实际 {os.environ.get('PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY', '')!r}") from None
-    if not 1 <= concurrency <= 16:
-        raise ValueError(f'会议线上验收并发必须在 1–16 之间：实际 {concurrency}')
+        raise ValueError(f'会议线上验收并发({env_name})必须是整数：实际 {raw!r}') from None
+    if not 1 <= concurrency <= MAX_URL_VERIFY_CONCURRENCY:
+        raise ValueError(f'会议线上验收并发({env_name})必须在 1–{MAX_URL_VERIFY_CONCURRENCY} 之间：实际 {concurrency}')
+    return concurrency
+
+
+def verify_publication_urls(pages, image_records, image_base, *, sidecar_records=None, sidecar_base=None):
+    # 会议批次可能有几百个页面、几千张不变的 PNG 与附属 sidecar 资源。
+    # 所有传输层校验（SSRF/DNS 固定/TLS/重定向）仍留在 fetch_public()，这里通过
+    # 单个有界线程池统一并发拉取网页、图片与 sidecar，消除阶段间等待栅栏，
+    # 同时严格按 pages -> images -> sidecars 确定性顺序汇总结果并保持 fail-closed。
+    concurrency = resolve_url_verify_concurrency()
+    sidecars = list(sidecar_records or ())
 
     def page_check(expected):
         result = fetch_public(expected['url'])
@@ -1646,11 +1667,44 @@ def verify_publication_urls(pages, image_records, image_base):
         validate_png(result['body'])
         return {'url': url, 'finalUrl': result['url'], 'sha256': digest(result['body'])}
 
-    with ThreadPoolExecutor(max_workers=concurrency,
-                            thread_name_prefix='conference-online-verify') as pool:
-        page_checks = list(pool.map(page_check, pages))
-        image_checks = list(pool.map(image_check, image_records))
-    checks = page_checks + image_checks
+    def sidecar_check(record):
+        if record.get('url'):
+            url = public_url(record['url'])
+        else:
+            base = str(sidecar_base or '').rstrip('/')
+            rel = str(record.get('path') or '').lstrip('/')
+            if not base or not rel:
+                raise ValueError(f'线上 sidecar 缺少有效地址或路径：{record!r}')
+            url = public_url(f'{base}/{rel}')
+        result = fetch_public(url)
+        expected_ct = record.get('expectedContentType')
+        if expected_ct and result['contentType'] != expected_ct:
+            raise ValueError(f'线上 sidecar MIME 不匹配：实际 {result["contentType"]}，期望 {expected_ct}')
+        actual_sha = digest(result['body'])
+        if actual_sha != record['sourceSha256']:
+            raise ValueError(f'线上 sidecar 字节与封存资产不一致：实际 {actual_sha}，期望 {record["sourceSha256"]}')
+        if url.lower().endswith('.json') or result['contentType'] == 'application/json':
+            try:
+                json.loads(result['body'].decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f'线上 sidecar JSON 无法解析：{exc}') from exc
+        return {'url': url, 'finalUrl': result['url'], 'sha256': actual_sha, 'kind': 'sidecar'}
+
+    pool = ThreadPoolExecutor(max_workers=concurrency,
+                              thread_name_prefix='conference-online-verify')
+    try:
+        page_futures = [pool.submit(page_check, expected) for expected in pages]
+        image_futures = [pool.submit(image_check, record) for record in image_records]
+        sidecar_futures = [pool.submit(sidecar_check, record) for record in sidecars]
+        page_checks = [future.result() for future in page_futures]
+        image_checks = [future.result() for future in image_futures]
+        sidecar_checks = [future.result() for future in sidecar_futures]
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    checks = page_checks + image_checks + sidecar_checks
     return {'status': 'passed', **mechanical_gate_header(), 'checks': checks,
             'semanticReview': 'not_performed', 'visualInspection': 'not_performed'}
 

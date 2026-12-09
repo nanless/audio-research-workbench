@@ -387,12 +387,520 @@ function checkMetricScaleDrift(analysis, apiReaderArticle) {
     return issues;
 }
 
-function checkCrossStageConsistency({ analysis = '', apiReaderArticle = '', apiReaderPlan = null } = {}) {
+function collectScoringAuditNarratives(analysis, scoringAudit = null) {
+    const items = [];
+    const scoringReasons = extractSectionBody(analysis, '评分理由');
+    if (scoringReasons) items.push({ stage: 'scoringReasons', text: scoringReasons });
+    if (scoringAudit && typeof scoringAudit === 'object') {
+        const pushStrings = (val, label) => {
+            if (typeof val === 'string' && val.trim()) {
+                items.push({ stage: label, text: val.trim() });
+            } else if (Array.isArray(val)) {
+                for (const entry of val) pushStrings(entry, label);
+            } else if (val && typeof val === 'object') {
+                if (typeof val.reason === 'string' && val.reason.trim()) {
+                    items.push({ stage: label, text: val.reason.trim() });
+                }
+                if (typeof val.highlight === 'string' && val.highlight.trim()) {
+                    items.push({ stage: label, text: val.highlight.trim() });
+                }
+                if (typeof val.text === 'string' && val.text.trim()) {
+                    items.push({ stage: label, text: val.text.trim() });
+                }
+            }
+        };
+        pushStrings(scoringAudit.highlights, 'scoringAudit.highlights');
+        pushStrings(scoringAudit.strengths, 'scoringAudit.strengths');
+        pushStrings(scoringAudit.reasons, 'scoringAudit.reasons');
+        pushStrings(scoringAudit.summary, 'scoringAudit.summary');
+        if (scoringAudit.dimensions && typeof scoringAudit.dimensions === 'object') {
+            for (const [dim, dimVal] of Object.entries(scoringAudit.dimensions)) {
+                pushStrings(dimVal, `scoringAudit.dimensions.${dim}`);
+            }
+        }
+    }
+    return items;
+}
+
+function checkCrossArtifactExtrema(analysis, apiReaderArticle, scoringAudit = null) {
+    const issues = [];
+    const reader = String(apiReaderArticle || '');
+    if (!reader) return issues;
+    const { extractMarkdownTables } = require('../analysis-contract.js');
+    const tables = extractMarkdownTables(reader);
+    if (tables.length === 0) return issues;
+
+    const { findExtremaIssuesAgainstTables } = require('./table-extrema-verifier.js');
+    const sources = [];
+    const coreSummary = extractSectionBody(analysis, '核心摘要');
+    if (coreSummary) sources.push({ stage: 'coreSummary', text: coreSummary });
+    sources.push(...collectScoringAuditNarratives(analysis, scoringAudit));
+
+    const seen = new Set();
+    for (const src of sources) {
+        const found = findExtremaIssuesAgainstTables(src.text, tables);
+        for (const item of found) {
+            const key = `${src.stage}:${item.code}:${item.columnHeader || ''}:${item.claimedValue ?? item.claimedLeft ?? ''}:${item.bestValue ?? item.claimedRight ?? ''}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            issues.push({
+                code: 'cross_stage_extrema_contradiction',
+                stage: src.stage,
+                underlyingCode: item.code,
+                tableIndex: item.tableIndex,
+                columnHeader: item.columnHeader || '',
+                claimedRow: item.claimedRow || '',
+                claimedValue: item.claimedValue ?? item.claimedLeft ?? null,
+                bestRow: item.bestRow || '',
+                bestValue: item.bestValue ?? item.claimedRight ?? null,
+                clause: item.clause || '',
+                message: `跨产物极值/比较冲突（${src.stage} 对照长文表格）：${item.message}`
+            });
+        }
+    }
+    return issues;
+}
+
+function checkOpenSourceScoreVsAvailableResources(analysis, scoringAudit = null, apiReaderResources = null) {
+    const issues = [];
+    const FIRST_PARTY_TYPES = new Set(['code', 'model', 'dataset']);
+    const verifiedAvailable = [];
+
+    if (apiReaderResources && Array.isArray(apiReaderResources.resources)) {
+        for (const r of apiReaderResources.resources) {
+            if (FIRST_PARTY_TYPES.has(r?.type) && r?.availability === 'available' && r?.status === 200) {
+                verifiedAvailable.push({ type: r.type, url: r.originalUrl || r.finalUrl || '' });
+            }
+        }
+    }
+    if (verifiedAvailable.length === 0 && analysis) {
+        const osBlock = extractSectionBody(analysis, '开源详情');
+        for (const m of osBlock.matchAll(/\b(code|model|dataset)=available\(HTTP\s*200\)/gi)) {
+            verifiedAvailable.push({ type: m[1].toLowerCase(), url: '' });
+        }
+    }
+    if (verifiedAvailable.length === 0) return issues;
+
+    let openSourceScore = null;
+    let scoreSource = '';
+    if (scoringAudit && typeof scoringAudit === 'object') {
+        const candidates = [
+            ['scoringAudit.dimensions.openSource.score', scoringAudit?.dimensions?.openSource?.score],
+            ['scoringAudit.dimensions.open_source.score', scoringAudit?.dimensions?.open_source?.score],
+            ['scoringAudit.scores.open_source', scoringAudit?.scores?.open_source],
+            ['scoringAudit.scores.openSource', scoringAudit?.scores?.openSource],
+            ['scoringAudit.open_source', scoringAudit?.open_source],
+            ['scoringAudit.openSource', scoringAudit?.openSource]
+        ];
+        for (const [srcLabel, rawVal] of candidates) {
+            const num = typeof rawVal === 'number' ? rawVal
+                : (typeof rawVal === 'string' && /^\s*\d+(?:\.\d+)?(?:\s*\/\s*(?:10|1\.5))?\s*$/.test(rawVal)
+                    ? Number(rawVal.trim().split('/')[0]) : NaN);
+            if (Number.isFinite(num)) {
+                openSourceScore = num;
+                scoreSource = srcLabel;
+                break;
+            }
+        }
+    }
+    if (openSourceScore === null && analysis) {
+        const flags = parseMachineSummaryFlags(analysis);
+        const rawFlag = String(flags.open_source || '').trim();
+        if (rawFlag) {
+            const m = /^(\d+(?:\.\d+)?)(?:\s*\/\s*(?:10|1\.5))?$/.exec(rawFlag);
+            if (m) {
+                openSourceScore = Number(m[1]);
+                scoreSource = 'machineSummary.open_source';
+            }
+        }
+    }
+    if (openSourceScore === null && analysis) {
+        const scoreBlock = extractSectionBody(analysis, '评分');
+        const m = /开源[^\n\d]{0,12}(\d+(?:\.\d+)?)\s*\/\s*(?:10|1\.5)/.exec(scoreBlock);
+        if (m) {
+            openSourceScore = Number(m[1]);
+            scoreSource = 'scoringSection.open_source';
+        }
+    }
+
+    if (openSourceScore !== null && Math.abs(openSourceScore) <= 1e-9) {
+        const summaryList = verifiedAvailable
+            .map(item => (item.url ? `${item.type}(${item.url})` : item.type))
+            .join('、');
+        issues.push({
+            code: 'cross_stage_opensource_score_conflict',
+            stage: scoreSource,
+            openSourceScore,
+            verifiedResources: verifiedAvailable,
+            message: `开源评分与已验证资源冲突：第一方资源 ${summaryList} 已获 HTTP 200 可用验证，但 ${scoreSource} 仍给出开源分 0.0`
+        });
+    }
+    return issues;
+}
+
+function collectEmbeddedFigureOrdinals(apiReaderArticle, apiReaderPlan = null) {
+    const ordinals = new Set();
+    if (Array.isArray(apiReaderPlan?.figurePlacements)) {
+        for (const p of apiReaderPlan.figurePlacements) {
+            if (Number.isInteger(p?.figureOrdinal) && p.figureOrdinal > 0) {
+                ordinals.add(p.figureOrdinal);
+            }
+        }
+    }
+    const article = String(apiReaderArticle || '');
+    for (const m of article.matchAll(/\[\[FIGURE_(\d+)\]\]/g)) ordinals.add(Number(m[1]));
+    for (const m of article.matchAll(/\*论文图\s*(\d+)\b/g)) ordinals.add(Number(m[1]));
+    for (const m of article.matchAll(/!\[[^\]]*?(?:论文图|Figure|Fig\.?)\s*(\d+)/gi)) ordinals.add(Number(m[1]));
+    for (const m of article.matchAll(/\(images\/(?:fig|figure)[-_]?0*(\d+)(?:\.[a-z0-9]+)?\)/gi)) ordinals.add(Number(m[1]));
+    return ordinals;
+}
+
+function checkEmbeddedFigureReferences(analysis, apiReaderArticle, apiReaderPlan = null) {
+    const issues = [];
+    const coreSummary = extractSectionBody(analysis, '核心摘要');
+    if (!coreSummary) return issues;
+    const hasReaderContext = Boolean(String(apiReaderArticle || '').trim())
+        || Array.isArray(apiReaderPlan?.figurePlacements);
+    if (!hasReaderContext) return issues;
+
+    const embeddedOrdinals = collectEmbeddedFigureOrdinals(apiReaderArticle, apiReaderPlan);
+    const seen = new Set();
+    // Require an explicit embedded/downstream cue so legitimately citing the original paper's
+    // Figure 5/6 (when Reader embeds at most 4 figures) never triggers a false positive.
+    const figRefRe = /(?:(?:见|详见|参见|结合|配合|对照|参照|如)\s*)?(?:见下文|下文|下方|后文|正文|长文|嵌入的|所附的|下文图|正文图)(?:(?:中|里)?(?:的|嵌入的|所附的|展示的)?)?\s*(?:论文)?(?:图|Figure|Fig\.)?\s*(\d+)(?![.\d])/giu;
+    const explicitCueCheckRe = /(?:见下文|下方|后文|正文|长文|嵌入的|所附的|下文图|正文图)/u;
+    const figTokenCheckRe = /(?:图|Figure|Fig\.)\s*\d+/iu;
+    for (const m of coreSummary.matchAll(figRefRe)) {
+        if (!explicitCueCheckRe.test(m[0]) || !figTokenCheckRe.test(m[0])) continue;
+        const ordinal = Number(m[1]);
+        if (!Number.isInteger(ordinal) || ordinal <= 0 || seen.has(ordinal)) continue;
+        if (embeddedOrdinals.has(ordinal)) continue;
+        const start = Math.max(0, m.index - 24);
+        const end = Math.min(coreSummary.length, m.index + m[0].length + 24);
+        const localWindow = coreSummary.slice(start, end);
+        // Allow explicit caveats that the figure is only in the original paper and not embedded here.
+        if (/(?:未嵌入|未附|未收录|原论文(?:中)?的?图\s*\d+\s*（未|原文图\s*\d+\s*（未)/.test(localWindow)) continue;
+        seen.add(ordinal);
+        const embeddedList = embeddedOrdinals.size > 0
+            ? [...embeddedOrdinals].sort((a, b) => a - b).join('、')
+            : '无';
+        issues.push({
+            code: 'cross_stage_missing_embedded_figure',
+            stage: 'coreSummary',
+            figureOrdinal: ordinal,
+            embeddedOrdinals: [...embeddedOrdinals].sort((a, b) => a - b),
+            message: `核心摘要引用了未嵌入长文的插图「图 ${ordinal}」（长文实际嵌入图号：${embeddedList}），请勿在核心摘要中指向正文未展示的图号`
+        });
+    }
+    return issues;
+}
+
+function extractHttpsUrlsWithSentences(text) {
+    const src = String(text || '');
+    const results = [];
+    let fence = null;
+    const proseLines = [];
+    for (const line of src.split('\n')) {
+        const fm = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (fm) {
+            if (!fence) fence = fm[1];
+            else if (fm[1][0] === fence[0] && fm[1].length >= fence.length && !line.slice(fm[0].length).trim()) fence = null;
+            continue;
+        }
+        if (!fence) proseLines.push(line);
+    }
+    const prose = proseLines.join('\n');
+    const urlRe = /https:\/\/[^\s<>()\[\]{}"'，。；：！？、（）【】《》“”‘’\u3400-\u9fff]+/giu;
+    const sentences = prose.split(/(?<=[。！？!?；;\n])/u).map(s => s.trim()).filter(Boolean);
+    for (const sent of sentences) {
+        for (const m of sent.matchAll(urlRe)) {
+            const url = m[0].replace(/[),.;:!?，。；：！？、）》】」』]+$/u, '');
+            if (url.length > 'https://'.length) {
+                results.push({ url, sentence: sent });
+            }
+        }
+    }
+    return results;
+}
+
+function normalizeUrlParts(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+        const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\.git$/i, '');
+        const segments = cleanPath.split('/').filter(Boolean);
+        return {
+            canonical: `https://${host}${cleanPath}`,
+            host,
+            path: cleanPath,
+            lowerPath: cleanPath.toLowerCase(),
+            segments
+        };
+    } catch (_) {
+        return null;
+    }
+}
+
+function editDistanceAtMostOne(a, b) {
+    if (a === b) return 0;
+    const la = a.length;
+    const lb = b.length;
+    if (Math.abs(la - lb) > 1) return 2;
+    if (la === lb) {
+        let diffs = [];
+        for (let i = 0; i < la; i += 1) {
+            if (a[i] !== b[i]) diffs.push(i);
+            if (diffs.length > 2) return 2;
+        }
+        if (diffs.length === 1) return 1;
+        // Adjacent transposition (e.g. "ab" <-> "ba")
+        if (diffs.length === 2 && diffs[1] === diffs[0] + 1
+            && a[diffs[0]] === b[diffs[1]] && a[diffs[1]] === b[diffs[0]]) {
+            return 1;
+        }
+        return 2;
+    }
+    const shorter = la < lb ? a : b;
+    const longer = la < lb ? b : a;
+    let i = 0;
+    let j = 0;
+    let edits = 0;
+    while (i < shorter.length && j < longer.length) {
+        if (shorter[i] === longer[j]) {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if (edits > 1) return 2;
+            j += 1;
+        }
+    }
+    return 1;
+}
+
+function isBenignVersionedUrlPair(pathA, pathB) {
+    // Allow deliberate numbered sibling repos like repo-v1 vs repo-v2 or dataset_1 vs dataset_2
+    // ONLY when the single differing position is at the very end of the path and both chars are digits
+    // (or both are different single letters right after "-part"/"-v" — never mid-word 1<->l like Dexterga14 vs Dextergal4!).
+    if (pathA.length !== pathB.length) return false;
+    let diffIdx = -1;
+    for (let i = 0; i < pathA.length; i += 1) {
+        if (pathA[i] !== pathB[i]) {
+            if (diffIdx >= 0) return false;
+            diffIdx = i;
+        }
+    }
+    if (diffIdx !== pathA.length - 1) return false;
+    return /[0-9]/.test(pathA[diffIdx]) && /[0-9]/.test(pathB[diffIdx]);
+}
+
+function classifySentenceUrlReachability(sentence, url) {
+    const masked = String(sentence || '').split(url).join('[URL]');
+    const negativeRe = /(?:当前不可用|当前不可达|无法访问|不可访问|不可用|不可达|暂时无法|未能确认|无法确认|尚无法确认|HTTP\s*[45]\d\d|404|失效|unavailable|temporarily[_ -]unreachable|not\s+accessible|unreachable)/i;
+    const positiveRe = /(?:当前可用|当前可达|现已可用|可正常访问|可直接访问|可访问|可达(?!性|状态)|可下载|已开源|已公开|已上线|HTTP\s*200|\bavailable\b|\baccessible\b)/i;
+    const negatedPositiveRe = /(?:并非|不是|不(?:能|应|可|得)?(?:声称|写成|表述为)|未(?:能)?确认|无法确认|尚无法确认)[^。！？!?；;，,]{0,24}(?:当前)?(?:可用|可达|可访问|可下载|已开源|已公开)/i;
+    const negatedNegativeRe = /(?:并非|不是)(?:不可用|不可达|无法访问|失效)/;
+
+    const hasNeg = negativeRe.test(masked) && !negatedNegativeRe.test(masked);
+    if (hasNeg) {
+        // If there is a later unqualified positive contrast ("当前不可用，但后来证实当前可达"), report positive.
+        const m = negativeRe.exec(masked);
+        const tail = masked.slice(m.index + m[0].length);
+        if (/(?:但|然而|不过|事实上)[^。！？!?；;]{0,24}(?:当前)?(?:可用|可达|可访问|可下载)/.test(tail)) {
+            return 'positive';
+        }
+        return 'negative';
+    }
+    if (positiveRe.test(masked) && !negatedPositiveRe.test(masked)) {
+        return 'positive';
+    }
+    return 'neutral';
+}
+
+function checkUrlReachabilityAndTypoDrift(analysis, apiReaderArticle, apiReaderPlan = null, apiReaderResources = null) {
+    const issues = [];
+    const seen = new Set();
+
+    // 1. Build reference URL status map from apiReaderResources and analysis 开源详情.
+    const refByCanonical = new Map();
+    const recordRef = (url, availability, source) => {
+        const parts = normalizeUrlParts(url);
+        if (!parts) return;
+        const existing = refByCanonical.get(parts.canonical);
+        // Verified apiReaderResources takes precedence over parsed markdown text.
+        if (!existing || source === 'apiReaderResources') {
+            refByCanonical.set(parts.canonical, { url, parts, availability, source });
+        }
+    };
+    if (apiReaderResources && Array.isArray(apiReaderResources.resources)) {
+        for (const r of apiReaderResources.resources) {
+            if (r?.originalUrl) recordRef(r.originalUrl, r.availability || 'unknown', 'apiReaderResources');
+            if (r?.finalUrl && r.finalUrl !== r.originalUrl) {
+                recordRef(r.finalUrl, r.availability || 'unknown', 'apiReaderResources');
+            }
+        }
+    }
+    const osBlock = extractSectionBody(analysis, '开源详情');
+    for (const item of extractHttpsUrlsWithSentences(osBlock)) {
+        const polarity = classifySentenceUrlReachability(item.sentence, item.url);
+        const inferred = polarity === 'negative' ? 'unavailable'
+            : polarity === 'positive' ? 'available' : 'unknown';
+        recordRef(item.url, inferred, 'openSourceDetails');
+    }
+
+    // 2. Collect target URL occurrences from implementationSpecs and apiReaderArticle.
+    const targetOccurrences = [];
+    if (apiReaderPlan?.implementationSpecs && typeof apiReaderPlan.implementationSpecs === 'object') {
+        for (const [specKey, specVal] of Object.entries(apiReaderPlan.implementationSpecs)) {
+            if (typeof specVal !== 'string' || !specVal.trim()) continue;
+            for (const item of extractHttpsUrlsWithSentences(specVal)) {
+                const parts = normalizeUrlParts(item.url);
+                if (parts) {
+                    targetOccurrences.push({
+                        stage: `implementationSpecs.${specKey}`,
+                        url: item.url,
+                        parts,
+                        sentence: item.sentence,
+                        claim: classifySentenceUrlReachability(item.sentence, item.url)
+                    });
+                }
+            }
+        }
+    }
+    for (const item of extractHttpsUrlsWithSentences(apiReaderArticle)) {
+        const parts = normalizeUrlParts(item.url);
+        if (parts) {
+            targetOccurrences.push({
+                stage: 'apiReaderArticle',
+                url: item.url,
+                parts,
+                sentence: item.sentence,
+                claim: classifySentenceUrlReachability(item.sentence, item.url)
+            });
+        }
+    }
+
+    // 3. Per-URL reachability consistency checks (vs reference list AND specs vs reader prose).
+    const claimsByCanonical = new Map();
+    for (const occ of targetOccurrences) {
+        if (!claimsByCanonical.has(occ.parts.canonical)) claimsByCanonical.set(occ.parts.canonical, []);
+        claimsByCanonical.get(occ.parts.canonical).push(occ);
+
+        const ref = refByCanonical.get(occ.parts.canonical);
+        if (!ref || occ.claim === 'neutral') continue;
+        if ((ref.availability === 'unavailable' || ref.availability === 'temporarily_unreachable') && occ.claim === 'positive') {
+            const key = `reach:${occ.stage}:${occ.parts.canonical}:pos_on_unavail`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                issues.push({
+                    code: 'cross_stage_url_reachability_contradiction',
+                    stage: occ.stage,
+                    url: occ.url,
+                    expectedAvailability: ref.availability,
+                    message: `跨阶段链接可达性冲突：${occ.stage} 将 ${occ.url} 描述为当前可用/可达，但资源核验状态为 ${ref.availability}`
+                });
+            }
+        } else if (ref.availability === 'available' && occ.claim === 'negative') {
+            const key = `reach:${occ.stage}:${occ.parts.canonical}:neg_on_avail`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                issues.push({
+                    code: 'cross_stage_url_reachability_contradiction',
+                    stage: occ.stage,
+                    url: occ.url,
+                    expectedAvailability: 'available',
+                    message: `跨阶段链接可达性冲突：${occ.stage} 将 ${occ.url} 描述为不可用/不可达，但资源核验状态为 available`
+                });
+            }
+        }
+    }
+    for (const [canonical, occs] of claimsByCanonical.entries()) {
+        const pos = occs.find(o => o.claim === 'positive');
+        const neg = occs.find(o => o.claim === 'negative');
+        if (pos && neg && pos.stage !== neg.stage) {
+            const key = `reach:cross:${canonical}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                issues.push({
+                    code: 'cross_stage_url_reachability_contradiction',
+                    stage: `${pos.stage}_vs_${neg.stage}`,
+                    url: pos.url,
+                    message: `跨阶段链接可达性自相矛盾：${pos.stage} 将 ${pos.url} 描述为可达/可用，而 ${neg.stage} 将同一链接描述为不可用/不可达`
+                });
+            }
+        }
+    }
+
+    // 4. 1-char URL/repo typo drift checks (e.g. Dexterga14 vs Dextergal4).
+    const refEntries = [...refByCanonical.values()];
+    for (const occ of targetOccurrences) {
+        if (refByCanonical.has(occ.parts.canonical)) continue;
+        for (const ref of refEntries) {
+            if (ref.parts.host !== occ.parts.host) continue;
+            if (ref.parts.segments.length !== occ.parts.segments.length || ref.parts.segments.length === 0) continue;
+            if (ref.parts.lowerPath === occ.parts.lowerPath) continue;
+            if (editDistanceAtMostOne(ref.parts.lowerPath, occ.parts.lowerPath) === 1
+                && !isBenignVersionedUrlPair(ref.parts.lowerPath, occ.parts.lowerPath)) {
+                const pairKey = [ref.parts.canonical, occ.parts.canonical].sort().join('<>');
+                const key = `typo:${occ.stage}:${pairKey}`;
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    issues.push({
+                        code: 'cross_stage_url_typo_drift',
+                        stage: occ.stage,
+                        urlA: ref.url,
+                        urlB: occ.url,
+                        message: `跨阶段 URL 单字符拼写漂移：${occ.stage} 中的「${occ.url}」与已核验资源「${ref.url}」仅相差 1 个字符，疑似抄写错误`
+                    });
+                }
+            }
+        }
+    }
+    // Also check drift between implementationSpecs and apiReaderArticle when reference set does not already contain both.
+    const specOccs = targetOccurrences.filter(o => o.stage.startsWith('implementationSpecs.'));
+    const articleOccs = targetOccurrences.filter(o => o.stage === 'apiReaderArticle');
+    for (const s of specOccs) {
+        for (const a of articleOccs) {
+            if (s.parts.canonical === a.parts.canonical) continue;
+            if (refByCanonical.has(s.parts.canonical) && refByCanonical.has(a.parts.canonical)) continue;
+            if (s.parts.host !== a.parts.host || s.parts.segments.length !== a.parts.segments.length
+                || s.parts.segments.length === 0 || s.parts.lowerPath === a.parts.lowerPath) continue;
+            if (editDistanceAtMostOne(s.parts.lowerPath, a.parts.lowerPath) === 1
+                && !isBenignVersionedUrlPair(s.parts.lowerPath, a.parts.lowerPath)) {
+                const pairKey = [s.parts.canonical, a.parts.canonical].sort().join('<>');
+                const key = `typo:spec_vs_article:${pairKey}`;
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    issues.push({
+                        code: 'cross_stage_url_typo_drift',
+                        stage: `${s.stage}_vs_apiReaderArticle`,
+                        urlA: s.url,
+                        urlB: a.url,
+                        message: `跨阶段 URL 单字符拼写漂移：${s.stage} 中的「${s.url}」与长文正文中的「${a.url}」仅相差 1 个字符，请核对原文统一`
+                    });
+                }
+            }
+        }
+    }
+    return issues;
+}
+
+function checkCrossStageConsistency({
+    analysis = '',
+    apiReaderArticle = '',
+    apiReaderPlan = null,
+    scoringAudit = null,
+    apiReaderResources = null
+} = {}) {
     return [
         ...checkOpenSourceConsistency(analysis, apiReaderPlan),
         ...checkCoreSummaryGuideTargets(analysis, apiReaderPlan),
         ...checkTerminologyDrift(analysis, apiReaderArticle),
-        ...checkMetricScaleDrift(analysis, apiReaderArticle)
+        ...checkMetricScaleDrift(analysis, apiReaderArticle),
+        ...checkCrossArtifactExtrema(analysis, apiReaderArticle, scoringAudit),
+        ...checkOpenSourceScoreVsAvailableResources(analysis, scoringAudit, apiReaderResources),
+        ...checkEmbeddedFigureReferences(analysis, apiReaderArticle, apiReaderPlan),
+        ...checkUrlReachabilityAndTypoDrift(analysis, apiReaderArticle, apiReaderPlan, apiReaderResources)
     ];
 }
 
@@ -401,5 +909,9 @@ module.exports = {
     checkOpenSourceConsistency,
     checkCoreSummaryGuideTargets,
     checkTerminologyDrift,
-    checkMetricScaleDrift
+    checkMetricScaleDrift,
+    checkCrossArtifactExtrema,
+    checkOpenSourceScoreVsAvailableResources,
+    checkEmbeddedFigureReferences,
+    checkUrlReachabilityAndTypoDrift
 };

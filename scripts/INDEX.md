@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**507** 个运行时文件（顶层 Node 100 · 顶层 Python 108 · `lib/` 内部库 299）。
+总计：**509** 个运行时文件（顶层 Node 100 · 顶层 Python 110 · `lib/` 内部库 299）。
 
 ## 顶层 Node 入口与共享模块（100）
 
@@ -110,7 +110,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（108）
+## 顶层 Python 入口与共享模块（110）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -149,6 +149,7 @@
 | `daily_observed_projection.py` | Derive bounded static observations through the original daily review owner. |
 | `daily_republication.py` | 显式退休已发布日批的活动发布凭证，保留原字节并恢复正常生成/审查。 |
 | `daily_source_format.py` | Select an actual sealed daily source run or reference layout. |
+| `figure_crop_quality_gate.py` | Shared deterministic figure-crop edge-ink / sliver quality gate & bounded whitespace expansion. |
 | `generate-blog.py` | 只生成博客 Markdown 并保存为文件；不审查、不提交、不推送。 |
 | `git_file_bytes.py` | Read exact file/Git bytes without executing them or granting workflow authority. |
 | `github_pages_deployment.py` | Fixed, anonymous Pages metadata observations, never publication authority. |
@@ -172,6 +173,7 @@
 | `paper_reader_presentation.py` | Shared Reader presentation after each workflow authenticates its source records. |
 | `parse-arxiv-atom.py` | 严格解析抓取阶段的 Atom 响应，只向标准输出写入结构化 JSON。 |
 | `path_config.py` | Python 侧共用的项目路径，以及确保文件内容完整保存的写入辅助函数。 |
+| `pdf_author_extract_batch.py` | Bounded parallel batch runner for deterministic PDF page-1 author extraction. |
 | `pdf_author_extract_legacy.py` | 从已封存论文 PDF 第 1 页的字体与上标几何结构中确定性提取作者与机构绑定。 |
 | `pdf_author_extract.py` | 从已封存论文 PDF 第 1 页的字体与上标几何结构中确定性提取作者与机构绑定。 |
 | `pdf_figure_table_extract.py` | Deterministic PyMuPDF figure-bbox and table extractor for sealed PDF sources. |

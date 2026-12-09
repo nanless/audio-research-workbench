@@ -219,7 +219,7 @@ const CORE_SUMMARY_NUMBER_PATTERN = /(?<![A-Za-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:
 // 英文指标名必须整词匹配。没有这里的两侧边界，mAP/PAR/PER 这类短指标会命中
 // "mapping"、"Particle"、"performance" 等普通词，把章节号和引用位置误当成
 // 实验测量结果。
-const CORE_SUMMARY_METRIC_PATTERN = /(?:(?<![A-Za-z0-9_])(?:(?:cp|tcp)?WER|SWER|AER|CER|PER|DER|JER|F1|F[- ]?Scores?|BLEU|COMET|ROUGE|MOS(?:[- ]?[PT])?|CCC(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|PCC|FAD(?:CLAP|Vggish)|CQT1-PCC|LPAPS|CDPAM|PESQ|STOI|SI-SDR|CA-SDRi|SDRi|SNRi|SDR|SNR|EER|UAR|PPL|NLL|negative[ -]log[ -]likelihood|false[ -]acceptance[ -]rate|unsafe[ -]response[ -]rate|safety[ -]understanding[ -]rate|deepfake[ ]+FAR|TNR|TPR|LSD|ILD[ -]+error|Human[ ]+S|ILD[- ]W|ASR|mAP|gAP|AUROC|AUC|GMR|GMC|ECE|mIoU|IoU|J&F|MJ|MF|Jaccard|LangRank|Exact Match|Pearson|Spearman|Kendall|PSNR|SSIM|MSE|MAE|RMSE|FGD|BeatAlign|Diversity|R1@(?:0(?:\.\d+)?|1(?:\.0+)?)(?![.\d@])|R@\d+(?:\.\d+)?|SAR|DAR|PISR|RtA|NBS|OIC|PAR|Fair[ -]?Rate|BMSR|JSR|RSF|OH|n?TVD|SpkSim|LPS|SBS|UTMOS|PLCMOS|precision|recall|MSR|FVD|FID|Acc(?:[_ -]?(?:macro|num))?|CLAP(?:[_ -](?:MS|LAION))?|VISQOL|MCD|SPK[_ -]?SIM|Mel(?:[ -]Dist(?:ance)?)?|STFT(?:[ -]Dist(?:ance)?)?|DeSync|MotionQ|IB|accuracy|error rate|success rate|win rate|compression[ -](?:ratio|rate)|real[ -]time factor|scores?|latency|throughput|RTF|FPS|performance|metrics?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])E2E(?=[ ]*(?:比例|命中率|成功率))|(?:皮尔逊(?:积矩)?相关系数|斯皮尔曼(?:秩)?相关系数|肯德尔(?:秩相关|和谐|协调|一致性)系数)(?!\s*(?:的)?(?:模型|方法|基线|算法|网络))|一致性相关系数(?![ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|字错率|评估损失(?:终值)?(?=[^。；\n]{0,90}(?:[二两三四五六七八九十百1-9][0-9]*(?:\.\d+)?倍|(?:为|是|从)\s*\d+(?:\.\d+)?))|不安全回答率|安全理解率|伪造假接受率|耳间强度差(?:Wasserstein)?距离|平均绝对误差|端到端命中率|有用性偏好率|均方根误差|词(?:字)?错率|困惑度|负对数似然|攻击成功率|准确率|正确率|错误率|误差率|期望校准误差|召回率|精确率|总体分|总分|得分|分数|胜率|成功率|延迟|吞吐|实时率|对数谱失真|两耳声级差误差|正确拒绝率|真负率|真阳性率|检出率|(?:人类|人工)(?:语义)?评分|主观评分|客观评分|相似度|相似分数|性能|指标)/i;
+const CORE_SUMMARY_METRIC_PATTERN = /(?:(?<![A-Za-z0-9_])(?:(?:cp|tcp)?WER|SWER|AER|CER|PER|DER|JER|F1|F[- ]?Scores?|BLEU|COMET|ROUGE|(?:[SCDNPQO]?MOS)(?:[- ]?[PT])?|CCC(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|PCC|ICC(?:\s*\(\s*\d+\s*,\s*[1k]\s*\))?|Cohen(?:'s|’s)?\s*(?:κ|kappa)|kappa|Spearman(?:'s|’s)?\s*(?:ρ|rho)|Pearson(?:'s|’s)?\s*r|FAD(?:CLAP|Vggish)|CQT1-PCC|LPAPS|CDPAM|PESQ|STOI|SI-SDR|CA-SDRi|SDRi|SNRi|SDR|SNR|EER|UAR|PPL|NLL|negative[ -]log[ -]likelihood|false[ -]acceptance[ -]rate|unsafe[ -]response[ -]rate|safety[ -]understanding[ -]rate|deepfake[ ]+FAR|TNR|TPR|LSD|ILD[ -]+error|Human[ ]+S|ILD[- ]W|ASR|mAP|gAP|AUROC|AUC|GMR|GMC|ECE|mIoU|IoU|J&F|MJ|MF|Jaccard|LangRank|Exact Match|Pearson|Spearman|Kendall|PSNR|SSIM|MSE|MAE|RMSE|FGD|BeatAlign|Diversity|R1@(?:0(?:\.\d+)?|1(?:\.0+)?)(?![.\d@])|R@\d+(?:\.\d+)?|SAR|DAR|PISR|RtA|NBS|OIC|PAR|Fair[ -]?Rate|BMSR|JSR|RSF|OH|n?TVD|SpkSim|LPS|SBS|UTMOS|PLCMOS|precision|recall|MSR|FVD|FID|Acc(?:[_ -]?(?:macro|num))?|CLAP(?:[_ -](?:MS|LAION))?|VISQOL|MCD|SPK[_ -]?SIM|Mel(?:[ -]Dist(?:ance)?)?|STFT(?:[ -]Dist(?:ance)?)?|DeSync|MotionQ|IB|accuracy|error rate|success rate|win rate|compression[ -](?:ratio|rate)|real[ -]time factor|scores?|latency|throughput|RTF|FPS|performance|metrics?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:ρ|rho)(?=\s*(?:相关|系数|为|是|=|达|从|由|升|降|高于|低于|[-+]?\d))|(?<![A-Za-z0-9_])κ(?=\s*(?:系数|一致性|值|为|是|=|达|从|由|升|降|高于|低于|[-+]?\d))|(?<![A-Za-z0-9_])E2E(?=[ ]*(?:比例|命中率|成功率))|(?:皮尔逊(?:积矩)?(?:相关系数|r)|斯皮尔曼(?:秩)?(?:相关系数|ρ|rho)|肯德尔(?:秩相关|和谐|协调|一致性)系数|科恩(?:κ|kappa|卡帕)(?:系数)?|组内相关系数)(?!\s*(?:的)?(?:模型|方法|基线|算法|网络))|一致性相关系数(?![ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|平均(?:主观)?意见分|等错误率|等误率|字错率|评估损失(?:终值)?(?=[^。；\n]{0,90}(?:[二两三四五六七八九十百1-9][0-9]*(?:\.\d+)?倍|(?:为|是|从)\s*\d+(?:\.\d+)?))|不安全回答率|安全理解率|伪造假接受率|耳间强度差(?:Wasserstein)?距离|平均绝对误差|端到端命中率|有用性偏好率|均方根误差|词(?:字)?错率|困惑度|负对数似然|攻击成功率|准确率|正确率|错误率|误差率|期望校准误差|召回率|精确率|总体分|总分|得分|分数|胜率|成功率|延迟|吞吐|实时率|对数谱失真|两耳声级差误差|正确拒绝率|真负率|真阳性率|检出率|(?:人类|人工)(?:语义)?评分|主观评分|客观评分|相似度|相似分数|性能|指标)/i;
 // These source-native names describe measured quantities, not similarly named models.
 const CORE_SUMMARY_ADDITIONAL_METRIC_NAME = /(?:DAP|DLP|AMLt|F-measure|F-Measure|Fmeasure|Fmeter|MV2H[45]|OMR-NED|R(?:²|\^2)(?:_[VA])?|MSS|决定系数(?:[ \t]*R(?:²|\^2)(?:_[VA])?)?|(?:目标字|字符|音节|音素|单词)时长(?:均值|平均值)|自然度平均意见分)/iu;
 const CORE_SUMMARY_ADDITIONAL_MODEL_SUFFIX = String.raw`(?:模型|方法|系统|基线(?![ \t]*[-+]?[0-9])|算法|网络|model\b|method\b|system\b|baseline\b|network\b)`;
@@ -1748,9 +1748,9 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
         // contain a real measured results table block even when sentence splitting breaks on "Table 1." or PDF newlines.
         const tableCaptionProbe = [observedSentence, values[index + 1] || ''].join(' ');
         if (/\b(?:Table|Tab\.)\s*\d+\b/i.test(observedSentence)
-            && /\b(?:results?|performance|comparison|evaluation|scores?|metrics?|FAD|WER|CER|MOS|PESQ|STOI|EER|BLEU|SI-SDR|mAP|accuracy|F1)\b/i.test(tableCaptionProbe)) {
+            && /\b(?:results?|performance|comparison|evaluation|scores?|metrics?|FAD|WER|CER|MOS|PESQ|STOI|EER|ICC|kappa|Spearman|Pearson|BLEU|SI-SDR|mAP|accuracy|F1)\b/i.test(tableCaptionProbe)) {
             const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
-            const hasMetricHeader = /\b(?:FAD|WER|CER|MOS|PESQ|STOI|SI-SDR|SDR|EER|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|Accuracy)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
+            const hasMetricHeader = /\b(?:FAD|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|Accuracy)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
             const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
             if (hasMetricHeader && decimalMatches.length >= 4) return true;
         }
@@ -1761,7 +1761,7 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             || (/\b(?:attains?|achieves?|obtains?|yields?|outperforms?)\b/i.test(localContext)
                 && !/\b(?:(?:prior|previous|earlier|related)\s+(?:work|stud(?:y|ies))|hypothetical(?:ly)?|assuming|suppose)\b/i.test(localContext)
                 && /\b(?:versus|vs\.?|compared\s+(?:with|to)|outperforming)\b/i.test(observedSentence)
-                && /\b(?:CER|WER|MOS|PESQ|STOI|SI-SDR|SDR|EER|UAR|F1|BLEU|ROUGE|FAD|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|accuracy|error\s+rates?)\b/i.test(observedSentence))
+                && /\b(?:CER|WER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|FAD|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|accuracy|error\s+rates?)\b/i.test(observedSentence))
             // 听测结果须明确本方法、实测指标和已发生的数值变化。
             // 人数、量表、音频时长、预测及转述的旧工作不能用这条规则通过。
             || /^In (?:a|our) listening study\b[^,.;]{0,100},\s*(?:our|the proposed|this|region[- ]aware)\s+(?:method|model|system|approach|masking)\s+(?:reduces?|lowers?|improves?|increases?)\s+(?:the\s+)?(?:perceived\s+accent|accent\s+(?:ratings?|scores?))\s+from\s+[+-]?\d+(?:\.\d+)?\s+to\s+[+-]?\d+(?:\.\d+)?\b/i.test(observedSentence)
@@ -1908,7 +1908,7 @@ function nearestCoreSummaryMetricLabel(segment, fromRight) {
                 : /(?:fr[eé]chet|gesture)/iu.test(match[0]) ? 'fgd' : 'bc';
         candidates.push({ index: match.index, value: key });
     }
-    for (const match of String(segment || '').matchAll(/(?<![A-Za-z0-9_])(WER|CER|DER|MAE|RMSE|MOS|FGD|BC)(?![A-Za-z0-9_])(?=\s*(?:(?:指标|分数|得分))?(?:(?:为|是|=)\s*)?[-+]?\d)/giu)) {
+    for (const match of String(segment || '').matchAll(/(?<![A-Za-z0-9_])(WER|CER|DER|EER|MAE|RMSE|[SCDNPQO]?MOS|ICC|FGD|BC)(?![A-Za-z0-9_])(?=\s*(?:(?:指标|分数|得分))?(?:(?:为|是|=)\s*)?[-+]?\d)/giu)) {
         candidates.push({ index: match.index, value: match[1].toLowerCase() });
     }
     const local = fromRight ? String(segment || '') : String(segment || '').split(/[，,；;]/u)[0];
@@ -2252,20 +2252,149 @@ function validateCoreSummarySourceGroundedClaims(summary, sourceText) {
             }
         }
     }
+    const siunitxExpanded = normalizeThousands(srcRaw)
+        .replace(/\\SI(?![A-Za-z])\s*/gu, ' ')
+        .replace(/\\milli\s*\\second(?![A-Za-z])/giu, ' ms')
+        .replace(/\\kilo\s*\\hertz(?![A-Za-z])/giu, ' kHz')
+        .replace(/\\mega\s*\\hertz(?![A-Za-z])/giu, ' MHz')
+        .replace(/\\giga\s*\\hertz(?![A-Za-z])/giu, ' GHz')
+        .replace(/\\hertz(?![A-Za-z])/giu, ' Hz')
+        .replace(/\\deci\s*\\bel(?![A-Za-z])/giu, ' dB')
+        .replace(/\\second(?![A-Za-z])/giu, ' s')
+        .replace(/\\minute(?![A-Za-z])/giu, ' min')
+        .replace(/\\hour(?![A-Za-z])/giu, ' h')
+        .replace(/\\(?:kilo|mega|giga|tera)\s*\\byte(?![A-Za-z])/giu, m => (/tera/i.test(m) ? ' TB' : /giga/i.test(m) ? ' GB' : /mega/i.test(m) ? ' MB' : ' KB'))
+        .replace(/[{}]/gu, ' ');
+    const ENGLISH_ONES = Object.freeze({
+        one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+        ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+        sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19
+    });
+    const ENGLISH_TENS = Object.freeze({
+        twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90
+    });
+    const recordWordNumber = val => {
+        const str = String(val);
+        exactTokens.add(str);
+        return str;
+    };
+    const timeUnitTailSrc = '(?:milliseconds?|msecs?|ms|minutes?|mins?|seconds?|secs?|hours?|hrs?)';
+    let englishWordTimeSurface = normalizeThousands(srcRaw)
+        .replace(
+            new RegExp(`\\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\\s]+(one|two|three|four|five|six|seven|eight|nine)\\b(?=[-\\s]+${timeUnitTailSrc}\\b)`, 'giu'),
+            (_m, tens, ones) => recordWordNumber(ENGLISH_TENS[tens.toLowerCase()] + ENGLISH_ONES[ones.toLowerCase()])
+        )
+        .replace(
+            new RegExp(`\\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\\b(?=[-\\s]+${timeUnitTailSrc}\\b)`, 'giu'),
+            (_m, word) => recordWordNumber(ENGLISH_ONES[word.toLowerCase()] ?? ENGLISH_TENS[word.toLowerCase()])
+        )
+        .replace(/\b(?:per|a|an|single)[-\s]+(second|minute|hour)\b/giu, (_m, unit) => `${recordWordNumber(1)} ${unit}`);
+    // Second pass for ranges like "thirty to 45 minutes" where the first endpoint was spelled out.
+    englishWordTimeSurface = englishWordTimeSurface
+        .replace(
+            new RegExp(`\\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\\s]+(one|two|three|four|five|six|seven|eight|nine)\\b(?=[-\\s]+(?:to|or|–|—|-)[-\\s]+\\d+[-\\s]+${timeUnitTailSrc}\\b)`, 'giu'),
+            (_m, tens, ones) => recordWordNumber(ENGLISH_TENS[tens.toLowerCase()] + ENGLISH_ONES[ones.toLowerCase()])
+        )
+        .replace(
+            new RegExp(`\\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\\b(?=[-\\s]+(?:to|or|–|—|-)[-\\s]+\\d+[-\\s]+${timeUnitTailSrc}\\b)`, 'giu'),
+            (_m, word) => recordWordNumber(ENGLISH_ONES[word.toLowerCase()] ?? ENGLISH_TENS[word.toLowerCase()])
+        );
+    const sourceSurfaces = [...buildSurfaces(srcRaw), siunitxExpanded, englishWordTimeSurface];
+    const UNIT_FAMILY_SPECS = [
+        {
+            matchRe: /^(?:ms)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:ms|msecs?|milliseconds?)(?![A-Za-z0-9_])|毫秒/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:ms|msecs?|milliseconds?)(?:\)|\]|\b)/iu
+        },
+        {
+            matchRe: /^(?:min|mins|minute|minutes|分钟)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:min|mins|minutes?)(?![A-Za-z0-9_])|分钟/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:min|mins|minutes?)(?:\)|\]|\b)/iu
+        },
+        {
+            matchRe: /^(?:s|sec|secs|秒)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:s|secs?|seconds?)(?![A-Za-z0-9_])|秒/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:s|secs?|seconds?)(?:\)|\]|\b)/iu
+        },
+        {
+            matchRe: /^(?:h|hr|hrs|hour|hours|小时)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:h|hrs?|hours?)(?![A-Za-z0-9_])|小时/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:h|hrs?|hours?)(?:\)|\]|\b)/iu
+        },
+        {
+            matchRe: /^(?:dB)$/i,
+            proximityRe: /(?<![A-Za-z_'])dB(?![A-Za-z0-9_])|分贝/iu,
+            headerRe: /(?:\(|\[|in\s+)dB(?:\)|\]|\b)|(?<![A-Za-z0-9_])(?:SI-?SDRi?|SDRi?|SNRi?|PSNR|SAR|SIR|SegSNR|SSNR|ERLE|LSD|MCD)(?![A-Za-z0-9_])/iu
+        },
+        {
+            matchRe: /^(?:Hz|kHz|MHz|GHz)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:[kMG]?Hz|(?:kilo|mega|giga)?hertz)(?![A-Za-z0-9_])|[千兆]?赫兹?/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:[kMG]?Hz|hertz)(?:\)|\]|\b)|(?:\bsampl(?:e|ing)\s+rate\b|\bframe\s+rate\b)/iu
+        },
+        {
+            matchRe: /^(?:kbps|bps)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:kbps|bps|k?bits?\s*\/\s*s)(?![A-Za-z0-9_])/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:kbps|bps)(?:\)|\]|\b)|\bbit\s*rate\b/iu
+        },
+        {
+            matchRe: /^(?:fps)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:fps|frames?\s*(?:per\s+second|\/\s*s))(?![A-Za-z0-9_])/iu,
+            headerRe: /(?:\(|\[|in\s+)fps(?:\)|\]|\b)/iu
+        },
+        {
+            matchRe: /^(?:GiB|GB|MB|KB|TB)$/i,
+            proximityRe: /(?<![A-Za-z_'])(?:GiB|MiB|KiB|GB|MB|KB|TB|gigabytes?|megabytes?|kilobytes?|terabytes?)(?![A-Za-z0-9_])/iu,
+            headerRe: /(?:\(|\[|in\s+)(?:GiB|MiB|KiB|GB|MB|KB|TB)(?:\)|\]|\b)/iu
+        }
+    ];
+    const hasSourceUnitProximity = (numStr, unitToken, summaryTail = '') => {
+        const spec = UNIT_FAMILY_SPECS.find(item => item.matchRe.test(unitToken));
+        if (!spec) return true;
+        // Unit-second walkthrough derived directly from sample/frame rate (e.g. "1 秒 24 kHz 音频").
+        if (numStr === '1' && /^(?:s|sec|secs|秒)$/i.test(unitToken)
+            && /^\s*(?:的)?\s*\d+(?:\.\d+)?\s*(?:kHz|Hz|fps)\b/iu.test(summaryTail)
+            && /(?<![A-Za-z_])(?:kHz|Hz|fps|per\s+second|\/\s*s\b)/iu.test(srcRaw)) {
+            return true;
+        }
+        const escapedNum = numStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const numPattern = new RegExp(`(?<![A-Za-z0-9._])${escapedNum}(?![0-9]|\\.\\d)`, 'gu');
+        for (const surface of sourceSurfaces) {
+            for (const occ of surface.matchAll(numPattern)) {
+                const start = Math.max(0, occ.index - 40);
+                const end = Math.min(surface.length, occ.index + occ[0].length + 40);
+                const window = surface.slice(start, end);
+                if (spec.proximityRe.test(window)) return true;
+                // Allow table-column header unit declaration above the row (e.g. "Latency (s)" / "Duration (min)").
+                const headerStart = Math.max(0, occ.index - 1200);
+                const headerWindow = surface.slice(headerStart, Math.min(surface.length, occ.index + 80));
+                if (spec.headerRe.test(headerWindow)) return true;
+            }
+        }
+        return false;
+    };
     const cleaned = normalizeThousands(String(summary || ''))
         .replace(/https?:\/\/\S+/gu, ' ')
         .replace(/(?<![A-Za-z0-9_])(?:Qwen|Llama|Gemma|Phi|GPT|Claude|Mistral|Whisper|HuBERT|WavLM|Wan|LTX|Python|PyTorch|CUDA|IEEE|P|v|ver|version)\s*[-_.]?\d+(?:\.\d+)*(?:\s*[-_.]?\d+(?:\.\d+)*\s*[BbMmKk](?![A-Za-z0-9_]))?/giu, ' ')
         .replace(/(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]*[-_.]\d+(?:\.\d+)*[A-Za-z0-9_.-]*/gu, ' ')
         .replace(/(?:§|第|图|表|式|公式|章节|附录)\s*\d+(?:\.\d+)*/gu, ' ');
-    for (const match of cleaned.matchAll(/(?<![A-Za-z0-9._])(?<!(?<![0-9A-Za-z])[+-])([+-]?(?:\d+\.\d+|\d+))(\s*(?:%|％))?(?=\s*(?:dB|ms|s|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|B|M|K|G|倍|点|分)?(?![A-Za-z0-9]|\.\d))/giu)) {
+    for (const match of cleaned.matchAll(/(?<![A-Za-z0-9._])(?<!(?<![0-9A-Za-z])[+-])([+-]?(?:\d+\.\d+|\d+))(\s*(?:%|％))?(?=\s*(?:dB|ms|min(?:s|utes?)?|secs?|s|hours?|hrs?|h|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|B|M|K|G|分钟|秒|小时|倍|点|分)?(?![A-Za-z0-9]|\.\d))/giu)) {
         const full = match[0].trim();
         const num = match[1].replace(/^[+-]/u, '');
         const hasPercent = Boolean(match[2]);
-        const hasUnitAfter = /^\s*(?:dB|ms|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB)(?![A-Za-z])/iu.test(cleaned.slice(match.index + match[0].length));
+        const afterText = cleaned.slice(match.index + match[0].length);
+        const unitAfterMatch = /^\s*(dB|ms|min(?:s|utes?)?|secs?|s|hours?|hrs?|h|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|分钟|秒|小时)(?![A-Za-z0-9_])/iu.exec(afterText);
+        // Decade notation like "2020s" / "1990s" is not seconds.
+        const isDecadeS = Boolean(unitAfterMatch && /^s$/i.test(unitAfterMatch[1])
+            && !/^\s/.test(unitAfterMatch[0]) && /^(?:19|20)\d{2}$/.test(num));
+        const unitToken = (unitAfterMatch && !isDecadeS) ? unitAfterMatch[1] : '';
+        const hasUnitAfter = Boolean(unitToken);
         const isDecimal = num.includes('.');
         if (!isDecimal && !hasPercent && !hasUnitAfter) continue;
         if (!exactTokens.has(num)) {
-            return `核心摘要数值“${full}”未在原文中以相同精度出现（禁止编造、四舍五入或转换小数与百分数）`;
+            return `核心摘要数值“${full}${unitToken ? ` ${unitToken}` : ''}”未在原文中以相同精度出现（禁止编造、四舍五入或转换小数与百分数）`;
+        }
+        if (hasUnitAfter && !hasSourceUnitProximity(num, unitToken, afterText.slice(unitAfterMatch[0].length))) {
+            return `核心摘要数值“${full} ${unitToken}”的单位在原文对应数值 ±40 字符邻域内无依据（禁止为原文数字拼贴不存在的时长或物理单位）`;
         }
         if (hasPercent && !percentTokens.has(num)) {
             const scaledFromUnitDecimal = /^\d{1,2}$/u.test(num)

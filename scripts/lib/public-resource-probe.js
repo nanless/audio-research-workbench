@@ -1186,7 +1186,7 @@ async function probeAudioSampleUrls(sampleUrls, options = {}) {
                     break;
                 }
                 response = hopRes;
-                if (method === 'HEAD' && response && (response.status === 405 || response.status === 501)) continue;
+                if (method === 'HEAD' && response && (response.status === 405 || response.status === 403 || response.status === 501)) continue;
                 break;
             }
             if (response) {
@@ -3094,62 +3094,188 @@ function exactResourceSourceQuote(sourceText, url, maxChars = 1200) {
     return quote;
 }
 
+const RESOURCE_PROBE_ACCEPT_HEADER = 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7';
+
+function isAntiBot403Response(response) {
+    if (!response || response.status !== 403) return false;
+    const getHeader = name => {
+        if (!response.headers) return '';
+        if (typeof response.headers.get === 'function') return String(response.headers.get(name) || '');
+        const key = Object.keys(response.headers).find(k => k.toLowerCase() === name.toLowerCase());
+        return key ? String(response.headers[key] || '') : '';
+    };
+    const cfMitigated = getHeader('cf-mitigated').trim();
+    const cfRay = getHeader('cf-ray').trim();
+    const server = getHeader('server').trim();
+    const wafAction = getHeader('x-amzn-waf-action').trim();
+    const datadome = getHeader('x-datadome').trim();
+    const sucuri = getHeader('x-sucuri-id').trim();
+    const incapsula = getHeader('x-iinfo').trim();
+    const akamai = getHeader('akamai-grn').trim() || getHeader('x-akamai-request-id').trim();
+    const botHeader = getHeader('x-bot-mitigation').trim() || getHeader('x-waf-event-info').trim();
+    const xCache = getHeader('x-cache').trim();
+    const retryAfter = getHeader('retry-after').trim();
+    const rlRemaining = getHeader('x-ratelimit-remaining').trim();
+    const setCookie = getHeader('set-cookie').trim();
+    const contentType = getHeader('content-type').trim().toLowerCase();
+    const wwwAuth = getHeader('www-authenticate').trim();
+    if (cfMitigated || wafAction || datadome || sucuri || incapsula || akamai || botHeader) return true;
+    if (cfRay && /cloudflare/i.test(server)) return true;
+    if (/(?:cloudflare|ddos-guard|sucuri|imperva|incapsula|akamai|datadome|cloudfront|fastly|awselb|bot)/i.test(server)) return true;
+    if (/error\s+from\s+cloudfront/i.test(xCache)) return true;
+    if (retryAfter || rlRemaining === '0') return true;
+    if (/(?:__cf_bm|cf_clearance|datadome|ak_bmsc|_abck)/i.test(setCookie)) return true;
+    if (!wwwAuth && /^text\/html\b/i.test(contentType)) return true;
+    return false;
+}
+
 async function verifyApiReaderResourceUrl(rawUrl, options = {}) {
     require('./conference-reader-operator-correction').assertMayAccessNetwork();
     require('./conference-source-resource-correction').assertMayAccessNetwork();
     const requestImpl = options.requestImpl || requestPinnedPublicHttps;
     const validateUrlImpl = options.validateUrlImpl || validatePublicHttpUrl;
     const detectProxyImpl = options.detectProxyImpl || resolveHttpConnectProxyUrl;
+    const sleepImpl = options.sleepImpl || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const randomImpl = options.randomImpl || Math.random;
+    const maxTransientRetries = Number.isInteger(options.maxTransientRetries)
+        ? Math.max(0, options.maxTransientRetries) : 2;
+    const retryBaseDelayMs = Number.isFinite(options.retryBaseDelayMs)
+        ? Math.max(0, options.retryBaseDelayMs) : 120;
+    const initialMethod = options.method === 'HEAD' || options.preferHead === true ? 'HEAD' : 'GET';
     const proxyEnabled = options.proxyEnabled !== undefined
         ? Boolean(options.proxyEnabled)
         : isValidHttpConnectProxyUrl(detectProxyImpl());
     let currentUrl = String(rawUrl || '');
     const redirects = [];
+    const probeHeaders = {
+        'User-Agent': 'PaperDigest/1.0',
+        'Accept': RESOURCE_PROBE_ACCEPT_HEADER
+    };
+    const sleepBeforeRetry = async (attempt, remainingMs) => {
+        if (retryBaseDelayMs <= 0) return;
+        const jitter = 0.5 + Number(randomImpl());
+        const rawDelay = Math.round(retryBaseDelayMs * (2 ** attempt) * jitter);
+        const boundedDelay = Math.min(rawDelay, Math.max(0, remainingMs - 50));
+        if (boundedDelay > 0) await sleepImpl(boundedDelay);
+    };
     for (let count = 0; count <= 3; count++) {
         let parsed;
-        try {
-            parsed = await validateUrlImpl(currentUrl, { proxyEnabled });
-        } catch (error) {
-            if (error?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(error)) {
-                throw error;
+        let lastDnsError = null;
+        for (let dnsAttempt = 0; dnsAttempt <= maxTransientRetries; dnsAttempt++) {
+            try {
+                parsed = await validateUrlImpl(currentUrl, { proxyEnabled });
+                lastDnsError = null;
+                break;
+            } catch (error) {
+                if (error?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(error)) {
+                    throw error;
+                }
+                if (/非公网|localhost|不支持的公网 URL 协议|用户名或密码|必须使用 HTTPS/i
+                    .test(String(error?.message || ''))) throw error;
+                lastDnsError = error;
+                const remainingMs = Number.isFinite(options.deadlineAt)
+                    ? options.deadlineAt - Date.now() : 15000;
+                if (dnsAttempt < maxTransientRetries && remainingMs > 100) {
+                    await sleepBeforeRetry(dnsAttempt, remainingMs);
+                    continue;
+                }
             }
-            if (/非公网|localhost|不支持的公网 URL 协议|用户名或密码|必须使用 HTTPS/i
-                .test(String(error?.message || ''))) throw error;
+        }
+        if (lastDnsError) {
             return {
                 originalUrl: rawUrl, finalUrl: currentUrl, redirects,
                 status: null, availability: 'temporarily_unreachable', retryable: true,
-                failureCode: String(error?.code || 'RESOURCE_DNS_TRANSIENT_FAILURE').slice(0, 100)
+                failureCode: String(lastDnsError?.code || 'RESOURCE_DNS_TRANSIENT_FAILURE').slice(0, 100)
             };
         }
         if (parsed.protocol !== 'https:') throw new Error('开源资源 URL 必须使用 HTTPS');
-        const remainingMs = Number.isFinite(options.deadlineAt)
-            ? options.deadlineAt - Date.now() : 15000;
-        if (remainingMs <= 0) {
-            return {
-                originalUrl: rawUrl, finalUrl: currentUrl, redirects,
-                status: null, availability: 'temporarily_unreachable', retryable: true,
-                failureCode: 'RESOURCE_VERIFICATION_BUDGET_EXHAUSTED'
-            };
-        }
-        let response;
-        try {
-            response = await requestImpl(currentUrl, {
-                headers: { 'User-Agent': 'PaperDigest/1.0' },
-                method: 'GET',
+        let response = null;
+        let lastRequestError = null;
+        let activeMethod = initialMethod;
+        for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+            const remainingMs = Number.isFinite(options.deadlineAt)
+                ? options.deadlineAt - Date.now() : 15000;
+            if (remainingMs <= 0) {
+                return {
+                    originalUrl: rawUrl, finalUrl: currentUrl, redirects,
+                    status: null, availability: 'temporarily_unreachable', retryable: true,
+                    failureCode: 'RESOURCE_VERIFICATION_BUDGET_EXHAUSTED'
+                };
+            }
+            const sendProbe = method => requestImpl(currentUrl, {
+                headers: probeHeaders,
+                method,
                 responseBodyMode: 'headers_only',
                 timeoutMs: Math.min(15000, remainingMs)
             }, {
                 validateUrlImpl,
                 detectProxyImpl: options.proxyEnabled === false ? () => null : detectProxyImpl
             });
-        } catch (error) {
-            if (error?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(error)) {
-                throw error;
+            try {
+                response = await sendProbe(activeMethod);
+                lastRequestError = null;
+            } catch (error) {
+                if (error?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(error)) {
+                    throw error;
+                }
+                lastRequestError = error;
+                response = null;
+                if (attempt < maxTransientRetries) {
+                    const afterErrRemaining = Number.isFinite(options.deadlineAt)
+                        ? options.deadlineAt - Date.now() : 15000;
+                    if (afterErrRemaining > 100) {
+                        await sleepBeforeRetry(attempt, afterErrRemaining);
+                        continue;
+                    }
+                }
+                break;
             }
+            if (activeMethod === 'HEAD' && [405, 403, 501].includes(response.status)) {
+                activeMethod = 'GET';
+                const fallbackRemaining = Number.isFinite(options.deadlineAt)
+                    ? options.deadlineAt - Date.now() : 15000;
+                if (fallbackRemaining > 0) {
+                    try {
+                        response = await sendProbe('GET');
+                        lastRequestError = null;
+                    } catch (error) {
+                        if (error?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(error)) {
+                            throw error;
+                        }
+                        lastRequestError = error;
+                        response = null;
+                    }
+                }
+            }
+            if (!response) {
+                if (attempt < maxTransientRetries) {
+                    const afterErrRemaining = Number.isFinite(options.deadlineAt)
+                        ? options.deadlineAt - Date.now() : 15000;
+                    if (afterErrRemaining > 100) {
+                        await sleepBeforeRetry(attempt, afterErrRemaining);
+                        continue;
+                    }
+                }
+                break;
+            }
+            const isTransientStatus = [408, 425, 429].includes(response.status)
+                || response.status >= 500
+                || isAntiBot403Response(response);
+            if (isTransientStatus && attempt < maxTransientRetries) {
+                const afterStatusRemaining = Number.isFinite(options.deadlineAt)
+                    ? options.deadlineAt - Date.now() : 15000;
+                if (afterStatusRemaining > 100) {
+                    await sleepBeforeRetry(attempt, afterStatusRemaining);
+                    continue;
+                }
+            }
+            break;
+        }
+        if (lastRequestError || !response) {
             return {
                 originalUrl: rawUrl, finalUrl: currentUrl, redirects,
                 status: null, availability: 'temporarily_unreachable', retryable: true,
-                failureCode: String(error?.code || 'RESOURCE_REQUEST_TRANSIENT_FAILURE').slice(0, 100)
+                failureCode: String(lastRequestError?.code || 'RESOURCE_REQUEST_TRANSIENT_FAILURE').slice(0, 100)
             };
         }
         if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -3159,6 +3285,17 @@ async function verifyApiReaderResourceUrl(rawUrl, options = {}) {
             redirects.push({ from: currentUrl, to: nextUrl, status: response.status });
             currentUrl = nextUrl;
             continue;
+        }
+        if (isAntiBot403Response(response)) {
+            return {
+                originalUrl: rawUrl,
+                finalUrl: currentUrl,
+                redirects,
+                status: null,
+                availability: 'temporarily_unreachable',
+                retryable: true,
+                failureCode: 'RESOURCE_ANTI_BOT_403'
+            };
         }
         const temporary = [408, 425, 429].includes(response.status) || response.status >= 500;
         return {
@@ -4029,6 +4166,8 @@ module.exports = {
     extractWeakConferenceSourceResourceCandidates,
     exactResourceSourceQuote,
     verifyApiReaderResourceUrl,
+    isAntiBot403Response,
+    RESOURCE_PROBE_ACCEPT_HEADER,
     githubRepositoryReadmeCandidateUrls,
     githubRepositoryReadmeUrl,
     isPlaceholderComingSoonReadme,

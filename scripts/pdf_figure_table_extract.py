@@ -334,6 +334,67 @@ def _collect_table_exclusion_zones(
             rx1 = max(r[2] for r in below_rules)
             ry1 = max(r[3] for r in below_rules)
             zones.append((max(0.0, rx0 - 6.0), max(0.0, ty0 - 4.0), min(page_w, rx1 + 6.0), min(page_h, ry1 + 6.0)))
+            continue
+        prev_cap_y = 20.0
+        for other in all_caps:
+            if other is tc:
+                continue
+            oy1 = other["bbox"][3]
+            if oy1 < ty0 - 6.0 and oy1 > prev_cap_y:
+                if col_side is None or other.get("col_side") is None or other.get("col_side") == col_side:
+                    prev_cap_y = oy1
+        above_rules = [
+            r for r in h_rules
+            if r[3] <= ty0 + 4.0 and r[1] >= max(prev_cap_y + 4.0, ty0 - page_h * 0.55)
+            and r[2] > zx0 + 10.0 and r[0] < zx1 - 10.0
+        ]
+        if len(above_rules) >= 2:
+            rx0 = min(r[0] for r in above_rules)
+            rx1 = max(r[2] for r in above_rules)
+            ry0 = min(r[1] for r in above_rules)
+            zones.append((max(0.0, rx0 - 6.0), max(0.0, ry0 - 6.0), min(page_w, rx1 + 6.0), min(page_h, ty1 + 4.0)))
+    return zones
+
+
+def _collect_page_table_bboxes(
+    page: fitz.Page,
+    tab_caps: list[dict[str, Any]],
+    all_caps: list[dict[str, Any]],
+    text_blocks: list[tuple[float, float, float, float, str]],
+    extracted_bboxes: list[tuple[float, float, float, float] | list[float]] | None = None,
+) -> list[tuple[float, float, float, float]]:
+    """Combine rule-based table exclusion zones, booktabs stacks, strict grid tables, and extracted tab_bboxes."""
+    zones = list(_collect_table_exclusion_zones(page, tab_caps, all_caps, text_blocks))
+    page_w = float(page.rect.width)
+    page_h = float(page.rect.height)
+    for tb in extracted_bboxes or ():
+        if not tb or len(tb) != 4:
+            continue
+        tx0, ty0, tx1, ty1 = float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3])
+        if all(math.isfinite(v) for v in (tx0, ty0, tx1, ty1)) and tx1 > tx0 and ty1 > ty0:
+            zones.append((max(0.0, tx0 - 4.0), max(0.0, ty0 - 4.0), min(page_w, tx1 + 4.0), min(page_h, ty1 + 4.0)))
+    if tab_caps:
+        stop_spans: list[tuple[float, float, float]] = []
+        for c in all_caps:
+            cb = c["bbox"]
+            stop_spans.append((cb[0], (cb[1] + cb[3]) / 2.0, cb[2]))
+        for bx0, by0, bx1, by1, btxt in text_blocks:
+            if _is_body_prose_block(btxt, (bx0, by0, bx1, by1), page_w):
+                stop_spans.append((bx0, (by0 + by1) / 2.0, bx1))
+        rule_stacks = _collect_booktabs_rule_stacks(page, stop_spans=stop_spans)
+        for tc in tab_caps:
+            cx0, cy0, cx1, cy1 = tc["bbox"]
+            for st in rule_stacks:
+                sx0, sy0, sx1, sy1 = st["bbox"]
+                if min(cx1, sx1) - max(cx0, sx0) < 20.0:
+                    continue
+                if (sy0 >= cy1 - 8.0 and (sy0 - cy1) <= 75.0) or (cy0 >= sy1 - 8.0 and (cy0 - sy1) <= 75.0):
+                    zones.append((
+                        max(0.0, min(sx0, cx0) - 4.0),
+                        max(0.0, min(sy0, cy0) - 4.0),
+                        min(page_w, max(sx1, cx1) + 4.0),
+                        min(page_h, max(sy1, cy1) + 4.0),
+                    ))
     return zones
 
 
@@ -403,12 +464,69 @@ def _extract_figure_crop_bbox(
     all_captions: list[dict[str, Any]],
     text_blocks: list[tuple[float, float, float, float, str]],
     visual_rects: list[tuple[float, float, float, float]],
+    table_bboxes: list[tuple[float, float, float, float] | list[float]] | None = None,
 ) -> list[float] | None:
     """Compute a clean, tight figure crop rectangle anchored above (or if top-captioned, below) a caption."""
     page_w = float(page.rect.width)
     page_h = float(page.rect.height)
     cx0, cy0, cx1, cy1 = cap["bbox"]
     col_side = cap["col_side"]
+    tab_rects: list[tuple[float, float, float, float]] = []
+    for tb in table_bboxes or ():
+        if not tb or len(tb) != 4:
+            continue
+        tx0, ty0, tx1, ty1 = float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3])
+        if all(math.isfinite(v) for v in (tx0, ty0, tx1, ty1)) and tx1 > tx0 and ty1 > ty0:
+            tab_rects.append((tx0, ty0, tx1, ty1))
+
+    def _overlaps_table_rect(r: tuple[float, float, float, float]) -> bool:
+        if not tab_rects:
+            return False
+        rx0, ry0, rx1, ry1 = r
+        area = max(1e-6, (rx1 - rx0) * (ry1 - ry0))
+        for tx0, ty0, tx1, ty1 in tab_rects:
+            if rx0 >= tx0 - 4.0 and rx1 <= tx1 + 4.0 and ry0 >= ty0 - 4.0 and ry1 <= ty1 + 4.0:
+                return True
+            ov_w = min(rx1, tx1) - max(rx0, tx0)
+            ov_h = min(ry1, ty1) - max(ry0, ty0)
+            if ov_w > 0.0 and ov_h > 0.0 and ((ov_w * ov_h) / area) >= 0.40:
+                return True
+        return False
+
+    def _subtract_tables_from_crop(rect: list[float]) -> list[float] | None:
+        if not tab_rects:
+            return rect
+        out = [float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])]
+        for tx0, ty0, tx1, ty1 in tab_rects:
+            h_ov = min(out[2], tx1) - max(out[0], tx0)
+            v_ov = min(out[3], ty1) - max(out[1], ty0)
+            if h_ov <= 12.0 or v_ov <= 2.0:
+                continue
+            candidates: list[tuple[float, int, list[float]]] = []
+            wide_h_overlap = h_ov >= 0.45 * max(1.0, out[2] - out[0])
+            if ty1 < out[3] - 10.0:
+                c = [out[0], max(out[1], ty1 + 2.0), out[2], out[3]]
+                if (c[2] - c[0]) >= 60.0 and (c[3] - c[1]) >= 40.0:
+                    candidates.append(((c[2] - c[0]) * (c[3] - c[1]), 1 if wide_h_overlap else 0, c))
+            if ty0 > out[1] + 10.0:
+                c = [out[0], out[1], out[2], min(out[3], ty0 - 2.0)]
+                if (c[2] - c[0]) >= 60.0 and (c[3] - c[1]) >= 40.0:
+                    candidates.append(((c[2] - c[0]) * (c[3] - c[1]), 1 if wide_h_overlap else 0, c))
+            if tx1 < out[2] - 20.0:
+                c = [max(out[0], tx1 + 2.0), out[1], out[2], out[3]]
+                if (c[2] - c[0]) >= 60.0 and (c[3] - c[1]) >= 40.0:
+                    candidates.append(((c[2] - c[0]) * (c[3] - c[1]), 0, c))
+            if tx0 > out[0] + 20.0:
+                c = [out[0], out[1], min(out[2], tx0 - 2.0), out[3]]
+                if (c[2] - c[0]) >= 60.0 and (c[3] - c[1]) >= 40.0:
+                    candidates.append(((c[2] - c[0]) * (c[3] - c[1]), 0, c))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: (item[1], item[0]), reverse=True)
+            out = candidates[0][2]
+        if (out[2] - out[0]) < 60.0 or (out[3] - out[1]) < 40.0:
+            return None
+        return [round(out[0], 2), round(out[1], 2), round(out[2], 2), round(out[3], 2)]
 
     if col_side == "left":
         col_x0, col_x1 = 18.0, page_w * 0.515
@@ -453,6 +571,7 @@ def _extract_figure_crop_bbox(
         band_visuals = [
             r for r in visual_rects
             if _in_col(r)
+            and not _overlaps_table_rect(r)
             and r[3] > y_min + 2.0
             and r[1] < y_max - 2.0
             and r[1] >= y_min - 18.0
@@ -474,6 +593,8 @@ def _extract_figure_crop_bbox(
             for bx0, by0, bx1, by1, btxt in text_blocks:
                 if not _in_col((bx0, by0, bx1, by1)):
                     continue
+                if _overlaps_table_rect((bx0, by0, bx1, by1)):
+                    continue
                 if by1 <= y_min or by0 >= y_max:
                     continue
                 if _is_body_prose_block(btxt, (bx0, by0, bx1, by1), page_w):
@@ -494,7 +615,7 @@ def _extract_figure_crop_bbox(
         ]
         if out[2] - out[0] < 60.0 or out[3] - out[1] < 40.0:
             return None
-        return out
+        return _subtract_tables_from_crop(out)
 
     def _has_center_crossing_visual_near_cap() -> bool:
         band_top = max(24.0, cy0 - 260.0)
@@ -561,6 +682,9 @@ def _extract_figure_crop_bbox(
             continue
         if ob[3] <= cy0 - 4.0 and _captions_vertically_block(ob, other["col_side"]):
             upper_y = max(upper_y, ob[3] + 4.0)
+    for tx0, ty0, tx1, ty1 in tab_rects:
+        if ty1 <= cy0 + 4.0 and (min(col_x1, tx1) - max(col_x0, tx0)) > 20.0:
+            upper_y = max(upper_y, ty1 + 4.0)
     for bx0, by0, bx1, by1, btxt in text_blocks:
         if by1 <= cy0 - 4.0 and _in_col((bx0, by0, bx1, by1)) and _is_body_prose_block(btxt, (bx0, by0, bx1, by1), page_w):
             upper_y = max(upper_y, by1 + 4.0)
@@ -576,6 +700,9 @@ def _extract_figure_crop_bbox(
             continue
         if ob[1] >= cy1 + 4.0 and _captions_vertically_block(ob, other["col_side"]):
             lower_y = min(lower_y, ob[1] - 4.0)
+    for tx0, ty0, tx1, ty1 in tab_rects:
+        if ty0 >= cy1 - 4.0 and (min(col_x1, tx1) - max(col_x0, tx0)) > 20.0:
+            lower_y = min(lower_y, ty0 - 4.0)
     for bx0, by0, bx1, by1, btxt in text_blocks:
         if by0 >= cy1 + 4.0 and _in_col((bx0, by0, bx1, by1)) and _is_body_prose_block(btxt, (bx0, by0, bx1, by1), page_w):
             lower_y = min(lower_y, by0 - 4.0)
@@ -584,6 +711,67 @@ def _extract_figure_crop_bbox(
 
 _NUMERIC_CELL_RE = re.compile(r"^[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)%?(?:\s+[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)%?)*$")
 _MERGED_FLOATS_RE = re.compile(r"(?:^|\s)[+\-\u2212]?(?:\d+\.\d+|\.\d+)(?:\s+[+\-\u2212]?(?:\d+\.\d+|\.\d+))+")
+_STANDALONE_FLOAT_RE = re.compile(r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d+|\.\d+)%?(?![A-Za-z0-9_.])")
+_MD_TABLE_PIPE_RE = re.compile(r"(\\*)\|")
+_PURE_ORPHAN_VALUE_CELL_RE = re.compile(
+    r"^(?:[+\-\u2212]?(?:\d+(?:[.,]\d+)?|\.\d+)%?(?:\s*(?:±|\+/-|\u00b1)\s*[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)%?)?|\(\s*[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)%?\s*\)|[-–—−]+|N/?A)$",
+    re.IGNORECASE,
+)
+_ENGLISH_PROSE_STOPWORDS = frozenset({
+    "the", "a", "an", "we", "our", "is", "are", "was", "were", "that", "which",
+    "this", "these", "those", "they", "it", "have", "has", "can", "will", "with",
+    "from", "for", "in", "of", "to", "and", "as", "by", "on", "also", "all",
+    "shows", "show", "observe", "results", "indicate", "demonstrate", "outperforms",
+    "compare", "achieves", "table", "figure",
+})
+
+
+def escape_markdown_table_cell(value: Any) -> str:
+    """Escape literal '|' as '\\|' for Markdown table serialization without double-escaping existing '\\|'."""
+    text = str(value if value is not None else "")
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    if "|" not in text:
+        return text
+    return _MD_TABLE_PIPE_RE.sub(
+        lambda m: m.group(0) if (len(m.group(1)) % 2 == 1) else f"{m.group(1)}\\|",
+        text,
+    )
+
+
+def format_markdown_table(
+    matrix: list[list[str]],
+    header_rows: list[int] | None = None,
+) -> str:
+    """Serialize a rectangular extracted table matrix to Markdown while escaping literal pipes safely."""
+    if not matrix or not matrix[0]:
+        return ""
+    width = len(matrix[0])
+    hdr_set = set(header_rows) if header_rows else {0}
+    hdr_indices = sorted(i for i in hdr_set if 0 <= i < len(matrix)) or [0]
+    if len(hdr_indices) == 1:
+        header_cells = [escape_markdown_table_cell(c).strip() for c in matrix[hdr_indices[0]]]
+    else:
+        header_cells = [
+            " ".join(
+                part
+                for part in (
+                    escape_markdown_table_cell(matrix[r][col]).strip()
+                    for r in hdr_indices
+                    if col < len(matrix[r])
+                )
+                if part
+            )
+            for col in range(width)
+        ]
+    body_rows = [matrix[i] for i in range(len(matrix)) if i not in hdr_set]
+    lines = [
+        "| " + " | ".join(header_cells) + " |",
+        "| " + " | ".join("---" for _ in range(width)) + " |",
+    ]
+    for row in body_rows:
+        padded = [escape_markdown_table_cell(row[c] if c < len(row) else "").strip() for c in range(width)]
+        lines.append("| " + " | ".join(padded) + " |")
+    return "\n".join(lines)
 
 
 def _is_garbled_table_matrix(
@@ -592,7 +780,7 @@ def _is_garbled_table_matrix(
     *,
     allow_headerless: bool = False,
 ) -> bool:
-    """Reject corrupted PDF table extractions (numeric headers, column-merged floats, mid-word splits)."""
+    """Reject corrupted PDF table extractions (numeric headers, merged floats, collapse, orphan rows, prose bleed)."""
     if not matrix or not matrix[0] or _has_midword_column_split(matrix):
         return True
     hdr0 = [c.strip() for c in matrix[0] if c.strip()]
@@ -609,6 +797,68 @@ def _is_garbled_table_matrix(
     merged_float_cells = sum(1 for c in non_empty_body if _MERGED_FLOATS_RE.search(c))
     if non_empty_body and (merged_float_cells / len(non_empty_body)) >= 0.25:
         return True
+
+    # 2. Single-row collapse: col 0 contains >= 2 floating-point numbers while >= 2 trailing columns are empty.
+    for row in body:
+        if len(row) < 3:
+            continue
+        trailing_empty = 0
+        for cell in reversed(row[1:]):
+            if not cell.strip():
+                trailing_empty += 1
+            else:
+                break
+        if trailing_empty >= 2:
+            c0 = row[0].strip()
+            if len(_STANDALONE_FLOAT_RE.findall(c0)) >= 2:
+                return True
+
+    # 3. Systemic split-label / orphan-data row pairs:
+    #    A label-only row [label, "", "", ...] immediately followed by a col-0-empty pure-numeric/value row ["", v1, v2, ...].
+    orphan_pairs = 0
+    idx = 0
+    while idx + 1 < len(body):
+        cur_row = body[idx]
+        nxt_row = body[idx + 1]
+        cur_label_only = bool(cur_row[0].strip()) and all(not c.strip() for c in cur_row[1:])
+        nxt_col0_empty = not nxt_row[0].strip()
+        nxt_tail_nonempty = [c.strip() for c in nxt_row[1:] if c.strip()]
+        nxt_is_orphan_numeric = (
+            nxt_col0_empty
+            and bool(nxt_tail_nonempty)
+            and any(re.search(r"\d", c) for c in nxt_tail_nonempty)
+            and all(_PURE_ORPHAN_VALUE_CELL_RE.match(c) or _MERGED_FLOATS_RE.search(c) for c in nxt_tail_nonempty)
+        )
+        if cur_label_only and nxt_is_orphan_numeric:
+            orphan_pairs += 1
+            idx += 2
+        else:
+            idx += 1
+    if orphan_pairs >= 2 or (orphan_pairs >= 1 and (orphan_pairs * 2) / len(body) >= 0.30):
+        return True
+
+    # 4. Col-0 English prose bleed alongside numeric metric columns.
+    tail_nonempty_cells = [c.strip() for r in body for c in r[1:] if c.strip()]
+    if tail_nonempty_cells:
+        tail_numeric_ratio = sum(1 for c in tail_nonempty_cells if re.search(r"\d", c)) / len(tail_nonempty_cells)
+        tail_avg_len = sum(len(c) for c in tail_nonempty_cells) / len(tail_nonempty_cells)
+        if tail_numeric_ratio >= 0.40 and tail_avg_len <= 28.0:
+            for row in body:
+                c0 = row[0].strip()
+                if not c0:
+                    continue
+                words = re.findall(r"\b[A-Za-z]{2,}\b", c0)
+                if len(words) < 10:
+                    continue
+                stop_hits = sum(1 for w in words if w.lower() in _ENGLISH_PROSE_STOPWORDS)
+                has_sentence_punct = bool(re.search(r"[.?!](?:\s|$)", c0))
+                if stop_hits >= 3 and (
+                    (len(words) >= 10 and has_sentence_punct)
+                    or len(words) >= 16
+                    or len(c0) >= 110
+                ):
+                    return True
+
     return False
 
 
@@ -1143,14 +1393,18 @@ def _build_pdf_table_cells_and_sig(
     return cells, table_sig
 
 
-def _extract_pdf_tables(doc: fitz.Document, pdf_sha: str) -> list[dict[str, Any]]:
-    """Extract clean structured rectangular tables anchored to printed Table captions.
+def _extract_pdf_tables_with_bboxes(
+    doc: fitz.Document,
+    pdf_sha: str,
+) -> tuple[list[dict[str, Any]], dict[int, list[tuple[float, float, float, float]]]]:
+    """Extract clean structured rectangular tables AND their upright per-page bounding boxes.
 
     Supports rotated landscape pages, portrait LaTeX sidewaystable pages, tall tables (>220pt),
     and deterministic consecutive-page `Table N (continued)` stitching.
     """
     tables: list[dict[str, Any]] = []
     tables_by_number: dict[str, dict[str, Any]] = {}
+    bboxes_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
     ordinal = 0
 
     for page in doc:
@@ -1159,6 +1413,7 @@ def _extract_pdf_tables(doc: fitz.Document, pdf_sha: str) -> list[dict[str, Any]
         page_num = page.number + 1
         temp_doc: fitz.Document | None = None
         work_page = page
+        sideways_rot: int | None = None
         try:
             if page.rotation != 0:
                 temp_doc, work_page = _open_upright_page_view(doc, page)
@@ -1275,6 +1530,11 @@ def _extract_pdf_tables(doc: fitz.Document, pdf_sha: str) -> list[dict[str, Any]
                 if matrix is None or tab_bbox is None:
                     continue
 
+                if sideways_rot is None:
+                    bboxes_by_page.setdefault(page_num, []).append(
+                        (float(tab_bbox[0]), float(tab_bbox[1]), float(tab_bbox[2]), float(tab_bbox[3]))
+                    )
+
                 body_rows = [r_idx for r_idx in range(len(matrix)) if r_idx not in header_rows]
                 if not body_rows:
                     continue
@@ -1362,6 +1622,12 @@ def _extract_pdf_tables(doc: fitz.Document, pdf_sha: str) -> list[dict[str, Any]
         finally:
             if temp_doc is not None:
                 temp_doc.close()
+    return tables, bboxes_by_page
+
+
+def _extract_pdf_tables(doc: fitz.Document, pdf_sha: str) -> list[dict[str, Any]]:
+    """Extract clean structured rectangular tables anchored to printed Table captions."""
+    tables, _bboxes = _extract_pdf_tables_with_bboxes(doc, pdf_sha)
     return tables
 
 
@@ -1477,6 +1743,7 @@ def extract_pdf_figures_and_tables(pdf_bytes: bytes, arxiv_id: str = "") -> dict
         if doc.needs_pass or len(doc) == 0:
             return {"pdfSha256": pdf_sha, "figures": [], "tables": []}
 
+        tables, table_bboxes_by_page = _extract_pdf_tables_with_bboxes(doc, pdf_sha)
         figures: list[dict[str, Any]] = []
         seen_fig_nums: set[str] = set()
         ordinal = 0
@@ -1503,7 +1770,14 @@ def extract_pdf_figures_and_tables(pdf_bytes: bytes, arxiv_id: str = "") -> dict
                     for b in work_page.get_text("blocks", flags=fitz.TEXTFLAGS_TEXT)
                     if b[6] == 0
                 ]
-                table_zones = _collect_table_exclusion_zones(work_page, tab_caps, all_caps, text_blocks)
+                page_num = page.number + 1
+                table_zones = _collect_page_table_bboxes(
+                    work_page,
+                    tab_caps,
+                    all_caps,
+                    text_blocks,
+                    extracted_bboxes=table_bboxes_by_page.get(page_num),
+                )
                 visual_rects = _collect_visual_rects(work_page, table_zones=table_zones)
                 if not visual_rects:
                     continue
@@ -1511,7 +1785,9 @@ def extract_pdf_figures_and_tables(pdf_bytes: bytes, arxiv_id: str = "") -> dict
                 for cap in fig_caps:
                     if cap["number"] in seen_fig_nums:
                         continue
-                    crop_bbox = _extract_figure_crop_bbox(work_page, cap, all_caps, text_blocks, visual_rects)
+                    crop_bbox = _extract_figure_crop_bbox(
+                        work_page, cap, all_caps, text_blocks, visual_rects, table_bboxes=table_zones
+                    )
                     if crop_bbox is None:
                         continue
                     # 裁切后二次核验：若裁切框上/下缘仍侵入表格排除区，收紧边界防止把表格吞进插图
@@ -1537,7 +1813,6 @@ def extract_pdf_figures_and_tables(pdf_bytes: bytes, arxiv_id: str = "") -> dict
                         ]
                     seen_fig_nums.add(cap["number"])
                     ordinal += 1
-                    page_num = page.number + 1
                     norm_bbox = _canonical_bbox(crop_bbox)
                     crop_sha = _canonical_crop_sha256(pdf_sha, page_num, norm_bbox, DEFAULT_DPI)
                     url_id = clean_id if re.fullmatch(r"\d{4}\.\d{4,5}", clean_id) else pdf_sha[:12]
@@ -1572,7 +1847,6 @@ def extract_pdf_figures_and_tables(pdf_bytes: bytes, arxiv_id: str = "") -> dict
                 if temp_doc is not None:
                     temp_doc.close()
 
-        tables = _extract_pdf_tables(doc, pdf_sha)
         return {
             "pdfSha256": pdf_sha,
             "figures": figures,

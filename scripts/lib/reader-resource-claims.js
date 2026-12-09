@@ -177,13 +177,24 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 path: '/implementationSpecs', text: specText, kind: specKey === 'openSourceArtifacts' ? 'reproduction' : 'implementation_spec'
             })) : [])
     ];
-    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用)|(?<![不未许])可(?:访问|下载|获取|用)(?!性|状态|于)|(?:为|是|属于)(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|开源地址|公开仓库|\b(?:public|open[- ]source(?:d)?)\b|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
-    const directDenialPrefix = /(?:(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:再|另行|据此|据此直接)?(?:声称|表示|说明|证明|确认|写|默认|意味着|代表|认为|断言|等同于|视为|当作)[^。！？!?；;，,]{0,36}|(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:把|将)[^。！？!?；;，,]{0,36}(?:等同于|视为|当作)[^。！？!?；;，,]{0,16}|(?:不含|未含|不包含|没有包含|不包括)[^。！？!?；;，,]{0,24}|(?:没有|尚无|并无|不存在)(?:任何)?(?:该|此|对应)?(?:代码|模型|模型权重|权重|检查点|数据集|语料|演示|复现材料|资源)(?:类型)?(?:的)?|(?:没有|尚无|并无|不存在)(?:公开|开源|开放|当前可用|公开可用)$|(?:没有|未曾|尚未)(?:发现|找到|看到|确认|证明|表明|显示|提供|给出)[^。！？!?；;，,]{0,24}|(?:未|尚未|并未|没有|无)[^。！？!?；;，,]{0,24}(?:记为|标为|列为|判为)[^。！？!?；;，,]{0,16}|(?:未|尚未|并未|没有|无|并非|不是|不(?!但|仅|只)|not\s*))$/i;
+    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|(?:为|是|属于)(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|开源地址|公开仓库|\b(?:public|open[- ]source(?:d)?)\b|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
+    const directDenialPrefix = /(?:(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:再|另行|据此|据此直接)?(?:声称|表示|说明|证明|确认|写|默认|意味着|代表|认为|断言|等同于|视为|当作)[^。！？!?；;，,]{0,36}|(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:把|将)[^。！？!?；;，,]{0,36}(?:等同于|视为|当作)[^。！？!?；;，,]{0,16}|(?:不含|未含|不包含|没有包含|不包括)[^。！？!?；;，,]{0,24}|(?:没有|尚无|并无|不存在)(?:任何)?(?:该|此|对应)?(?:代码|模型|模型权重|权重|检查点|数据集|语料|演示|复现材料|资源)(?:类型)?(?:的)?|(?:没有|尚无|并无|不存在)(?:公开|开源|开放|当前可用|公开可用)$|(?:没有|未曾|尚未)(?:发现|找到|看到|确认|证明|表明|显示|提供|给出)[^。！？!?；;，,]{0,24}|(?:未|尚未|未能|无法)(?:确认|核实|验证|认定)为[^。！？!?；;，,]{0,20}|(?:未|尚未|未能|无法)(?:完成|核验|验证|确认|核实)(?:其|该|当前|本次|链接|地址|是否){0,4}|(?:未|尚未|并未|没有|无)[^。！？!?；;，,]{0,24}(?:记为|标为|列为|判为)[^。！？!?；;，,]{0,16}|(?:未|尚未|并未|没有|无|并非|不是|不(?!但|仅|只)|not\s*))$/i;
     const conditionalPrefix = /(?:是否|能否|若|如果|假设)[^。！？!?；;，,]{0,36}$/i;
     // “手稿本身不构成已发布数据集”“该链接不等于可用资源”是在否定发布/可用
     // 状态，不是作者资源可用声明；只在否定词紧邻前缀时豁免，避免吞掉后文
     // 真正的转折肯定。
     const nonConstitutingPrefix = /(?:不|并不|不能|不足以|无法)(?:构成|等于|算作|视为)(?:任何|一个)?$/u;
+    const thirdPartyArchivePrefixRe = /(?:第三方(?:存档)?(?:显示|标为|标注)?(?:当前|目前|链接)?|标为\s*third_party\s*|但第三方)\s*(?:当前|目前)?$/i;
+    const thirdPartyAuthorOwnershipDisclaimerRe = /(?:未确认为作者资源|未确认归属为作者|归属未确认为作者|不等于作者已开源|不宜(?:断言|写成)作者已开源|不代表作者已开源|不能视为作者已开源)/i;
+    const isThirdPartyReachabilityDisclaimer = (sentence, matchStart, matchEnd) => {
+        const localPrefix = String(sentence || '').slice(Math.max(0, matchStart - 28), matchStart);
+        if (!thirdPartyArchivePrefixRe.test(localPrefix)) return false;
+        const afterMatch = String(sentence || '').slice(matchEnd);
+        const disclaimerMatch = thirdPartyAuthorOwnershipDisclaimerRe.exec(afterMatch);
+        if (!disclaimerMatch) return false;
+        const afterDisclaimer = afterMatch.slice(disclaimerMatch.index + disclaimerMatch[0].length);
+        return !/(?:但|然而|不过|事实上|稍后)[^。！？!?；;]{0,36}(?:本文|作者)?[^。！？!?；;]{0,12}(?:已经|现已|已|当前)?(?:开源|公开可用|可下载|可达)/i.test(afterDisclaimer);
+    };
     const isConceptDistinction = (value, matchIndex, matchEnd) => {
         // A closed, owner-free instruction enumerates concepts, not resources
         // presently supplied by the paper. Only the exact list span is exempt.
@@ -1741,6 +1752,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             const prefix = segment.slice(Math.max(0, localMatchIndex - 48), localMatchIndex);
             if (directDenialPrefix.test(prefix) || nonConstitutingPrefix.test(prefix)
                 || conditionalPrefix.test(prefix)
+                || isThirdPartyReachabilityDisclaimer(value, match.index, match.index + match[0].length)
                 || isConceptDistinction(value, match.index, match.index + match[0].length)) continue;
             if (unavailableResources.some(resource => resource.type === type)) {
                 const tail = value.slice(match.index + match[0].length);
@@ -1815,11 +1827,171 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 && /^(?:上述|这一|这种|该)(?:说法|判断|结论|声明|否定|区分|限定)(?:已经|已)?(?:被)?(?:撤回|撤销|推翻|否定|不成立)[。！？!?]?$/u.test(next);
             return collective || withdrawn ? clause + next : clause;
         });
+        const escapeAnchorRe = value => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const GENERIC_RESOURCE_HOSTS = new Set([
+            'github.com', 'gitlab.com', 'bitbucket.org', 'huggingface.co', 'gitee.com',
+            'codeberg.org', 'modelscope.cn', 'google.com', 'drive.google.com',
+            'colab.research.google.com', 'zenodo.org', 'kaggle.com', 'arxiv.org',
+            'youtube.com', 'youtu.be', 'dropbox.com', 'mega.nz', 'box.com', 'osf.io',
+            'figshare.com', 'ieee.org', 'acm.org', 'openreview.net', 'aclanthology.org',
+            'paperswithcode.com', 'wandb.ai', 'notion.so', 'sites.google.com', 'example.org',
+            'example.com', 'example.invalid'
+        ]);
+        const GENERIC_REPO_NAMES = new Set([
+            'code', 'data', 'demo', 'model', 'models', 'paper', 'project', 'audio',
+            'speech', 'music', 'main', 'master', 'test', 'eval', 'train', 'baseline',
+            'benchmark', 'dataset', 'datasets', 'weights', 'scripts', 'tools', 'utils',
+            'docs', 'assets', 'pages', 'index', 'home', 'source', 'release', 'official',
+            'public', 'open', 'repo', 'repository', 'website', 'web', 'app', 'api',
+            'sdk', 'cli', 'lib', 'core', 'src', 'blob', 'tree', 'raw', 'files', 'spaces'
+        ]);
+        const deriveResourceAnchors = resource => {
+            const anchors = [];
+            const seen = new Set();
+            const addAnchor = (token, exact, caseInsensitive = false) => {
+                const value = String(token || '').trim();
+                if (!value || value.length < 4) return;
+                const key = `${exact ? 'E' : 'D'}:${caseInsensitive ? value.toLowerCase() : value}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                anchors.push({ token: value, exact, caseInsensitive });
+            };
+            for (const raw of [resource.originalUrl, resource.finalUrl, resource.sourceUrlToken]) {
+                if (!raw) continue;
+                addAnchor(raw, true, false);
+                try {
+                    const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+                    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+                    const segments = parsed.pathname.split('/').filter(Boolean)
+                        .map(seg => seg.replace(/\.git$/i, ''));
+                    if (['github.com', 'gitlab.com', 'bitbucket.org', 'gitee.com', 'codeberg.org', 'modelscope.cn'].includes(host)) {
+                        if (segments.length >= 2) {
+                            addAnchor(`${host}/${segments[0]}/${segments[1]}`, true, true);
+                            addAnchor(`${segments[0]}/${segments[1]}`, false, true);
+                            const repoName = segments[1];
+                            if (repoName.length >= 4 && !GENERIC_REPO_NAMES.has(repoName.toLowerCase())
+                                && /[A-Za-z]/.test(repoName)) {
+                                addAnchor(repoName, false, true);
+                            }
+                        }
+                    } else if (host === 'huggingface.co') {
+                        const offset = ['datasets', 'spaces', 'models'].includes((segments[0] || '').toLowerCase()) ? 1 : 0;
+                        if (segments.length >= offset + 2) {
+                            addAnchor(`${host}/${segments.slice(0, offset + 2).join('/')}`, true, true);
+                            addAnchor(`${segments[offset]}/${segments[offset + 1]}`, false, true);
+                            const repoName = segments[offset + 1];
+                            if (repoName.length >= 4 && !GENERIC_REPO_NAMES.has(repoName.toLowerCase())
+                                && /[A-Za-z]/.test(repoName)) {
+                                addAnchor(repoName, false, true);
+                            }
+                        }
+                    } else if (host.endsWith('.github.io')) {
+                        const sub = host.slice(0, -'.github.io'.length);
+                        if (segments.length >= 1) {
+                            addAnchor(`${host}/${segments[0]}`, true, true);
+                            if (segments[0].length >= 4 && !GENERIC_REPO_NAMES.has(segments[0].toLowerCase())
+                                && /[A-Za-z]/.test(segments[0])) {
+                                addAnchor(segments[0], false, true);
+                            }
+                        }
+                        if (sub.length >= 4 && !GENERIC_REPO_NAMES.has(sub.toLowerCase())) {
+                            addAnchor(host, false, true);
+                        }
+                    } else if (!GENERIC_RESOURCE_HOSTS.has(host)) {
+                        if (segments.length >= 1) {
+                            addAnchor(`${host}/${segments.join('/')}`, true, true);
+                        }
+                        addAnchor(host, false, true);
+                    }
+                } catch (_) { /* non-URL token already added verbatim */ }
+            }
+            return anchors;
+        };
+        const findAnchorMatchesIn = (value, anchor) => {
+            const matches = [];
+            if (anchor.exact && !anchor.caseInsensitive) {
+                let pos = value.indexOf(anchor.token);
+                while (pos >= 0) {
+                    matches.push({ index: pos, end: pos + anchor.token.length, text: anchor.token });
+                    pos = value.indexOf(anchor.token, pos + Math.max(1, anchor.token.length));
+                }
+                return matches;
+            }
+            const re = new RegExp(
+                `(?<![A-Za-z0-9_/-])${escapeAnchorRe(anchor.token)}(?![A-Za-z0-9_/-])`,
+                anchor.caseInsensitive ? 'gi' : 'g'
+            );
+            for (const m of value.matchAll(re)) {
+                matches.push({ index: m.index, end: m.index + m[0].length, text: m[0] });
+            }
+            return matches;
+        };
+        const availableAnchors = verified.resources
+            .filter(r => r.availability === 'available')
+            .flatMap(r => deriveResourceAnchors(r).map(anchor => ({ resource: r, anchor })));
+        const anchoredReachabilityAffirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b/gi;
+        const hasAnchoredUnavailableResourceAffirmative = (sentence, resource, anchorHit, isExactAnchor) => {
+            if (isVerifiedCodeTypeAbsence(sentence)) return false;
+            const matcher = isExactAnchor
+                ? new RegExp(affirmative.source, `${affirmative.flags.replace('g', '')}g`)
+                : new RegExp(anchoredReachabilityAffirmative.source, 'gi');
+            const otherAvailableHits = availableAnchors.flatMap(({ anchor }) =>
+                findAnchorMatchesIn(sentence, anchor)
+            );
+            const anchorCenter = (anchorHit.index + anchorHit.end) / 2;
+            const distanceTo = (hit, pos) => (pos < hit.index ? hit.index - pos : pos > hit.end ? pos - hit.end : 0);
+            const unavailStatusRe = new RegExp(unavailableStatus, 'i');
+            let m;
+            while ((m = matcher.exec(sentence)) !== null) {
+                const matchStart = m.index;
+                const matchEnd = m.index + m[0].length;
+                // Do not treat characters inside the anchor URL itself as an affirmative claim.
+                if (matchStart >= anchorHit.index && matchEnd <= anchorHit.end) continue;
+                const matchCenter = (matchStart + matchEnd) / 2;
+                const distToThis = distanceTo(anchorHit, matchCenter);
+                if (otherAvailableHits.some(other => distanceTo(other, matchCenter) < distToThis)) continue;
+                const clauseStart = Math.max(
+                    sentence.lastIndexOf('，', matchStart),
+                    sentence.lastIndexOf(',', matchStart),
+                    sentence.lastIndexOf('：', matchStart)
+                ) + 1;
+                const prefix = sentence.slice(Math.max(clauseStart, matchStart - 48), matchStart);
+                if (directDenialPrefix.test(prefix) || nonConstitutingPrefix.test(prefix)
+                    || conditionalPrefix.test(prefix)
+                    || isThirdPartyReachabilityDisclaimer(sentence, matchStart, matchEnd)
+                    || isConceptDistinction(sentence, matchStart, matchEnd)) continue;
+                // For non-exact repo-name anchors, require explicit reachability/link context
+                // rather than an unrelated sentence mentioning an existing benchmark's name.
+                if (!isExactAnchor) {
+                    const hasReachabilityWord = /可达|可访问|可下载|可获取|可用|accessible|downloadable|available/i.test(m[0]);
+                    const hasLinkCue = /(?:链接|地址|仓库|页面|主页|网址|入口|\brepo(?:sitory)?\b|\burl\b|\blink\b|https?:\/\/)/i.test(sentence);
+                    if (!hasReachabilityWord && !hasLinkCue) continue;
+                }
+                // If the sentence explicitly qualifies this resource as unavailable/unreachable after
+                // (or right alongside) reporting the paper's claim, accept the qualification unless
+                // overridden by a later affirmative contrast.
+                const maskedTail = maskResourceTokens(sentence.slice(matchEnd));
+                const maskedBefore = maskResourceTokens(sentence.slice(Math.min(anchorCenter, matchStart), matchStart));
+                if (unavailStatusRe.test(maskedTail)) {
+                    const tailMatch = unavailStatusRe.exec(maskedTail);
+                    const afterStatus = maskedTail.slice(tailMatch.index + tailMatch[0].length);
+                    if (!/(?:但|然而|不过|事实上|稍后)[^。！？!?；;]{0,36}(?:当前)?(?:可用|可达|可访问|可下载|已开源|已公开)/i.test(afterStatus)) {
+                        continue;
+                    }
+                }
+                if (unavailStatusRe.test(maskedBefore)
+                    && !/(?:但|然而|不过|事实上|稍后)[^。！？!?；;]{0,36}$/i.test(sentence.slice(0, matchStart))) {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        };
         for (const resource of unavailableResources) {
-            const tokens = [resource.originalUrl, resource.sourceUrlToken].filter(Boolean);
-            if (tokens.some(token => text.includes(token))) {
-                let resourceConflict = false;
-                for (const token of tokens) {
+            const exactTokens = [resource.originalUrl, resource.sourceUrlToken].filter(Boolean);
+            let resourceConflict = false;
+            if (exactTokens.some(token => text.includes(token))) {
+                for (const token of exactTokens) {
                     let offset = text.indexOf(token);
                     while (offset >= 0) {
                         const window = text.slice(
@@ -1833,12 +2005,32 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                             const excerpt = conflictExcerpt(window, token);
                             issues.push({ path: node.path,
                                 message: `${node.path} 把 ${resource.type} 链接声明为已开源或当前可用，`
-                                    + `但资源身份记录中的可达状态为 ${resource.availability}`,
+                                    + `但该链接当前实际可达状态为 ${resource.availability}（请直接向读者如实说明当前无法访问或暂未确认，不要写成已开源/当前可用，也不要在正文中复述检查步骤或内部字段）`,
                                 conflictExcerpt: excerpt });
                             resourceConflict = true;
                             break;
                         }
                         offset = text.indexOf(token, offset + Math.max(1, token.length));
+                    }
+                    if (resourceConflict) break;
+                }
+            }
+            if (!resourceConflict) {
+                const anchors = deriveResourceAnchors(resource);
+                for (const clause of clauses) {
+                    for (const anchor of anchors) {
+                        const hits = findAnchorMatchesIn(clause, anchor);
+                        for (const hit of hits) {
+                            if (hasAnchoredUnavailableResourceAffirmative(clause, resource, hit, anchor.exact)) {
+                                issues.push({ path: node.path,
+                                    message: `${node.path} 把 ${resource.type} 链接声明为已开源或当前可用，`
+                                        + `但该链接当前实际可达状态为 ${resource.availability}（请直接向读者如实说明当前无法访问或暂未确认，不要写成已开源/当前可用，也不要在正文中复述检查步骤或内部字段）`,
+                                    conflictExcerpt: conflictExcerpt(clause, hit.text) });
+                                resourceConflict = true;
+                                break;
+                            }
+                        }
+                        if (resourceConflict) break;
                     }
                     if (resourceConflict) break;
                 }
@@ -1855,7 +2047,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 const nounMatch = conflict.match(noun);
                 issues.push({ path: node.path,
                     message: `${node.path} 声称本文 ${type} 已开源或当前可用，`
-                        + '但资源身份记录中没有该类型处于 available 状态的资源',
+                        + '但当前未能确认该类型资源公开可用（请直接向读者如实说明尚未确认公开可用，不要写成已开源/当前可用，也不要在正文中复述检查步骤或内部字段）',
                     conflictExcerpt: conflictExcerpt(conflict, nounMatch?.[0] || '') });
             }
         }

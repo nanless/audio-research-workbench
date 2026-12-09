@@ -74,6 +74,7 @@ from conference_extractor import (
     validate_request,
 )
 from git_file_bytes import read_regular_bytes
+import figure_crop_quality_gate
 import pdf_author_extract
 import pdf_figure_table_extract
 
@@ -126,6 +127,7 @@ _EXTRACTOR_ENHANCED_DEPENDENCY_FILES: tuple[str, ...] = (
     "conference_extractor.py",
     "pdf_figure_table_extract.py",
     "pdf_author_extract.py",
+    "figure_crop_quality_gate.py",
 )
 
 _PLACEHOLDER_AFFILIATION_RE = re.compile(
@@ -637,9 +639,12 @@ def _audio_borderless_tables_on_page(
     return records
 
 
-def extract_tables_enhanced(doc: Any, pdf_sha: str) -> list[dict[str, Any]]:
-    """融合 booktabs/网格/旋转表/跨页续表与音频指标无框表的会议表格抽取。"""
-    primary_tables = pdf_figure_table_extract._extract_pdf_tables(doc, pdf_sha)
+def extract_tables_enhanced_with_bboxes(
+    doc: Any,
+    pdf_sha: str,
+) -> tuple[list[dict[str, Any]], dict[int, list[tuple[float, float, float, float]]]]:
+    """融合 booktabs/网格/旋转表/跨页续表与音频指标无框表的会议表格抽取，同时返回每页表框坐标。"""
+    primary_tables, table_bboxes_by_page = pdf_figure_table_extract._extract_pdf_tables_with_bboxes(doc, pdf_sha)
     records: list[dict[str, Any]] = []
     recovered_numbers: set[str] = set()
 
@@ -731,15 +736,21 @@ def extract_tables_enhanced(doc: Any, pdf_sha: str) -> list[dict[str, Any]]:
             "sourceRef": f"pdf:table:{idx}:page:{rec['page']}",
             "recoveryStatus": "complete",
         })
-    return final_records
+    return final_records, table_bboxes_by_page
 
 
-def _render_figure_png_enhanced(
+def extract_tables_enhanced(doc: Any, pdf_sha: str) -> list[dict[str, Any]]:
+    """融合 booktabs/网格/旋转表/跨页续表与音频指标无框表的会议表格抽取。"""
+    tables, _bboxes = extract_tables_enhanced_with_bboxes(doc, pdf_sha)
+    return tables
+
+
+def _render_figure_png_enhanced_with_bytes(
     page: Any,
     clip_bbox: list[float] | tuple[float, float, float, float],
     remaining_total_bytes: int,
-) -> tuple[dict[str, str], int] | None:
-    """以 288 DPI（4.0×）为首选，在像素与 2 MiB/24 MiB 体积上限内自适应降档渲染 PNG。"""
+) -> tuple[dict[str, str], int, bytes] | None:
+    """以 288 DPI（4.0×）为首选，在像素与 2 MiB/24 MiB 体积上限内自适应降档渲染 PNG 并返回原始字节。"""
     fitz = importlib.import_module("fitz")
     clip = fitz.Rect(clip_bbox[0], clip_bbox[1], clip_bbox[2], clip_bbox[3]) & page.rect
     if clip.is_empty or clip.width < 10.0 or clip.height < 10.0:
@@ -771,12 +782,128 @@ def _render_figure_png_enhanced(
                         "base64": base64.b64encode(raw).decode("ascii"),
                     },
                     len(raw),
+                    raw,
                 )
     return None
 
 
-def extract_figures_enhanced(doc: Any) -> list[dict[str, Any]]:
-    """使用几何图框定位与 288 DPI 阶梯渲染提取会议论文插图。"""
+def _render_figure_png_enhanced(
+    page: Any,
+    clip_bbox: list[float] | tuple[float, float, float, float],
+    remaining_total_bytes: int,
+) -> tuple[dict[str, str], int] | None:
+    """以 288 DPI（4.0×）为首选，在像素与 2 MiB/24 MiB 体积上限内自适应降档渲染 PNG。"""
+    rendered = _render_figure_png_enhanced_with_bytes(page, clip_bbox, remaining_total_bytes)
+    if rendered is None:
+        return None
+    asset, size, _raw = rendered
+    return asset, size
+
+
+def _resolve_figure_crop_with_quality_gate(
+    work_page: Any,
+    page: Any,
+    cap: dict[str, Any],
+    all_caps: list[dict[str, Any]],
+    text_blocks: list[tuple[float, float, float, float, str]],
+    visual_rects: list[tuple[float, float, float, float]],
+    page_table_bboxes: list[tuple[float, float, float, float]],
+    *,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    remaining_total_bytes: int = MAX_TOTAL_FIGURE_ASSET_BYTES,
+) -> dict[str, Any] | None:
+    """Compute a figure crop with table subtraction, edge-ink gate, bounded whitespace expansion, and full-page fallback."""
+    crop_bbox = pdf_figure_table_extract._extract_figure_crop_bbox(
+        work_page, cap, all_caps, text_blocks, visual_rects, table_bboxes=page_table_bboxes
+    )
+    if crop_bbox is None:
+        return None
+
+    def _to_page_bbox(upright_bbox: list[float]) -> list[float]:
+        return [
+            upright_bbox[0] + offset_x,
+            upright_bbox[1] + offset_y,
+            upright_bbox[2] + offset_x,
+            upright_bbox[3] + offset_y,
+        ]
+
+    render_bbox = _to_page_bbox(crop_bbox)
+    rendered = _render_figure_png_enhanced_with_bytes(page, render_bbox, remaining_total_bytes)
+    if rendered is None:
+        return None
+    asset, asset_size, raw_png = rendered
+
+    quality = figure_crop_quality_gate.assess_figure_crop_edge_quality(raw_png, check_horizontal=True)
+    expanded_flag = False
+    crop_fallback: str | None = None
+
+    if not quality["ok"]:
+        page_w = float(work_page.rect.width)
+        forbidden_rects: list[tuple[float, float, float, float]] = list(page_table_bboxes)
+        for other_cap in all_caps:
+            cb = other_cap.get("bbox")
+            if cb and len(cb) == 4:
+                forbidden_rects.append((float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3])))
+        for bx0, by0, bx1, by1, btxt in text_blocks:
+            if pdf_figure_table_extract._is_body_prose_block(btxt, (bx0, by0, bx1, by1), page_w):
+                forbidden_rects.append((bx0, by0, bx1, by1))
+
+        exp_result = figure_crop_quality_gate.expand_bbox_for_edge_whitespace(
+            work_page,
+            crop_bbox,
+            forbidden_rects,
+            edge_clips=quality.get("edge_clips"),
+            check_horizontal=True,
+        )
+        if exp_result.get("expanded"):
+            cand_bbox = exp_result["bbox"]
+            cand_render = _render_figure_png_enhanced_with_bytes(
+                page, _to_page_bbox(cand_bbox), remaining_total_bytes
+            )
+            if cand_render is not None:
+                cand_asset, cand_size, cand_raw = cand_render
+                cand_quality = figure_crop_quality_gate.assess_figure_crop_edge_quality(
+                    cand_raw, check_horizontal=True
+                )
+                if cand_quality["ok"] or len(cand_quality["reasons"]) < len(quality["reasons"]):
+                    crop_bbox = cand_bbox
+                    render_bbox = _to_page_bbox(cand_bbox)
+                    asset, asset_size, raw_png = cand_asset, cand_size, cand_raw
+                    quality = cand_quality
+                    expanded_flag = True
+
+        if not quality["ok"]:
+            full_page_bbox = [
+                float(page.rect.x0),
+                float(page.rect.y0),
+                float(page.rect.x1),
+                float(page.rect.y1),
+            ]
+            fallback_render = _render_figure_png_enhanced_with_bytes(
+                page, full_page_bbox, remaining_total_bytes
+            )
+            if fallback_render is not None:
+                asset, asset_size, raw_png = fallback_render
+                render_bbox = full_page_bbox
+                crop_fallback = "source-pdf-full-page"
+
+    return {
+        "cropBbox": crop_bbox,
+        "renderBbox": render_bbox,
+        "asset": asset,
+        "assetSize": asset_size,
+        "expanded": expanded_flag,
+        "cropFallback": crop_fallback,
+        "quality": quality,
+    }
+
+
+def extract_figures_enhanced(
+    doc: Any,
+    table_bboxes_by_page: dict[int, list[tuple[float, float, float, float]]] | None = None,
+) -> list[dict[str, Any]]:
+    """使用几何图框定位、表格排除、边缘截断门禁、安全留白扩展与原页回退提取会议论文插图。"""
     fitz = importlib.import_module("fitz")
     records: list[dict[str, Any]] = []
     seen_numbers: set[str] = set()
@@ -804,7 +931,16 @@ def extract_figures_enhanced(doc: Any) -> list[dict[str, Any]]:
                 for b in work_page.get_text("blocks", flags=fitz.TEXTFLAGS_TEXT)
                 if b[6] == 0
             ]
-            visual_rects = pdf_figure_table_extract._collect_visual_rects(work_page)
+            page_table_bboxes = pdf_figure_table_extract._collect_page_table_bboxes(
+                work_page,
+                tab_caps,
+                all_caps,
+                text_blocks,
+                extracted_bboxes=(table_bboxes_by_page or {}).get(page_num),
+            )
+            visual_rects = pdf_figure_table_extract._collect_visual_rects(
+                work_page, table_zones=page_table_bboxes
+            )
             if not visual_rects:
                 continue
             for cap in fig_caps:
@@ -813,23 +949,22 @@ def extract_figures_enhanced(doc: Any) -> list[dict[str, Any]]:
                 num_key = str(cap["number"]).upper()
                 if num_key in seen_numbers:
                     continue
-                crop_bbox = pdf_figure_table_extract._extract_figure_crop_bbox(
-                    work_page, cap, all_caps, text_blocks, visual_rects
+                resolved = _resolve_figure_crop_with_quality_gate(
+                    work_page,
+                    page,
+                    cap,
+                    all_caps,
+                    text_blocks,
+                    visual_rects,
+                    page_table_bboxes,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    remaining_total_bytes=MAX_TOTAL_FIGURE_ASSET_BYTES - total_asset_bytes,
                 )
-                if crop_bbox is None:
+                if resolved is None:
                     continue
-                render_bbox = [
-                    crop_bbox[0] + offset_x,
-                    crop_bbox[1] + offset_y,
-                    crop_bbox[2] + offset_x,
-                    crop_bbox[3] + offset_y,
-                ]
-                rendered = _render_figure_png_enhanced(
-                    page, render_bbox, MAX_TOTAL_FIGURE_ASSET_BYTES - total_asset_bytes
-                )
-                if rendered is None:
-                    continue
-                asset, asset_size = rendered
+                asset = resolved["asset"]
+                asset_size = resolved["assetSize"]
                 total_asset_bytes += asset_size
                 seen_numbers.add(num_key)
                 ordinal = len(records) + 1
@@ -1083,8 +1218,8 @@ def extract_structures_enhanced(
             try:
                 if doc.needs_pass:
                     raise ConferencePdfExtractionError("encrypted PDFs are unsupported")
-                tables = extract_tables_enhanced(doc, pdf_sha)
-                figures = extract_figures_enhanced(doc)
+                tables, table_bboxes_by_page = extract_tables_enhanced_with_bboxes(doc, pdf_sha)
+                figures = extract_figures_enhanced(doc, table_bboxes_by_page=table_bboxes_by_page)
                 formulas = _extract_formulas_enhanced(doc, visual_audit, format_reference)
                 return _json_safe_deep({
                     "tables": tables,

@@ -29,6 +29,7 @@ const recoverySha256 = value => /^[a-f0-9]{64}$/.test(String(value || ''));
 const stableFingerprint = value => sha256(JSON.stringify(canonical(value)));
 const MAX_AUTHOR_SOURCE_HTML_BYTES = 8 * 1024 * 1024;
 const AUTHOR_VERIFICATION_CACHE_MAX_ENTRIES = 256;
+const PDF_PAGE1_AUTHOR_CACHE_MAX_ENTRIES = 4096;
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 
 const htmlAuthorSourceCache = new Map();
@@ -2410,11 +2411,136 @@ function extractPdfPage1AuthorsSync(pdfBytes, options = {}) {
     try {
         const parsed = JSON.parse(stdout);
         const valid = validatePdfPage1AuthorEvidence(parsed, pdfSha) && parsed.contract === requestedContract ? parsed : null;
-        setBoundedCacheEntry(pdfPage1AuthorCache, cacheKey, valid ? structuredClone(valid) : null);
+        setBoundedCacheEntry(pdfPage1AuthorCache, cacheKey, valid ? structuredClone(valid) : null, PDF_PAGE1_AUTHOR_CACHE_MAX_ENTRIES);
         return valid ? structuredClone(valid) : null;
     } catch (_) {
         return null;
     }
+}
+
+function primePdfPage1AuthorCache(entries = []) {
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
+    let primed = 0;
+    for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const contract = entry.contract || PDF_PAGE1_AUTHOR_CONTRACT;
+        const pdfSha = entry.pdfSha256;
+        if (!PDF_PAGE1_AUTHOR_CONTRACTS.has(contract) || !recoverySha256(pdfSha)) continue;
+        const evidence = entry.evidence === undefined ? entry.result : entry.evidence;
+        if (evidence !== null) {
+            if (!validatePdfPage1AuthorEvidence(evidence, pdfSha) || evidence.contract !== contract) continue;
+        }
+        setBoundedCacheEntry(
+            pdfPage1AuthorCache,
+            `${contract}:${pdfSha}`,
+            evidence === null ? null : structuredClone(evidence),
+            PDF_PAGE1_AUTHOR_CACHE_MAX_ENTRIES
+        );
+        primed++;
+    }
+    return primed;
+}
+
+function extractPdfPage1AuthorsBatchSync(items = [], options = {}) {
+    const requestedContract = options?.contract || PDF_PAGE1_AUTHOR_CONTRACT;
+    if (!PDF_PAGE1_AUTHOR_CONTRACTS.has(requestedContract)) {
+        throw new Error(`Unsupported PDF page-1 author contract: ${requestedContract}`);
+    }
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const resultsByKey = new Map();
+    const pending = [];
+    const seenPending = new Set();
+    for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const pdfPath = item.pdfPath;
+        const expectedPdfSha256 = item.expectedPdfSha256;
+        const contract = item.contract || requestedContract;
+        if (!PDF_PAGE1_AUTHOR_CONTRACTS.has(contract)) {
+            throw new Error(`Unsupported PDF page-1 author contract: ${contract}`);
+        }
+        if (typeof pdfPath !== 'string' || !path.isAbsolute(pdfPath) || !recoverySha256(expectedPdfSha256)) continue;
+        const cacheKey = `${contract}:${expectedPdfSha256}`;
+        const cached = getBoundedCacheEntry(pdfPage1AuthorCache, cacheKey);
+        if (cached !== undefined) {
+            resultsByKey.set(cacheKey, {
+                pdfSha256: expectedPdfSha256,
+                contract,
+                evidence: cached === null ? null : structuredClone(cached)
+            });
+            continue;
+        }
+        if (seenPending.has(cacheKey)) continue;
+        seenPending.add(cacheKey);
+        pending.push({ pdfPath, expectedPdfSha256, contract, cacheKey });
+    }
+    if (pending.length > 0) {
+        const rootDir = path.resolve(__dirname, '..', '..');
+        const runner = path.join(rootDir, 'scripts', 'python-runtime.sh');
+        const script = path.join(rootDir, 'scripts', 'pdf_author_extract_batch.py');
+        const childEnv = { ...process.env };
+        delete childEnv.PYTHONSTARTUP;
+        delete childEnv.PYTHONPATH;
+        delete childEnv.NODE_OPTIONS;
+        const maxWorkers = Number.isInteger(options?.maxWorkers) && options.maxWorkers >= 1
+            ? Math.min(10, options.maxWorkers)
+            : Math.min(8, Math.max(1, os.cpus().length || 4), pending.length);
+        const requestPayload = JSON.stringify({
+            contract: requestedContract,
+            maxWorkers,
+            tasks: pending.map(({ pdfPath, expectedPdfSha256, contract }) => ({
+                pdfPath,
+                expectedPdfSha256,
+                contract
+            }))
+        });
+        let stdout = '';
+        try {
+            stdout = childProcess.execFileSync('bash', [runner, script], {
+                cwd: rootDir,
+                env: childEnv,
+                input: requestPayload,
+                stdio: ['pipe', 'pipe', 'pipe'],
+                encoding: 'utf8',
+                timeout: 300000,
+                maxBuffer: 64 * 1024 * 1024
+            });
+        } catch (error) {
+            if (error && error.code === 'TEST_TMP_WRITE_GUARD') throw error;
+            return [...resultsByKey.values()];
+        }
+        if (stdout) {
+            try {
+                const parsed = JSON.parse(stdout);
+                const returned = Array.isArray(parsed?.results) ? parsed.results : [];
+                for (const row of returned) {
+                    const idx = row?.index;
+                    if (!Number.isInteger(idx) || idx < 0 || idx >= pending.length) continue;
+                    const wanted = pending[idx];
+                    if (row.pdfSha256 !== wanted.expectedPdfSha256 || row.contract !== wanted.contract) continue;
+                    const rawEvidence = row.result ?? null;
+                    const valid = rawEvidence === null
+                        ? null
+                        : (validatePdfPage1AuthorEvidence(rawEvidence, wanted.expectedPdfSha256)
+                            && rawEvidence.contract === wanted.contract ? rawEvidence : null);
+                    if (rawEvidence !== null && valid === null) continue;
+                    setBoundedCacheEntry(
+                        pdfPage1AuthorCache,
+                        wanted.cacheKey,
+                        valid === null ? null : structuredClone(valid),
+                        PDF_PAGE1_AUTHOR_CACHE_MAX_ENTRIES
+                    );
+                    resultsByKey.set(wanted.cacheKey, {
+                        pdfSha256: wanted.expectedPdfSha256,
+                        contract: wanted.contract,
+                        evidence: valid === null ? null : structuredClone(valid)
+                    });
+                }
+            } catch (_) {
+                // Fall back cleanly to on-demand extraction if batch payload is malformed.
+            }
+        }
+    }
+    return [...resultsByKey.values()];
 }
 
 function scoreAlignedAffiliationQuality(names, alignment, knownAuthorNames) {
@@ -3849,5 +3975,6 @@ module.exports = {
     METADATA_AUTHOR_SEPARATORS,
     clearReaderAuthorVerificationCaches, getReaderAuthorVerificationCacheStats,
     canRetainAuthorSourceHtml, retainAuthorSourceHtml, extractAuthorHeaderHtml, retainAuthorSourceHeaderHtml, replayHtmlReaderAuthors,
-    validatePdfPage1AuthorEvidence, extractPdfPage1AuthorsSync
+    validatePdfPage1AuthorEvidence, extractPdfPage1AuthorsSync,
+    primePdfPage1AuthorCache, extractPdfPage1AuthorsBatchSync
 };

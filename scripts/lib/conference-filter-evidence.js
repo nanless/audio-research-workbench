@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY, inspectFileLockState,
     withFileLockSync, withFileLock } = require('./file-lock.js');
-const { fork, spawnSync } = require('node:child_process');
+const { fork, spawn, spawnSync } = require('node:child_process');
 const discoveryApi = require('./conference-discovery.js');
 const ledgerApi = require('./conference-source-ledger.js');
 const paperIdentity = require('./paper-identity.js');
@@ -594,6 +594,532 @@ const TEXT_ONLY_EXTRACTOR_PYTHON = [
     '    raise SystemExit(1)'
 ].join('\n');
 
+const PERSISTENT_EVIDENCE_WORKER_PYTHON = [
+    'import json, os, sys',
+    'from pathlib import Path',
+    'scripts_dir = sys.argv[1]',
+    'sys.path.insert(0, scripts_dir)',
+    'import conference_extractor as ce',
+    'from runtime_guard import require_external_runtime',
+    'require_external_runtime("conference-filter-evidence-extract.py")',
+    'ARTIFACT_CONTRACT = "conference-filter-text-only-artifacts-v1"',
+    'RECEIPT_CONTRACT = "conference-filter-text-only-extraction-receipt-v1"',
+    'VERIFICATION_CONTRACT = "conference-filter-text-only-extraction-verification-v1"',
+    'EXTRACTOR_NAME = "audio-paper-digest-conference-text-only"',
+    'def compute_text_only_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes):',
+    '    request = ce.validate_request(ce._strict_json_object(manifest_bytes, "manifest"), manifest_name)',
+    '    metadata = ce._strict_json_object(metadata_bytes, "metadata")',
+    '    metadata_sha = ce.sha256_bytes(metadata_bytes)',
+    '    if metadata_sha != request["source"]["metadata"]["sha256"]:',
+    '        raise ce._fail("metadata SHA-256 differs from extraction request")',
+    '    ce._validate_metadata_identity(metadata, request)',
+    '    pdf_sha = ce.sha256_bytes(pdf_bytes)',
+    '    if pdf_sha != request["source"]["pdf"]["sha256"]:',
+    '        raise ce._fail("PDF SHA-256 differs from extraction request")',
+    '    if not pdf_bytes.startswith(b"%PDF-"):',
+    '        raise ce._fail("PDF source does not have a standard PDF header")',
+    '    backend = ce.load_pypdf_backend(request)',
+    '    options = dict(request["options"])',
+    '    extraction_error = None',
+    '    pages = None',
+    '    try:',
+    '        pages = backend.extract_pages(pdf_bytes)',
+    '    except ce.ConferenceExtractionError as exc:',
+    '        extraction_error = exc',
+    '    except Exception as exc:',
+    '        extraction_error = ce.ConferencePdfExtractionError(str(exc))',
+    '    text_bytes = None',
+    '    artifact_bytes = None',
+    '    page_count = None',
+    '    non_whitespace = None',
+    '    status = "blocked"',
+    '    blocked_reason = None',
+    '    if pages is not None:',
+    '        if not isinstance(pages, list) or len(pages) > ce.MAX_PAGES:',
+    '            pages = None',
+    '            extraction_error = ce.ConferencePdfExtractionError("PDF backend returned an invalid page collection")',
+    '        elif not pages:',
+    '            extraction_error = ce.ConferencePdfExtractionError("PDF contains no pages")',
+    '        else:',
+    '            pages = [ce._normalize_page_text(p) for p in pages]',
+    '            text_bytes, ranges = ce._page_ranges(pages)',
+    '            page_count = len(pages)',
+    '            non_whitespace = sum(1 for ch in text_bytes.decode("utf-8") if not ch.isspace())',
+    '            if len(text_bytes) > ce.MAX_DERIVED_BYTES:',
+    '                extraction_error = ce.ConferencePdfExtractionError(f"extracted text exceeds derived limit: {len(text_bytes)}")',
+    '                text_bytes = None',
+    '            else:',
+    '                minimum_chars = options["minimumTextCharacters"]',
+    '                short = non_whitespace < minimum_chars',
+    '                status = "blocked" if short else "ready"',
+    '                blocked_reason = ({"code": "TEXT_TOO_SHORT", "message": f"extracted non-whitespace text is below {minimum_chars} characters: actual {non_whitespace}"} if short else None)',
+    '                artifact = {',
+    '                    "contract": ARTIFACT_CONTRACT,',
+    '                    "mode": "text-only",',
+    '                    "offsetUnit": ce.OFFSET_UNIT,',
+    '                    "flattenedTextSha256": ce.sha256_bytes(text_bytes),',
+    '                    "pages": ranges,',
+    '                }',
+    '                artifact["payloadSha256"] = ce.sha256_bytes(ce._compact_json_bytes(artifact))',
+    '                artifact_bytes = ce._json_bytes(artifact)',
+    '    if pages is None or (extraction_error is not None and artifact_bytes is None):',
+    '        status = "blocked"',
+    '        blocked_reason = blocked_reason or {"code": "PDF_EXTRACTION_FAILED", "message": str(extraction_error or "PDF extraction failed")}',
+    '    text_desc = None if text_bytes is None else {"file": request["outputs"]["textFile"], "sha256": ce.sha256_bytes(text_bytes), "utf8Bytes": len(text_bytes), "nonWhitespaceCharacters": non_whitespace}',
+    '    art_desc = None if artifact_bytes is None else {"file": request["outputs"]["artifactsFile"], "sha256": ce.sha256_bytes(artifact_bytes)}',
+    '    receipt_body = {',
+    '        "contract": RECEIPT_CONTRACT,',
+    '        "mode": "text-only",',
+    '        "status": status,',
+    '        "textReplayable": status == "ready",',
+    '        "structuredReplayable": False,',
+    '        "paperId": request["paperId"],',
+    '        "sourceIdentity": request["sourceIdentity"],',
+    '        "request": {"file": manifest_name, "sha256": ce.sha256_bytes(manifest_bytes)},',
+    '        "source": {',
+    '            "metadata": {**request["source"]["metadata"], "sha256": metadata_sha},',
+    '            "pdf": {**request["source"]["pdf"], "sha256": pdf_sha},',
+    '        },',
+    '        "extractor": {',
+    '            "name": EXTRACTOR_NAME,',
+    '            "implementationSha256": ce.extractor_implementation_sha256(),',
+    '            "backend": {"name": backend.name, "version": backend.version},',
+    '        },',
+    '        "options": options,',
+    '        "pageCount": page_count,',
+    '        "text": text_desc,',
+    '        "artifacts": art_desc,',
+    '        "blockedReason": blocked_reason,',
+    '    }',
+    '    receipt = ce._build_receipt(receipt_body)',
+    '    receipt_bytes = ce._json_bytes(receipt)',
+    '    outputs = {}',
+    '    if text_bytes is not None and artifact_bytes is not None:',
+    '        outputs["textFile"] = (request["outputs"]["textFile"], text_bytes)',
+    '        outputs["artifactsFile"] = (request["outputs"]["artifactsFile"], artifact_bytes)',
+    '    outputs["receiptFile"] = (request["outputs"]["receiptFile"], receipt_bytes)',
+    '    return request, status, receipt, outputs',
+    'def make_text_only_verification(request, status, receipt, manifest_bytes, metadata_bytes, pdf_bytes, outputs):',
+    '    text_sha = ce.sha256_bytes(outputs["textFile"][1]) if "textFile" in outputs else None',
+    '    art_sha = ce.sha256_bytes(outputs["artifactsFile"][1]) if "artifactsFile" in outputs else None',
+    '    receipt_file_sha = ce.sha256_bytes(outputs["receiptFile"][1])',
+    '    if status == "blocked":',
+    '        body = {',
+    '            **ce._header_for_request(request, "conference-pdf-extraction-blocked-verification", "verified-unavailable-text"),',
+    '            "status": "verified-blocked",',
+    '            "paperId": request["paperId"],',
+    '            "sourceIdentity": request["sourceIdentity"],',
+    '            "blockedReason": dict(receipt["blockedReason"]),',
+    '            "requestSha256": ce.sha256_bytes(manifest_bytes),',
+    '            "metadataSha256": ce.sha256_bytes(metadata_bytes),',
+    '            "pdfSha256": ce.sha256_bytes(pdf_bytes),',
+    '            "textSha256": text_sha,',
+    '            "artifactsSha256": art_sha,',
+    '            "receiptFileSha256": receipt_file_sha,',
+    '            "receiptSha256": receipt["receiptSha256"],',
+    '        }',
+    '        return {**body, "verificationSha256": ce._stable_hash(body)}',
+    '    body = {',
+    '        "contract": VERIFICATION_CONTRACT,',
+    '        "status": "verified",',
+    '        "paperId": request["paperId"],',
+    '        "sourceIdentity": request["sourceIdentity"],',
+    '        "requestSha256": ce.sha256_bytes(manifest_bytes),',
+    '        "metadataSha256": ce.sha256_bytes(metadata_bytes),',
+    '        "pdfSha256": ce.sha256_bytes(pdf_bytes),',
+    '        "textSha256": text_sha,',
+    '        "artifactsSha256": art_sha,',
+    '        "receiptFileSha256": receipt_file_sha,',
+    '        "receiptSha256": receipt["receiptSha256"],',
+    '    }',
+    '    return {**body, "verificationSha256": ce._stable_hash(body)}',
+    'def handle_text_only(mode, manifest_name, item_root_raw):',
+    '    root_fd = ce._open_root(Path(item_root_raw))',
+    '    try:',
+    '        manifest_bytes = ce._read_regular_single_link(root_fd, manifest_name, ce.MAX_MANIFEST_BYTES, "manifest")',
+    '        req_preview = ce.validate_request(ce._strict_json_object(manifest_bytes, "manifest"), manifest_name)',
+    '        metadata_bytes = ce._read_regular_single_link(root_fd, req_preview["source"]["metadata"]["file"], ce.MAX_METADATA_BYTES, "metadata")',
+    '        pdf_bytes = ce._read_regular_single_link(root_fd, req_preview["source"]["pdf"]["file"], ce.MAX_PDF_BYTES, "PDF")',
+    '        request, status, receipt, outputs = compute_text_only_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes)',
+    '        if mode == "apply":',
+    '            for output_name in request["outputs"].values():',
+    '                try:',
+    '                    os.stat(output_name, dir_fd=root_fd, follow_symlinks=False)',
+    '                except FileNotFoundError:',
+    '                    continue',
+    '                raise ce._fail(f"output already exists: {output_name}")',
+    '            ordered = [outputs[k] for k in ("textFile", "artifactsFile", "receiptFile") if k in outputs]',
+    '            ce._reserve_and_write(root_fd, ordered)',
+    '        elif mode == "verify":',
+    '            for key, output_name in request["outputs"].items():',
+    '                if key in outputs:',
+    '                    current = ce._read_regular_single_link(root_fd, output_name, ce.MAX_DERIVED_BYTES, f"existing {key}")',
+    '                    if current != outputs[key][1]:',
+    '                        raise ce._fail(f"existing {key} differs from fresh text-only extraction replay")',
+    '                else:',
+    '                    try:',
+    '                        os.stat(output_name, dir_fd=root_fd, follow_symlinks=False)',
+    '                    except FileNotFoundError:',
+    '                        continue',
+    '                    raise ce._fail(f"text-only extraction has unexpected output: {output_name}")',
+    '        else:',
+    '            raise ce._fail(f"unsupported mode: {mode}")',
+    '    finally:',
+    '        os.close(root_fd)',
+    '    return make_text_only_verification(request, status, receipt, manifest_bytes, metadata_bytes, pdf_bytes, outputs)',
+    'def handle_full(mode, manifest_name, item_root_raw):',
+    '    root = Path(item_root_raw)',
+    '    if not root.is_absolute():',
+    '        raise ce._fail("source root must be absolute")',
+    '    if mode == "apply":',
+    '        result = ce.run_extraction(manifest_name, apply=True, source_root=root)',
+    '        if result["status"] == "blocked":',
+    '            return ce.verify_blocked_extraction(manifest_name, source_root=root)',
+    '        return ce.verify_extraction(manifest_name, source_root=root)',
+    '    if mode == "verify":',
+    '        try:',
+    '            return ce.verify_extraction(manifest_name, source_root=root)',
+    '        except ce.ConferenceExtractionError as ready_err:',
+    '            try:',
+    '                return ce.verify_blocked_extraction(manifest_name, source_root=root)',
+    '            except ce.ConferenceExtractionError:',
+    '                raise ready_err',
+    '    raise ce._fail(f"unsupported mode: {mode}")',
+    'for raw_line in sys.stdin:',
+    '    line = raw_line.strip()',
+    '    if not line:',
+    '        continue',
+    '    req_id = None',
+    '    try:',
+    '        req = json.loads(line)',
+    '        req_id = req.get("id")',
+    '        ev_mode = req.get("evidenceMode", "text-only")',
+    '        mode = req.get("mode")',
+    '        manifest_name = req.get("manifest", "request.json")',
+    '        item_root_raw = req.get("itemRoot")',
+    '        if ev_mode == "text-only":',
+    '            res = handle_text_only(mode, manifest_name, item_root_raw)',
+    '        elif ev_mode == "full":',
+    '            res = handle_full(mode, manifest_name, item_root_raw)',
+    '        else:',
+    '            raise ce._fail(f"unsupported evidenceMode: {ev_mode}")',
+    '        sys.stdout.write(json.dumps({"id": req_id, "ok": True, "result": res}, ensure_ascii=False, separators=(",", ":")) + "\\n")',
+    '    except Exception as exc:',
+    '        sys.stdout.write(json.dumps({"id": req_id, "ok": False, "error": str(exc)}, ensure_ascii=False, separators=(",", ":")) + "\\n")',
+    '    sys.stdout.flush()',
+].join('\n');
+
+const EVIDENCE_WORKER_DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
+const EVIDENCE_SYNC_BATCH_SIZE = 16;
+
+function resolveVerifiedFullExtraction(itemRoot, verification) {
+    if (verification.status === 'verified-blocked') return blockedSnapshot(itemRoot, verification);
+    const handle = extractionApi.loadExtractionHandle(itemRoot, 'extraction-receipt.json', { replay: false });
+    const snap = extractionApi.extractionHandleSnapshot(handle);
+    if (stableHash(verification) !== stableHash(snap.verification)) {
+        fail('batched full extraction verification does not match local receipt binding');
+    }
+    return { status: 'ready', ...snap };
+}
+
+function runBatchExtractorHelperSync(jobs) {
+    if (!Array.isArray(jobs) || !jobs.length) return [];
+    const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
+    const scriptsDir = path.resolve(__dirname, '..');
+    const input = `${jobs.map((job, index) => JSON.stringify({
+        id: index,
+        mode: job.mode,
+        evidenceMode: normalizeEvidenceMode(job.evidenceMode),
+        manifest: job.manifest || 'request.json',
+        itemRoot: job.itemRoot
+    })).join('\n')}\n`;
+    const child = spawnSync('bash', [runtime, '-c', PERSISTENT_EVIDENCE_WORKER_PYTHON, scriptsDir], {
+        cwd: path.resolve(__dirname, '..', '..'),
+        encoding: 'utf8',
+        input,
+        timeout: Math.max(EVIDENCE_WORKER_DEFAULT_TIMEOUT_MS, jobs.length * 60_000),
+        maxBuffer: Math.max(16 * 1024 * 1024, jobs.length * 256 * 1024),
+        env: extractorEnvironment(),
+        stdio: ['pipe', 'pipe', 'pipe']
+    });
+    if (child.status !== 0) {
+        fail(`pinned batched extractor failed: ${String(child.stderr || child.error?.message || '').trim().split(/\r?\n/).at(-1)}`);
+    }
+    const lines = String(child.stdout || '').split(/\r?\n/).filter(Boolean);
+    if (lines.length !== jobs.length) {
+        fail(`pinned batched extractor returned ${lines.length} responses for ${jobs.length} jobs`);
+    }
+    const byId = new Map();
+    for (const line of lines) {
+        let parsed;
+        try { parsed = JSON.parse(line); }
+        catch { fail('pinned batched extractor returned invalid NDJSON line'); }
+        byId.set(parsed.id, parsed);
+    }
+    return jobs.map((_job, index) => {
+        const entry = byId.get(index);
+        if (!entry) fail(`pinned batched extractor missed response for job ${index}`);
+        return entry;
+    });
+}
+
+function createEvidencePythonWorkerPool({
+    size = 1,
+    timeoutMs = EVIDENCE_WORKER_DEFAULT_TIMEOUT_MS,
+    spawnFn = spawn
+} = {}) {
+    const poolSize = Math.max(1, Math.min(MAX_CONCURRENCY, Number(size) || 1));
+    const runtime = path.resolve(__dirname, '..', 'python-runtime.sh');
+    const scriptsDir = path.resolve(__dirname, '..');
+    const cwd = path.resolve(__dirname, '..', '..');
+    const workers = [];
+    const idleWorkers = [];
+    const waitQueue = [];
+    let closed = false;
+    let nextJobId = 1;
+    const metrics = { spawns: 0, jobsCompleted: 0, jobsFailed: 0 };
+
+    function createWorker() {
+        const child = spawnFn('bash', [runtime, '-c', PERSISTENT_EVIDENCE_WORKER_PYTHON, scriptsDir], {
+            cwd,
+            env: extractorEnvironment(),
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+        metrics.spawns += 1;
+        const worker = {
+            child,
+            alive: true,
+            busy: false,
+            buffer: '',
+            stderrTail: '',
+            currentJob: null
+        };
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', chunk => {
+            worker.stderrTail = (worker.stderrTail + chunk).slice(-4000);
+        });
+        child.stdout.on('data', chunk => {
+            worker.buffer += chunk;
+            let nl;
+            while ((nl = worker.buffer.indexOf('\n')) !== -1) {
+                const line = worker.buffer.slice(0, nl).trim();
+                worker.buffer = worker.buffer.slice(nl + 1);
+                if (!line) continue;
+                const active = worker.currentJob;
+                if (!active) continue;
+                worker.currentJob = null;
+                clearTimeout(active.timer);
+                let parsed;
+                try {
+                    parsed = JSON.parse(line);
+                } catch {
+                    metrics.jobsFailed += 1;
+                    killWorker(worker);
+                    active.reject(Object.assign(new Error('Conference filter evidence rejected: persistent Python worker returned invalid NDJSON'), {
+                        code: 'CONFERENCE_FILTER_EVIDENCE_INTEGRITY'
+                    }));
+                    pumpQueue();
+                    break;
+                }
+                if (!parsed || typeof parsed !== 'object' || parsed.id !== active.id) {
+                    metrics.jobsFailed += 1;
+                    killWorker(worker);
+                    active.reject(Object.assign(new Error('Conference filter evidence rejected: persistent Python worker response ID mismatch'), {
+                        code: 'CONFERENCE_FILTER_EVIDENCE_INTEGRITY'
+                    }));
+                    pumpQueue();
+                    break;
+                }
+                if (parsed.ok) {
+                    metrics.jobsCompleted += 1;
+                    active.resolve(parsed.result);
+                } else {
+                    metrics.jobsFailed += 1;
+                    active.reject(Object.assign(new Error(`Conference filter evidence rejected: pinned worker extractor failed: ${parsed.error || 'unknown error'}`), {
+                        code: 'CONFERENCE_FILTER_EVIDENCE_INTEGRITY'
+                    }));
+                }
+                if (worker.alive && !closed) releaseWorker(worker);
+            }
+        });
+        const onDeath = reason => {
+            if (!worker.alive) return;
+            worker.alive = false;
+            const idx = idleWorkers.indexOf(worker);
+            if (idx !== -1) idleWorkers.splice(idx, 1);
+            try { worker.child.stdin?.destroy(); } catch {}
+            try { worker.child.kill('SIGKILL'); } catch {}
+            const active = worker.currentJob;
+            if (active) {
+                worker.currentJob = null;
+                clearTimeout(active.timer);
+                metrics.jobsFailed += 1;
+                const detail = worker.stderrTail.trim().split(/\r?\n/).at(-1) || reason;
+                active.reject(Object.assign(new Error(`Conference filter evidence rejected: persistent Python worker exited unexpectedly (${detail})`), {
+                    code: 'CONFERENCE_FILTER_EVIDENCE_INTEGRITY'
+                }));
+            }
+            pumpQueue();
+        };
+        if (child.stdin && typeof child.stdin.on === 'function') {
+            child.stdin.on('error', error => onDeath(error.message));
+        }
+        child.once('error', error => onDeath(error.message));
+        child.once('close', (code, signal) => onDeath(signal || `code ${code}`));
+        workers.push(worker);
+        return worker;
+    }
+
+    function killWorker(worker) {
+        worker.alive = false;
+        const idx = idleWorkers.indexOf(worker);
+        if (idx !== -1) idleWorkers.splice(idx, 1);
+        try { worker.child.stdin.destroy(); } catch {}
+        try { worker.child.kill('SIGKILL'); } catch {}
+    }
+
+    function dispatchToWorker(worker, job) {
+        worker.busy = true;
+        worker.currentJob = job;
+        job.timer = setTimeout(() => {
+            if (worker.currentJob !== job) return;
+            worker.currentJob = null;
+            metrics.jobsFailed += 1;
+            killWorker(worker);
+            job.reject(Object.assign(new Error(`Conference filter evidence rejected: persistent Python worker timed out after ${timeoutMs}ms`), {
+                code: 'CONFERENCE_FILTER_EVIDENCE_TIMEOUT'
+            }));
+            pumpQueue();
+        }, timeoutMs);
+        try {
+            worker.child.stdin.write(`${JSON.stringify({
+                id: job.id,
+                mode: job.mode,
+                evidenceMode: job.evidenceMode,
+                manifest: job.manifest,
+                itemRoot: job.itemRoot
+            })}\n`);
+        } catch (error) {
+            if (worker.currentJob !== job) return;
+            clearTimeout(job.timer);
+            worker.currentJob = null;
+            metrics.jobsFailed += 1;
+            killWorker(worker);
+            job.reject(Object.assign(new Error(`Conference filter evidence rejected: persistent Python worker write failed: ${error.message}`), {
+                code: 'CONFERENCE_FILTER_EVIDENCE_INTEGRITY'
+            }));
+            pumpQueue();
+        }
+    }
+
+    function releaseWorker(worker) {
+        worker.busy = false;
+        if (closed || !worker.alive) return;
+        const next = waitQueue.shift();
+        if (next) {
+            dispatchToWorker(worker, next);
+        } else {
+            idleWorkers.push(worker);
+        }
+    }
+
+    function pumpQueue() {
+        while (!closed && waitQueue.length) {
+            const idle = idleWorkers.pop();
+            if (idle && idle.alive) {
+                dispatchToWorker(idle, waitQueue.shift());
+                continue;
+            }
+            const aliveCount = workers.filter(w => w.alive).length;
+            if (aliveCount < poolSize) {
+                const fresh = createWorker();
+                dispatchToWorker(fresh, waitQueue.shift());
+                continue;
+            }
+            break;
+        }
+    }
+
+    function runJob({ itemRoot, mode, evidenceMode = DEFAULT_EVIDENCE_MODE, manifest = 'request.json' }) {
+        const resolvedMode = normalizeEvidenceMode(evidenceMode);
+        if (closed) return Promise.reject(new Error('Conference filter evidence rejected: persistent worker pool is closed'));
+        return new Promise((resolve, reject) => {
+            waitQueue.push({
+                id: nextJobId++,
+                itemRoot,
+                mode,
+                evidenceMode: resolvedMode,
+                manifest,
+                resolve,
+                reject,
+                timer: null
+            });
+            pumpQueue();
+        });
+    }
+
+    async function extractItem(itemRoot, evidenceMode = DEFAULT_EVIDENCE_MODE) {
+        const resolvedMode = normalizeEvidenceMode(evidenceMode);
+        const result = await runJob({ itemRoot, mode: 'apply', evidenceMode: resolvedMode });
+        if (resolvedMode === 'text-only') {
+            if (result.status === 'verified-blocked') return blockedSnapshot(itemRoot, result);
+            return loadTextOnlyExtraction(itemRoot, { replay: false, verification: result });
+        }
+        return resolveVerifiedFullExtraction(itemRoot, result);
+    }
+
+    async function verifyItem(itemRoot) {
+        if (isTextOnlyExtractionBundle(itemRoot)) {
+            const result = await runJob({ itemRoot, mode: 'verify', evidenceMode: 'text-only' });
+            if (result.status === 'verified-blocked') return blockedSnapshot(itemRoot, result);
+            return loadTextOnlyExtraction(itemRoot, { replay: false, verification: result });
+        }
+        const result = await runJob({ itemRoot, mode: 'verify', evidenceMode: 'full' });
+        return resolveVerifiedFullExtraction(itemRoot, result);
+    }
+
+    async function close() {
+        if (closed) return;
+        closed = true;
+        while (waitQueue.length) {
+            const dropped = waitQueue.shift();
+            dropped.reject(new Error('Conference filter evidence rejected: persistent worker pool closed'));
+        }
+        await Promise.all(workers.map(worker => new Promise(resolve => {
+            if (!worker.alive) return resolve();
+            let settled = false;
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(killTimer);
+                resolve();
+            };
+            const killTimer = setTimeout(() => {
+                if (worker.currentJob) {
+                    const active = worker.currentJob;
+                    worker.currentJob = null;
+                    clearTimeout(active.timer);
+                    active.reject(new Error('Conference filter evidence rejected: persistent worker pool closed'));
+                }
+                killWorker(worker);
+                done();
+            }, 3000);
+            if (typeof killTimer.unref === 'function') killTimer.unref();
+            worker.child.once('close', done);
+            try { worker.child.stdin.end(); } catch { killWorker(worker); done(); }
+        })));
+    }
+
+    return {
+        runJob,
+        extractItem,
+        verifyItem,
+        close,
+        stats: () => ({ ...metrics, poolSize, aliveWorkers: workers.filter(w => w.alive).length })
+    };
+}
+
 function normalizeEvidenceMode(value) {
     const mode = value === undefined || value === null ? DEFAULT_EVIDENCE_MODE : String(value);
     if (!EVIDENCE_MODES.has(mode)) fail(`evidenceMode must be one of ${[...EVIDENCE_MODES].join(', ')}`);
@@ -1151,6 +1677,52 @@ function evidenceRunResult(runRoot, state, processed) {
     const completed = finalize(runRoot, state);
     return { status: completed ? 'complete' : 'pending', ...summary(state), processed };
 }
+function stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, now }) {
+    const replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+    if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) fail(`member PDF is not one exact discovery match: ${member.paperId}`);
+    const itemRoot = itemRootFor(runRoot, member.itemName, true);
+    if (fs.readdirSync(itemRoot).length) {
+        const receiptFile = direct(itemRoot, 'evidence-receipt.json');
+        if (fs.existsSync(receiptFile)) {
+            const loaded = readJson(receiptFile, 'recoverable evidence receipt');
+            const receipt = validateEvidenceReceipt(loaded.value, { runId: state.binding.runId,
+                paperId: member.paperId, sourceIdentity: member.sourceIdentity, locator: state.locator });
+            const recovered = { ...member, status: receipt.evidence.status, receiptFileSha256: loaded.sha256,
+                receiptSha256: receipt.receiptSha256, evidenceSha256: receipt.evidence.sha256 };
+            verifyCompletedMember({ runRoot, state, member: recovered, snapshot, discoveryHandle });
+            return {
+                action: 'recovered',
+                result: { status: recovered.status, receiptFileSha256: recovered.receiptFileSha256,
+                    receiptSha256: recovered.receiptSha256, evidenceSha256: recovered.evidenceSha256 }
+            };
+        }
+        const names = fs.readdirSync(itemRoot).sort();
+        const prefix = ['metadata.json', 'paper.pdf', 'request.json'];
+        const blocked = ['extraction-receipt.json', ...prefix].sort();
+        const ready = ['artifacts.json', 'extraction-receipt.json', ...prefix, 'text.txt'].sort();
+        if (stableHash(names) === stableHash(prefix)) {
+            validateStagedInputs({ itemRoot, state, member, snapshot, replay });
+            return { action: 'apply', itemRoot, replay };
+        }
+        if (stableHash(names) !== stableHash(blocked) && stableHash(names) !== stableHash(ready)) {
+            fail(`partial item requires operator review: ${member.paperId}`);
+        }
+        return { action: 'verify', itemRoot, replay };
+    }
+    const projection = buildSourceMetadataRecord(replay, snapshot, state);
+    const projectionBytes = jsonBytes(projection);
+    writeExclusive(direct(itemRoot, 'metadata.json'), projectionBytes);
+    const candidate = replay.match.candidates[0];
+    const pdfRoot = path.resolve(snapshot.candidateManifest.pdfRoot);
+    const sourcePdf = path.resolve(pdfRoot, ...candidate.path.split('/'));
+    if (!sourcePdf.startsWith(`${pdfRoot}${path.sep}`)) fail('discovery PDF path escaped its root');
+    const copied = copyPdf(sourcePdf, direct(itemRoot, 'paper.pdf'), candidate.sha256);
+    const copiedAt = timestamp(now);
+    const request = extractionRequestFor({ paperId: member.paperId, replay, snapshot,
+        projectionSha256: sha256(projectionBytes), pdfSha256: copied.sha256, copiedAt, state });
+    writeExclusive(direct(itemRoot, 'request.json'), jsonBytes(request));
+    return { action: 'apply', itemRoot, replay };
+}
 function prepareEvidence(options = {}) {
     const { apply, evidenceRunsRoot, runId, discoveryHandle, extract, evidenceMode } = options;
     const resolvedEvidenceMode = normalizeEvidenceMode(evidenceMode);
@@ -1167,7 +1739,55 @@ function prepareEvidence(options = {}) {
         for (const member of state.members.filter(item => item.status !== 'pending')) {
             verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle });
         }
+        const pendingIndices = state.members
+            .flatMap((item, idx) => item.status === 'pending' ? [idx] : [])
+            .slice(0, processLimit);
         let processed = 0;
+        if (!extract && pendingIndices.length >= 2) {
+            for (let start = 0; start < pendingIndices.length; start += EVIDENCE_SYNC_BATCH_SIZE) {
+                const chunkIndices = pendingIndices.slice(start, start + EVIDENCE_SYNC_BATCH_SIZE);
+                const stagedItems = [];
+                const jobs = [];
+                for (const idx of chunkIndices) {
+                    const member = state.members[idx];
+                    const prep = stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, now });
+                    if (prep.action === 'recovered') {
+                        state = saveProcessedMember(state, member, prep.result, stateFile, now);
+                        processed += 1;
+                    } else {
+                        const jobEvidenceMode = prep.action === 'verify'
+                            ? (isTextOnlyExtractionBundle(prep.itemRoot) ? 'text-only' : 'full')
+                            : resolvedEvidenceMode;
+                        stagedItems.push({ idx, member, prep, jobEvidenceMode, jobIndex: jobs.length });
+                        jobs.push({ itemRoot: prep.itemRoot, mode: prep.action, evidenceMode: jobEvidenceMode });
+                    }
+                }
+                if (!jobs.length) continue;
+                const responses = runBatchExtractorHelperSync(jobs);
+                for (const item of stagedItems) {
+                    const response = responses[item.jobIndex];
+                    if (!response.ok) {
+                        fail(`pinned batched extractor failed: ${response.error || 'unknown error'}`);
+                    }
+                    const extraction = item.jobEvidenceMode === 'text-only'
+                        ? (response.result.status === 'verified-blocked'
+                            ? blockedSnapshot(item.prep.itemRoot, response.result)
+                            : loadTextOnlyExtraction(item.prep.itemRoot, { replay: false, verification: response.result }))
+                        : resolveVerifiedFullExtraction(item.prep.itemRoot, response.result);
+                    const finished = finishMember({
+                        itemRoot: item.prep.itemRoot,
+                        state,
+                        member: state.members[item.idx],
+                        snapshot,
+                        replay: item.prep.replay,
+                        extraction
+                    });
+                    state = saveProcessedMember(state, state.members[item.idx], finished, stateFile, now);
+                    processed += 1;
+                }
+            }
+            return evidenceRunResult(runRoot, state, processed);
+        }
         while (processed < processLimit) {
             const member = state.members.find(item => item.status === 'pending');
             if (!member) break;
@@ -1179,10 +1799,8 @@ function prepareEvidence(options = {}) {
     }, LOCK_OPTIONS);
 }
 async function prepareEvidenceConcurrent(options = {}) {
-    const { apply, evidenceRunsRoot, runId, discoveryHandle, concurrency, signal, evidenceMode } = options;
+    const { apply, evidenceRunsRoot, runId, discoveryHandle, concurrency, signal, evidenceMode, workerTimeoutMs } = options;
     const resolvedEvidenceMode = normalizeEvidenceMode(evidenceMode);
-    const extract = options.extract || (itemRoot => runExtractionWorker(itemRoot, 'apply', resolvedEvidenceMode));
-    const loadExtraction = options.loadExtraction || (itemRoot => runExtractionWorker(itemRoot, 'verify', resolvedEvidenceMode));
     if (!apply || !Number.isSafeInteger(concurrency) || concurrency < 2 || concurrency > MAX_CONCURRENCY) {
         fail(`concurrent evidence requires apply with concurrency 2..${MAX_CONCURRENCY}`);
     }
@@ -1190,41 +1808,58 @@ async function prepareEvidenceConcurrent(options = {}) {
     const plan = evidenceRunPlan(options);
     const { snapshot, processLimit, now } = plan;
     const runRoot = evidenceRunRoot(evidenceRunsRoot, runId);
-    return withFileLock(path.join(runRoot, '.operation'), async () => {
-        let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
-        const replays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
-            .map(replay => [replay.sourceIdentity, replay]));
-        const completed = state.members.filter(member => member.status !== 'pending');
-        for (const [index, member] of completed.entries()) {
-            if (index % 32 === 0) {
-                await new Promise(resolve => setImmediate(resolve));
-                signal?.throwIfAborted();
-            }
-            const replay = replays.get(member.sourceIdentity);
-            if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
-            verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay });
-        }
-        const pending = state.members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
-            .slice(0, processLimit);
-        let processed = 0;
-        for (let start = 0; start < pending.length; start += concurrency) {
-            signal?.throwIfAborted();
-            const group = pending.slice(start, start + concurrency);
-            const results = await Promise.allSettled(group.map(async index =>
-                processMember({ runRoot, state, member: state.members[index], snapshot, discoveryHandle, extract, loadExtraction, now })));
-            for (const [index, result] of results.entries()) {
-                if (result.status === 'fulfilled') {
-                    state = saveProcessedMember(state, state.members[group[index]], result.value, stateFile, now);
-                    processed += 1;
+    const usePersistentPool = (!options.extract || !options.loadExtraction) && typeof spawn === 'function';
+    const workerPool = usePersistentPool
+        ? createEvidencePythonWorkerPool({
+            size: concurrency,
+            timeoutMs: workerTimeoutMs || EVIDENCE_WORKER_DEFAULT_TIMEOUT_MS
+        })
+        : null;
+    const extract = options.extract || (workerPool
+        ? (itemRoot => workerPool.extractItem(itemRoot, resolvedEvidenceMode))
+        : (itemRoot => runExtractionWorker(itemRoot, 'apply', resolvedEvidenceMode)));
+    const loadExtraction = options.loadExtraction || (workerPool
+        ? (itemRoot => workerPool.verifyItem(itemRoot))
+        : (itemRoot => runExtractionWorker(itemRoot, 'verify', resolvedEvidenceMode)));
+    try {
+        return await withFileLock(path.join(runRoot, '.operation'), async () => {
+            let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
+            const replays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
+                .map(replay => [replay.sourceIdentity, replay]));
+            const completed = state.members.filter(member => member.status !== 'pending');
+            for (const [index, member] of completed.entries()) {
+                if (index % 32 === 0) {
+                    await new Promise(resolve => setImmediate(resolve));
+                    signal?.throwIfAborted();
                 }
+                const replay = replays.get(member.sourceIdentity);
+                if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
+                verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay });
             }
-            const failed = results.find(result => result.status === 'rejected');
-            if (failed) throw failed.reason;
-        }
-        const result = evidenceRunResult(runRoot, state, processed);
-        signal?.throwIfAborted();
-        return result;
-    }, LOCK_OPTIONS);
+            const pending = state.members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
+                .slice(0, processLimit);
+            let processed = 0;
+            for (let start = 0; start < pending.length; start += concurrency) {
+                signal?.throwIfAborted();
+                const group = pending.slice(start, start + concurrency);
+                const results = await Promise.allSettled(group.map(async index =>
+                    processMember({ runRoot, state, member: state.members[index], snapshot, discoveryHandle, extract, loadExtraction, now })));
+                for (const [index, result] of results.entries()) {
+                    if (result.status === 'fulfilled') {
+                        state = saveProcessedMember(state, state.members[group[index]], result.value, stateFile, now);
+                        processed += 1;
+                    }
+                }
+                const failed = results.find(result => result.status === 'rejected');
+                if (failed) throw failed.reason;
+            }
+            const result = evidenceRunResult(runRoot, state, processed);
+            signal?.throwIfAborted();
+            return result;
+        }, LOCK_OPTIONS);
+    } finally {
+        if (workerPool) await workerPool.close();
+    }
 }
 function inspectEvidence({ evidenceRunsRoot, runId, discoveryHandle, deep = false, limit = null, extractLoader } = {}) {
     assertRunId(runId);
@@ -1313,6 +1948,7 @@ module.exports = { RUN_CONTRACT, PROJECTION_CONTRACT, RECEIPT_CONTRACT, CATALOG_
     TEXT_ONLY_ARTIFACT_CONTRACT, TEXT_ONLY_RECEIPT_CONTRACT, TEXT_ONLY_VERIFICATION_CONTRACT,
     TEXT_ONLY_EXTRACTOR_NAME, EVIDENCE_MODES, DEFAULT_EVIDENCE_MODE,
     copyFileCow, normalizeEvidenceMode, isTextOnlyExtractionBundle, loadTextOnlyExtraction,
+    createEvidencePythonWorkerPool, runBatchExtractorHelperSync,
     stableHash, locateAbstract, initialState, normalizeState, buildSourceMetadataRecord,
     locatorProfileForConference, locatorBindingForConference,
     extractionRequestFor, prepareEvidence, prepareEvidenceConcurrent, inspectEvidence, loadEvidenceHandle, evidenceHandleSnapshot,

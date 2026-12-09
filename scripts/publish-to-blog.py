@@ -2460,6 +2460,8 @@ def multimodal_review_images(
     image_payloads = []
     image_meta = []
     load_issues = []
+    crop_issues = []
+    crop_failed_urls = set()
     reused_clean_count = 0
     context_regions = _review_image_context_regions(content, image_matches)
     _resolver = globals().get('_resolve_publisher_submodule')
@@ -2542,8 +2544,9 @@ def multimodal_review_images(
             payload_data_b64 = image_payload.get('data') if isinstance(image_payload, dict) else None
             payload_sha = hashlib.sha256(str(payload_data_b64 or '').encode('ascii')).hexdigest() if payload_data_b64 else ''
             cover_expectation = _digest_cover_review_expectation(url)
-            # 硬性像素边缘截断门禁（跳过汇总封面、完整 PDF 原页及极小测试占位图）：
-            # 拦截上/下边缘切穿图框、文字或极端横条切片的残缺裁切图，防止其漏过多模态审查。
+            # 硬性像素边缘截断门禁（跳过汇总封面、完整 PDF 原页、未本地裁切的官方 arXiv HTML 原图及极小占位图）：
+            # 统一委托给 figure_crop_quality_gate.py 判定；命中本地裁切残缺时记录错误，
+            # 但不提前短路阻断同页其余图片的多模态审查。
             pub_ctx_item = publication_figure_contexts.get(url) if isinstance(publication_figure_contexts, dict) else None
             pub_display_mode = str(((pub_ctx_item or {}).get('reviewTarget') or {}).get('displayMode') or '')
             is_whole_pdf_page = (
@@ -2553,47 +2556,24 @@ def multimodal_review_images(
             )
             if payload_data_b64 and not cover_expectation and not is_whole_pdf_page:
                 try:
-                    from PIL import Image as _PILImage
-                    _raw_img_bytes = base64.b64decode(payload_data_b64, validate=True)
-                    with _PILImage.open(io.BytesIO(_raw_img_bytes)) as _pil_im:
-                        _rgb = _pil_im.convert('RGB')
-                        _w, _h = _rgb.size
-                        if _w >= 80 and _h >= 40:
-                            _px = _rgb.load()
-                            def _edge_ratio(_xs, _ys, _th):
-                                _cnt = 0
-                                _tot = 0
-                                for _yy in _ys:
-                                    for _xx in _xs:
-                                        _r, _g, _b = _px[_xx, _yy]
-                                        _tot += 1
-                                        if _r < _th or _g < _th or _b < _th:
-                                            _cnt += 1
-                                return _cnt / max(1, _tot)
-                            _l2_220 = _edge_ratio(range(min(2, _w)), range(_h), 220)
-                            _r2_220 = _edge_ratio(range(max(0, _w - 2), _w), range(_h), 220)
-                            _fullbleed = (_l2_220 > 0.25 and _r2_220 > 0.25)
-                            _t2_150 = _edge_ratio(range(_w), range(min(2, _h)), 150)
-                            _t2_220 = _edge_ratio(range(_w), range(min(2, _h)), 220)
-                            _b2_150 = _edge_ratio(range(_w), range(max(0, _h - 2), _h), 150)
-                            _t3_240 = _edge_ratio(range(_w), range(min(3, _h)), 240)
-                            _clip_reasons = []
-                            if not _fullbleed and (_t2_150 > 0.030 or _t2_220 > 0.045):
-                                _clip_reasons.append(f'顶部边缘切穿图内元素(top2_dark={_t2_150:.3f}, top2_ink={_t2_220:.3f})')
-                            if not _fullbleed and _b2_150 > 0.080:
-                                _clip_reasons.append(f'底部边缘切穿图内元素或图注(bot2_dark={_b2_150:.3f})')
-                            if (_w / _h) > 4.2 and _t3_240 > 0.15:
-                                _clip_reasons.append(f'极端窄条残切(宽高比={_w / _h:.1f}, top3_nonwhite={_t3_240:.2f})')
-                            if _clip_reasons:
-                                load_issues.append({
-                                    'severity': 'error',
-                                    'description': (
-                                        f'图片 {match_index + 1}（{url[:200]}）疑似裁切残缺：'
-                                        + '；'.join(_clip_reasons)
-                                        + '。须使用完整原图或完整 PDF 原页，不得发布被切掉上半部或下半部的残图。'
-                                    ),
-                                })
-                                continue
+                    from figure_crop_quality_gate import (
+                        assess_figure_crop_edge_quality as _assess_crop_edge,
+                        is_official_arxiv_html_figure_url as _is_official_arxiv_html_fig,
+                    )
+                    if not _is_official_arxiv_html_fig(url, pub_context=pub_ctx_item, paper=paper):
+                        _raw_img_bytes = base64.b64decode(payload_data_b64, validate=True)
+                        _edge_assessment = _assess_crop_edge(_raw_img_bytes, check_horizontal=False)
+                        if not _edge_assessment['ok']:
+                            crop_issues.append({
+                                'severity': 'error',
+                                'description': (
+                                    f'图片 {match_index + 1}（{url[:200]}）疑似裁切残缺：'
+                                    + '；'.join(_edge_assessment['reasons'])
+                                    + '。须使用完整原图或完整 PDF 原页，不得发布被切掉上半部或下半部的残图。'
+                                ),
+                            })
+                            crop_failed_urls.add(url)
+                            continue
                 except Exception:
                     pass
             # 仅对“已在同批独立论文页以 0-warning 纯净通过且像素哈希严格一致”的非封面预览图免除汇总页重复 LLM 调用；
@@ -2612,8 +2592,10 @@ def multimodal_review_images(
             )
 
     if load_issues and required:
-        return False, load_issues
+        return False, load_issues + crop_issues
     if not image_payloads:
+        if crop_issues:
+            return False, load_issues + crop_issues
         if reused_clean_count > 0:
             return True, load_issues
         return (not required), load_issues
@@ -2751,13 +2733,13 @@ def multimodal_review_images(
         results = run_bounded_llm_tasks(units, review_one_image, image_concurrency)
     else:
         results = [review_one_image(unit) for unit in units]
-    passed_all = True
-    all_issues = list(load_issues)
+    passed_all = not crop_issues
+    all_issues = list(load_issues) + list(crop_issues)
     for (passed, issues), (img_url, img_sha, is_cover) in zip(results, image_meta):
         passed_all = passed_all and passed
         all_issues.extend(issues)
         if (passed_image_registry is not None and passed and not issues
-                and not is_cover and img_sha and img_url):
+                and not is_cover and img_sha and img_url and img_url not in crop_failed_urls):
             passed_image_registry[img_url] = img_sha
     return passed_all, all_issues
 

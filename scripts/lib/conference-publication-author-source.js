@@ -36,6 +36,16 @@ function readReceipt(file) {
     } finally { fs.closeSync(fd); }
 }
 const RETAINED_ENHANCED_EXTRACTOR_PROFILES = Object.freeze([
+    // Pre-Phase-C (commit 90d3ec5c) enhanced layout extractor before Phase C-2 layout/table extractor updates.
+    Object.freeze({
+        implementationSha256: '68bac4004ffae403a6f8fb9e802a8e5c1773f549bb1901a68c3b6174f7fa26a8',
+        dependencySha256s: Object.freeze({
+            'conference_layout_extractor.py': '89eb43d6d38e8c4b54589a0657adf8efbd4be57e2e49fe032ca4a8aa5adc31bd',
+            'conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
+            'pdf_figure_table_extract.py': '9ac8020f84599216c6123c4a56110c3d012d5863bb872927fa7ca2a7c306ea76',
+            'pdf_author_extract.py': 'f3e91f2c5f718a48c8998dc88a631c3386ae087a257a0483c926db7d75443deb'
+        })
+    }),
     // Pre-38250016 (commit 1458254f) enhanced layout extractor before pdf_author_extract.py Mode F / header-boundary fix.
     Object.freeze({
         implementationSha256: 'e34d76ec0eecc776c4e0b6cce625f148d49638729b946f2a842ec1d1dee8e819',
@@ -142,21 +152,45 @@ function preparePublicationAuthorSources({ runtimeRoot, state, completion }) {
         fail('完成凭证没有完整覆盖当前论文集合');
     }
     const sourceRoot = path.join(runtimeRoot, 'conference-staging-sources');
-    const names = fs.readdirSync(sourceRoot).filter(name => /-extraction-receipt\.json$/.test(name));
-    if (names.length > 20000) fail('来源凭证数量超出只读核验限制');
+    const sourceRootStat = fs.lstatSync(sourceRoot);
+    if (!sourceRootStat.isDirectory() || sourceRootStat.isSymbolicLink()) fail('来源凭证目录不安全');
+    const targetPrefixes = new Set(items.map(([paperId]) => `paper-${hash(paperId).slice(0, 24)}-`));
+    const CANONICAL_RECEIPT_RE = /^(paper-[a-f0-9]{24}-)(?:[a-f0-9]{12}-)?extraction-receipt\.json$/;
+    const allEntries = fs.readdirSync(sourceRoot);
+    const scopedNames = [];
+    const nonCanonicalNames = [];
+    for (const name of allEntries) {
+        if (!/-extraction-receipt\.json$/.test(name)) continue;
+        const canonicalMatch = CANONICAL_RECEIPT_RE.exec(name);
+        if (canonicalMatch) {
+            if (targetPrefixes.has(canonicalMatch[1])) scopedNames.push(name);
+        } else {
+            nonCanonicalNames.push(name);
+        }
+    }
+    const maxScopedReceipts = Math.max(20000, items.length * 32);
     const receipts = new Map();
     let receiptBytes = 0;
-    for (const name of names) {
-        const stat = fs.lstatSync(filename(sourceRoot, name));
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('来源凭证必须为普通文件');
-        const size = stat.size;
-        receiptBytes += size;
-        if (size > 1024 * 1024 || receiptBytes > 64 * 1024 * 1024) fail('来源凭证超过只读核验字节限制');
-        const record = readReceipt(filename(sourceRoot, name));
-        if (record.receiptSha256) {
-            if (receipts.has(record.receiptSha256)) fail('来源凭证 SHA 重复');
-            receipts.set(record.receiptSha256, { name, record });
+    const inspectReceiptNames = candidateNames => {
+        if (candidateNames.length > maxScopedReceipts) fail('来源凭证数量超出只读核验限制');
+        for (const name of candidateNames) {
+            const fullPath = filename(sourceRoot, name);
+            const stat = fs.lstatSync(fullPath);
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('来源凭证必须为普通文件');
+            const size = stat.size;
+            receiptBytes += size;
+            if (size > 1024 * 1024 || receiptBytes > 64 * 1024 * 1024) fail('来源凭证超过只读核验字节限制');
+            const record = readReceipt(fullPath);
+            if (record.receiptSha256) {
+                if (receipts.has(record.receiptSha256)) fail('来源凭证 SHA 重复');
+                receipts.set(record.receiptSha256, { name, record });
+            }
         }
+    };
+    inspectReceiptNames(scopedNames);
+    const missingAnyTarget = items.some(([, item]) => !receipts.has(item.sourceProof?.receiptSha256));
+    if (missingAnyTarget && nonCanonicalNames.length > 0) {
+        inspectReceiptNames(nonCanonicalNames);
     }
     const completedById = new Map(completion.items.map(value => [value.paperId, value]));
     return items.map(([paperId, item]) => {
@@ -220,7 +254,33 @@ function verifyPublicationAuthorSource({ runtimeRoot, sourceRoot, pdfRoot, paper
         completionReceiptSha256: loaded.run.completionReceipt.receiptSha256,
         sourceSnapshotSha256: loaded.run.sourceSnapshotSha256, authors: paper.apiReaderAuthors.authors };
 }
-function verifyPublicationAuthorSources(input) {
-    return preparePublicationAuthorSources(input).map(verifyPublicationAuthorSource);
+function prefetchPublicationAuthorPdfPage1(tasks = []) {
+    if (!Array.isArray(tasks) || tasks.length === 0) return new Map();
+    const parser = require('./reader-author-parser.js');
+    const batchItems = [];
+    for (const task of tasks) {
+        const candidate = task?.replay?.match?.candidates?.[0];
+        if (!task?.pdfRoot || !candidate?.path || !candidate?.sha256) continue;
+        batchItems.push({
+            pdfPath: path.join(task.pdfRoot, candidate.path),
+            expectedPdfSha256: candidate.sha256,
+            contract: parser.PDF_PAGE1_AUTHOR_CONTRACT_V2
+        });
+    }
+    if (batchItems.length === 0) return new Map();
+    const entries = parser.extractPdfPage1AuthorsBatchSync(batchItems, {
+        contract: parser.PDF_PAGE1_AUTHOR_CONTRACT_V2
+    });
+    return new Map(entries.map(entry => [entry.pdfSha256, entry]));
 }
-module.exports = { preparePublicationAuthorSources, verifyPublicationAuthorSources, verifyPublicationAuthorSource };
+function verifyPublicationAuthorSources(input) {
+    const tasks = preparePublicationAuthorSources(input);
+    prefetchPublicationAuthorPdfPage1(tasks);
+    return tasks.map(verifyPublicationAuthorSource);
+}
+module.exports = {
+    preparePublicationAuthorSources,
+    prefetchPublicationAuthorPdfPage1,
+    verifyPublicationAuthorSources,
+    verifyPublicationAuthorSource
+};

@@ -267,7 +267,7 @@ test('Reader 拿到的是已核验的不可得状态，不能把来源 URL 当�
     };
     assert.throws(
         () => deep.enforceConferenceReaderResourceClaims(conflictingDraft, identity, text),
-        /资源身份记录中的可达状态为 unavailable/
+        /当前实际可达状态为 unavailable/
     );
     const qualifiedDraft = structuredClone(conflictingDraft);
     qualifiedDraft.sections[0].body = '原文称代码已公开，但本次链接核验返回 HTTP 404，当前不可用。';
@@ -685,7 +685,7 @@ test('Reader 拿到的是已核验的不可得状态，不能把来源 URL 当�
     modelConflictDraft.sections[0].body = '本文模型权重已开源并可用。';
     assert.throws(
         () => deep.enforceConferenceReaderResourceClaims(modelConflictDraft, identity, text),
-        /资源身份记录中没有该类型处于 available 状态的资源/
+        /当前未能确认该类型资源公开可用/
     );
     for (const body of [
         '本文代码已开源，但模型权重当前不可用。',
@@ -728,7 +728,7 @@ test('Reader 拿到的是已核验的不可得状态，不能把来源 URL 当�
         '本文代码已开源，地址 github.com/example/unavailable-project。';
     assert.throws(
         () => deep.enforceConferenceReaderResourceClaims(bareUnavailableSlugDraft, identity, text),
-        /资源身份记录中的可达状态为 unavailable/
+        /当前实际可达状态为 unavailable/
     );
 
     const twoCodeText = [
@@ -754,7 +754,7 @@ test('Reader 拿到的是已核验的不可得状态，不能把来源 URL 当�
         () => deep.enforceConferenceReaderResourceClaims(
             crossedLinksDraft, twoCodeIdentity, twoCodeText
         ),
-        /资源身份记录/
+        /当前实际可达状态为 unavailable/
     );
     const repeatedTokenDraft = structuredClone(conflictingDraft);
     repeatedTokenDraft.sections[0] = {
@@ -764,7 +764,7 @@ test('Reader 拿到的是已核验的不可得状态，不能把来源 URL 当�
     };
     assert.throws(
         () => deep.enforceConferenceReaderResourceClaims(repeatedTokenDraft, identity, text),
-        /资源身份记录中的可达状态为 unavailable/
+        /当前实际可达状态为 unavailable/
     );
     for (const [kind, body, type] of [
         ['method_overview', '代码已经开源，可直接下载。', 'code'],

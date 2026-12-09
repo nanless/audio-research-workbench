@@ -30,30 +30,155 @@ function boundedHexEditDistance(a, b, maxDistance) {
     }
     return prev[b.length];
 }
-// Live LLM repair responses occasionally drop/typo a few hex chars when copying the
-// 64-hex static schemaFingerprint from the top of a 100K+ char prompt while copying
-// the 64-hex per-draft draftSha256 at the bottom accurately. Normalize ONLY live
-// model responses that match exact contract, exact 64-hex draftSha256, exact 4-key
-// shape, shared 16-hex prefix, and bounded edit distance <= 8 (never historical headers
-// and never operator/manual patches).
-function normalizeLiveModelNodePatchHeader(patch, expectedDraftSha256) {
+function diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, currentDraft = null) {
     const current = currentNodePatchHeader();
-    const unchanged = { patch, typoFixed: false, originalFingerprint: patch?.schemaFingerprint ?? null };
+    const diagnostics = [];
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)
-        || Object.getPrototypeOf(patch) !== Object.prototype) return unchanged;
-    if (!own(patch, 'contract') || patch.contract !== current.contract) return unchanged;
-    if (!own(patch, 'schemaFingerprint') || typeof patch.schemaFingerprint !== 'string') return unchanged;
-    if (patch.schemaFingerprint === current.schemaFingerprint) return unchanged;
-    if (patchCodec.hasValidHeader(patch, 'reader-node-patch', 'contract')) return unchanged;
-    if (Object.keys(patch).sort().join(',') !== 'contract,draftSha256,replacements,schemaFingerprint') return unchanged;
-    if (typeof expectedDraftSha256 !== 'string' || patch.draftSha256 !== expectedDraftSha256) return unchanged;
-    if (!/^[a-f0-9]{56,72}$/u.test(patch.schemaFingerprint)) return unchanged;
-    if (!patch.schemaFingerprint.startsWith(current.schemaFingerprint.slice(0, 16))) return unchanged;
-    if (boundedHexEditDistance(patch.schemaFingerprint, current.schemaFingerprint, 8) > 8) return unchanged;
+        || Object.getPrototypeOf(patch) !== Object.prototype) {
+        return ['patch must be a plain JSON object'];
+    }
+    const tagField = own(patch, 'contract') ? 'contract' : 'version';
+    const keys = Object.keys(patch).sort();
+    if (tagField === 'contract' && patch.contract !== current.contract
+        && !patchCodec.hasValidHeader(patch, 'reader-node-patch', 'contract')) {
+        diagnostics.push(`contract=${JSON.stringify(patch.contract)} (expected ${JSON.stringify(current.contract)})`);
+    } else if (tagField === 'version' && !patchCodec.hasValidHeader(patch, 'reader-node-patch', 'version')) {
+        diagnostics.push(`version=${JSON.stringify(patch.version)} is not a valid reader-node-patch header`);
+    }
+    if (tagField === 'contract' && patch.contract === current.contract
+        && !patchCodec.hasValidHeader(patch, 'reader-node-patch', 'contract')) {
+        diagnostics.push(`schemaFingerprint=${JSON.stringify(patch.schemaFingerprint ?? '<missing>')} (expected ${current.schemaFingerprint})`);
+    }
+    const expectedKeys = tagField === 'contract'
+        ? ['contract', 'draftSha256', 'replacements', 'schemaFingerprint']
+        : ['draftSha256', 'replacements', 'version'];
+    const missingKeys = expectedKeys.filter(k => !own(patch, k));
+    const extraKeys = keys.filter(k => !expectedKeys.includes(k));
+    if (missingKeys.length) diagnostics.push(`missing top-level fields: [${missingKeys.join(', ')}]`);
+    if (extraKeys.length) diagnostics.push(`unexpected top-level fields: [${extraKeys.join(', ')}]`);
+    if (typeof expectedDraftSha256 === 'string' && patch.draftSha256 !== expectedDraftSha256) {
+        diagnostics.push(`stale draftSha256: received=${JSON.stringify(patch.draftSha256 ?? null)}, expected-current=${expectedDraftSha256}`);
+    }
+    if (!Array.isArray(patch.replacements)) {
+        diagnostics.push(`replacements must be an array (received ${typeof patch.replacements})`);
+    } else if (patch.replacements.length < MIN_READER_PATCH_NODES || patch.replacements.length > MAX_READER_PATCH_NODES) {
+        diagnostics.push(`replacements count ${patch.replacements.length} out of range [${MIN_READER_PATCH_NODES}, ${MAX_READER_PATCH_NODES}]`);
+    } else if (currentDraft && typeof currentDraft === 'object') {
+        for (let idx = 0; idx < patch.replacements.length; idx += 1) {
+            const item = patch.replacements[idx];
+            if (!item || typeof item !== 'object' || Array.isArray(item)
+                || Object.keys(item).sort().join(',') !== 'oldSha256,path,value'
+                || typeof item.path !== 'string') {
+                diagnostics.push(`replacements[${idx}] must have exact keys {path, oldSha256, value}`);
+                continue;
+            }
+            try {
+                const expectedOldSha = hashDraft(nodeAt(currentDraft, item.path));
+                if (item.oldSha256 !== expectedOldSha) {
+                    diagnostics.push(`replacements[${idx}] stale oldSha256 at ${item.path}: received=${JSON.stringify(item.oldSha256 ?? null)}, expected-current=${expectedOldSha}`);
+                }
+            } catch (_) {
+                diagnostics.push(`replacements[${idx}] target path ${JSON.stringify(item.path)} does not exist in current draft`);
+            }
+        }
+    }
+    return diagnostics;
+}
+
+// Live LLM repair responses occasionally drop/typo hex chars when copying the 64-hex static
+// schemaFingerprint from a 100K+ char prompt while copying draftSha256 and every node's oldSha256
+// accurately.
+// - When `currentDraft` is supplied: if contract === 'reader-node-patch', draftSha256 matches
+//   100%, AND every replacement's oldSha256 matches 100% against `currentDraft`, deterministically
+//   inject/canonicalize the live schemaFingerprint (never historical headers or manual patches).
+// - When called with 2 arguments (legacy call without `currentDraft`): repair bounded hex typos
+//   (shared 16-hex prefix, edit distance <= 8) when contract, exact 4 keys, and draftSha256 match.
+function normalizeLiveModelNodePatchHeader(patch, expectedDraftSha256, currentDraft = null) {
+    const current = currentNodePatchHeader();
+    const resolvedDraft = currentDraft && typeof currentDraft === 'object' && !Array.isArray(currentDraft)
+        ? (own(currentDraft, 'draft') && currentDraft.draft && typeof currentDraft.draft === 'object'
+            ? currentDraft.draft : currentDraft)
+        : null;
+    const unchanged = (diagnostics = []) => ({
+        patch,
+        typoFixed: false,
+        injected: false,
+        originalFingerprint: patch?.schemaFingerprint ?? null,
+        diagnostics
+    });
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)
+        || Object.getPrototypeOf(patch) !== Object.prototype) {
+        return unchanged(['patch must be a plain JSON object']);
+    }
+    if (!own(patch, 'contract') || patch.contract !== current.contract) {
+        return unchanged(diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, resolvedDraft));
+    }
+    if (patch.schemaFingerprint === current.schemaFingerprint) return unchanged([]);
+    if (patchCodec.hasValidHeader(patch, 'reader-node-patch', 'contract')) return unchanged([]);
+
+    const keySig = Object.keys(patch).sort().join(',');
+    const has4Keys = keySig === 'contract,draftSha256,replacements,schemaFingerprint';
+    const has3KeysNoFp = keySig === 'contract,draftSha256,replacements';
+    if (typeof expectedDraftSha256 !== 'string' || patch.draftSha256 !== expectedDraftSha256) {
+        return unchanged(diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, resolvedDraft));
+    }
+
+    // Full draft-verified deterministic injection/canonicalization when currentDraft is supplied:
+    if (resolvedDraft) {
+        const draftMatches = hashDraft(resolvedDraft) === expectedDraftSha256;
+        const shapeOk = (has4Keys || has3KeysNoFp)
+            && (!own(patch, 'schemaFingerprint') || typeof patch.schemaFingerprint === 'string')
+            && Array.isArray(patch.replacements)
+            && patch.replacements.length >= MIN_READER_PATCH_NODES
+            && patch.replacements.length <= MAX_READER_PATCH_NODES;
+        let allOldShasMatch = draftMatches && shapeOk;
+        if (allOldShasMatch) {
+            for (const item of patch.replacements) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)
+                    || Object.keys(item).sort().join(',') !== 'oldSha256,path,value'
+                    || typeof item.path !== 'string') {
+                    allOldShasMatch = false;
+                    break;
+                }
+                try {
+                    const currentNode = nodeAt(resolvedDraft, item.path);
+                    if (item.oldSha256 !== hashDraft(currentNode)) {
+                        allOldShasMatch = false;
+                        break;
+                    }
+                } catch (_) {
+                    allOldShasMatch = false;
+                    break;
+                }
+            }
+        }
+        if (allOldShasMatch) {
+            return {
+                patch: { ...patch, schemaFingerprint: current.schemaFingerprint },
+                typoFixed: true,
+                injected: !own(patch, 'schemaFingerprint'),
+                originalFingerprint: patch.schemaFingerprint ?? null,
+                diagnostics: []
+            };
+        }
+        return unchanged(diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, resolvedDraft));
+    }
+
+    // 2-arg call (without currentDraft): bounded hex edit distance check (preserves strict negative tests).
+    if (!has4Keys || typeof patch.schemaFingerprint !== 'string') {
+        return unchanged(diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, null));
+    }
+    if (!/^[a-f0-9]{56,72}$/u.test(patch.schemaFingerprint)
+        || !patch.schemaFingerprint.startsWith(current.schemaFingerprint.slice(0, 16))
+        || boundedHexEditDistance(patch.schemaFingerprint, current.schemaFingerprint, 8) > 8) {
+        return unchanged(diagnoseReaderPatchHeaderMismatch(patch, expectedDraftSha256, null));
+    }
     return {
         patch: { ...patch, schemaFingerprint: current.schemaFingerprint },
         typoFixed: true,
-        originalFingerprint: patch.schemaFingerprint
+        injected: false,
+        originalFingerprint: patch.schemaFingerprint,
+        diagnostics: []
     };
 }
 function hasCurrentSpecialPatch(response, family, bodyKeys) {
@@ -1062,14 +1187,22 @@ function matchesFactLocalClaimsLinear(old, value, claims) {
 
 function applyReaderPatch(draft, patch, allowedPaths, options = {}) {
     assertSafeJson(patch);
+    const currentDraftSha = hashDraft(draft);
+    if (options.canonicalizeLiveSchemaFingerprint === true) {
+        const normalized = normalizeLiveModelNodePatchHeader(patch, currentDraftSha, draft);
+        if (normalized.typoFixed) patch = normalized.patch;
+    }
     const codec = require('./protocol-codec');
     const tagField = patch && Object.hasOwn(patch, 'contract') ? 'contract' : 'version';
     if (!patch || !codec.hasValidHeader(patch, 'reader-node-patch', tagField)
         || Object.keys(patch).sort().join(',') !== [...Object.keys(codec.recordHeader(patch[tagField],
             'reader-node-patch', patch.schemaFingerprint)), 'draftSha256', 'replacements'].sort().join(',')
-        || patch.draftSha256 !== hashDraft(draft)
+        || patch.draftSha256 !== currentDraftSha
         || !Array.isArray(patch.replacements) || patch.replacements.length < MIN_READER_PATCH_NODES
-        || patch.replacements.length > MAX_READER_PATCH_NODES) throw new Error('Reader patch has invalid shape or stale draft SHA');
+        || patch.replacements.length > MAX_READER_PATCH_NODES) {
+        const details = diagnoseReaderPatchHeaderMismatch(patch, currentDraftSha, draft);
+        throw new Error(`Reader patch has invalid shape or stale draft SHA${details.length ? `: ${details.join('; ')}` : ''}`);
+    }
     const allowed = new Set(allowedPaths);
     const seen = [];
     for (const item of patch.replacements) {
@@ -4291,7 +4424,10 @@ function buildRepairContext(draft, issues, sourceEvidence, sourceText = '', opti
         : '';
     const supplementalSourceGuidance = scientificDoubleRenderingGuidance(draft, promptIssues, targets, sourceText)
         + repairTableEvidenceGuidance(draft, promptIssues, targets, sourceText, options);
-    const targetGuidance = lengthGuidance + conceptGuidance + reindexGuidance + missingPrecedingTableGuidance
+    const resourceClaimGuidance = promptIssues.some(issue => issue?.code === 'reader_resource_availability_claim')
+        ? '修复资源公开或可达表述时，请用面向读者的自然中文直接如实说明资源当前公开或访问情况（未能确认就直接写“尚无法确认”，无法访问就直接写“当前无法访问”），严禁在正文中复述“资源身份记录”“来源绑定”“HTTPS 验证”“本次核验返回”等检查步骤或内部字段。'
+        : '';
+    const targetGuidance = lengthGuidance + resourceClaimGuidance + conceptGuidance + reindexGuidance + missingPrecedingTableGuidance
         + (atomicOperation?.kind === 'add_existing_tail_quote_table_v1'
         ? atomicOperation.requiredPostconditions.join('；') + '。' : '')
         + (atomicOperation?.kind === 'remove_duplicate_table_v1'
@@ -4811,5 +4947,5 @@ module.exports = { readTopLevelMembers, READER_VERSION_METADATA_KIND, buildReade
     validateImplementationAllowance,
     buildTopLevelMetadataRepairContext, applyTopLevelMetadataRepair,
     sectionReorganizationOperation, buildRemoveDuplicateTableOperation, buildMissingConceptBridgesOperation, parseRepairableDraft, parseRecoveryDraft, parseReaderPatchJson, collectDraftIssues,
-    buildSectionReorganizationPrompt, buildRepairTargets, applyReaderPatch, normalizeLiveModelNodePatchHeader, currentNodePatchHeader, normalizeUnavailableReaderFigures, buildRepairContext, repairTableEvidenceGuidance, loadFailedCandidate, readFailedCandidateEnvelope, saveFailedCandidate,
+    buildSectionReorganizationPrompt, buildRepairTargets, applyReaderPatch, normalizeLiveModelNodePatchHeader, diagnoseReaderPatchHeaderMismatch, currentNodePatchHeader, normalizeUnavailableReaderFigures, buildRepairContext, repairTableEvidenceGuidance, loadFailedCandidate, readFailedCandidateEnvelope, saveFailedCandidate,
     retireFailedCandidate, hasUnusedImplementationAllowance, isCandidateEnvelope, candidateEnvelopeHeader, pdfSourceQuoteFailure };

@@ -2106,6 +2106,16 @@ function responseBodyFromReceipt(receipt) {
     return checked.response ? strictTransportBody(Buffer.from(checked.response.data, 'base64').toString('utf8')) : null;
 }
 
+function isValidIntentStateShaForPaper(state, intentExpectedStateSha, paperId) {
+    if (intentExpectedStateSha === state.stateSha256) return true;
+    const attempts = state.attempts || [];
+    for (let idx = attempts.length - 1; idx >= 0; idx -= 1) {
+        if (attempts[idx].paperId === paperId) return false;
+        if (attempts[idx].priorStateSha256 === intentExpectedStateSha) return true;
+    }
+    return false;
+}
+
 // The production runners hold the operation lock. They fully reopen the
 // saved state once, then use only that state or a state advanced by their CAS.
 function decisionFromTransportForCheckedState({ state, intent, receipt, discoveryHandle, evidenceHandle,
@@ -2115,11 +2125,14 @@ function decisionFromTransportForCheckedState({ state, intent, receipt, discover
         || checkedReceipt.intentSha256 !== checkedIntent.intentSha256
         || checkedReceipt.endpointIdentitySha256 !== checkedIntent.endpointIdentitySha256
         || checkedReceipt.usageContextSha256 !== checkedIntent.usageContextSha256) fail('LLM transport receipt 与其 intent 不匹配');
-    if (state.stateSha256 !== checkedIntent.expectedStateSha256 || state.filterId !== checkedIntent.filterId
+    if (!isValidIntentStateShaForPaper(state, checkedIntent.expectedStateSha256, checkedIntent.paperId)
+        || state.filterId !== checkedIntent.filterId
         || state.decisions[checkedIntent.paperId]?.sourceSha256 !== checkedIntent.sourceSha256
         || state.input.inputSha256 !== checkedIntent.inputSha256
         || state.input.endpointIdentitySha256 !== checkedIntent.endpointIdentitySha256) fail('LLM intent 已不再与 filter state 匹配');
-    const parsedRequest = assertRequestBinding(checkedIntent.request, { state, paperId: checkedIntent.paperId,
+    const intentState = checkedIntent.expectedStateSha256 === state.stateSha256
+        ? state : { ...state, stateSha256: checkedIntent.expectedStateSha256 };
+    const parsedRequest = assertRequestBinding(checkedIntent.request, { state: intentState, paperId: checkedIntent.paperId,
         discoveryHandle, evidenceHandle, envelope: envelopeFromRecord(checkedIntent.envelope), expectedEnvelope });
     let status = 'failed'; let reason; const responseBody = responseBodyFromReceipt(checkedReceipt);
     if (checkedReceipt.outcome === 'unavailable') reason = `LLM_TRANSPORT_UNAVAILABLE:${checkedReceipt.errorCode}`;
@@ -2165,17 +2178,43 @@ function readOptional(filename, label, normalize) {
     try { fs.lstatSync(filename); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     return normalize(readJson(filename, label).value);
 }
-function incompleteIntent(directory, state) {
+function incompleteIntents(directory, state) {
     const intents = safeDirectory(path.join(directory, 'llm-intents'));
     const incomplete = [];
+    const seenPapers = new Set();
+    const appliedOps = new Set(state.attempts.map(attempt => attempt.operationId));
     for (const name of fs.readdirSync(intents).sort()) {
         if (!SAFE_JSON_NAME.test(name)) fail('LLM intent directory contains an unsafe entry');
         const intent = normalizeLlmIntent(readJson(safeDirectJson(intents, name), 'LLM intent').value);
         if (name !== `llm-${intent.operationId}.json`) fail('LLM intent 文件名与 operationId 不匹配');
         if (intent.filterId !== state.filterId) fail('LLM intent 属于另一个 filter');
         assertRequestFormatForState(state, envelopeFromRecord(intent.envelope));
-        if (!state.attempts.some(attempt => attempt.operationId === intent.operationId)) incomplete.push(intent);
+        if (!appliedOps.has(intent.operationId)) {
+            if (seenPapers.has(intent.paperId)) fail('存在同篇多个未完成的 LLM intent，需要人工复核');
+            seenPapers.add(intent.paperId);
+            incomplete.push(intent);
+        }
     }
+    const hasDecision = new Set();
+    for (const intent of incomplete) {
+        const decisionPath = decisionFilename(directory, intent.operationId);
+        let stat = null;
+        try { stat = fs.lstatSync(decisionPath); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        if (stat) hasDecision.add(intent.operationId);
+    }
+    if (hasDecision.size > 1) {
+        fail('存在多个已写入 decision 但尚未应用的未完成 LLM intent，需要人工复核');
+    }
+    incomplete.sort((a, b) => {
+        const aHas = hasDecision.has(a.operationId) ? 0 : 1;
+        const bHas = hasDecision.has(b.operationId) ? 0 : 1;
+        if (aHas !== bHas) return aHas - bHas;
+        return a.createdAt.localeCompare(b.createdAt) || a.operationId.localeCompare(b.operationId);
+    });
+    return incomplete;
+}
+function incompleteIntent(directory, state) {
+    const incomplete = incompleteIntents(directory, state);
     if (incomplete.length > 1) fail('存在多个未完成的 LLM intent，需要人工复核');
     return incomplete[0] || null;
 }
@@ -2287,12 +2326,33 @@ function envelopeFromProductionReplay(state, paperId, replayContext) {
         evidenceSnapshot: replayContext.evidenceByPaperId.get(paperId) });
 }
 
+const DEFAULT_FILTER_CONCURRENCY = 4;
+const MAX_FILTER_CONCURRENCY = 8;
+
+function resolveFilterConcurrency(explicitConcurrency, env = process.env) {
+    if (explicitConcurrency !== undefined && explicitConcurrency !== null) {
+        if (!Number.isSafeInteger(explicitConcurrency) || explicitConcurrency < 1 || explicitConcurrency > MAX_FILTER_CONCURRENCY) {
+            fail(`运行器的 concurrency 必须是 1..${MAX_FILTER_CONCURRENCY} 的整数`);
+        }
+        return explicitConcurrency;
+    }
+    const raw = String(env?.PD_CONFERENCE_FILTER_CONCURRENCY ?? '').trim();
+    if (!raw) return DEFAULT_FILTER_CONCURRENCY;
+    if (!/^\d+$/.test(raw)) fail(`PD_CONFERENCE_FILTER_CONCURRENCY 必须是整数：${raw}`);
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_FILTER_CONCURRENCY) {
+        fail(`PD_CONFERENCE_FILTER_CONCURRENCY 必须是 1..${MAX_FILTER_CONCURRENCY} 的整数`);
+    }
+    return parsed;
+}
+
 function selectNextCandidateFromCheckedState(checked, { retryFailed = false, maxAttempts = 3,
-    retryBackoffMs = 60000, nowMs = Date.now() } = {}) {
+    retryBackoffMs = 60000, nowMs = Date.now(), excludePaperIds = null } = {}) {
     if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 20
         || !Number.isSafeInteger(retryBackoffMs) || retryBackoffMs < 0
         || !Number.isFinite(nowMs)) fail('运行器的重试策略格式不正确');
     for (const paperId of Object.keys(checked.decisions)) {
+        if (excludePaperIds && excludePaperIds.has(paperId)) continue;
         if (checked.decisions[paperId].status === 'pending') return paperId;
     }
     if (!retryFailed) return null;
@@ -2302,6 +2362,7 @@ function selectNextCandidateFromCheckedState(checked, { retryFailed = false, max
         attemptsByPaper.get(attempt.paperId).push(attempt);
     }
     for (const paperId of Object.keys(checked.decisions)) {
+        if (excludePaperIds && excludePaperIds.has(paperId)) continue;
         if (checked.decisions[paperId].status !== 'failed') continue;
         const attempts = attemptsByPaper.get(paperId) || [];
         if (attempts.length >= maxAttempts) continue;
@@ -2366,8 +2427,10 @@ function applyProductionDecisionToCheckedState({ directory, state, digestChain, 
 }
 
 async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHandle, evidenceHandle,
-    spec, owner, llm, limit = 1, retryFailed = false, maxAttempts = 3, retryBackoffMs = 60000 } = {}) {
+    spec, owner, llm, limit = 1, retryFailed = false, maxAttempts = 3, retryBackoffMs = 60000,
+    concurrency, probeFirst } = {}) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) fail('运行器的 limit 格式不正确');
+    const resolvedConcurrency = resolveFilterConcurrency(concurrency);
     const catalog = catalogFromDiscoveryHandle(discoveryHandle);
     const normalizedSpec = normalizeSpec(spec); const directory = filterDirectory(filterRoot, filterId);
     const evidenceBinding = evidenceBindingFromHandle(evidenceHandle, catalog);
@@ -2378,30 +2441,59 @@ async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHa
             { catalog, spec: normalizedSpec, evidenceBinding });
         const firstPaperId = selectNextCandidateFromCheckedState(state,
             { retryFailed, maxAttempts, retryBackoffMs });
-        let recoveredIntent = incompleteIntent(directory, state);
-        if (!firstPaperId && !recoveredIntent) return { state, processed: [] };
+        const recoveredQueue = incompleteIntents(directory, state);
+        if (!firstPaperId && !recoveredQueue.length) return { state, processed: [] };
         const config = normalizeProductionLlmConfig(typeof llm === 'function' ? llm() : llm);
         assertProductionRunnerBinding(state, normalizedSpec, config);
         const replayContext = productionReplayContext(state, discoveryHandle, evidenceHandle);
         const digestChain = new StateDigestChain(state);
         const operationIds = new Set(state.attempts.map(attempt => attempt.operationId));
         const processed = [];
-        while (processed.length < limit) {
-            let paperId = recoveredIntent?.paperId || selectNextCandidateFromCheckedState(state,
+
+        async function executeNetworkCall(requestBody, usageContext) {
+            let response = null; let error = null; const usageEvents = [];
+            try {
+                response = await fixedRequestLlmJson(config.apiUrl, config.endpoint, config.model, requestBody,
+                    config.headers, { timeoutMs: config.timeoutMs, maxResponseBytes: config.maxResponseBytes,
+                        apiKeys: config.apiKeys, accountPoolStateFile: config.accountPoolStateFile, usageContext,
+                        usageSink: event => {
+                            let persisted = false;
+                            let persistenceError = null;
+                            try { persisted = require('./llm-usage.js').writeLlmUsageEvent(event); }
+                            catch (caughtErr) { persistenceError = caughtErr; }
+                            usageEvents.push({ event, persisted });
+                            if (persistenceError) throw persistenceError;
+                        } });
+            } catch (caught) { error = caught; }
+            return { response, error, usageEvents };
+        }
+
+        function envelopeForIntentState(paperId, expectedStateSha256) {
+            const intentState = expectedStateSha256 === state.stateSha256
+                ? state : { ...state, stateSha256: expectedStateSha256 };
+            return envelopeFromProductionReplay(intentState, paperId, replayContext);
+        }
+
+        async function runSequentialOne(recoveredIntent = null) {
+            const paperId = recoveredIntent?.paperId || selectNextCandidateFromCheckedState(state,
                 { retryFailed, maxAttempts, retryBackoffMs });
-            if (!paperId) break;
-            let intent = recoveredIntent; recoveredIntent = null;
+            if (!paperId) return { done: true, runFailure: null };
+            let intent = recoveredIntent;
             let requestBody; let usageContext; const recovered = Boolean(intent);
-            const expectedEnvelope = envelopeFromProductionReplay(state, paperId, replayContext);
             let runFailure = null;
+            let expectedEnvelope;
             if (!intent) {
+                expectedEnvelope = envelopeFromProductionReplay(state, paperId, replayContext);
                 ({ intent, requestBody, usageContext } = createIntent({ directory, state, paperId, owner,
                     discoveryHandle, evidenceHandle, expectedEnvelope, llm: config }));
             } else {
-                if (intent.expectedStateSha256 !== state.stateSha256) {
+                if (!isValidIntentStateShaForPaper(state, intent.expectedStateSha256, paperId)) {
                     fail('未完成的 LLM intent 状态在恢复前已变化');
                 }
-                assertRequestBinding(intent.request, { state, paperId, discoveryHandle, evidenceHandle,
+                expectedEnvelope = envelopeForIntentState(paperId, intent.expectedStateSha256);
+                const intentState = intent.expectedStateSha256 === state.stateSha256
+                    ? state : { ...state, stateSha256: intent.expectedStateSha256 };
+                assertRequestBinding(intent.request, { state: intentState, paperId, discoveryHandle, evidenceHandle,
                     envelope: envelopeFromRecord(intent.envelope), expectedEnvelope });
             }
             let artifact = readOptional(decisionFilename(directory, intent.operationId),
@@ -2425,20 +2517,7 @@ async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHa
                         apiType: config.apiType });
                     writeExclusive(responseFilename(directory, intent.operationId), `${JSON.stringify(receipt, null, 2)}\n`);
                 } else if (!receipt) {
-                    let response = null; let error = null; const usageEvents = [];
-                    try {
-                        response = await fixedRequestLlmJson(config.apiUrl, config.endpoint, config.model, requestBody,
-                            config.headers, { timeoutMs: config.timeoutMs, maxResponseBytes: config.maxResponseBytes,
-                                apiKeys: config.apiKeys, accountPoolStateFile: config.accountPoolStateFile, usageContext,
-                                usageSink: event => {
-                                    let persisted = false;
-                                    let persistenceError = null;
-                                    try { persisted = require('./llm-usage.js').writeLlmUsageEvent(event); }
-                                    catch (error) { persistenceError = error; }
-                                    usageEvents.push({ event, persisted });
-                                    if (persistenceError) throw persistenceError;
-                                } });
-                    } catch (caught) { error = caught; }
+                    const { response, error, usageEvents } = await executeNetworkCall(requestBody, usageContext);
                     if (error?.scope === 'run') runFailure = error;
                     receipt = buildTransportReceipt({ intent, response, error,
                         apiType: config.apiType, usageEvents });
@@ -2454,7 +2533,105 @@ async function advanceProductionLlmDecisions({ filterRoot, filterId, discoveryHa
             state = applyProductionDecisionToCheckedState({ directory, state, digestChain, operationIds,
                 decisionFile, artifact });
             processed.push({ paperId, status: state.decisions[paperId].status, recovered });
-            if (runFailure) throw runFailure;
+            return { done: false, runFailure };
+        }
+
+        // Phase 1: deterministically recover any incomplete intents sequentially before concurrent fan-out.
+        while (recoveredQueue.length && processed.length < limit) {
+            const nextRecovered = recoveredQueue.shift();
+            const step = await runSequentialOne(nextRecovered);
+            if (step.runFailure) throw step.runFailure;
+        }
+
+        // Phase 2: on a fresh run with concurrency > 1, probe 1 candidate first so 401/pool config errors
+        // fail closed after a single request instead of firing multiple wasted concurrent requests.
+        const shouldProbeFirst = probeFirst !== false && resolvedConcurrency > 1
+            && state.attempts.length === 0 && (limit - processed.length) > 1;
+        if (shouldProbeFirst) {
+            const probeStep = await runSequentialOne(null);
+            if (probeStep.runFailure) throw probeStep.runFailure;
+        }
+
+        // Phase 3: dispatch remaining candidates with bounded concurrent LLM workers & strictly serialized commits.
+        if (resolvedConcurrency <= 1 || (limit - processed.length) <= 1) {
+            while (processed.length < limit) {
+                const step = await runSequentialOne(null);
+                if (step.done) break;
+                if (step.runFailure) throw step.runFailure;
+            }
+        } else {
+            const inFlightPapers = new Set();
+            let dispatched = processed.length;
+            let stopDispatching = false;
+            let commitHalted = false;
+            let fatalError = null;
+            let commitTail = Promise.resolve();
+            const workerCount = Math.min(resolvedConcurrency, limit - processed.length);
+
+            async function workerLoop() {
+                while (!stopDispatching) {
+                    if (dispatched >= limit) return;
+                    const paperId = selectNextCandidateFromCheckedState(state, {
+                        retryFailed, maxAttempts, retryBackoffMs, excludePaperIds: inFlightPapers
+                    });
+                    if (!paperId) return;
+                    inFlightPapers.add(paperId);
+                    dispatched += 1;
+                    let intent; let requestBody; let usageContext;
+                    try {
+                        const expectedEnvelope = envelopeFromProductionReplay(state, paperId, replayContext);
+                        ({ intent, requestBody, usageContext } = createIntent({ directory, state, paperId, owner,
+                            discoveryHandle, evidenceHandle, expectedEnvelope, llm: config }));
+                    } catch (prepError) {
+                        inFlightPapers.delete(paperId);
+                        stopDispatching = true;
+                        commitHalted = true;
+                        if (!fatalError) fatalError = prepError;
+                        return;
+                    }
+
+                    const { response, error, usageEvents } = await executeNetworkCall(requestBody, usageContext);
+
+                    const commitPromise = commitTail.then(() => {
+                        try {
+                            let receiptRunFailure = error?.scope === 'run' ? error : null;
+                            const receipt = buildTransportReceipt({ intent, response, error,
+                                apiType: config.apiType, usageEvents });
+                            writeExclusive(responseFilename(directory, intent.operationId),
+                                `${JSON.stringify(receipt, null, 2)}\n`);
+                            receiptRunFailure = transportRunFailure(receipt, receiptRunFailure);
+                            if (receiptRunFailure) {
+                                stopDispatching = true;
+                                if (!fatalError) fatalError = receiptRunFailure;
+                            }
+                            if (commitHalted) return;
+                            const intentBoundEnvelope = envelopeForIntentState(paperId, intent.expectedStateSha256);
+                            const artifact = decisionFromTransportForCheckedState({
+                                state, intent, receipt, discoveryHandle, evidenceHandle,
+                                expectedEnvelope: intentBoundEnvelope
+                            });
+                            writeDecisionArtifact({ filterRoot, filterId,
+                                decisionName: `llm-${intent.operationId}.json`, artifact });
+                            const decisionFile = decisionFilename(directory, intent.operationId);
+                            state = applyProductionDecisionToCheckedState({ directory, state, digestChain, operationIds,
+                                decisionFile, artifact });
+                            processed.push({ paperId, status: state.decisions[paperId].status, recovered: false });
+                        } catch (commitError) {
+                            commitHalted = true;
+                            stopDispatching = true;
+                            if (!fatalError) fatalError = commitError;
+                        } finally {
+                            inFlightPapers.delete(paperId);
+                        }
+                    });
+                    commitTail = commitPromise.catch(() => {});
+                    await commitPromise;
+                }
+            }
+
+            await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+            await commitTail;
+            if (fatalError) throw fatalError;
         }
         ensureSelectionReceiptFromCheckedState(directory, state);
         return { state, processed };
@@ -2572,6 +2749,7 @@ module.exports = {
     parseLlmDecisionText, renderDailyFilterPrompt, renderFrozenDailyFilterPrompt, conferencePromptCategories, evaluateConferenceKeywordPrefilter,
     requestEnvelope, normalizeRequestEnvelope, cumulativeUsage, endpointIdentitySha256,
     buildProductionSpec, writeFilterSpec,
+    DEFAULT_FILTER_CONCURRENCY, MAX_FILTER_CONCURRENCY, resolveFilterConcurrency,
     normalizeLlmIntent, normalizeTransportReceipt, advanceProductionLlmDecision,
     advanceProductionLlmDecisions, selectNextCandidate
 };

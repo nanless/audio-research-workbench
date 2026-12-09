@@ -25,6 +25,53 @@ const LEGACY_READER_LIMITS = Object.freeze({
     minimumConceptBridges: 4, maximumConceptBridges: 10
 });
 
+const REFERENCE_TAIL_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:\d+|[IVX]+)\.?\s+)?(?:References|Bibliography|参考文献)[ \t:：]*$/gim;
+const POST_REFERENCE_SECTION_RE = /^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:Appendix(?:\s+[A-Z0-9])?|Supplementary(?:\s+Material)?)\b|(?:附录|补充材料)(?=\s|$|[：:A-Z0-9])).*$/gim;
+
+/**
+ * Strip `References` / `Bibliography` / `参考文献` tail section(s) from paper source text
+ * when computing effective body length for Reader length-tier selection.
+ * Preserves any explicit Appendix/Supplementary section that follows References, and refuses
+ * to strip headings appearing in the first 30% of the document (e.g. TOC) or leaving <1000 chars.
+ */
+function stripSourceReferencesTail(sourceText) {
+    const raw = String(sourceText || '').trim();
+    if (!raw) return '';
+    const minStartOffset = Math.floor(raw.length * 0.30);
+    const refMatches = [...raw.matchAll(REFERENCE_TAIL_HEADING_RE)]
+        .filter(m => m.index >= minStartOffset);
+    if (refMatches.length === 0) return raw;
+
+    const postHeadings = [...raw.matchAll(POST_REFERENCE_SECTION_RE)];
+    const cutRanges = [];
+    for (const refMatch of refMatches) {
+        const start = refMatch.index;
+        const nextPost = postHeadings.find(h => h.index > start + refMatch[0].length);
+        const end = nextPost ? nextPost.index : raw.length;
+        if (cutRanges.length > 0 && start <= cutRanges[cutRanges.length - 1][1]) {
+            cutRanges[cutRanges.length - 1][1] = Math.max(cutRanges[cutRanges.length - 1][1], end);
+        } else {
+            cutRanges.push([start, end]);
+        }
+    }
+    let result = '';
+    let cursor = 0;
+    for (const [start, end] of cutRanges) {
+        result += raw.slice(cursor, start);
+        cursor = end;
+    }
+    result += raw.slice(cursor);
+    const stripped = result.trim();
+    if (raw.length >= 2500 && stripped.length < 1000) return raw;
+    return stripped;
+}
+
+function effectiveSourceTextChars(sourceText) {
+    const raw = String(sourceText || '').trim();
+    if (!raw) return 0;
+    return stripSourceReferencesTail(raw).length;
+}
+
 function limitsForDraftFormat(input = null) {
     const format = require('./reader-record-format');
     let profile = format.INTEGRATED;
@@ -33,6 +80,13 @@ function limitsForDraftFormat(input = null) {
     if (input && typeof input === 'object' && !Array.isArray(input)) {
         if (Number.isInteger(input.sourceTextChars) && input.sourceTextChars > 0) {
             sourceTextChars = input.sourceTextChars;
+        }
+        if (typeof input.sourceText === 'string' && input.sourceText.trim().length >= 2500
+            && input.legacyRawSourceTextChars !== true) {
+            const strippedChars = effectiveSourceTextChars(input.sourceText);
+            sourceTextChars = sourceTextChars !== null
+                ? Math.min(sourceTextChars, strippedChars)
+                : strippedChars;
         }
         if (typeof input.profile === 'string' && typeof input.editorialProfile === 'string') {
             profile = input.profile;
@@ -108,10 +162,17 @@ function readerRequirements(options = {}) {
             || (options.format ? limitsForDraftFormat(options.format).editorialProfile
                 : (options.version !== undefined && options.version !== null
                     ? format.LEGACY_INTEGRATED : format.STRUCTURED_EDITORIAL)));
+    const hasSourceText = typeof options.sourceText === 'string' && options.sourceText.trim().length >= 2500;
+    const strippedSourceChars = hasSourceText
+        ? (options.legacyRawSourceTextChars === true
+            ? options.sourceText.trim().length
+            : effectiveSourceTextChars(options.sourceText))
+        : undefined;
     const sourceTextChars = Number.isInteger(options.sourceTextChars)
-        ? options.sourceTextChars
-        : (typeof options.sourceText === 'string' && options.sourceText.trim().length >= 2500
-            ? options.sourceText.trim().length : undefined);
+        ? (strippedSourceChars !== undefined
+            ? Math.min(options.sourceTextChars, strippedSourceChars)
+            : options.sourceTextChars)
+        : strippedSourceChars;
     return {
         ...limitsForDraftFormat({ profile, editorialProfile, sourceTextChars }),
         minimumTables,
@@ -239,6 +300,8 @@ function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
 }
 
 module.exports = { READER_MECHANICAL_CONTRACT, READER_SECTION_QUALITY_CONTRACT, READER_LIMITS, LEGACY_READER_LIMITS,
+    stripSourceReferencesTail,
+    effectiveSourceTextChars,
     limitsForDraftFormat,
     findReaderCrossSectionMetricReuse,
     readerRequirements, buildReaderContractNotice,

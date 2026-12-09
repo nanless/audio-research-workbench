@@ -1731,6 +1731,32 @@ function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFor
     if (!readerLegacyDatasetClaimsValid(boundArticle, tableBindings)) {
         throw new Error('读者文章的 TidyVoice/validation set 对应关系缺少逐字原文依据；请按原文修复数据集及其表格来源记录');
     }
+    const isStructuredProfile = require('./reader-record-format').isStructuredEditorial(options.editorialProfile);
+    if (isStructuredProfile || options.enforceProseNumericGrounding === true) {
+        const digitGlueIssues = findReaderProseDigitGlueIssues(boundArticle, {
+            sourceText: options.sourceText,
+            structuredArtifacts: options.structuredArtifacts,
+            sections: options.sections
+        });
+        if (digitGlueIssues.length > 0) {
+            throw Object.assign(
+                new Error(`读者文章正文数值粘连错误: ${digitGlueIssues.map(item => item.message).join('；')}`),
+                { code: 'READER_PROSE_DIGIT_GLUE', readerIssues: digitGlueIssues }
+            );
+        }
+    }
+    if (options.enforceProseNumericGrounding === true) {
+        const groundingIssues = findReaderProseNumericGroundingIssues(boundArticle, options.sourceText, {
+            structuredArtifacts: options.structuredArtifacts,
+            sections: options.sections
+        });
+        if (groundingIssues.length > 0) {
+            throw Object.assign(
+                new Error(`读者文章正文数值未获原文支撑: ${groundingIssues.map(item => item.message).join('；')}`),
+                { code: 'READER_PROSE_UNGROUNDED_NUMBER', readerIssues: groundingIssues }
+            );
+        }
+    }
     if (!require('./reader-record-format').isModernEditorialProfile(options.editorialProfile)) {
         boundArticle = require('./reader-table-pdf-evidence').appendSourceOriginNotes(boundArticle, tableBindings);
     }
@@ -2218,6 +2244,294 @@ function assertReaderResultTableSemantics(draft) {
     });
 }
 
+function stripNonProseForNumericGrounding(article) {
+    const lines = String(article || '').split('\n');
+    const tables = extractMarkdownTables(String(article || ''));
+    const tableLines = new Set();
+    for (const table of tables) {
+        if (Number.isInteger(table.startLine) && Number.isInteger(table.endLine)) {
+            for (let l = table.startLine; l <= table.endLine; l += 1) tableLines.add(l);
+        }
+    }
+    let fence = null;
+    let displayMath = null; // '$$' | '\\['
+    const kept = [];
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const fm = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (fm) {
+            if (!fence) fence = fm[1];
+            else if (fm[1][0] === fence[0] && fm[1].length >= fence.length && !line.slice(fm[0].length).trim()) fence = null;
+            kept.push(' '.repeat(line.length));
+            continue;
+        }
+        if (fence || tableLines.has(i) || /^ {0,3}>/.test(line) || /^\s*\|/.test(line)) {
+            kept.push(' '.repeat(line.length));
+            continue;
+        }
+        let working = line;
+        if (displayMath) {
+            const closeMarker = displayMath === '$$' ? '$$' : '\\]';
+            const closeIdx = working.indexOf(closeMarker);
+            if (closeIdx < 0) {
+                kept.push(' '.repeat(line.length));
+                continue;
+            }
+            const endPos = closeIdx + closeMarker.length;
+            working = ' '.repeat(endPos) + working.slice(endPos);
+            displayMath = null;
+        }
+        working = working
+            .replace(/\\\[[^\n]*?\\\]|\\\([^\n]*?\\\)|\$\$[^\n]*?\$\$|(?<!\\)\$(?!\$)[^\n$]*?(?<!\\)\$/g, m => ' '.repeat(m.length))
+            .replace(/(`+)[^\n]*?\1/g, m => ' '.repeat(m.length))
+            .replace(/https?:\/\/\S+/giu, m => ' '.repeat(m.length));
+        const openDollar = working.indexOf('$$');
+        const openBracket = working.indexOf('\\[');
+        if (openDollar >= 0 && (openBracket < 0 || openDollar < openBracket)) {
+            working = working.slice(0, openDollar) + ' '.repeat(working.length - openDollar);
+            displayMath = '$$';
+        } else if (openBracket >= 0) {
+            working = working.slice(0, openBracket) + ' '.repeat(working.length - openBracket);
+            displayMath = '\\[';
+        }
+        kept.push(working);
+    }
+    return kept.join('\n');
+}
+
+function collectNormalizedNumericSet(texts) {
+    const exact = new Set();
+    const numericValues = [];
+    const percentExact = new Set();
+    const nonPercentExact = new Set();
+    const normalizeThousands = value => {
+        let cur = String(value || '').normalize('NFKC').replace(/[\u2212\uFF0D]/g, '-');
+        let prev = '';
+        while (cur !== prev) {
+            prev = cur;
+            cur = cur.replace(/(?<=\d)\{,\}(?=\d{3}(?![0-9]))/gu, '')
+                .replace(/(?<=\d),(?=\d{3}(?![0-9]))/gu, '');
+        }
+        return cur;
+    };
+    const tokenRe = /(?<![A-Za-z0-9._])([+-]?(?:\d+\.\d+|\.\d+|\d+))(\s*\\?%)?(?![0-9]|\.\d)/gu;
+    for (const raw of texts) {
+        if (!raw) continue;
+        const normalized = normalizeThousands(raw);
+        const deduped = normalized
+            .replace(/\\!/gu, '')
+            .replace(/\\pm\s*/gu, '±')
+            .replace(/(?<![0-9])(?<!\d\.)(\d{1,12}\.\d{1,12}|\.\d{1,12})\1(?![0-9]|\.\d)/gu, '$1');
+        const texSpaced = normalized.replace(/\\[,;!:]/gu, ' ').replace(/\\[A-Za-z]+/gu, ' ').replace(/[{}]/gu, ' ');
+        for (const surface of [normalized, deduped, texSpaced]) {
+            for (const m of surface.matchAll(tokenRe)) {
+                const unsigned = m[1].replace(/^[+-]/u, '');
+                const canonical = unsigned.startsWith('.') ? `0${unsigned}` : unsigned;
+                exact.add(canonical);
+                exact.add(unsigned);
+                const val = Number(canonical);
+                if (Number.isFinite(val)) numericValues.push(val);
+                if (m[2]) percentExact.add(canonical);
+                else nonPercentExact.add(canonical);
+            }
+        }
+    }
+    return { exact, numericValues, percentExact, nonPercentExact };
+}
+
+function collectArticleTableDecimals(article, structuredArtifacts = null) {
+    const tableDecimals = new Set();
+    const allTableTokens = new Set();
+    const addCell = rawCell => {
+        const text = String(rawCell || '').normalize('NFKC').replace(/[\u2212\uFF0D]/g, '-');
+        for (const m of text.matchAll(/(?<![A-Za-z0-9._])([+-]?(?:\d+\.\d+|\.\d+))(?![0-9]|\.\d)/gu)) {
+            const unsigned = m[1].replace(/^[+-]/u, '');
+            const canonical = unsigned.startsWith('.') ? `0${unsigned}` : unsigned;
+            tableDecimals.add(canonical);
+            allTableTokens.add(canonical);
+        }
+    };
+    for (const table of extractMarkdownTables(String(article || ''))) {
+        for (const row of [table.header, ...table.rows]) {
+            for (const cell of row) addCell(cell);
+        }
+    }
+    for (const table of (structuredArtifacts?.tables || [])) {
+        for (const row of (table?.matrix || [])) {
+            for (const cell of (Array.isArray(row) ? row : [])) addCell(cell);
+        }
+    }
+    return { tableDecimals, allTableTokens };
+}
+
+function resolveSectionIndexByOffset(article, offset, sections = null) {
+    const headings = [...String(article || '').matchAll(/^###\s+([^\n]+)/gm)];
+    if (headings.length === 0) return null;
+    let found = null;
+    for (let i = 0; i < headings.length; i += 1) {
+        if (headings[i].index <= offset) found = i;
+        else break;
+    }
+    if (found === null) return null;
+    if (Array.isArray(sections) && sections.length > 0 && found >= sections.length) {
+        const headingText = headings[found][1].trim();
+        const mapped = sections.findIndex(s => String(s?.heading || '').trim() === headingText);
+        return mapped >= 0 ? mapped : null;
+    }
+    return found;
+}
+
+const DIGIT_GLUE_CLASSIFIER_SRC = '(?:元组|grams?|维|层|通道|类|组|帧)';
+const DIGIT_GLUE_PROSE_RE = new RegExp(
+    `(?<![A-Za-z0-9._])(\\d+\\.\\d{3,})(?:\\s*[-‐‑]?\\s*)(${DIGIT_GLUE_CLASSIFIER_SRC})(?![A-Za-z0-9_])`,
+    'giu'
+);
+
+function findReaderProseDigitGlueIssues(article, options = {}) {
+    const rawArticle = String(article || '');
+    const { tableDecimals, allTableTokens } = collectArticleTableDecimals(rawArticle, options.structuredArtifacts);
+    if (tableDecimals.size === 0) return [];
+    const sourceSet = options.sourceText
+        ? collectNormalizedNumericSet([options.sourceText]).exact
+        : new Set();
+    const prose = stripNonProseForNumericGrounding(rawArticle);
+    const issues = [];
+    const seen = new Set();
+    for (const match of prose.matchAll(DIGIT_GLUE_PROSE_RE)) {
+        const fullNum = match[1];
+        const classifier = match[2];
+        if (allTableTokens.has(fullNum) || sourceSet.has(fullNum)) continue;
+        // Try peeling trailing 1 digit first, then 2 digits (e.g. 0.17644 -> 0.1764 + 4; 0.176416 -> 0.1764 + 16).
+        // Require unglued prefix to retain >= 2 decimal places so 2-decimal numbers are never peeled to unrelated 1-decimal table cells.
+        let matchedSplit = null;
+        for (const peelLen of [1, 2]) {
+            if (fullNum.length <= peelLen + 3) continue;
+            const prefix = fullNum.slice(0, -peelLen);
+            const glued = fullNum.slice(-peelLen);
+            if (!/^\d+\.\d{2,}$/.test(prefix) || !/^[1-9]\d*$/.test(glued)) continue;
+            if (tableDecimals.has(prefix)) {
+                matchedSplit = { prefix, glued };
+                break;
+            }
+        }
+        if (!matchedSplit) continue;
+        const sectionIndex = resolveSectionIndexByOffset(rawArticle, match.index, options.sections);
+        const key = `${sectionIndex}:${fullNum}:${classifier}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        issues.push({
+            code: 'reader_prose_digit_glue',
+            path: Number.isInteger(sectionIndex) ? `/sections/${sectionIndex}/body` : null,
+            sectionIndex,
+            token: fullNum,
+            expectedTableValue: matchedSplit.prefix,
+            gluedDigit: matchedSplit.glued,
+            classifier,
+            match: match[0],
+            message: `正文数值「${match[0]}」与后续量词数字粘连：相邻表格记录为 ${matchedSplit.prefix}，应拆分为「${matchedSplit.prefix}」与「${matchedSplit.glued} ${classifier}」（请勿拼接为 ${fullNum}）`
+        });
+    }
+    return issues;
+}
+
+const PROSE_DELTA_OR_APPROX_BEFORE_RE = /(?:提升|提高|增加|增长|下降|降低|减少|降幅|增幅|高出|低出|相差|差距|改善|改进|超过|不足|不到|约|大约|接近|近|至少|至多|多达|高达|平均约|累计|总计|共|合计|换算|折合|相当于)\s*(?:了|为|约|达|达到|到|至)?\s*$/u;
+const PROSE_DELTA_OR_SCALE_AFTER_RE = /^\s*(?:个百分点|pp(?![A-Za-z])|倍|x(?![A-Za-z])|×|左右|上下|以上|以下|以内|余|多)/iu;
+
+function findReaderProseNumericGroundingIssues(article, sourceText, options = {}) {
+    const rawArticle = String(article || '');
+    const src = String(sourceText || '').trim();
+    if (!src) return [];
+    const digitGlue = findReaderProseDigitGlueIssues(rawArticle, {
+        sourceText: src,
+        structuredArtifacts: options.structuredArtifacts,
+        sections: options.sections
+    });
+    const gluedTokens = new Set(digitGlue.map(item => item.token));
+
+    const tableTexts = [];
+    for (const table of extractMarkdownTables(rawArticle)) {
+        tableTexts.push(table.markdown);
+    }
+    for (const table of (options.structuredArtifacts?.tables || [])) {
+        if (Array.isArray(table?.matrix)) {
+            tableTexts.push(table.matrix.map(r => (Array.isArray(r) ? r.join(' ') : '')).join('\n'));
+        }
+    }
+    const sourceStats = collectNormalizedNumericSet([src, ...tableTexts]);
+    const sourceNumericSet = new Set(sourceStats.numericValues.map(v => Number(v.toFixed(9))));
+
+    const prose = stripNonProseForNumericGrounding(rawArticle)
+        .replace(/(?<![A-Za-z0-9_])(?:Qwen|Llama|Gemma|Phi|GPT|Claude|Mistral|Whisper|HuBERT|WavLM|Wan|LTX|Python|PyTorch|CUDA|IEEE|P|v|ver|version|ISO|IEC|ITU)\s*[-_.]?\d+(?:\.\d+)*(?:\s*[-_.]?\d+(?:\.\d+)*\s*[BbMmKk](?![A-Za-z0-9_]))?/giu, m => ' '.repeat(m.length))
+        .replace(/(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]*[-_.@]\d+(?:\.\d+)*[A-Za-z0-9_.-]*/gu, m => ' '.repeat(m.length))
+        .replace(/(?:§|第|图|表|式|公式|章节|附录|Table|Tab\.|Fig(?:ure)?\.?|Section|Sec\.|Eq\.)\s*\d+(?:\.\d+)*/giu, m => ' '.repeat(m.length));
+
+    const issues = [...digitGlue];
+    const seen = new Set(digitGlue.map(item => `${item.sectionIndex}:${item.token}`));
+    const numRe = /(?<![A-Za-z0-9._])([+-]?(?:\d+\.\d+|\d+))(\s*(?:%|％))?(?![0-9]|\.\d)/gu;
+    const sentences = [];
+    for (const m of prose.matchAll(/[^。！？!?\n]+[。！？!?\n]?/gu)) {
+        sentences.push({ text: m[0], offset: m.index });
+    }
+    for (const sent of sentences) {
+        const sentMatches = [...sent.text.matchAll(numRe)];
+        const groundedInSent = [];
+        for (const m of sentMatches) {
+            const unsigned = m[1].replace(/^[+-]/u, '');
+            const val = Number(unsigned);
+            if (!Number.isFinite(val)) continue;
+            if (sourceStats.exact.has(unsigned) || sourceNumericSet.has(Number(val.toFixed(9)))) {
+                groundedInSent.push(val);
+            }
+        }
+        const isArithmeticCombo = val => {
+            for (let i = 0; i < groundedInSent.length; i += 1) {
+                for (let j = i + 1; j < groundedInSent.length; j += 1) {
+                    const a = groundedInSent[i];
+                    const b = groundedInSent[j];
+                    if (Math.abs(Math.abs(a - b) - val) <= 0.15) return true;
+                    if (Math.abs((a + b) - val) <= 0.15) return true;
+                    if (b !== 0 && Math.abs((Math.abs(a - b) / Math.abs(b)) * 100 - val) <= 0.25) return true;
+                    if (a !== 0 && Math.abs((Math.abs(a - b) / Math.abs(a)) * 100 - val) <= 0.25) return true;
+                }
+            }
+            return false;
+        };
+        for (const m of sentMatches) {
+            const full = m[0].trim();
+            const unsigned = m[1].replace(/^[+-]/u, '');
+            const hasPercent = Boolean(m[2]);
+            const isDecimal = unsigned.includes('.');
+            if (!isDecimal && !hasPercent) continue;
+            if (gluedTokens.has(unsigned)) continue;
+            const before = sent.text.slice(0, m.index);
+            const after = sent.text.slice(m.index + m[0].length);
+            if (PROSE_DELTA_OR_APPROX_BEFORE_RE.test(before) || PROSE_DELTA_OR_SCALE_AFTER_RE.test(after)) continue;
+            const val = Number(unsigned);
+            if (!Number.isFinite(val)) continue;
+            if (sourceStats.exact.has(unsigned) || sourceNumericSet.has(Number(val.toFixed(9)))) continue;
+            // Allow exact decimal <-> percentage representation equivalence (0.85 <-> 85%) only if exact scaled value exists.
+            if (hasPercent && sourceNumericSet.has(Number((val / 100).toFixed(9)))) continue;
+            if (!hasPercent && isDecimal && val > 0 && val < 1 && sourceStats.percentExact.has(String(Number((val * 100).toFixed(6))))) continue;
+            if (isArithmeticCombo(val)) continue;
+            const absOffset = sent.offset + m.index;
+            const sectionIndex = resolveSectionIndexByOffset(rawArticle, absOffset, options.sections);
+            const key = `${sectionIndex}:${full}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            issues.push({
+                code: 'reader_prose_ungrounded_number',
+                path: Number.isInteger(sectionIndex) ? `/sections/${sectionIndex}/body` : null,
+                sectionIndex,
+                token: full,
+                match: full,
+                clause: sent.text.trim(),
+                message: `正文数值「${full}」未在原文或绑定表格中出现（请核对原表/原句，禁止编造或拼错小数与百分数）`
+            });
+        }
+    }
+    return issues;
+}
+
 module.exports = {
     asrQuotedTableBinding,
     preserveConferenceAsrTableHeaders,
@@ -2266,5 +2580,7 @@ module.exports = {
     normalizeReaderSourceQuoteTableMarkers,
     normalizeReaderSourceQuotes,
     readerPlaceholderResultTableIssues,
-    assertReaderResultTableSemantics
+    assertReaderResultTableSemantics,
+    findReaderProseDigitGlueIssues,
+    findReaderProseNumericGroundingIssues
 };

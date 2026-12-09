@@ -964,6 +964,88 @@ function purePublicationPageTransform(raw,record,outcome,view) {
             &&projected.length===value.size,'pure publication transform exact bytes');return projected;
     } finally {if(fd!==undefined)fs.closeSync(fd);fs.rmSync(temporary,{recursive:true,force:true});}
 }
+const PURE_PUBLICATION_BATCH_DRIVER_PYTHON=[
+    'import json, os, stat, sys',
+    'scripts_dir = sys.argv[1]',
+    'fd_arg = sys.argv[2]',
+    'sys.path.insert(0, scripts_dir)',
+    'from runtime_guard import require_external_runtime',
+    'require_external_runtime("conference_publication_figure_view_replay.py")',
+    'import conference_publication_figure_view_replay as replay_mod',
+    'replay_mod.require(fd_arg.isdigit() and int(fd_arg) >= 3, "private FD required")',
+    'fd = int(fd_arg)',
+    'st = os.fstat(fd)',
+    'max_bytes = 256 * 1024 * 1024',
+    'replay_mod.require(stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077) == 0 and 2 <= st.st_size <= max_bytes, "bounded private regular FD required")',
+    'with os.fdopen(os.dup(fd), "rb") as stream:',
+    '    raw = stream.read(max_bytes + 1)',
+    'replay_mod.require(len(raw) <= max_bytes, "batch input too large")',
+    'payload = json.loads(raw)',
+    'replay_mod.require(isinstance(payload, dict) and payload.get("contract") == "conference-publication-figure-view-transform-batch-v1" and isinstance(payload.get("items"), list), "batch input invalid")',
+    'cached_parser = replay_mod.native_parser()',
+    'replay_mod.native_parser = lambda: cached_parser',
+    'results = []',
+    'for entry in payload["items"]:',
+    '    idx = entry.get("index")',
+    '    try:',
+    '        out = replay_mod.transform(entry["input"])',
+    '        results.append({"index": idx, "ok": True, "output": out})',
+    '    except Exception as exc:',
+    '        results.append({"index": idx, "ok": False, "error": str(exc)[:2000]})',
+    'sys.stdout.write(json.dumps({"contract": "conference-publication-figure-view-transform-batch-output-v1", "results": results}, ensure_ascii=False, separators=(",", ":")))',
+].join('\n');
+function purePublicationPageTransformBatch(items,outcome,view) {
+    const outMap=new Map();
+    if(!Array.isArray(items)||items.length===0)return outMap;
+    if(items.length===1) {
+        const only=items[0];
+        outMap.set(only.record.path,purePublicationPageTransform(only.raw,only.record,outcome,view));
+        return outMap;
+    }
+    const files=require('../config').FILES,root=path.resolve(path.dirname(files.conferenceProcessDir),'../..');
+    const scripts=path.join(root,'scripts'),cli=path.join(scripts,'conference_publication_figure_view_replay.py');
+    const expectedImplementation={viewModuleSha256:sha(fs.readFileSync(path.join(scripts,'conference_publication_figure_view.py'))),
+        cliSha256:sha(fs.readFileSync(cli)),nativeParserModuleSha256:sha(fs.readFileSync(path.join(scripts,'publish_common.py')))};
+    const inputFamily='conference-publication-figure-view-transform-input';
+    const viewFormat=codec.recordHeader(view.contract,'conference-publication-figure-view',view.schemaFingerprint);
+    const batchItems=items.map((entry,index)=>({
+        index,
+        input:{...codec.recordHeader(inputFamily,inputFamily),viewFormat,rawPageBase64:entry.raw.toString('base64'),
+            rawPageSha256:sha(entry.raw),kind:entry.record.kind,paperId:entry.record.kind==='paper'?entry.record.paperId:null,nodeDerivation:outcome}
+    }));
+    const batchPayload={contract:'conference-publication-figure-view-transform-batch-v1',items:batchItems};
+    const temporary=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'reader-publication-view-batch-'));
+    let fd;
+    try {
+        const filename=path.join(temporary,'batch-input.json');
+        fs.writeFileSync(filename,Buffer.from(JSON.stringify(batchPayload)),{flag:'wx',mode:0o600});
+        fd=fs.openSync(filename,'r');
+        const result=require('node:child_process').spawnSync('bash',
+            [path.join(scripts,'python-runtime.sh'),'-c',PURE_PUBLICATION_BATCH_DRIVER_PYTHON,scripts,'3'],
+            {stdio:['ignore','pipe','pipe',fd],encoding:'utf8',
+                timeout:Math.max(60000,items.length*5000),
+                maxBuffer:Math.max(80*1024*1024,items.length*2*1024*1024)});
+        check(result.status===0&&!result.error,'fixed pure publication transform failed: '+String(result.stderr||result.error||'').slice(0,200));
+        const parsed=JSON.parse(result.stdout);
+        check(parsed&&parsed.contract==='conference-publication-figure-view-transform-batch-output-v1'
+            &&Array.isArray(parsed.results)&&parsed.results.length===items.length,'pure publication batch transform output');
+        const byIndex=new Map(parsed.results.map(row=>[row.index,row]));
+        for(let index=0;index<items.length;index+=1) {
+            const entry=items[index],row=byIndex.get(index);
+            check(row,'pure publication batch transform missing item');
+            check(row.ok===true,'fixed pure publication transform failed: '+String(row.error||'item failed').slice(0,200));
+            const value=row.output;
+            check(codec.isCurrentHeader(value,'conference-publication-figure-view-transform-output')
+                &&value.purpose==='pure-byte-transform-only'&&value.doesNotGrantSourceOrReviewOrPublication===true
+                &&value.rawPageSha256===sha(entry.raw)&&same(value.implementation,expectedImplementation),'pure publication transform identity');
+            const projected=Buffer.from(value.projectedPageBase64,'base64');
+            check(projected.toString('base64')===value.projectedPageBase64&&sha(projected)===value.projectedPageSha256
+                &&projected.length===value.size,'pure publication transform exact bytes');
+            outMap.set(entry.record.path,projected);
+        }
+        return outMap;
+    } finally {if(fd!==undefined)fs.closeSync(fd);fs.rmSync(temporary,{recursive:true,force:true});}
+}
 // Issued only inside the full loadBatch view path, after its real parent
 // loader/source replay and validateReviewIdentity. Never a source-only batch.
 function viewParentByteAssertion(batch) {
@@ -1144,13 +1226,22 @@ function replayMaintenancePublicationView(batch,generation) {
         check(same(ordered(expectedImages),ordered(generation.imageFiles)),'historical view image list differs from real replay');
         const actualByPath=new Map(generation.files.map(x=>[x.path,x])),changed=[],expectedFiles=[];
         check(actualByPath.size===generation.files.length&&generation.files.length===rawFiles.length,'historical full view file universe');
-        for(const record of ordered(rawFiles)) {
+        const orderedRawFiles=ordered(rawFiles),changedTransformItems=[];
+        for(const record of orderedRawFiles) {
             const actual=actualByPath.get(record.path);check(actual,'historical view missing raw record');
             const hasPaperAction=record.kind==='paper'&&outcome.derivations.some(x=>x.paperId===record.paperId);
             const declaresChanged=actual.sourcePath!==record.sourcePath||actual.sourceSha256!==record.sourceSha256||actual.size!==record.size;
-            if(!declaresChanged){check(!hasPaperAction&&same(record,actual),'real figure actions were not projected');expectedFiles.push(record);continue;}
+            if(!declaresChanged){check(!hasPaperAction&&same(record,actual),'real figure actions were not projected');continue;}
             check(['paper','aggregate'].includes(record.kind),'sidecar cannot become publication view');
-            const projected=purePublicationPageTransform(rawBytes.get(record.path),record,outcome,view);
+            changedTransformItems.push({record,raw:rawBytes.get(record.path)});
+        }
+        const projectedByPath=purePublicationPageTransformBatch(changedTransformItems,outcome,view);
+        for(const record of orderedRawFiles) {
+            const actual=actualByPath.get(record.path);
+            const declaresChanged=actual.sourcePath!==record.sourcePath||actual.sourceSha256!==record.sourceSha256||actual.size!==record.size;
+            if(!declaresChanged){expectedFiles.push(record);continue;}
+            const projected=projectedByPath.get(record.path);
+            check(Buffer.isBuffer(projected),'missing batched projected page bytes');
             check(sha(projected)!==record.sourceSha256,'changed view must change actual publication bytes');
             const expectedPath=path.join(files.conferencePublicationDir,generation.conferenceId,batch.m.processId,
                 'figure-publication-views',outcome.derivationSha256,sha(projected)+'.md');
@@ -3057,4 +3148,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit};
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit,
+    purePublicationPageTransform,purePublicationPageTransformBatch};
