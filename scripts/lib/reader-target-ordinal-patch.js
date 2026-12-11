@@ -532,6 +532,13 @@ function stageCoreWithoutAuthorRefresh(stage){
 }
 function stageMatchesSavedOrdinalCompletion(paper,stage,savedStage,source){
     if(isDeepStrictEqual(savedStage,stageCore(stage)))return true;
+    // crossStageWarnings 是封印之后由跨阶段一致性检查补写的诊断注释（见
+    // recordCrossStageConsistencyWarnings），不参与付费正文身份；封印后补写
+    // 或重算都不影响完成证明，两侧剥离该注释后仍须逐字一致。
+    const withoutCrossStageWarnings=value=>Object.fromEntries(Object.entries(value||{})
+        .filter(([key])=>key!=='crossStageWarnings'));
+    if(isDeepStrictEqual(withoutCrossStageWarnings(savedStage),
+        withoutCrossStageWarnings(stageCore(stage))))return true;
     if(typeof stage?.refreshedAt!=='string'||!Number.isFinite(Date.parse(stage.refreshedAt)))return false;
     if(!isDeepStrictEqual(stageCoreWithoutAuthorRefresh(savedStage),stageCoreWithoutAuthorRefresh(stage)))return false;
     if(savedStage?.readerIdentityProtocols!==undefined||stage?.readerIdentityProtocols!==undefined){
@@ -563,6 +570,9 @@ function sealCompletion(paper,result){
     stage.ordinalPatchContract=CONTRACT;stage.ordinalPatchSchemaFingerprint=format.wireHeader().schemaFingerprint;stage.ordinalPatchCompilations=structuredClone(origin.records);
     paper.analysisManifest.contracts.readerTargetOrdinalPatch=CONTRACT;
     const value={...format.compilationHeader(),ordinalProtocol:format.wireHeader(),kind:'normal-final-completion',paperId:canonical(paper),sequence,
+        // 冷重放的数字纪元锚：封印侧生成解析（parseCandidate）在当前纪元恒为宽豁免集，
+        // 冷核据此复现同一规则（reader-target-ordinal-patch replayNormalCompletion）。
+        numeralReplayEra:'current',
         freshRewriteProvenance:structuredClone(paper.freshRewriteProvenance),identity:state.identity,
         articleSha256:sha(result.article),planSha256:stableSha(result.plan),stage:stageCore(stage),records:origin.records,normalization:origin.normalization};
     const ref=store(dir,`${canonical(paper)}-${String(sequence).padStart(8,'0')}.json`,value);
@@ -899,7 +909,13 @@ function readVerifiedCompletion(paper, planning=false, returnVerifiedRevisionPoi
         &&operator.hasRetainedOrdinalCandidate(paper,attempts);
     if(retainedCandidate&&!marked&&matchesArchivedOrdinaryCompletion(paper,attempts,actualRun,runFile))
         return {archivedOrdinary:true, signedFactRevision: require('./reader-content-mode').is(stage, 'signed-revision')};
-    const operatorCompletion=explicitOperator||retainedCandidate;
+    // 退休候选只是真实付费历史提示（见 matchesArchivedOrdinaryCompletion 的注释），
+    // 不是 operator 完成证明：operator 完成只能由显式登记记录（operatorProvenance/
+    // operator 接替历史/已登记指纹完成档）触发。退休链未解决且又不字节匹配归档
+    // 普通稿时，按"无完成证明"继续（下方 files.length===0 分支），论文可正常重新
+    // 生成；把它并入 operatorCompletion 会让从未登记人工修正的论文必然验证失败
+    // （2026-12-10 事故：12673/12166/10594 死锁）。
+    const operatorCompletion=explicitOperator;
     if(operatorCompletion){
         if(marked)fail('operator completion retains ordinary completion markers','run');
         const ref=history?.previousCompletionProof;
@@ -1037,8 +1053,15 @@ function replayNormalCompletion(paper,{source,last,saved}){
         paperId:paper.arxivId,sourceText:source.text,structuredArtifacts:source.structuredArtifacts,
         pixelFigureOrdinals:saved.normalization.pixelFigureOrdinals,draftOrderMappings:[]},normalized);
     const evidence=deep.buildApiReaderEvidenceContext('',source.text,source.structuredArtifacts,paper.arxivId);
+    // 数字纪元必须与封印侧生成解析（parseCandidate，当前纪元恒为宽豁免集）一致。
+    // 2026-12-10 起的新完成显式记录 numeralReplayEra='current'；更早的完成没有该
+    // 字段，按保存计划头自带的纪元标记冷重放（历史封印如 2026-11-27 的旧计划头
+    // 需要窄豁免集逐字节复现）。忽略纪元会让活跃完成冷核误判（2026-12-09 漂移）。
+    const eraOptions = saved.numeralReplayEra === 'current'
+        ? { legacyNarrativeNumeralReplay: false } : {};
     const parsed=deep.parseApiReaderArticleResult(JSON.stringify(normalized.draft),{arxivId:paper.arxivId,
         ...require('./reader-record-format').compilationOptionsForSavedPlan(paper.apiReaderPlan),
+        ...eraOptions,
         availableFigureOrdinals:saved.normalization.pixelFigureOrdinals,requireIntegratedTables:true,
         minimumIntegratedTables:require('./reader-contract').readerRequirements({version:3,
             availableTableCount:[...evidence.matchAll(/^TABLE_(\d+):/gm)].length}).minimumTables,
@@ -1047,7 +1070,11 @@ function replayNormalCompletion(paper,{source,last,saved}){
         verifiedResourceIdentity:deep.replayVerifiedReaderResourceIdentity(paper.apiReaderResources,source.text),
         sourceText:source.text,structuredArtifacts:source.structuredArtifacts,
         editorialEpochSha256:saved.identity.editorialImplementationSha256});
-    const final=deep.replayApiReaderFinalDisplay(parsed,source,paper.apiReaderFigures,paper.arxivId);
+    // 纯文本解读登记的论文（readerTextOnly，用户裁决回退）在冷重放时同样不传原图
+    // 像素、不要求 figurePlacements；与生成侧 injectApiReaderFigures 的 textOnly
+    // 语义一致（2026-12-10 前此处无 textOnly，12696 封印稿冷核被误拒）。
+    const final=deep.replayApiReaderFinalDisplay(parsed,source,paper.apiReaderFigures,paper.arxivId,
+        { textOnly: deep.isReaderTextOnlyPaper(paper) });
     if(final.article!==paper.apiReaderArticle||!isDeepStrictEqual(final.plan,paper.apiReaderPlan))fail('cold compiler/parser/final display differs','run');
     return true;
 }

@@ -3458,45 +3458,9 @@ _BIBTEX_ESCAPE = {
 }
 
 
-_BIBTEX_INLINE_MATH_RE = re.compile(r'(?<!\\)\$(?!\s)((?:[^$\\]|\\.)+?)(?<!\s)\$')
-
-
-def _is_bibtex_inline_math(inner):
-    if not inner or len(inner) > 120:
-        return False
-    # 纯货币/普通英文短语不保留为数学模式
-    if re.fullmatch(r'\d+(?:,\d{3})*(?:\.\d+)?', inner):
-        return False
-    if re.fullmatch(r'[A-Za-z]', inner):
-        return True
-    if not re.search(r'[\^_\\=<>+\-*/{}]', inner):
-        return False
-    # 仅允许大括号配平的短数学片段，避免破坏外层 BibTeX 字段边界
-    depth = 0
-    for ch in inner:
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
-
-
 def _bibtex_escape(value, label):
     value = _validated_workbench_text(value, label, maximum=10000)
-    parts = []
-    cursor = 0
-    for match in _BIBTEX_INLINE_MATH_RE.finditer(value):
-        if not _is_bibtex_inline_math(match.group(1)):
-            continue
-        if match.start() > cursor:
-            parts.append(''.join(_BIBTEX_ESCAPE.get(ch, ch) for ch in value[cursor:match.start()]))
-        parts.append(match.group(0))
-        cursor = match.end()
-    if cursor < len(value):
-        parts.append(''.join(_BIBTEX_ESCAPE.get(ch, ch) for ch in value[cursor:]))
-    return ''.join(parts)
+    return ''.join(_BIBTEX_ESCAPE.get(character, character) for character in value)
 
 
 def _json_sidecar_bytes(value):
@@ -15923,6 +15887,9 @@ def parse_generation_args(argv=None):
                         help='显式归档已发布完整日批的旧凭证，保持原分析并重新生成；中断用同一 UUID 恢复')
     parser.add_argument('--republish-reanalyzed', action='count', default=0,
                         help='配合 --republish UUID 使用：归档旧凭证后以同论文集的新重分析结果重新生成')
+    parser.add_argument('--republish-completion', action='count', default=0,
+                        help='配合 --republish UUID 使用：原发布是当前完整日批真子集时，'
+                             '归档旧凭证并补全发布全部论文；与 --republish-reanalyzed 互斥')
     parser.add_argument('--skip-push', action='count', default=0,
                         help='兼容旧调用；生成入口本身从不 push')
     parser.add_argument('--push', action='count', default=0,
@@ -15950,6 +15917,12 @@ def parse_generation_args(argv=None):
         parser.error('--republish-reanalyzed 只能指定一次')
     if args.republish_reanalyzed and not args.republish:
         parser.error('--republish-reanalyzed 必须与 --republish UUID 同时使用')
+    if args.republish_completion > 1:
+        parser.error('--republish-completion 只能指定一次')
+    if args.republish_completion and not args.republish:
+        parser.error('--republish-completion 必须与 --republish UUID 同时使用')
+    if args.republish_completion and args.republish_reanalyzed:
+        parser.error('--republish-completion 与 --republish-reanalyzed 互斥')
     if args.republish:
         from daily_republication import validate_id
         if len(args.republish) != 1:
@@ -15970,6 +15943,7 @@ def parse_generation_args(argv=None):
         'legacy_v5_maintenance': bool(args.legacy_v5_maintenance),
         'republish_id': args.republish[0] if args.republish else None,
         'republish_reanalyzed': bool(args.republish_reanalyzed),
+        'republish_completion': bool(args.republish_completion),
     }
 
 
@@ -16264,6 +16238,8 @@ def generate_main(options=None):
     if options.get('republish_id'):
         if options.get('data_file') or publish_all or normalized_include or normalized_excluded or legacy_v5_maintenance:
             raise PublishDataValidationError('重新发布仅支持当前完整正式日批')
+        if options.get('republish_reanalyzed') and options.get('republish_completion'):
+            raise PublishDataValidationError('--republish-completion 与 --republish-reanalyzed 互斥')
         from daily_republication import activate as activate_daily_republication
         from types import SimpleNamespace
         try:
@@ -16271,6 +16247,7 @@ def generate_main(options=None):
                 SimpleNamespace(**globals()), today, options['republish_id'],
                 input_fingerprint, template_fingerprint,
                 allow_reanalyzed=bool(options.get('republish_reanalyzed')),
+                allow_completion=bool(options.get('republish_completion')),
             )
         except (ValueError, OSError) as error:
             raise PublishDataValidationError(str(error)) from error

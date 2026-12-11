@@ -183,6 +183,17 @@ function findFailedCandidateEnvelope(attemptsDir, paperId, planRunId, sourceSha2
         if (narrowed.length === 1) return narrowed[0];
         const withActiveRound = matches.filter(item => Boolean(item.envelope?.payload?.explicitReaderRetryRound));
         if (withActiveRound.length === 1) return withActiveRound[0];
+        // 实现指纹升级后，同输入的历史候选不再匹配当前实现身份；按"最后失败线"
+        // 消歧——已用内容尝试最多者（并列时取文件最新者）即该篇最近的失败状态。
+        // 两条候选线绑定同一封存来源与输入指纹，选择只决定登记哪一份真实付费
+        // 历史；执行端仍按 grant 记录的信封/身份/草稿 SHA 全量核验。
+        const byMtime = item => fs.statSync(item.absolutePath).mtimeMs;
+        const maxAttempts = Math.max(...matches.map(item => item.envelope?.payload?.attempts ?? -1));
+        const latest = matches.filter(item => (item.envelope?.payload?.attempts ?? -1) === maxAttempts);
+        if (latest.length === 1) return latest[0];
+        const newestMtime = Math.max(...latest.map(byMtime));
+        const newest = latest.filter(item => byMtime(item) === newestMtime);
+        if (newest.length === 1) return newest[0];
         throw new Error(`${paperId} 存在多个活动 Reader 失败候选（${matches.length} 份），无法自动消歧`);
     }
     return matches[0];

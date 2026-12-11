@@ -270,21 +270,57 @@ function assertSavedScientificDomBindings(paper) {
         throw new Error('Scientific DOM display four-source identity differs');
     for (const binding of marked) {
         const tables = source.structuredArtifacts.tables.filter(table => table.ordinal === binding.sourceTableOrdinal);
-        const table = tables[0], seen = new Set();
+        const table = tables[0], seen = new Set(), spanSeen = new Set();
+        // 源坐标逐格来源校验保持严格：每个绑定单元格必须唯一回溯到封存原表的确切
+        // 行列（与生成端 findStructuredTableCell 相同的 span 感知语义，rowspan/colspan
+        // 覆盖格合法，多个展开坐标可共享同一覆盖格），覆盖格字节（matrix 展开值/原文/
+        // DOM SHA）逐字一致；非覆盖格仍不得被两个绑定单元格重复认领。坐标丢失（重复、
+        // 越界、原表无此格）在此拒绝。
         if (binding.sourceType !== 'artifact_table' || tables.length !== 1 || table.recoveryStatus !== 'complete'
             || binding.sourceTableDomSha256 !== table.sourceDomSha256 || binding.sourceQuotes?.length !== 0
-            || binding.cellBindings.length !== table.matrix.reduce((count, row) => count + row.length, 0)
             || binding.cellBindings.some(cell => {
                 const key = `${cell.sourceRow}:${cell.sourceColumn}`;
-                const originals = table.cells.filter(item => item.row === cell.sourceRow && item.column === cell.sourceColumn);
+                const original = (table.cells || []).find(item => Number.isInteger(item?.row)
+                    && Number.isInteger(item?.column)
+                    && cell.sourceRow >= item.row && cell.sourceRow < item.row + Number(item.rowspan || 1)
+                    && cell.sourceColumn >= item.column
+                    && cell.sourceColumn < item.column + Number(item.colspan || 1));
+                const spanKey = original ? `${original.row}:${original.column}` : null;
+                // 展开矩阵里 rowspan/colspan 覆盖格的每个坐标都合法地回溯到同一
+                // 原格（如行标签一格跨三行，三行渲染格共享它）；只有非覆盖格被两
+                // 个绑定单元格重复认领（同一单格来源被显示两次）才拒绝。
+                const sharedSpanOwner = Boolean(original) && spanSeen.has(spanKey)
+                    && (Number(original.rowspan || 1) > 1 || Number(original.colspan || 1) > 1);
                 if (!Number.isSafeInteger(cell.sourceRow) || !Number.isSafeInteger(cell.sourceColumn)
                     || cell.sourceRow < 0 || cell.sourceColumn < 0 || seen.has(key)
-                    || cell.renderedRow !== cell.sourceRow || cell.renderedColumn !== cell.sourceColumn
-                    || originals.length !== 1 || originals[0].rowspan !== 1 || originals[0].colspan !== 1
+                    || cell.sourceRow >= table.matrix.length
+                    || !original || (spanSeen.has(spanKey) && !sharedSpanOwner)
                     || table.matrix[cell.sourceRow]?.[cell.sourceColumn] !== cell.sourceText
-                    || originals[0].text !== cell.sourceText || originals[0].sourceDomSha256 !== cell.sourceDomSha256) return true;
-                seen.add(key); return false;
+                    || original.text !== cell.sourceText || original.sourceDomSha256 !== cell.sourceDomSha256) return true;
+                seen.add(key); spanSeen.add(spanKey); return false;
             })) throw new Error('Scientific DOM display must retain the exact complete original table and cell coordinates');
+        // 生成端允许选择显示（渲染表是原表的行列子集，sourceRow/renderedRow 可以
+        // 不同）；门与生成端对齐：渲染坐标只需在正文渲染表内唯一且完整覆盖它。
+        // 渲染表字节由 renderedTableSha256 绑定、逐格 renderedText 由 source_bindings
+        // 门校验，源侧逐格可回溯性由上面的严格校验保证（2026-12-10 前此处要求
+        // 全表绑定且 renderedRow===sourceRow，与生成端不一致，12656 合法封印稿被误拒）。
+        const renderedTables = require('../analysis-contract').extractMarkdownTables(String(paper.apiReaderArticle || ''));
+        const renderedTable = renderedTables[binding.tableIndex - 1];
+        const renderedRows = renderedTable ? [renderedTable.header, ...renderedTable.rows] : null;
+        const expectedRendered = new Set(renderedRows
+            ? renderedRows.flatMap((row, renderedRow) => row.map((_cell, renderedColumn) => `${renderedRow}:${renderedColumn}`))
+            : []);
+        const renderedSeen = new Set();
+        if (!renderedRows || expectedRendered.size === 0
+            || binding.cellBindings.length !== expectedRendered.size
+            || binding.cellBindings.some(cell => {
+                const key = `${cell.renderedRow}:${cell.renderedColumn}`;
+                if (!Number.isSafeInteger(cell.renderedRow) || !Number.isSafeInteger(cell.renderedColumn)
+                    || cell.renderedRow < 0 || cell.renderedColumn < 0
+                    || renderedSeen.has(key) || !expectedRendered.has(key)) return true;
+                renderedSeen.add(key);
+                return false;
+            })) throw new Error('Scientific DOM display rendered coordinates must exactly cover the rendered table');
     }
 }
 function withSavedPaper(paper, callback) {

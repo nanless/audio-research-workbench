@@ -362,6 +362,8 @@ generation 可从 current 或按完整物理 SHA 唯一匹配的 superseded 找�
 
 这里的完成记录仅证明重发布准备事务完成，不证明新页面已审查、推送或上线。正式分析、Reader、原分类签名、来源、模型次数和费用不变；它不创建fresh分析或promotion。新页面变化仍须独立审查，新的发布提交须重新核验部署及全部目标页面。日更默认不生图，仍须建立与实际新发布绑定的有效豁免，不能复用绑定旧提交的记录。
 
+同一论文集内正式分析字节已合法更新（如修复或 operator 修正后重分析）时使用 `--republish UUID --republish-reanalyzed`；若原发布只是当前完整正式日批的严格子集（如首次发布排除了部分失败篇，后续全部恢复后补齐），使用 `--republish UUID --republish-completion`：要求原已发布 ID 为当前正式集合的严格子集，intent 另记 `previousPublishedIds` 与原输入引用，归档与 CAS 校验与默认模式一致，新增或变化的页面仍须完整审查。两个模式标志互斥。
+
 ## 视觉任务清单
 
 `visual-summary-manifests/<date>.json` 保存 TOP 10 排名、论文任务 token、参考图身份、生成上下文、目检声明和资产 SHA。`digest-cover-manifests/<date>.json` 保存批次标题、热门方向、排行榜及封面资产。

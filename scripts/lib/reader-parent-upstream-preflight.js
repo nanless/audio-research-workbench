@@ -19,13 +19,15 @@ function parentIdentity(paper) {
         contracts: withoutReader(paper.analysisManifest?.contracts),
         fullStageReanalysis: paper.fullStageReanalysis });
 }
+function hasUpstreamFactReviews(paper) {
+    return Object.entries(paper?.analysisManifest?.stages || {}).some(([stage, value]) =>
+        !/^apiReader/.test(stage) && !['imageSupplement', 'imageDownload'].includes(stage)
+        && (value?.factReview || value?.scoringFactReview));
+}
 function assertSavedReaderParentUpstream(handle, paper, source) {
     const record = accepted.get(handle), repair = require('./reader-repair'), facts = require('./daily-fact-review');
     const fresh = require('./fresh-analysis-context'), active = facts.current(paper.arxivId);
-    const hasUpstreamFacts = Object.entries(paper.analysisManifest?.stages || {}).some(([stage, value]) =>
-        !/^apiReader/.test(stage) && !['imageSupplement', 'imageDownload'].includes(stage)
-        && (value?.factReview || value?.scoringFactReview));
-    const actualScopeProof = active?.readerOnly && !hasUpstreamFacts ? null : active?.proof || null;
+    const actualScopeProof = active?.readerOnly && !hasUpstreamFactReviews(paper) ? null : active?.proof || null;
     if (!record || !fresh.isDailyFreshSourceScope() || !require('../analysis-engine').paperAnalysisLockHeld(paper)
         || repair.hashDraft(handle) !== record.reportSha256 || parentIdentity(paper) !== record.parentSha256
         || repair.hashDraft(actualScopeProof) !== record.scopeSha256) {
@@ -40,8 +42,11 @@ function assertSavedReaderParentUpstream(handle, paper, source) {
 function inspectSavedReaderParentUpstream(paper, source) {
     const fresh = require('./fresh-analysis-context'), repair = require('./reader-repair');
     const facts = require('./daily-fact-review'), engine = require('../analysis-engine');
+    const active = facts.current(paper?.arxivId);
+    // 只读上游核验允许 readerOnly 且无上游阶段事实回执的作用域（与 assert 侧的空
+    // scopeProof 规则一致）；上游阶段有真实回执时仍须完整上游作用域。
     if (!fresh.isDailyFreshSourceScope() || !engine.paperAnalysisLockHeld(paper)
-        || facts.current(paper?.arxivId)?.readerOnly || !source?.text) {
+        || (active?.readerOnly && hasUpstreamFactReviews(paper)) || !source?.text) {
         throw new Error('Reader父阶段预检须在当前日更论文锁与真实上游反馈作用域中执行');
     }
     const actual = require('./model-text-sanitization').currentModelInputSource(paper);
@@ -54,9 +59,10 @@ function inspectSavedReaderParentUpstream(paper, source) {
     const deep = require('../deep-analyzer'), clone = structuredClone(paper);
     const manifest = clone.analysisManifest;
     const before = require('./daily-fresh-source-plan').stableHash(paper);
+    const scopeProof = active?.readerOnly && !hasUpstreamFactReviews(paper) ? null : active?.proof || null;
     const proof = { ...retryCodec.recordHeader(CONTRACT, CONTRACT), paperId: paper.arxivId, paperSha256: before,
         sourceDescriptorSha256: repair.hashDraft(actual.freshSourceDescriptor),
-        upstreamFactReviewSha256: repair.hashDraft(facts.current(paper.arxivId)?.proof || null) };
+        upstreamFactReviewSha256: repair.hashDraft(scopeProof) };
     if (!require('./completed-reader-upstream').completedReaderUpstream(paper, actual)) {
         return { current: false, invalidatedStages: [], prerequisiteCurrent: false, proof };
     }

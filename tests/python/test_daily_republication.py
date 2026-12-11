@@ -335,6 +335,140 @@ class DailyRepublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '不能切换重分析模式'):
             R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_reanalyzed=False)
 
+    def test_republish_completion_cli_and_strict_subset_activation(self):
+        valid = M.parse_generation_args(['--date', DATE, '--republish', RUN, '--republish-completion'])
+        self.assertEqual(valid['republish_id'], RUN)
+        self.assertTrue(valid['republish_completion'])
+        self.assertFalse(valid['republish_reanalyzed'])
+        for argv in [
+            ['--date', DATE, '--republish-completion'],
+            ['--date', DATE, '--republish', RUN, '--republish-completion', '--republish-completion'],
+            ['--date', DATE, '--republish', RUN, '--republish-completion', '--republish-reanalyzed'],
+        ]:
+            with self.subTest(argv=argv), contextlib.redirect_stderr(__import__('io').StringIO()):
+                with self.assertRaises(SystemExit):
+                    M.parse_generation_args(argv)
+
+        # 完整日批扩为两篇，原发布仍是单篇子集：补全激活成功。
+        old_ref = json.loads(self.manifest_path.read_bytes())['inputSourceReference']
+        payload = _daily_payload(self.root / 'sources', ['2609.12341', '2609.54321'])
+        self.formal.write_bytes(R.encoded(payload))
+        result = R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        self.assertEqual(result['status'], 'activated')
+        R.assert_no_pending(self.current, DATE)
+        # 归档齐全，退休仅移除活动凭证指针；审查通过件与检查点保留。
+        self.assertFalse(self.manifest_path.exists())
+        self.assertFalse(self.receipt_path.exists())
+        self.assertTrue(self.pass_path.exists())
+        self.assertTrue(self.checkpoint.exists())
+        intent = R.load_json(self.runs / RUN / 'intent.json')
+        self.assertTrue(intent['completion'])
+        self.assertNotIn('reanalyzed', intent)
+        self.assertEqual(intent['previousPublishedIds'], ['2609.12341'])
+        self.assertEqual(intent['previousInputSourceReference'], old_ref)
+        self.assertEqual(intent['paperIds'], ['2609.12341', '2609.54321'])
+        for record in intent['files']:
+            saved = self.runs / RUN / 'archive' / record['path']
+            self.assertEqual(saved.read_bytes(), self.original[record['path']])
+        # 同一 UUID 不能切换到其他模式。
+        with self.assertRaisesRegex(ValueError, '不能切换补全模式'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=False)
+        with self.assertRaisesRegex(ValueError, '不能切换重分析模式'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_reanalyzed=True)
+        with self.assertRaisesRegex(ValueError, '互斥'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64,
+                       allow_reanalyzed=True, allow_completion=True)
+
+    def test_completion_rejects_equal_missing_disjoint_duplicate_and_extra_sets(self):
+        two = _daily_payload(self.root / 'sources', ['2609.12341', '2609.54321'])
+        self.formal.write_bytes(R.encoded(two))
+        original_manifest = json.loads(self.manifest_path.read_bytes())
+        original_receipt = json.loads(self.receipt_path.read_bytes())
+        first = original_manifest['publishedPapers'][0]
+
+        def rebind(published):
+            manifest = copy.deepcopy(original_manifest)
+            manifest['publishedPapers'] = published
+            manifest['publishedPapersFingerprint'] = M.published_papers_fingerprint(published)
+            manifest['inputFingerprint'] = M.generation_input_fingerprint(
+                published, DATE, '论文速递', False,
+                input_source_reference=manifest['inputSourceReference'])
+            raw = R.encoded(manifest)
+            self.manifest_path.write_bytes(raw)
+            receipt = copy.deepcopy(original_receipt)
+            receipt.update(generationManifestSha256=H(raw),
+                           generationInputFingerprint=manifest['inputFingerprint'],
+                           publishedPapersFingerprint=manifest['publishedPapersFingerprint'])
+            self.receipt_path.write_bytes(R.encoded(receipt))
+
+        # 相等集合不是补全：完整日批仍只有原发布一篇时必须拒绝。
+        rebind(original_manifest['publishedPapers'])
+        self.formal.write_bytes(R.encoded(_daily_payload(self.root / 'sources', ['2609.12341'])))
+        with self.assertRaisesRegex(ValueError, '严格子集'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        self.assertFalse(R.marker_path(self.current, DATE).exists())
+        # 重建两篇来源库与正式分析（上一行重写过 run.json）。
+        two = _daily_payload(self.root / 'sources', ['2609.12341', '2609.54321'])
+        self.formal.write_bytes(R.encoded(two))
+
+        for published, pattern in [
+            ([first, copy.deepcopy(first)], '重复'),                 # 原发布重复
+            ([copy.deepcopy(first), {**copy.deepcopy(first), 'arxivId': '2609.99999'}], '严格子集'),  # 含缺失 ID
+            ([{**copy.deepcopy(first), 'arxivId': '2609.99999'}], '严格子集'),                      # disjoint
+        ]:
+            with self.subTest(count=len(published)):
+                rebind(published)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+                self.assertFalse(R.marker_path(self.current, DATE).exists())
+                self.assertTrue(self.manifest_path.exists())
+                self.assertTrue(self.receipt_path.exists())
+        # 默认（同输入）模式对变化后的正式分析仍按输入身份拒绝（集合相等校验
+        # 的默认模式路径由 test_current_complete_paper_set_cannot_be_replaced_* 覆盖），
+        # 补全语义不泄漏进默认模式。
+        rebind(original_manifest['publishedPapers'])
+        with self.assertRaisesRegex(ValueError, '不是当前完整正式分析字节'):
+            self.activate()
+
+    def test_completion_cas_drift_and_archive_invariants(self):
+        payload = _daily_payload(self.root / 'sources', ['2609.12341', '2609.54321'])
+        self.formal.write_bytes(R.encoded(payload))
+        page = self.repo / f'content/posts/{DATE}.md'
+        before_page = page.read_bytes()
+        # 补全模式下原页面字节漂移仍拒（首次权威核验路径，退休前阻断）。
+        page.write_bytes(b'drifted under completion')
+        with self.assertRaisesRegex(ValueError, '漂移'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        self.assertFalse(R.marker_path(self.current, DATE).exists())
+        self.assertTrue(self.manifest_path.exists())
+        page.write_bytes(before_page)
+
+        # 中断恢复后受控页面字节漂移由 CAS 把关，仍拒。
+        def crash(step):
+            if step == 'pending':
+                raise RuntimeError('injected')
+        with self.assertRaises(RuntimeError):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True, after_step=crash)
+        with self.assertRaises(ValueError):
+            R.assert_no_pending(self.current, DATE)
+        page.write_bytes(b'drifted under completion')
+        with self.assertRaisesRegex(ValueError, 'CAS 变化'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        page.write_bytes(before_page)
+        # 正式分析 CAS 变化仍拒，且原凭证保持未退休。
+        self.formal.write_bytes(self.formal.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError, '正式分析 CAS'):
+            R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        self.assertTrue(self.manifest_path.exists())
+        self.formal.write_bytes(R.encoded(payload))
+        # 事务完成后篡改归档字节仍拒，退休结果不被伪造恢复。
+        R.activate(M, DATE, RUN, 'b' * 64, 'c' * 64, allow_completion=True)
+        R.assert_no_pending(self.current, DATE)
+        self.assertFalse(self.manifest_path.exists())
+        (self.runs / RUN / 'archive' / self.receipt_path.name).write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, '尚未完成或凭证损坏'):
+            R.assert_no_pending(self.current, DATE)
+
     def test_controlled_presentation_policy_maintenance_accepted_while_unpaired_or_tampered_rejected(self):
         # Simulate an older publication whose receipt recorded a prior tag-presentation-policy.json
         # while HEAD now has the current 6-file controlled catalog bundle (e.g. Track 13.1B 400-concept upgrade).

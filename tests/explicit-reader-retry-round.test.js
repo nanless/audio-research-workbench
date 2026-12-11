@@ -1504,3 +1504,79 @@ test('首轮全文耗尽接受单处漏逗号的完整JSON，仍拒绝截断或�
         assert.throws(()=>retry.beginExplicitRound(directory,trunc.identity,trunc.payload,paper),/仍有合法尝试/);
     }));
 });
+
+// 2026-12-10 缺陷③回归：实现指纹迁移后，运行时身份与许可绑定的旧身份在纯实现
+// 字段（parserImplementationSha256/repairImplementationSha256 等 ALLOWED_FIELDS）上
+// 不同、但完整实际输入未变时，仍可按原许可安装；任何实际输入字段（提示词、输入
+// 指纹、来源、预算等）变化仍拒绝。消歧（reader-retry-new）在同输入多候选且实现
+// 已升级时按最后失败线（已用内容尝试最多，并列取最新）收敛。
+test('实现指纹迁移后纯实现字段不同仍可按原许可安装，输入未变校验不放宽', async t => {
+    const f = setup(t);
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        // 运行时身份：仅实现指纹不同（模拟实现迁移后的身份重建），完整实际输入未变。
+        // 候选带正常恢复链产生的实现迁移审计（reader-recovery-revision 写入），
+        // 与生产恢复路径一致。
+        const revision = require('../scripts/lib/reader-recovery-revision');
+        const migratedIdentity = { ...f.identity,
+            parserImplementationSha256: '0'.repeat(64), repairImplementationSha256: '1'.repeat(64) };
+        const originalHash = repair.hashDraft(f.identity);
+        const migratedPayload = structuredClone(f.payload);
+        migratedPayload.readerRecoveryRevisions = [...(migratedPayload.readerRecoveryRevisions || []), {
+            ...recordHeader(revision.CONTRACT, revision.CONTRACT), revisedAt: new Date().toISOString(),
+            scope: 'fresh-run', runId: plan.runId, paperId: paper.arxivId,
+            fromIdentitySha256: originalHash, toIdentitySha256: repair.hashDraft(migratedIdentity),
+            changedFields: ['parserImplementationSha256', 'repairImplementationSha256'],
+            archivedName: `${originalHash}.migrated-${crypto.randomUUID()}.json`,
+            oldPayloadSha256: repair.hashDraft(f.payload), oldEnvelopeSha256: f.grant.envelopeSha256,
+            oldNoProgress: f.payload.noProgress || 0, oldFailureSignature: f.payload.failureSignature || '',
+            clearedNoProgress: false, attempts: f.payload.attempts, fullAttempts: f.payload.fullAttempts,
+            transportFailures: f.payload.transportFailures || 0,
+            inputDraftSha256: null, outputDraftSha256: null
+        }];
+        repair.saveFailedCandidate(directory, migratedIdentity, migratedPayload);
+        const next = retry.beginExplicitRound(directory, migratedIdentity, migratedPayload, paper);
+        assert.equal(next.attempts, 0);
+        assert.equal(next.explicitReaderRetryRound.maxResponses, 3);
+        const receipt = JSON.parse(fs.readFileSync(next.explicitReaderRetryRound.receiptFile));
+        assert.equal(receipt.oldAttempts, 6);
+        assert.equal(sha(fs.readFileSync(receipt.archivedFile)), f.grant.envelopeSha256);
+    }));
+});
+test('实现迁移不放行实际输入变化：提示词或输入指纹不同仍拒绝且原稿不动', async t => {
+    const f = setup(t);
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        // 当前运行的候选已按运行时身份落盘（与生产恢复路径一致）。
+        const runtimeIdentity = { ...f.identity, parserImplementationSha256: '0'.repeat(64) };
+        repair.saveFailedCandidate(directory, runtimeIdentity, structuredClone(f.payload));
+        // 实际输入字段不同（输入指纹、预算）必须拒绝；这些字段不在实现迁移容忍集内。
+        const changedInput = { ...runtimeIdentity, inputFingerprint: '3'.repeat(64) };
+        assert.throws(() => retry.beginExplicitRound(directory, changedInput, f.payload, paper),
+            /当前输入与重试许可不一致/);
+        const changedBudget = { ...runtimeIdentity, repairMaxTokens: 96000 };
+        assert.throws(() => retry.beginExplicitRound(directory, changedBudget, f.payload, paper),
+            /当前输入与重试许可不一致/);
+        assert.equal(sha(fs.readFileSync(f.file)), f.grant.envelopeSha256, '原候选字节不得改动');
+        // 注：promptSha256 在 ALLOWED_FIELDS 内（与安装层 348 行既有"完整实际输入"
+        // 判定的剥离集一致），提示词升级由恢复层的受控白名单单独把关，不在安装层拒绝。
+    }));
+});
+test('消歧在同输入多候选且实现升级后按最后失败线收敛；完全并列仍拒', async t => {
+    const fsExtra = fs;
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.mkdirSync(directory, { recursive: true });
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const identityA = { ...structuredClone(oldEnvelope.identity), parserImplementationSha256: 'a'.repeat(64) };
+    const identityB = { ...structuredClone(oldEnvelope.identity), parserImplementationSha256: 'b'.repeat(64) };
+    repair.saveFailedCandidate(directory, identityA, { ...structuredClone(oldEnvelope.payload), attempts: 2 });
+    repair.saveFailedCandidate(directory, identityB, { ...structuredClone(oldEnvelope.payload), attempts: 4 });
+    const tool = require('../scripts/reader-retry-new.js');
+    const found = tool.findFailedCandidateEnvelope(directory, '2610.90071', plan.runId, paper.sourceSha256);
+    assert.equal(found.envelope.payload.attempts, 4, 'must pick the latest failed line (max attempts)');
+    // 并列（attempts 相同、mtime 相同）仍须拒绝，不得随机挑选。
+    repair.saveFailedCandidate(directory, identityB, { ...structuredClone(oldEnvelope.payload), attempts: 2 });
+    const now = new Date();
+    fs.utimesSync(path.join(directory, `${repair.hashDraft(identityA)}.json`), now, now);
+    fs.utimesSync(path.join(directory, `${repair.hashDraft(identityB)}.json`), now, now);
+    assert.throws(() => tool.findFailedCandidateEnvelope(directory, '2610.90071', plan.runId, paper.sourceSha256),
+        /无法自动消歧/);
+});

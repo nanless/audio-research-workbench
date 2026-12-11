@@ -235,6 +235,251 @@ test('D1-1: isParallelReaderBranchEnabled defaults true and respects PD_PARALLEL
     assert.equal(deepAnalyzer.isParallelReaderBranchEnabled({ PD_PARALLEL_READER_BRANCH: 'off' }), false);
 });
 
+// 2026-12-09 日更（80 篇）首轮在第 1 组被批量中止：双分支并行 Branch B 里
+// readerManifest 是 structuredClone 的独立对象，完成 stage 写在其中，而
+// sealCompletion 从 targetPaper.analysisManifest（克隆时刻的旧阶段，首轮缺失、
+// 续跑为 invalid_output）读取，报 "final article/plan stage not ready"（scope=run）
+// 中止整批；npm run batch 续跑同一错误确定性复现。中毒论文 2612.12673v1 /
+// 2612.12166v1 的保存稿与封存 request-diagnostics 完整，以下用真实材料复刻
+// Branch B 的封印时序：先证旧机制必然失败（反例），再证生产修复路径
+// bindReaderCompletionManifest 封印成功（正例），最后证门对不一致仍拒（门反例）。
+const INCIDENT_RUN_ID = 'f8f2a03e-2c1d-42a7-92a7-3494cbd79cc5';
+const INCIDENT_CASES = [
+    { paperId: '2612.12673v1', candidate: '2af8cc7e164935e5c375b298d6e83b75f03590e8e9f2c583d7527eeeb7144121.json' },
+    { paperId: '2612.12166v1', candidate: '587d3ded83706df889360edb91cb717a780d21cfbd7019ebb1efeb08d29db758.json' }
+];
+
+function incidentMaterialsAvailable() {
+    const ledger = require('../scripts/lib/llm-usage-ledger');
+    const usageDir = path.resolve(Config.FILES.llmUsageDir);
+    const runDir = path.join(__dirname, '..', 'data/runtime/daily-fresh-source-runs', INCIDENT_RUN_ID);
+    let savedPapers;
+    try {
+        const saved = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data/current/deep-analysis-result.json'), 'utf8'));
+        savedPapers = Array.isArray(saved) ? saved : saved.papers;
+    } catch { return false; }
+    for (const { paperId, candidate } of INCIDENT_CASES) {
+        const entry = savedPapers.find(paper => paper.arxivId === paperId);
+        if (!entry?.apiReaderArticle || !entry?.apiReaderPlan
+            || entry.analysisManifest?.stages?.apiReaderArticle?.status !== 'invalid_output') return false;
+        const candidatePath = path.join(runDir, 'reader-attempts', candidate);
+        if (!fs.existsSync(candidatePath) || !fs.existsSync(path.join(runDir, 'run.json'))) return false;
+        const record = JSON.parse(fs.readFileSync(candidatePath, 'utf8')).payload?.ordinalPatchCompilations?.[0];
+        if (!record) return false;
+        const sealPath = path.join(runDir, 'reader-attempts', 'request-diagnostics', record.requestId + '.ordinal-seal.json');
+        if (!fs.existsSync(sealPath)) return false;
+        const seal = JSON.parse(fs.readFileSync(sealPath, 'utf8'));
+        if (!Array.isArray(seal.usageRecords) || !seal.usageRecords.every(ref =>
+            ledger.isUsageLedgerFile(ledger.resolveUsageLedgerFile(usageDir, ref.file), usageDir))) return false;
+    }
+    return true;
+}
+
+test('D1-1 (2026-12-09 生产事故): Branch B 封印前必须绑定 targetManifest，否则误报 stage not ready 中止整批', {
+    skip: !incidentMaterialsAvailable() && '2026-12-09 saved poisoned papers/candidates/diagnostics are not present'
+}, (t) => {
+    const fresh = require('../scripts/lib/fresh-analysis-context');
+    const repair = require('../scripts/lib/reader-repair');
+    const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
+    const saved = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data/current/deep-analysis-result.json'), 'utf8'));
+    const savedPapers = Array.isArray(saved) ? saved : saved.papers;
+    const realRunDir = path.join(__dirname, '..', 'data/runtime/daily-fresh-source-runs', INCIDENT_RUN_ID);
+    const workspace = makeTempDir('phase-d-20261209-seal-');
+    const originalRunsDir = Config.FILES.dailyFreshSourceRunsDir;
+    t.after(() => {
+        Config.FILES.dailyFreshSourceRunsDir = originalRunsDir;
+        fs.rmSync(workspace, { recursive: true, force: true });
+    });
+
+    for (const { paperId, candidate } of INCIDENT_CASES) {
+        const entry = savedPapers.find(paper => paper.arxivId === paperId);
+        const canonicalId = paperId.replace(/v\d+$/, '');
+        const runDir = path.join(workspace, INCIDENT_RUN_ID);
+        const attempts = path.join(runDir, 'reader-attempts');
+        const diagnostics = path.join(attempts, 'request-diagnostics');
+        fs.mkdirSync(diagnostics, { recursive: true, mode: 0o700 });
+        fs.cpSync(path.join(realRunDir, 'run.json'), path.join(runDir, 'run.json'));
+        fs.cpSync(path.join(realRunDir, 'sources', canonicalId), path.join(runDir, 'sources', canonicalId), { recursive: true });
+        const candidatePayload = JSON.parse(fs.readFileSync(path.join(realRunDir, 'reader-attempts', candidate), 'utf8'));
+        const record = candidatePayload.payload.ordinalPatchCompilations[0];
+        for (const name of fs.readdirSync(path.join(realRunDir, 'reader-attempts', 'request-diagnostics'))) {
+            if (name.startsWith(record.requestId)) {
+                fs.cpSync(path.join(realRunDir, 'reader-attempts', 'request-diagnostics', name), path.join(diagnostics, name));
+            }
+        }
+        // seal 记录里的 witness 绝对路径随材料一起搬迁，字节 pin 同步重算；真实付费
+        // 请求、响应、编译记录、witness 内容与费用账本本身不改写。
+        const sealFile = path.join(diagnostics, record.requestId + '.ordinal-seal.json');
+        const seal = JSON.parse(fs.readFileSync(sealFile, 'utf8'));
+        for (const witness of seal.witnesses) witness.path = path.join(diagnostics, path.basename(witness.path));
+        fs.writeFileSync(sealFile, JSON.stringify(seal, null, 2) + '\n', { mode: 0o600 });
+        record.pins = { ...record.pins, sealSha256: sha256(fs.readFileSync(sealFile)) };
+
+        Config.FILES.dailyFreshSourceRunsDir = workspace;
+        const lockMock = test.mock.method(analysisEngine, 'paperAnalysisLockHeld', () => true);
+        try {
+            const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+            fresh.withFreshAnalysisContext({ runDir, runId: INCIDENT_RUN_ID, sourceExpectations: run.sourceExpectations }, () => {
+                const source = fresh.readFreshSource(runDir, { arxivId: paperId },
+                    { runId: INCIDENT_RUN_ID, sourceExpectations: run.sourceExpectations });
+                const paper = { arxivId: paperId, freshRewriteProvenance: entry.freshRewriteProvenance,
+                    analysisManifest: { freshRewriteProvenance: entry.freshRewriteProvenance, contracts: {}, stages: {} } };
+                fresh.attachFreshSourceRecord(paper, paper.analysisManifest, source);
+                const pixelFigureOrdinals = (candidatePayload.payload.imageEvidence || [])
+                    .filter(image => image?.kind === 'figure').map(image => image.ordinal);
+                const compilation = JSON.parse(fs.readFileSync(
+                    path.join(diagnostics, record.requestId + '.ordinal-compiled.json'), 'utf8'));
+                const normalized = {};
+                deepAnalyzer.normalizeApiReaderRecoveryDraftForSource(structuredClone(compilation.afterDraft), [], {
+                    paperId, sourceText: source.text, structuredArtifacts: source.structuredArtifacts,
+                    pixelFigureOrdinals, draftOrderMappings: []
+                }, normalized);
+                repair.saveFailedCandidate(attempts, candidatePayload.identity, {
+                    ...structuredClone(candidatePayload.payload), draft: normalized.draft,
+                    rawDraft: JSON.stringify(normalized.draft), ordinalPatchCompilations: [record]
+                });
+
+                // 复刻 Branch B finalization（deep-analyzer.js 双分支路径）：
+                // readerPaper/readerManifest 为独立克隆，完成 stage 只写 readerManifest。
+                const makeBranchBState = () => {
+                    const readerPaper = structuredClone(entry);
+                    const readerManifest = structuredClone(entry.analysisManifest);
+                    delete readerManifest.stages.apiReaderArticle;
+                    const article = entry.apiReaderArticle, plan = entry.apiReaderPlan;
+                    readerPaper.apiReaderArticle = article;
+                    readerPaper.apiReaderPlan = plan;
+                    readerPaper.apiReaderArticleSha256 = sha256(article);
+                    readerPaper.apiReaderPlanSha256 = deepAnalyzer.stableFingerprint(plan);
+                    readerManifest.stages.apiReaderArticle = {
+                        status: 'complete', articleSha256: sha256(article),
+                        planSha256: deepAnalyzer.stableFingerprint(plan), updatedAt: '2026-12-10T00:00:00.000+08:00'
+                    };
+                    const result = { article, plan, ordinalPatchCompilations: [record] };
+                    ordinal.attachSavedOrigin({ paper: readerPaper, identity: candidatePayload.identity,
+                        directory: attempts, draft: normalized.draft, records: [record] },
+                        result, { issues: [], pixelFigureOrdinals });
+                    return { readerPaper, readerManifest, result };
+                };
+
+                // 反例：未绑定（事故前行为）——封印读到克隆旧阶段 invalid_output，scope=run。
+                const unbound = makeBranchBState();
+                assert.throws(() => ordinal.sealCompletion(unbound.readerPaper, unbound.result), error => {
+                    assert.equal(error.code, 'READER_TARGET_ORDINAL_REJECTED');
+                    assert.equal(error.scope, 'run');
+                    return /final article\/plan stage not ready/.test(error.message);
+                }, `${paperId}: unbound seal must fail exactly like the 2026-12-09 incident`);
+
+                // 正例：生产修复路径——executeApiReaderStageInto 封印前调用
+                // bindReaderCompletionManifest，把 targetManifest 绑回 targetPaper。
+                const bound = makeBranchBState();
+                deepAnalyzer.bindReaderCompletionManifest(bound.readerPaper, bound.readerManifest);
+                const ref = ordinal.sealCompletion(bound.readerPaper, bound.result);
+                assert.ok(fs.existsSync(ref.path), `${paperId}: completion index must be written`);
+                const completion = JSON.parse(fs.readFileSync(ref.path, 'utf8'));
+                assert.equal(completion.articleSha256, sha256(bound.result.article));
+                assert.equal(bound.readerManifest.stages.apiReaderArticle.ordinalPatchContract, ordinal.CONTRACT);
+                assert.equal(bound.readerPaper.analysisManifest.contracts.readerTargetOrdinalPatch, ordinal.CONTRACT);
+
+                // 门反例：绑定后 stage/article/plan/SHA 不一致仍必须拒绝（不得放宽封印校验）。
+                const tampered = makeBranchBState();
+                deepAnalyzer.bindReaderCompletionManifest(tampered.readerPaper, tampered.readerManifest);
+                tampered.result.plan = { ...tampered.result.plan, tamperedMarker: true };
+                assert.throws(() => ordinal.sealCompletion(tampered.readerPaper, tampered.result), error => {
+                    assert.equal(error.code, 'READER_TARGET_ORDINAL_REJECTED');
+                    assert.equal(error.scope, 'run');
+                    return /final article\/plan stage not ready/.test(error.message);
+                }, `${paperId}: seal gate must still refuse inconsistent article/plan after the fix`);
+
+                // 封印后由跨阶段一致性检查补写的 crossStageWarnings 诊断注释不得破坏
+                // 完成证明（2026-12-09 第二类快速失败的根因之一）；注释以外的字节被
+                // 篡改仍必须拒绝。
+                bound.readerManifest.stages.apiReaderArticle.ordinalCompletionProof = ref;
+                bound.readerManifest.stages.apiReaderArticle.crossStageWarnings = ['[cross-stage:demo] 诊断注释'];
+                assert.doesNotThrow(() => ordinal.validateCompletion(bound.readerPaper),
+                    `${paperId}: post-seal crossStageWarnings annotation must not break the completion`);
+                bound.readerManifest.stages.apiReaderArticle.articleSha256 = '0'.repeat(64);
+                assert.throws(() => ordinal.validateCompletion(bound.readerPaper), /differs/,
+                    `${paperId}: tampered stage bytes must still be refused`);
+            });
+        } finally {
+            lockMock.mock.restore();
+        }
+    }
+});
+
+test('D1-1 (2026-12-09 合同丢失): mergeDualBranchStateToCanonical 必须合并 Branch B 封印写入的 readerTargetOrdinalPatch 合同', () => {
+    const targetPaper = { arxivId: '2612.10001' };
+    const targetManifest = {
+        stages: { apiReaderArticle: { status: 'complete', ordinalPatchContract: 'reader-target-ordinal-patch' } },
+        contracts: { apiReaderArticle: { contract: 'reader-v3' } }
+    };
+    const branchBState = {
+        paper: { apiReaderArticle: '# 正文\n', apiReaderArticleSha256: 'a'.repeat(64) },
+        analysisManifest: {
+            stages: { apiReaderArticle: { status: 'complete', ordinalPatchContract: 'reader-target-ordinal-patch' } },
+            contracts: {
+                apiReaderArticle: { contract: 'reader-v3' },
+                // sealCompletion 写在 Branch B 克隆 manifest 上的合同（deep-analyzer.js sealCompletion）。
+                readerTargetOrdinalPatch: 'reader-target-ordinal-patch'
+            }
+        }
+    };
+    deepAnalyzer.mergeDualBranchStateToCanonical(targetPaper, targetManifest, null, branchBState);
+    assert.equal(targetManifest.contracts.readerTargetOrdinalPatch, 'reader-target-ordinal-patch',
+        'branch B ordinal contract must survive the canonical merge');
+    // 未封印的 Branch B 没有该合同，合并不得凭空添加。
+    const quietManifest = { stages: { apiReaderArticle: { status: 'complete' } }, contracts: {} };
+    deepAnalyzer.mergeDualBranchStateToCanonical(targetPaper, quietManifest, null, {
+        paper: {}, analysisManifest: { stages: { apiReaderArticle: { status: 'complete' } }, contracts: {} }
+    });
+    assert.equal(quietManifest.contracts.readerTargetOrdinalPatch, undefined,
+        'unsealed branch B must not gain the ordinal contract');
+});
+
+// 2026-12-09 事故善后：48 篇封印成功的论文因合并清单缺键，canonical manifest 丢失
+// readerTargetOrdinalPatch 合同，下一轮被 matchesStage 拒成 "normal final
+// completion/source/stage differs" 并快速失败。restoreDroppedReaderOrdinalContract
+// 在恢复前先用完整冷核（validateCompletion，含逐字节 cold replay）验证这份阶段记录；
+// 只有验证通过才恢复常量绑定，绝不放宽门。以下用真实保存稿（2612.10625v1，门诊断
+// 确认除合同外全部一致）做正/反两面回归。
+test('D1-1 (2026-12-09 善后): restoreDroppedReaderOrdinalContract 冷核通过后恢复合同，冷核不过不动字节', {
+    skip: !incidentMaterialsAvailable() && '2026-12-09 saved run materials are not present'
+}, (t) => {
+    const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
+    const saved = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data/current/deep-analysis-result.json'), 'utf8'));
+    const savedPapers = Array.isArray(saved) ? saved : saved.papers;
+    const entry = savedPapers.find(paper => paper.arxivId === '2612.10625v1');
+    assert.ok(entry, 'real saved paper entry must exist');
+    const stage = entry.analysisManifest?.stages?.apiReaderArticle;
+    assert.ok(stage && stage.status === 'complete' && stage.ordinalPatchContract
+        && stage.ordinalCompletionProof, 'saved paper must carry a sealed ordinal completion');
+    if (entry.analysisManifest.contracts?.readerTargetOrdinalPatch !== undefined) {
+        return; // 已被后续运行恢复，纯逻辑面由下方合成用例覆盖。
+    }
+
+    // 正例：恢复函数在完整冷核通过后写回合同绑定。
+    const healedManifest = structuredClone(entry.analysisManifest);
+    const healedPaper = { ...structuredClone(entry), analysisManifest: healedManifest };
+    assert.equal(deepAnalyzer.restoreDroppedReaderOrdinalContract(healedPaper, healedManifest), true);
+    assert.equal(healedManifest.contracts.readerTargetOrdinalPatch, stage.ordinalPatchContract);
+    assert.doesNotThrow(() => ordinal.validateCompletion(healedPaper),
+        'restored contract must pass the full completion validation');
+
+    // 反例：正文被篡改时冷核不过，合同不得恢复，字节保持原样。
+    const brokenManifest = structuredClone(entry.analysisManifest);
+    const brokenPaper = { ...structuredClone(entry), analysisManifest: brokenManifest };
+    brokenPaper.apiReaderArticle += ' 篡改';
+    assert.equal(deepAnalyzer.restoreDroppedReaderOrdinalContract(brokenPaper, brokenManifest), false);
+    assert.equal(brokenManifest.contracts.readerTargetOrdinalPatch, undefined,
+        'contract must stay absent when the completion does not validate');
+
+    // 反例：无完成标记的论文不触碰。
+    const plainManifest = { stages: { apiReaderArticle: { status: 'complete' } }, contracts: {} };
+    const plainPaper = { arxivId: '2612.10002', analysisManifest: plainManifest };
+    assert.equal(deepAnalyzer.restoreDroppedReaderOrdinalContract(plainPaper, plainManifest), false);
+    assert.equal(plainManifest.contracts.readerTargetOrdinalPatch, undefined);
+});
+
 test('D1-1: canUseDeterministicOpenSourceScan allows unambiguous papers and falls back to LLM when ambiguous', () => {
     const cleanPaper = { arxivId: '2611.10002', title: 'Speech Acoustic Modeling' };
     const cleanText = 'We evaluate our speech recognition architecture on LibriSpeech. Reference: https://arxiv.org/abs/2401.00001 and https://doi.org/10.1109/TASLP.2025.12345.';

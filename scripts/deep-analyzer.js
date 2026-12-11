@@ -1546,7 +1546,9 @@ function assertApiReaderFiguresAssembled(article) {
 // 登记为“纯文本解读”——不传原图像素、不要求 figurePlacements，正文与其它检查照常。
 // 登记只按规范化 arXiv 编号或论文对象上的 readerTextOnly === true 生效；
 // 其它论文的图片要求、figurePlacements 校验与图片注入路径完全不变。
-const READER_TEXT_ONLY_ARXIV_IDS = Object.freeze(new Set(['2612.00553', '2612.01745']));
+// 2026-12-10 用户裁决追加 2612.12696：多轮生成均收到原图像素却交空 figurePlacements，
+// 修复循环外无法救治（inject 阶段才报错），按同一回退登记为纯文本解读。
+const READER_TEXT_ONLY_ARXIV_IDS = Object.freeze(new Set(['2612.00553', '2612.01745', '2612.12696']));
 function isReaderTextOnlyPaper(paper) {
     if (!paper) return false;
     if (paper.readerTextOnly === true) return true;
@@ -6440,9 +6442,9 @@ function assembleApiReaderFinalDisplay(injectedReaderResult, signedFigures) {
     readerResult.article = normalizeApiReaderFigureMarkdown(readerResult.article, signedFigures);
     return readerResult;
 }
-function replayApiReaderFinalDisplay(parsed, sourceDetails, materializedFigures, paperId) {
+function replayApiReaderFinalDisplay(parsed, sourceDetails, materializedFigures, paperId, options = {}) {
     return assembleApiReaderFinalDisplay(injectApiReaderFigures(parsed,
-        sourceDetails.structuredArtifacts, paperId), materializedFigures);
+        sourceDetails.structuredArtifacts, paperId, options), materializedFigures);
 }
 
 async function finalizeConferenceLocalSourceCorrection(paper, sourceDetails) {
@@ -9608,9 +9610,48 @@ function markRecoveryStage(manifest, stage, status, details = {}) {
     return manifest.stages[stage];
 }
 
+// Reader 完成封印只认 targetPaper.analysisManifest 上的 apiReaderArticle 阶段，
+// 而 finalization 把完成 stage 写在传入的 targetManifest 上。两条路径必须指向
+// 同一对象：顺序路径靠 saveAnalysisCheckpoint 自然保证；双分支并行的 Branch B
+// 里 readerManifest 是 structuredClone 的独立对象，封印前必须显式绑定，否则会读
+// 到克隆时刻的旧阶段（缺失或 invalid_output），把单篇误报成 scope=run 中止整批。
+function bindReaderCompletionManifest(targetPaper, targetManifest) {
+    if (!targetPaper || !targetManifest || typeof targetManifest !== 'object') {
+        throw new Error('Reader 完成封印需要待保存稿件与当前阶段记录。');
+    }
+    targetPaper.analysisManifest = targetManifest;
+    return targetManifest;
+}
+
 function isRecoveryStageComplete(manifest, stage) {
     const physicalStage = physicalRecoveryStage(manifest, stage);
     return isRecoveryStageTerminal(physicalStage, manifest?.stages?.[physicalStage]?.status);
+}
+
+// Branch B 合并遗漏的序数合同绑定恢复（2026-12-09 事故善后）：sealCompletion 把
+// readerTargetOrdinalPatch 写在 Branch B 克隆 manifest 上，合并清单未含该键，导致
+// 封印成功的论文在 canonical manifest 上丢失合同，matchesStage 拒绝。阶段仍带
+// ordinalPatchContract/证明且完成冷核可重放时，把这份常量绑定恢复到 canonical
+// manifest；校验不过不动任何字节，后续门禁照常拒绝，不绕过任何检查。
+function restoreDroppedReaderOrdinalContract(paper, analysisManifest) {
+    const stage = analysisManifest?.stages?.apiReaderArticle;
+    const contracts = analysisManifest?.contracts;
+    if (!stage || stage.status !== 'complete' || !stage.ordinalPatchContract
+        || !stage.ordinalCompletionProof || !contracts
+        || contracts.readerTargetOrdinalPatch !== undefined) return false;
+    const patched = structuredClone({ ...paper, analysisManifest });
+    patched.analysisManifest.contracts = {
+        ...contracts, readerTargetOrdinalPatch: stage.ordinalPatchContract
+    };
+    try {
+        require('./lib/reader-target-ordinal-patch').validateCompletion(patched);
+    } catch {
+        return false;
+    }
+    contracts.readerTargetOrdinalPatch = stage.ordinalPatchContract;
+    analysisManifest.updatedAt = getBeijingISOString();
+    console.log('    [deep] ♻️  序数完成证明冷核通过，已恢复合并时丢失的 readerTargetOrdinalPatch 合同绑定');
+    return true;
 }
 
 function suppressOuterRetryAfterReaderExhaustion(error) {
@@ -12027,7 +12068,11 @@ const BRANCH_B_PAPER_FIELDS = Object.freeze([
 ]);
 const BRANCH_B_CONTRACT_KEYS = Object.freeze([
     'apiReaderArticle', 'apiReaderSourceBindings', 'apiReaderAuthorIdentity',
-    'apiReaderResourceIdentity', 'readerResourceClaims', 'apiReaderFigurePersistence'
+    'apiReaderResourceIdentity', 'readerResourceClaims', 'apiReaderFigurePersistence',
+    // Branch B 封印（sealCompletion）把序号补丁合同写在 readerManifest.contracts 上；
+    // 不并入 canonical 会让 matchesStage 判 "normal final completion/source/stage differs"
+    // 把整批误杀（2026-12-09 事故：48 篇封印成功但合同在合并时丢失）。
+    'readerTargetOrdinalPatch'
 ]);
 
 function mergeDualBranchStateToCanonical(targetPaper, targetManifest, branchAState, branchBState) {
@@ -12414,6 +12459,9 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     }
     const recoveryFingerprints = buildRecoveryFingerprints(
         paper, textForAnalysis, arxivId, analysisManifest);
+    if (!fullStageReanalysis && !boundFactReview) {
+        restoreDroppedReaderOrdinalContract(paper, analysisManifest);
+    }
     if (!fullStageReanalysis && !boundFactReview && !analysisManifest.stages.primaryAnalysis?.factReview
         && !analysisManifest.stages.apiReaderArticle?.factReview
         && migrateSealedSourceOnlyReaderBeforeAnalysis(
@@ -12829,6 +12877,13 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 targetManifest.stages.apiReaderArticle,
                 naturalProseForReader
             );
+            // sealCompletion / clearSupersededCompletionMarker / validateCompletion 只认
+            // targetPaper.analysisManifest 上的阶段记录，而完成 stage 写在 targetManifest
+            // 上。顺序路径经 saveAnalysisCheckpoint 二者本就同一对象；双分支并行时
+            // targetManifest 是 structuredClone 的独立对象（deep-analyzer.js 分支 B），
+            // 不绑定会让封印读到克隆时刻的旧阶段（首轮缺失、续跑为 invalid_output），
+            // 以 scope=run 误中止整批（2026-12-09 生产事故根因）。
+            bindReaderCompletionManifest(targetPaper, targetManifest);
             markRecoveryStage(targetManifest, 'apiReaderArticle', 'complete', {
                 fingerprint: apiReaderWriteFingerprint,
                 ...require('./lib/daily-fact-review').fingerprintFields('apiReaderArticle'),
@@ -15677,6 +15732,8 @@ module.exports = {
     auxiliaryRequestPolicyFields,
     markRecoveryStage,
     isRecoveryStageComplete,
+    bindReaderCompletionManifest,
+    restoreDroppedReaderOrdinalContract,
     suppressOuterRetryAfterReaderExhaustion,
     checkpointImageSupplementFailure,
     commitDeferredReaderCandidate,

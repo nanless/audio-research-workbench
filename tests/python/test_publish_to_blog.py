@@ -4115,6 +4115,86 @@ title: "Score rows"
                 for path in installed_sidecars
             ))
 
+    def test_workbench_citation_bibtex_fully_escapes_inline_math_like_blog_ci(self):
+        blog_escapes = {
+            '\\': r'{\textbackslash{}}', '{': r'\{', '}': r'\}', '&': r'\&',
+            '%': r'\%', '$': r'\$', '#': r'\#', '_': r'\_',
+            '~': r'\textasciitilde{}', '^': r'\textasciicircum{}',
+        }
+        blog_escape = lambda value: ''.join(blog_escapes.get(ch, ch) for ch in value)
+
+        paper = llm_api_publication_fixture()
+        paper['arxivId'] = '2612.12477v1'
+        paper['title'] = (
+            'DepM$^3$: Modality-Agnostic Mixture-of-Experts '
+            'with Mamba for Depression Detection'
+        )
+        bundle = publish_to_blog.build_researcher_workbench_bundle(paper, '2026-12-09')
+        sidecars = {path.name: raw for path, raw in bundle['sidecars'].items()}
+        bibtex = sidecars['citation.bib'].decode('utf-8')
+        authors = json.loads(sidecars['citation.json'].decode('utf-8'))['authors']
+        expected_author = ' and '.join(
+            '{' + blog_escape(author['name']) + '}' for author in authors
+        )
+        expected_bibtex = (
+            '@misc{arxiv_2612_12477v1,\n'
+            f'  title = {{{blog_escape(paper["title"])}}},\n'
+            f'  author = {{{expected_author}}},\n'
+            '  eprint = {2612.12477v1},\n'
+            '  archivePrefix = {arXiv},\n'
+            '  url = {https://arxiv.org/abs/2612.12477v1}\n'
+            '}\n'
+        )
+        self.assertEqual(bibtex, expected_bibtex)
+        self.assertIn(
+            r'title = {DepM\$\textasciicircum{}3\$: Modality-Agnostic Mixture-of-Experts',
+            bibtex,
+        )
+        self.assertNotIn('DepM$^3$', bibtex)
+        self.assertIsNone(re.search(r'(?<!\\)[$^]', bibtex))
+
+        markdown, _slug = publish_to_blog.generate_paper_page(
+            paper, '2026-12-09', category='论文速递',
+        )
+        self.assertIn(
+            'title: "DepM³: Modality-Agnostic Mixture-of-Experts with Mamba for Depression Detection"',
+            markdown,
+        )
+        self.assertEqual(
+            json.loads(sidecars['citation.json'].decode('utf-8'))['originalTitle'], paper['title'],
+        )
+        self.assertEqual(
+            json.loads(sidecars['rethink-context.json'].decode('utf-8'))['originalTitle'],
+            paper['title'],
+        )
+
+        conf_title = r'Sol$^{3}$: Best-of-$N$ and $x$ on a $5 Chip & 100%_{x} \alpha'
+        conf_id = 'conference:icml:2026:openreview-forum-id:abc'
+        conf_author = 'Doe, Jane & $J$'
+        conf_root = Path('static/client/papers/2026-12-09/conference-0123456789abcdef01234567')
+        conf_sidecars = publish_to_blog._serialize_verified_workbench_sidecars(
+            original_title=conf_title,
+            authors=[{'name': conf_author}],
+            citation_id=conf_id,
+            identity={'recordUrl': 'https://example.com/record?a=1&b=2', 'pdfUrl': None},
+            citation={'title': conf_title},
+            context={'originalTitle': conf_title},
+            root=conf_root,
+            source_kind='conference',
+        )
+        conf_bib = conf_sidecars[conf_root / 'citation.bib'].decode('utf-8')
+        expected_conf_bib = (
+            '@inproceedings{conference_conference_icml_2026_openreview_forum_id_abc,\n'
+            f'  title = {{{blog_escape(conf_title)}}},\n'
+            f'  author = {{{{{blog_escape(conf_author)}}}}},\n'
+            '  url = {https://example.com/record?a=1\\&b=2}\n'
+            '}\n'
+        )
+        self.assertEqual(conf_bib, expected_conf_bib)
+        self.assertIn(r'Sol\$\textasciicircum{}\{3\}\$', conf_bib)
+        self.assertIn(r'Best-of-\$N\$ and \$x\$ on a \$5 Chip \& 100\%\_\{x\}', conf_bib)
+        self.assertIsNone(re.search(r'(?<!\\)[$^]', conf_bib))
+
     def test_researcher_workbench_rejects_crlf_and_sidecar_path_escape_inputs(self):
         paper = llm_api_publication_fixture()
         paper['abstract'] = 'first\r\nsecond'

@@ -1823,11 +1823,15 @@ def _verify_reader_scientific_dom_bindings(paper, *, hooks: Mapping | None = Non
             seen = set()
             for cell in cells:
                 row, column = cell.get('sourceRow'), cell.get('sourceColumn')
-                original = [item for item in table['cells'] if item.get('row') == row and item.get('column') == column]
                 if type(row) is not int or type(column) is not int or row < 0 or column < 0 \
-                        or row >= len(table['matrix']) or column >= len(table['matrix'][row]) or (row, column) in seen \
-                        or cell.get('renderedRow') != row or cell.get('renderedColumn') != column or len(original) != 1 \
-                        or original[0].get('rowspan') != 1 or original[0].get('colspan') != 1 \
+                        or row >= len(table['matrix']) or column >= len(table['matrix'][row]) or (row, column) in seen:
+                    raise _H.PublishDataValidationError('科学计数显示的原始单元格、完整坐标或DOM身份不一致。')
+                # 展开矩阵里 rowspan/colspan 覆盖格的每个坐标都合法地回溯到同一原格
+                # （如行标签一格跨三行）；与 JS 侧 assertSavedScientificDomBindings 同规则。
+                original = [item for item in table['cells']
+                            if item.get('row', 0) <= row < item.get('row', 0) + item.get('rowspan', 1)
+                            and item.get('column', 0) <= column < item.get('column', 0) + item.get('colspan', 1)]
+                if cell.get('renderedRow') != row or cell.get('renderedColumn') != column or len(original) != 1 \
                         or original[0].get('text') != cell.get('sourceText') \
                         or table['matrix'][row][column] != cell.get('sourceText') \
                         or original[0].get('sourceDomSha256') != cell.get('sourceDomSha256'):
@@ -2797,11 +2801,19 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
             # 两种形式合计必须恰好出现一次；缺失、重复或清理后发生碰撞时均拒绝。
             # renderedBlockSha256 仍核对原始公式块，不能用清理后的字节重新签署来源记录。
             published_block = sanitize_markdown_for_publish(rendered_block)
-            if published_block == rendered_block:
-                formula_occurrences = display_blocks.count(rendered_block)
-            else:
-                formula_occurrences = display_blocks.count(rendered_block) \
-                    + display_blocks.count(published_block)
+            # 生成侧 sanitize_katex_unsupported_commands 会把 KaTeX 不支持的
+            # 纯排版命令（\vskip/\hskip <dimen>）从页面 Markdown 投影中去掉；
+            # 与 review 阶段的 Hugo HTML 校验（healed_count 分支）对齐，这里同样
+            # 接受清理后的同一条 TeX，仍要求合计恰好出现一次（丢失/重复仍拒绝）。
+            layout_healed_block = re.sub(
+                r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
+                r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
+                ' ', rendered_block,
+            )
+            occurrence_variants = {rendered_block, published_block}
+            if layout_healed_block != rendered_block:
+                occurrence_variants.add(layout_healed_block)
+            formula_occurrences = sum(display_blocks.count(variant) for variant in occurrence_variants)
             if not isinstance(ordinal, int) or isinstance(ordinal, bool) or ordinal < 1 \
                     or ordinal in seen_ordinals \
                     or binding.get('marker') != f'[[FORMULA_{ordinal}]]' \
@@ -3465,7 +3477,10 @@ def _api_reader_page_binding_issue(content, paper, *, hooks: Mapping | None = No
                 'dataset': r'数据集[^\n，,。；;：:]{0,18}(?:已公开|已经公开|可以访问|可直接下载|数据可用)',
             }
             specs_negation_re = re.compile(
-                r'(?:未|尚无|尚未|没有|无|不|非|未能|无法|不可|禁止|不得|不能|并非|不代表|不能确认|声称|称|拟|计划|将在|待)'
+                # “是否”是疑问/存疑句式标记（如“模型权重…是否已公开尚无法确认”），
+                # 与明确否定同等表示未确认；2026-12-09 2612.10365 的如实存疑表述
+                # 因词表漏收被误拒。
+                r'(?:未|尚无|尚未|没有|无|不|非|未能|无法|不可|禁止|不得|不能|并非|不代表|不能确认|声称|称|拟|计划|将在|待|是否)'
             )
             available_types = set(resource_proof['availableTypes'])
             actual_specs_section = h2_section('⚙️ 关键实现与复现规格') or ''

@@ -257,9 +257,31 @@ function exhaustedInitialFullWithoutLocalDraft(payload, paper) {
         return false;
     }
 }
+// 实现迁移后的身份相容：运行时身份与许可绑定的旧身份在 ALLOWED_FIELDS（纯实现
+// 指纹与格式迁移字段）上不同、但完整实际输入（来源、提示词、模型、预算、内容
+// 模式等，逐字段深比较）与恢复纪元未变时，仍视为同一许可输入。绑定文件本身按
+// grant 记录的信封/身份/草稿 SHA 全量核验，任何字节变化都拒绝。
+function identityMatchesMigratedGrant(identity, grant, directory) {
+    if (!/^[a-f0-9]{64}$/.test(String(grant?.originalIdentitySha256 || ''))
+        || !/^[a-f0-9]{64}$/.test(String(grant?.envelopeSha256 || ''))
+        || !/^[a-f0-9]{64}$/.test(String(grant?.payloadSha256 || ''))) return false;
+    const originalFile = path.join(directory, `${grant.originalIdentitySha256}.json`);
+    if (!fs.existsSync(originalFile)) return false;
+    const bytes = fs.readFileSync(originalFile);
+    if (hash(bytes) !== grant.envelopeSha256) return false;
+    let original;
+    try { original = JSON.parse(bytes); } catch { return false; }
+    if (hashDraft(original?.identity) !== grant.originalIdentitySha256
+        || hashDraft(original?.payload) !== grant.payloadSha256) return false;
+    const ignored = require('./reader-recovery-revision').ALLOWED_FIELDS;
+    const semantic = value => Object.fromEntries(Object.entries(value || {})
+        .filter(([key]) => !ignored.includes(key)));
+    return original.identity.readerRecoveryEpochSha256 === identity.readerRecoveryEpochSha256
+        && hashDraft(semantic(original.identity)) === hashDraft(semantic(identity))
+        && hashDraft(original.identity.freshAnalysis) === hashDraft(identity.freshAnalysis);
+}
 function beginExplicitRound(directory, identity, recovered, paper) {
-    const scope = grantScope.getStore();
-    if (!scope) {
+    const scope = grantScope.getStore();    if (!scope) {
         const root = path.join(directory, 'explicit-retry-rounds');
         if (!fs.existsSync(root)) return null;
         const identityHash = hashDraft(identity);
@@ -301,7 +323,7 @@ function beginExplicitRound(directory, identity, recovered, paper) {
     if (hashDraft(identity.freshAnalysis) !== hashDraft(currentSourceIdentity)) {
         throw new Error('Reader 当前输入身份缺少完整封存来源证明');
     }
-    if (hashDraft(identity) !== grant.identitySha256) {
+    if (hashDraft(identity) !== grant.identitySha256 && !identityMatchesMigratedGrant(identity, grant, directory)) {
         throw retryInputError('READER_RETRY_INPUT_MISMATCH', '长文当前输入与重试许可不一致，不能沿用许可开始新一轮。');
     }
     if (require('../analysis-engine').isSuccessfulAnalysisRecord(paper)) {
@@ -317,7 +339,16 @@ function beginExplicitRound(directory, identity, recovered, paper) {
         return null; // 同一授权仅续剩余额度，不重新安装或清零。
     }
     if (!receipt) {
-        const old = repair.loadFailedCandidate(directory, identity);
+        // 运行时身份可能因实现迁移与旧候选文件名不同；优先按运行时身份加载，
+        // 找不到时回落到许可绑定的原候选文件（字节与 SHA 在下方 344-345 全量核验）。
+        let old = repair.loadFailedCandidate(directory, identity);
+        if (!old && grant.originalIdentitySha256) {
+            const boundFile = path.join(directory, `${grant.originalIdentitySha256}.json`);
+            if (fs.existsSync(boundFile)) {
+                const bound = JSON.parse(fs.readFileSync(boundFile, 'utf8'));
+                if (hashDraft(bound?.identity) === grant.originalIdentitySha256) old = bound.payload;
+            }
+        }
         assertFirstFullRegeneration(grant, old);
         if (isParentGrant(grant)) parentRecovery.assertParent(directory, grant, old, identity);
         else if (isLocalGrant(grant)) assertLocalRepairParent(directory, grant, old, identity);
@@ -353,7 +384,18 @@ function beginExplicitRound(directory, identity, recovered, paper) {
         if (old.attempts !== original.payload.attempts || old.fullAttempts !== original.payload.fullAttempts) {
             throw new Error('Reader 授权后已有新增响应次数');
         }
-        receipt = { ...codec.recordHeader(CONTRACT, CONTRACT), grant, status: 'prepared', oldAttempts: old.attempts,
+        receipt = { ...codec.recordHeader(CONTRACT, CONTRACT),
+            // 实现迁移场景：运行时身份与许可绑定身份经 identityMatchesMigratedGrant
+            // 全量核验后，回执按实际安装身份登记（grant 其余绑定不变：原身份/信封/
+            // 草稿 SHA 仍指向已核验的原始付费档）。续跑 validatePersistedRound 按回执
+            // 的 installed identity 核验，无需再展开迁移链；重复用原清单进入会被
+            // "同一新轮编号授权不能变化"拒绝（与文档"实现变化后不带清单续跑"一致）。
+            grant: hashDraft(identity) === grant.identitySha256 ? grant : (() => {
+                if (!identityMatchesMigratedGrant(identity, grant, directory)) return grant;
+                return { ...grant, originalIdentitySha256: grant.identitySha256,
+                    identitySha256: hashDraft(identity) };
+            })(),
+            status: 'prepared', oldAttempts: old.attempts,
             oldFullAttempts: old.fullAttempts, oldTransportFailures: old.transportFailures || 0,
             physicalRequests: 0, reservedOutputTokens: 0, requests: [], archivedFile: loc.archived,
             originalLocation, currentArchivedFile: `${loc.archived}.current.json`, currentEnvelopeSha256: hash(fs.readFileSync(activeFile)) };

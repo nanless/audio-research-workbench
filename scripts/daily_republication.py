@@ -1,5 +1,8 @@
 """显式退休已发布日批的活动发布凭证，保留原字节并恢复正常生成/审查。
 
+支持三种模式：默认（同输入重发）、--republish-reanalyzed（同论文集重分析重发）、
+--republish-completion（原发布为完整日批真子集时的补全重发）。
+
 只从持有共享博客锁和日期锁的 generate 入口调用；不修改论文、费用或博客。
 """
 import datetime
@@ -91,6 +94,20 @@ def validate_intent(intent, run_id, date):
             raise ValueError('日更重新发布重分析标记无效')
         if intent['reanalyzed'] and not isinstance(intent.get('previousInputSourceReference'), dict):
             raise ValueError('重分析重新发布缺少原发布输入来源引用')
+    if 'completion' in intent:
+        if type(intent['completion']) is not bool:
+            raise ValueError('日更重新发布补全标记无效')
+        if intent['completion'] and intent.get('reanalyzed'):
+            raise ValueError('日更重新发布补全与重分析模式互斥')
+        if intent['completion']:
+            previous = intent.get('previousPublishedIds')
+            if not isinstance(previous, list) or not previous \
+                    or any(not isinstance(item, str) or not item.strip() for item in previous):
+                raise ValueError('补全重新发布缺少原已发布论文集合')
+            if len(set(previous)) != len(previous):
+                raise ValueError('补全重新发布原已发布论文集合重复')
+            if not isinstance(intent.get('previousInputSourceReference'), dict):
+                raise ValueError('补全重新发布缺少原发布输入来源引用')
     return intent
 
 
@@ -167,8 +184,15 @@ def _blob(module, commit, relative):
 
 
 def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
-                     expected_head=None, allow_reanalyzed=False):
-    """当前已签来源与原发布证明分别重放，维护提交不能替换原页面或图片。"""
+                     expected_head=None, allow_reanalyzed=False, allow_completion=False):
+    """当前已签来源与原发布证明分别重放，维护提交不能替换原页面或图片。
+
+    补全模式（allow_completion）面向"原发布是完整日批真子集"的日批：原发布凭证、
+    远端身份、页面漂移与全部 CAS 校验不变，仅把论文集合相等放宽为严格子集，并
+    把原输入来源引用与原已发布集合登记进 intent 供事后审计。
+    """
+    if allow_reanalyzed and allow_completion:
+        raise ValueError('重分析与补全重新发布模式互斥')
     manifest, receipt = json.loads(manifest_raw), json.loads(receipt_raw)
     current = Path(module.CURRENT_DIR); repo = Path(module.BLOG_REPO).resolve()
     formal_path = current / 'deep-analysis-result.json'
@@ -208,13 +232,13 @@ def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
         raise ValueError('原审查凭证远端验证时间非法') from error
     reference = manifest.get('inputSourceReference')
     current_reference = module.build_generation_input_source_reference(str(formal_path))
-    if not allow_reanalyzed:
+    if not allow_reanalyzed and not allow_completion:
         if reference != current_reference:
             raise ValueError('原发布输入不是当前完整正式分析字节')
     elif not isinstance(reference, dict):
-        raise ValueError('原发布清单缺少输入来源引用，不能执行重分析重新发布')
+        raise ValueError('原发布清单缺少输入来源引用，不能执行重分析或补全重新发布')
     module.validate_daily_fresh_sources_for_publish(str(formal_path), date)
-    if not allow_reanalyzed:
+    if not allow_reanalyzed and not allow_completion:
         module._validate_generation_input_integrity(manifest, date)
     head = module.validate_git_publish_branch()
     if expected_head is not None and head != expected_head:
@@ -272,7 +296,14 @@ def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
         current_files[relative] = sha(expected_raw)
     ids = sorted(module.normalize_publish_arxiv_id(item.get('arxivId')) for item in formal['papers'])
     published_ids = sorted(module.normalize_publish_arxiv_id(item.get('arxivId')) for item in manifest['publishedPapers'])
-    if ids != published_ids or not ids or len(set(ids)) != len(ids) or formal.get('batchDate') != date:
+    if not ids or len(set(ids)) != len(ids) or formal.get('batchDate') != date:
+        raise ValueError('当前封存完整论文集合非法或与日期不一致')
+    if allow_completion:
+        if not published_ids or len(set(published_ids)) != len(published_ids):
+            raise ValueError('原发布论文集合缺失或重复，不能执行补全重新发布')
+        if not set(published_ids) < set(ids):
+            raise ValueError('原发布必须是当前封存完整论文集合的严格子集，才能补全重新发布')
+    elif ids != published_ids:
         raise ValueError('原发布与当前封存完整论文集合不一致')
     result = {'blogHead': head, 'publicationCommit': commit, 'remoteIdentitySha256': identity,
               'canonicalSha256': canonical_sha, 'paperIds': ids, 'catalogMaintenance': maintained,
@@ -280,6 +311,10 @@ def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
               'controlledFiles': [{'path': name, 'sha256': current_files[name]} for name in sorted(current_files)]}
     if allow_reanalyzed:
         result['reanalyzed'] = True
+        result['previousInputSourceReference'] = reference
+    if allow_completion:
+        result['completion'] = True
+        result['previousPublishedIds'] = published_ids
         result['previousInputSourceReference'] = reference
     return result
 
@@ -309,9 +344,12 @@ def validate_cas(module, current, directory, intent, pending):
 
 
 def activate(module, date, run_id, new_input, new_template, *,
-             runs_root=None, after_step=lambda _step: None, allow_reanalyzed=False):
+             runs_root=None, after_step=lambda _step: None, allow_reanalyzed=False,
+             allow_completion=False):
     """调用方持有仓库锁、日期锁；每个中断窗口均保留来源与原发布证明。"""
     validate_id(run_id)
+    if bool(allow_reanalyzed) and bool(allow_completion):
+        raise ValueError('重分析与补全重新发布模式互斥')
     current = safe_dir(module.CURRENT_DIR)
     directory = safe_dir(transaction(runs_root, run_id), create=True)
     intent_path = directory / 'intent.json'
@@ -322,6 +360,8 @@ def activate(module, date, run_id, new_input, new_template, *,
             raise ValueError('同一重新发布 UUID 不能切换生成输入或模板')
         if bool(intent.get('reanalyzed', False)) != bool(allow_reanalyzed):
             raise ValueError('同一重新发布 UUID 不能切换重分析模式')
+        if bool(intent.get('completion', False)) != bool(allow_completion):
+            raise ValueError('同一重新发布 UUID 不能切换补全模式')
         if (directory / 'completion.json').exists():
             result = verify_completed(current, directory, intent)
             marked = load_json(marker)
@@ -336,7 +376,8 @@ def activate(module, date, run_id, new_input, new_template, *,
         receipt_raw = read(current / f'blog-review-receipt-{date}.json')
         canonical_sha = sha(read(current / 'deep-analysis-result.json'))
         authority = verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha,
-                                     allow_reanalyzed=bool(allow_reanalyzed))
+                                     allow_reanalyzed=bool(allow_reanalyzed),
+                                     allow_completion=bool(allow_completion))
         prior = sha(read(marker)) if marker.exists() else None
         intent = {'contract': CONTRACT, 'runId': run_id, 'date': date,
                   'newInputFingerprint': new_input, 'newTemplateFingerprint': new_template,

@@ -238,11 +238,13 @@ def _hat_bold_glyph_variants(canonical):
 def _page_matches(document, label, sealed_caption):
     """Require one page whose complete caption and printed number agree."""
     displayed, projection = _caption_display_projection(sealed_caption)
-    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*:\s*',
+    # HTML 常用 "Fig. 1."（点号）而印刷 PDF 用 "Figure 1:"（冒号）；两种分隔都是
+    # 同一印刷图号的排版差异，统一成冒号形式再比骨架，图注正文仍须逐字一致。
+    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
                        r'Figure \1: ', displayed, flags=re.I)
-    colonless = re.sub(r'^((?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN + r')\s*:\s*',
+    colonless = re.sub(r'^((?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
                        r'\1 ', canonical, flags=re.I)
-    raw_colonless = re.sub(r'^((?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN + r')\s*:\s*',
+    raw_colonless = re.sub(r'^((?:Figure|Fig\.?)\s+' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
                            r'\1 ', displayed, flags=re.I)
     variants = {displayed, canonical, colonless, raw_colonless}
     skeleton = _caption_skeleton(canonical)
@@ -367,7 +369,9 @@ _FIGURE_CAPTION_HEAD = re.compile(
 
 def _caption_body_text(sealed_caption):
     displayed, projection = _caption_display_projection(sealed_caption)
-    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*:\s*',
+    # HTML 常用 "Fig. 1."（点号）而印刷 PDF 用 "Figure 1:"（冒号）；两种分隔都是
+    # 同一印刷图号的排版差异，统一成冒号形式再取正文，图注正文仍须逐字一致。
+    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
                        r'Figure \1: ', displayed, flags=re.I)
     match = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
                      canonical, re.I)

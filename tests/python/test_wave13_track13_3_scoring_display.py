@@ -214,6 +214,43 @@ class Wave13Track133ScoringDisplayTest(unittest.TestCase):
         # Must pass strict _api_reader_page_binding_issue (positive_claims guard for model!)
         self.assertIsNone(publish_to_blog._api_reader_page_binding_issue(md, paper))
 
+    def test_model_unverified_doubtful_wording_passes_positive_claims_guard(self):
+        # 2026-12-09 2612.10365：model 不在 availableTypes 时，“模型权重与训练脚本
+        # 是否已公开尚无法确认”这类疑问/存疑句式是如实表述，positive-claims guard
+        # 不得误拒；明确正向声明仍必须拒绝。
+        paper = build_structured_v5_publication_paper()
+        res_proof = paper['apiReaderResources']
+        code_res = next(r for r in res_proof['resources'] if r.get('type') == 'code')
+        paper['analysisManifest'].setdefault('stages', {})['demoLinkScan'] = {
+            'status': 'complete',
+            'artifactProbes': [
+                {
+                    'platform': 'github',
+                    'url': code_res['originalUrl'],
+                    'ok': True,
+                    'hasCodeFiles': True,
+                    'hasWeightFiles': False,
+                    'spdxLicense': 'MIT',
+                }
+            ],
+        }
+        paper['apiReaderPlan']['implementationSpecs']['openSourceArtifacts'] = (
+            '论文给出了项目演示页与代码仓库链接，模型权重与训练脚本是否已公开尚无法确认，复现需以官方发布为准'
+        )
+        reseal_v5(paper)
+        md, _ = publish_to_blog.generate_paper_page(paper, '2026-11-24')
+        self.assertIn('是否已公开尚无法确认', md)
+        self.assertIsNone(publish_to_blog._api_reader_page_binding_issue(md, paper))
+        # 反例：明确把未核验 model 写成可用仍被拒绝。
+        bad = build_structured_v5_publication_paper()
+        bad['analysisManifest'].setdefault('stages', {})['demoLinkScan'] = paper['analysisManifest']['stages']['demoLinkScan']
+        bad['apiReaderPlan']['implementationSpecs']['openSourceArtifacts'] = (
+            '论文给出了项目演示页与代码仓库链接，模型权重已公开可直接下载，复现需以官方发布为准'
+        )
+        reseal_v5(bad)
+        bad_md, _ = publish_to_blog.generate_paper_page(bad, '2026-11-24')
+        self.assertIsNotNone(publish_to_blog._api_reader_page_binding_issue(bad_md, bad))
+
     def test_render_verified_reader_scoring_notes_v2_transparent_sanitized_and_v1_byte_identical(self):
         v2_paper = {
             'arxivId': '2611.93302',

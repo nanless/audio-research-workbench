@@ -354,6 +354,34 @@ class CroppedFigurePageViewTests(unittest.TestCase):
             self.assertTrue(proof['figureNumberUnique'])
             self.assertEqual(proof['prefixLength'], 160)
             self.assertRegex(proof['prefixSha256'], r'^[a-f0-9]{64}$')
+
+    def test_fig_dot_html_caption_matches_figure_colon_printed_caption(self):
+        # HTML 图注用 "Fig. N."（点号）而印刷 PDF 用 "Figure N:"（冒号）：这是同一
+        # 印刷图号的排版差异，归一后图注正文仍须逐字一致；正文不同依旧拒绝。
+        body = ('Leave-one-language-out protocol. In each of the five folds, all '
+                'corpora of one language are held out (T) and the corpora of the '
+                'remaining four languages form the training set. ') * 2
+        body = body.strip()
+        sealed = 'Fig. 1. ' + body
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_textbox(fitz.Rect(40, 80, 570, 720), 'Figure 1: ' + body, fontsize=8)
+            number, raw, proof = _page_matches(document, '1', sealed)
+            self.assertEqual(number, 1)
+            self.assertTrue(raw)
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_textbox(fitz.Rect(40, 80, 570, 720),
+                                'Figure 1: Entirely different body text here.', fontsize=8)
+            with self.assertRaises(ValueError):
+                _page_matches(document, '1', sealed)
+
+    def test_prefix_fallback_rejects_duplicate_number_and_short_prefix(self):
+        body = ('Overview of the distribution and performance of methods across tasks '
+                'and datasets. ') * 4
+        body = body.strip()
+        sealed = 'Figure 2: ' + body + ' An extra closing note absent from the printed PDF.'
+        page_caption = 'Figure 2. ' + body
         # 多页同图号：拒绝。
         with fitz.open() as document:
             for caption in (page_caption, 'Figure 2. ' + body):

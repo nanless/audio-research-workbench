@@ -121,11 +121,14 @@ class TableCurrencyUnitLiteralTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(ADAFRAME_TABLES.encode()).hexdigest(), before)
 
     def test_only_explicit_currency_unit_labels_are_recognized(self):
-        for cell in ('Total Cost ($)', 'Training cost ($)', 'Price ($)', '费用 ($)', '预算 ($)'):
+        for cell in ('Total Cost ($)', 'Training cost ($)', 'Price ($)', '费用 ($)', '预算 ($)',
+                     # 2026-12-09 2612.12906：US$ 字面单位同为纯排版货币单位。
+                     'LLM cost per call minute (US$)', 'Total Cost (US$)', '推理费用 (US$)'):
             with self.subTest(cell=cell):
                 self.assertTrue(is_publish_currency_unit_literal(cell))
         for cell in ('$x$', '$5$', '$cost$', 'Cost ($x)', 'Cost ($x$)', 'Cost ($) + x',
-                     'cost ($$)', r'Cost (\$)', '`Cost ($)`', 'x ($)', 'Cost ($5 + 2)', 'cost ($) $x$'):
+                     'cost ($$)', r'Cost (\$)', '`Cost ($)`', 'x ($)', 'Cost ($5 + 2)', 'cost ($) $x$',
+                     'Cost (US$x)', 'Cost (US$$)', 'Cost (US $5)'):
             with self.subTest(cell=cell):
                 self.assertFalse(is_publish_currency_unit_literal(cell))
 

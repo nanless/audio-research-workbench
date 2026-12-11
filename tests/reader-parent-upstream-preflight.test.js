@@ -215,6 +215,23 @@ test('ordinary上游成功凭证进入已验证Reader子scope后保留null真实
     });
 });
 
+test('readerOnly且无上游阶段事实的只读预检可直接执行，null scope 与 assert 对齐', async t => {
+    const f = await createReviewedReaderSample(t);
+    await scoped(f, () => {
+        installCurrentParentFingerprints(f.paper, f.source);
+        const readerOnly = facts.validateFeedback({ ...f.feedback, primaryFeedback: '',
+            coreFeedback: '', rejectedPrimaryClaims: [], rejectedCoreClaims: [],
+            readerFeedback: '只修读者文章的表格证据。' }, f.plan, f.paper);
+        f.paper.analysisManifest.stages.apiReaderArticle.factReview = readerOnly.proof;
+        facts.withReaderFactReview(readerOnly, f.paper, () => {
+            assert.equal(facts.current(f.id).readerOnly, true);            const result = preflight.inspectSavedReaderParentUpstream(f.paper, f.source);
+            assert.equal(result.current, true);
+            assert.deepEqual(preflight.assertSavedReaderParentUpstream(result, f.paper, f.source),
+                result.proof);
+        });
+    });
+});
+
 // Synthetic metadata below exercises the same strict core/source/lock scope;
 // it is not a paid response, production checkpoint, or permission fixture.
 async function withCompletedCoreSample(t, callback) {

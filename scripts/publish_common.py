@@ -4993,7 +4993,9 @@ def is_publish_currency_unit_literal(value):
     """Recognize a cost/price label with a standalone dollar unit, never TeX."""
     # 列名后面常带排序箭头（Cost ($) ↓），箭头不属于标签本身。
     normalized = re.sub(r'\s*[\u2191\u2193\u25b2\u25bc]\s*$', '', str(value or ''))
-    label = re.fullmatch(r'\s*([A-Za-z\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff /&,-]*)\s*\(\s*\$\s*\)\s*', normalized)
+    # 美元单位有两种常见字面写法：($) 与 (US$)（后者如 2612.12906 的
+    # "LLM cost per call minute (US$)"）。两种都是纯排版单位，绝不算公式。
+    label = re.fullmatch(r'\s*([A-Za-z\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff /&,-]*)\s*\(\s*(?:US)?\$\s*\)\s*', normalized)
     return bool(label and re.search(
         r'\b(?:cost|price|fees?|budget)\b|成本|费用|价格|预算|美元', label[1], re.I))
 

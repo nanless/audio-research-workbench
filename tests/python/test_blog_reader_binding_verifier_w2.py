@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 import sys
 import unittest
@@ -176,5 +177,56 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
                 self.assertEqual(read(paper, binding, saved, displayed), set())
 
 
+
+    def test_formula_hskip_layout_heal_matches_generate_projection(self):
+        # 2026-12-09 2612.10891v1：生成侧 sanitize_katex_unsupported_commands 把
+        # KaTeX 不支持的 \hskip <dimen> 从页面 Markdown 投影中去掉；发布端公式
+        # 核验必须与 review 阶段 Hugo HTML 校验（healed_count）对齐，接受清理后
+        # 的同一条 TeX（仍要求恰好出现一次），来源 SHA 仍核原始公式块。
+        import re as _re
+        from publish_common import sanitize_katex_unsupported_commands as _layout_heal
+        paper = llm_api_publication_fixture()
+        plan = paper['apiReaderPlan']
+        old_block = '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1\\]'
+        latex = r'\mathcal{L}=\lVert y-\hat{y}\rVert_1,\hskip 14.22636pt\delta\geq 0'
+        new_block = f'\\[{latex}\\]'
+        paper['apiReaderArticle'] = paper['apiReaderArticle'].replace(old_block, new_block)
+        binding = plan['formulaBindings'][0]
+        binding['latex'] = latex
+        binding['renderedBlockSha256'] = hashlib.sha256(new_block.encode('utf-8')).hexdigest()
+        source_sha = paper['sourceSha256']
+        payload = json.dumps({'flattenedTextSha256': source_sha, 'formulas': [{
+            'ordinal': 1, 'recoveryStatus': 'complete', 'latex': latex,
+            'text': latex, 'mathml': '<math display="block">',
+            'sourceDomSha256': binding['sourceDomSha256']}]},
+            ensure_ascii=False, separators=(',', ':'))
+        plan['structuredSourcePayload'] = payload
+        structured_sha = hashlib.sha256(payload.encode('utf-8')).hexdigest()
+        paper['analysisManifest']['sourceAcquisition']['structuredArtifactsSha256'] = structured_sha
+        paper['analysisManifest']['stages']['apiReaderArticle']['structuredArtifactsSha256'] = structured_sha
+        reseal_llm_api_reader_fixture(paper)
+        # 正例：生成投影后的页面（\hskip 被清理）必须通过。
+        projected = dict(paper)
+        projected['apiReaderArticle'] = _layout_heal(paper['apiReaderArticle'])
+        self.assertNotIn('\\hskip', projected['apiReaderArticle'])
+        res = publish._validate_api_reader_source_bindings(projected)
+        self.assertEqual(res['tableCount'], 1)
+        # 反例 1：清理后的块重复出现两次（唯一性仍拒）。
+        dup = dict(paper)
+        dup['apiReaderArticle'] = projected['apiReaderArticle'].replace(
+            '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1, \\delta\\geq 0\\]',
+            '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1, \\delta\\geq 0\\]\n\n'
+            '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1, \\delta\\geq 0\\]')
+        with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
+            publish._validate_api_reader_source_bindings(dup)
+        # 反例 2：公式块完全缺失仍拒绝。
+        missing = dict(paper)
+        missing['apiReaderArticle'] = projected['apiReaderArticle'].replace(
+            '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1, \\delta\\geq 0\\]', '')
+        with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
+            publish._validate_api_reader_source_bindings(missing)
+
+
 if __name__ == '__main__':
     unittest.main()
+

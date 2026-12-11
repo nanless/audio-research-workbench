@@ -159,10 +159,7 @@ class TitleLiteralDollarTests(unittest.TestCase):
         self.assertEqual(yaml_escaped, 'Sol³: \\"Unified\\" Audio Model')
         self.assertNotIn('{{', yaml_escaped)
         bib = publish._bibtex_escape('Sol$^{3}$: Best-of-$N$ on a $5 Chip', 'title')
-        self.assertIn('Sol$^{3}$', bib)
-        self.assertIn('$N$', bib)
-        self.assertIn(r'\$5 Chip', bib)
-        self.assertNotIn(r'\textasciicircum', bib)
+        self.assertEqual(bib, r'Sol\$\textasciicircum{}\{3\}\$: Best-of-\$N\$ on a \$5 Chip')
         # Warning issues must never mutate content in apply_llm_fixes
         original = '这是一段测试正文：保留原文数值 12.3%。'
         warn_only = [{'severity': 'warning', 'auto_fixable': True, 'fix_instruction': '将 "保留原文数值 12.3%" 改为 "改成别的值"'}]
