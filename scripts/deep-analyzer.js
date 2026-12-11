@@ -1739,10 +1739,14 @@ function prepareTrustedArxivFigureBuffer(buffer, declaredMediaType = '') {
         return { buffer: sanitizeTrustedArxivSvg(raw), mediaType: 'image/svg+xml' };
     }
     const sniffed = sniffImageMime(raw);
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(sniffed)) {
+    const rasterTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!rasterTypes.includes(sniffed)) {
         throw new Error('论文图片文件头不是支持的 SVG/PNG/JPEG/WebP');
     }
-    if (declared && declared !== 'application/octet-stream' && declared !== sniffed) {
+    // arXiv 按文件扩展名给出 Content-Type；作者把 JPEG 存成 .png 时响应头会是 image/png。
+    // 光栅图以文件魔数为准，非光栅声明与文件头不一致仍拒绝。
+    if (declared && declared !== 'application/octet-stream' && declared !== sniffed
+        && !rasterTypes.includes(declared)) {
         throw new Error(`论文图片声明类型与文件头不一致: ${declared} != ${sniffed}`);
     }
     return { buffer: raw, mediaType: sniffed };
@@ -5004,6 +5008,16 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         }
     }
     const explicitRound = recovered?.explicitReaderRetryRound || null;
+    const explicitRoundRemainingTokens = (() => {
+        if (!explicitRound?.receiptFile) return null;
+        try {
+            const receipt = JSON.parse(fs.readFileSync(explicitRound.receiptFile, 'utf8'));
+            if (receipt?.status !== 'active'
+                || !Number.isSafeInteger(receipt.reservedOutputTokens)
+                || !Number.isSafeInteger(receipt.grant?.maxReservedOutputTokens)) return null;
+            return Math.max(0, receipt.grant.maxReservedOutputTokens - receipt.reservedOutputTokens);
+        } catch { return null; }
+    })();
     // 补丁正好在基础预算处被截断时，下一次显式恢复可以换一次更大的响应，而不是把剩下的
     // 普通 8000 token 配额继续浪费在同一个重推理的补丁上。重试预算被截断之后不会重复
     // 升级，因为 shouldEscalate 只认基础上限。已保存的内容尝试计数只增不减，每次返回的响应
@@ -5455,6 +5469,11 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 usageContext: { paperId: getPaperArxivId(paper),
                     stage: repairContext ? 'apiReaderRepair' : 'apiReaderArticle', contentAttempt: attempt }
             };
+            const uncappedAttemptRepairTokens = requestUsesEscalatedRepairBudget
+                ? repairTruncationRetryMaxTokens : repairMaxTokens;
+            const attemptRepairMaxTokens = explicitRoundRemainingTokens !== null
+                ? Math.min(uncappedAttemptRepairTokens, explicitRoundRemainingTokens)
+                : uncappedAttemptRepairTokens;
             const performReaderRequest = () => explicitRetry.withPhysicalBudget(explicitRound, paper, () => requestReaderModelWithImageIsolation({ requestModel,
                 buildMessages: inputs => {
                     const visibilityNotice = visibilityNoticeFor(inputs, repairContext);
@@ -5477,11 +5496,11 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                             ...(metadataOperation?.kind === repair.READER_VERSION_METADATA_KIND ? {
                                 metadataInputMessages: messages,
                                 metadataRequestConfig: { model: DEEP_CONFIG.model, protocol: detectApiType(DEEP_CONFIG.endpoint, DEEP_CONFIG.model),
-                                    maxTokens: requestUsesEscalatedRepairBudget ? repairTruncationRetryMaxTokens : repairMaxTokens,
+                                    maxTokens: attemptRepairMaxTokens,
                                     temperature: requestOptions.temperature, readerResponseFormat: requestOptions.readerResponseFormat ?? null,
                                     readerThinkingMode: requestOptions.readerThinkingMode ?? null },
                                 metadataRequestBody: buildConfiguredModelRequestBody(sanitizeModelMessages(messages),
-                                    requestUsesEscalatedRepairBudget ? repairTruncationRetryMaxTokens : repairMaxTokens,
+                                    attemptRepairMaxTokens,
                                     { ...DEEP_CONFIG, ...requestOptions }, detectApiType(DEEP_CONFIG.endpoint, DEEP_CONFIG.model))
                             } : {}),
                             ...(repairContext.sectionGroupPlanContract
@@ -5501,9 +5520,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     }
                     return messages;
                 }, imageInputs: selectedInputs,
-                maxTokens: repairContext
-                    ? requestUsesEscalatedRepairBudget ? repairTruncationRetryMaxTokens : repairMaxTokens
-                    : API_READER_MAX_TOKENS,
+                maxTokens: repairContext ? attemptRepairMaxTokens : API_READER_MAX_TOKENS,
                 requestOptions }));
             let isolated;
             if (metadataOperation?.kind === repair.READER_VERSION_METADATA_KIND) {

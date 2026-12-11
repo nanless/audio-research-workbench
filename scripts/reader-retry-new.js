@@ -181,16 +181,18 @@ function findFailedCandidateEnvelope(attemptsDir, paperId, planRunId, sourceSha2
             item.envelope?.identity?.parserImplementationSha256 === currentParserSha
             && item.envelope?.identity?.repairImplementationSha256 === currentRepairSha);
         if (narrowed.length === 1) return narrowed[0];
-        const withActiveRound = matches.filter(item => Boolean(item.envelope?.payload?.explicitReaderRetryRound));
-        if (withActiveRound.length === 1) return withActiveRound[0];
         // 实现指纹升级后，同输入的历史候选不再匹配当前实现身份；按"最后失败线"
-        // 消歧——已用内容尝试最多者（并列时取文件最新者）即该篇最近的失败状态。
+        // 消歧——已用付费内容响应最多者（并列时优先活跃新轮，再取文件最新者）即该篇最近的失败状态。
         // 两条候选线绑定同一封存来源与输入指纹，选择只决定登记哪一份真实付费
         // 历史；执行端仍按 grant 记录的信封/身份/草稿 SHA 全量核验。
         const byMtime = item => fs.statSync(item.absolutePath).mtimeMs;
-        const maxAttempts = Math.max(...matches.map(item => item.envelope?.payload?.attempts ?? -1));
-        const latest = matches.filter(item => (item.envelope?.payload?.attempts ?? -1) === maxAttempts);
+        const paidResponses = item => (item.envelope?.payload?.attempts ?? -1)
+            + (item.envelope?.payload?.fullAttempts ?? 0);
+        const maxAttempts = Math.max(...matches.map(paidResponses));
+        const latest = matches.filter(item => paidResponses(item) === maxAttempts);
         if (latest.length === 1) return latest[0];
+        const withActiveRound = latest.filter(item => Boolean(item.envelope?.payload?.explicitReaderRetryRound));
+        if (withActiveRound.length === 1) return withActiveRound[0];
         const newestMtime = Math.max(...latest.map(byMtime));
         const newest = latest.filter(item => byMtime(item) === newestMtime);
         if (newest.length === 1) return newest[0];

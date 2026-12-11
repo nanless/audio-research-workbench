@@ -6514,6 +6514,10 @@ def sanitize_katex_unsupported_commands(text):
                    'chi', 'psi', 'omega'):
         text = text.replace('\\up' + _greek, '\\' + _greek)
     text = re.sub(r'\\sg(?![A-Za-z])', r'\\operatorname{sg}', text)
+    # LaTeXML 会把论文导言区自定义算子宏留在 TeX 注解里，KaTeX 未加载 \newcommand
+    # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
+    for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
+        text = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', text)
     text = re.sub(
         r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
         r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',

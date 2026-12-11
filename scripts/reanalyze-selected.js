@@ -280,6 +280,8 @@ async function reanalyzeSelected(ids, options = {}) {
                 && !readerFeedbacks.has(normalizedId(envelope.identity?.paperId))
                 && !combinedReaderFacts(normalizedId(envelope.identity?.paperId))
                 && readerRepair.retireFailedCandidate(dailySourcePlan.readerAttemptsDir, envelope.identity)) {
+                require('./lib/explicit-reader-retry-round').retireExplicitRoundForCandidate(
+                    dailySourcePlan.readerAttemptsDir, envelope);
                 retiredReaderCandidates += 1;
             }
         }

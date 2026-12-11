@@ -226,6 +226,54 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
         with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
             publish._validate_api_reader_source_bindings(missing)
 
+    def test_formula_paper_operator_macros_match_katex_display_projection(self):
+        # 2026-12-11 2612.14667v1：LaTeXML 保留论文导言区自定义算子宏
+        # （\CrossAttn/\SelfAttn/\Softmax/\GELU/\Concat），KaTeX 未加载宏定义会
+        # 退回 math-fallback。生成侧显示投影映射为原 PDF 同形的 \operatorname{...}，
+        # 保存稿与来源 SHA 不变；发布端仍要求投影后公式恰好出现一次。
+        from publish_common import sanitize_katex_unsupported_commands as _katex_heal
+        paper = llm_api_publication_fixture()
+        plan = paper['apiReaderPlan']
+        old_block = '\\[\\mathcal{L}=\\lVert y-\\hat{y}\\rVert_1\\]'
+        latex = r'[w_{v},w_{a}]=\Softmax(W_{2}\cdot\GELU(W_{1}\cdot t+b_{1})+b_{2}),\CrossAttn(Q,K,V),\SelfAttn(X),\Concat(a,b)'
+        display_latex = (r'[w_{v},w_{a}]=\operatorname{Softmax}(W_{2}\cdot\operatorname{GELU}'
+                         r'(W_{1}\cdot t+b_{1})+b_{2}),\operatorname{CrossAttn}(Q,K,V),'
+                         r'\operatorname{SelfAttn}(X),\operatorname{Concat}(a,b)')
+        new_block = f'\\[{latex}\\]'
+        paper['apiReaderArticle'] = paper['apiReaderArticle'].replace(old_block, new_block)
+        binding = plan['formulaBindings'][0]
+        binding['latex'] = latex
+        binding['renderedBlockSha256'] = hashlib.sha256(new_block.encode('utf-8')).hexdigest()
+        source_sha = paper['sourceSha256']
+        payload = json.dumps({'flattenedTextSha256': source_sha, 'formulas': [{
+            'ordinal': 1, 'recoveryStatus': 'complete', 'latex': latex,
+            'text': latex, 'mathml': '<math display="block">',
+            'sourceDomSha256': binding['sourceDomSha256']}]},
+            ensure_ascii=False, separators=(',', ':'))
+        plan['structuredSourcePayload'] = payload
+        structured_sha = hashlib.sha256(payload.encode('utf-8')).hexdigest()
+        paper['analysisManifest']['sourceAcquisition']['structuredArtifactsSha256'] = structured_sha
+        paper['analysisManifest']['stages']['apiReaderArticle']['structuredArtifactsSha256'] = structured_sha
+        reseal_llm_api_reader_fixture(paper)
+        # 原样保存稿与生成显示投影均通过，且投影不重复包裹已有 \operatorname。
+        self.assertEqual(publish._validate_api_reader_source_bindings(paper)['tableCount'], 1)
+        projected = dict(paper)
+        projected['apiReaderArticle'] = _katex_heal(paper['apiReaderArticle'])
+        self.assertIn(f'\\[{display_latex}\\]', projected['apiReaderArticle'])
+        self.assertEqual(publish._validate_api_reader_source_bindings(projected)['tableCount'], 1)
+        self.assertEqual(_katex_heal(projected['apiReaderArticle']), projected['apiReaderArticle'])
+        # 反例：宏名前缀更长（如 \SoftmaxLoss）不得被改写；投影重复或缺失仍拒绝。
+        self.assertEqual(_katex_heal(r'\SoftmaxLoss(x)'), r'\SoftmaxLoss(x)')
+        dup = dict(paper)
+        dup['apiReaderArticle'] = projected['apiReaderArticle'].replace(
+            f'\\[{display_latex}\\]', f'\\[{display_latex}\\]\n\n\\[{display_latex}\\]')
+        with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
+            publish._validate_api_reader_source_bindings(dup)
+        missing = dict(paper)
+        missing['apiReaderArticle'] = projected['apiReaderArticle'].replace(f'\\[{display_latex}\\]', '')
+        with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
+            publish._validate_api_reader_source_bindings(missing)
+
 
 if __name__ == '__main__':
     unittest.main()

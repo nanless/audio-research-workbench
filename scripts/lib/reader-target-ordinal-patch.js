@@ -88,13 +88,19 @@ function parseAck(raw, request = null) {
         } else if (route.length === 1 && route[0] === 'version' && token !== '1') fail('version must be literal 1');
     }
     walk([]); if (at !== tokens.length) fail('trailing JSON');
-    // 有些实际响应将本次指纹漏掉最后一位。只在请求本身已通过完整校验、
-    // 响应携带完全相同的请求令牌且指纹为其精确前缀时恢复内存中的格式头。
-    // 原始响应和费用记录仍按收到的原字节保存与重放。
+    // 有些实际响应会将协议常量指纹漏抄一个字符（末位或中间）。只在请求本身已通过完整校验、
+    // 响应携带完全相同的请求令牌且指纹与本次协议常量仅差一个删除字符时恢复内存中的格式头。
+    // 原始响应和费用记录仍按收到的原字节保存与重放，随机 requestToken 与后续补丁校验不放宽。
+    const expectedFp = request?.schemaFingerprint;
+    const gotFp = result?.schemaFingerprint;
+    const singleCharDrop = typeof expectedFp === 'string' && typeof gotFp === 'string'
+        && gotFp.length === expectedFp.length - 1
+        && Array.from({ length: expectedFp.length }, (_, index) => index)
+            .some(index => expectedFp.slice(0, index) + expectedFp.slice(index + 1) === gotFp);
     if (request && format.isModernWire(request)
         && result.contract === request.contract && result.requestToken === request.requestToken
-        && result.schemaFingerprint === request.schemaFingerprint.slice(0, -1)) {
-        result.schemaFingerprint = request.schemaFingerprint;
+        && singleCharDrop) {
+        result.schemaFingerprint = expectedFp;
     }
     // 拒绝说明必须能指向真实缺陷：此前四种原因共用一句「invalid ACK contract」，
     // 下一轮既不知道是头、令牌还是条数出错，也就无从修正。判定条件一条没放宽，
@@ -1091,6 +1097,32 @@ function supersedeOrdinalCompletionBeforeReset(paper) {
     if (!stage) return false;
     const proof = stage.ordinalCompletionProof;
     if (proof?.path && proof?.sha256) {
+        const prov = paper?.freshRewriteProvenance;
+        if (isFreshSourceProvenance(prov)) {
+            const attempts = path.join(require('../config').FILES.dailyFreshSourceRunsDir, prov.runId, 'reader-attempts');
+            const dir = completionDirectory(attempts), files = completionFiles(dir, paper);
+            const proofSeq = Number(path.basename(proof.path).slice(-13, -5));
+            if (files.length > 0 && files.every((name, index) => Number(name.slice(-13, -5)) === index + 1)
+                && Number.isSafeInteger(proofSeq) && files.length > proofSeq) {
+                const file = path.join(dir, files.at(-1)), checked = read(file), saved = checked.value;
+                if (!format.isCompilation(saved) || saved.kind !== 'normal-final-completion'
+                    || saved.paperId !== canonical(paper) || saved.sequence !== files.length
+                    || !isDeepStrictEqual(saved.freshRewriteProvenance, prov)) {
+                    fail('orphaned ordinal completion differs', 'run');
+                }
+                savedSourceScope(paper, saved.identity, attempts);
+                paper.readerRevisionHistory = {
+                    contract: 'daily-reader-revision-history-v1',
+                    reason: 'stage-invalidated',
+                    completionProof: { path: file, sha256: checked.sha256 },
+                    previousArticleSha256: saved.articleSha256,
+                    previousPlanSha256: saved.planSha256,
+                    previousOrdinalPatchCompilations: structuredClone(saved.records || []),
+                    recordedAt: new Date().toISOString()
+                };
+                return true;
+            }
+        }
         const previous = paper.readerRevisionHistory;
         if (previous?.contract === 'daily-reader-revision-history-v1'
             && previous?.completionProof?.path === proof.path

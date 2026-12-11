@@ -3338,6 +3338,32 @@ primary_task_tag: #音视频生成
             () => prepareTrustedArxivFigureBuffer(Buffer.from('not-an-image'), 'image/png'),
             /文件头/
         );
+        const jpeg = Buffer.from(
+            '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKpAB//Z',
+            'base64'
+        );
+        const mislabeledJpeg = prepareTrustedArxivFigureBuffer(jpeg, 'image/png');
+        assert.strictEqual(mislabeledJpeg.mediaType, 'image/jpeg');
+        assert.strictEqual(mislabeledJpeg.buffer, jpeg);
+        assert.strictEqual(prepareTrustedArxivFigureBuffer(png, 'image/jpeg').mediaType, 'image/png');
+        assert.throws(
+            () => prepareTrustedArxivFigureBuffer(Buffer.from('<html><script>alert(1)</script></html>'), 'image/png'),
+            /文件头/
+        );
+        assert.throws(
+            () => prepareTrustedArxivFigureBuffer(jpeg, 'text/html'),
+            /声明类型与文件头不一致/
+        );
+        const sanitizedSvg = prepareTrustedArxivFigureBuffer(
+            Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><text>ok</text></svg>'),
+            'image/svg+xml'
+        );
+        assert.strictEqual(sanitizedSvg.mediaType, 'image/svg+xml');
+        assert.doesNotMatch(sanitizedSvg.buffer.toString('utf8'), /<script\b/i);
+        assert.throws(
+            () => prepareTrustedArxivFigureBuffer(Buffer.from('not-an-svg-document'), 'image/svg+xml'),
+            /SVG/
+        );
         const boundFigures = [{ ordinal: 1, assetSha256: 'a'.repeat(64) }];
         const boundManifest = {
             contracts: { apiReaderArticle: 'beginner-researcher-v3' },

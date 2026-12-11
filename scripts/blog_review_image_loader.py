@@ -69,6 +69,7 @@ class TransientImageFetchError(TransientHttpStatusError):
 REVIEW_IMAGE_MIME_TYPES = {
     'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml',
 }
+RASTER_IMAGE_MIME_TYPES = frozenset({'image/jpeg', 'image/png', 'image/gif', 'image/webp'})
 REVIEW_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 REVIEW_IMAGE_MAX_EDGE = 4096
 REVIEW_IMAGE_MAX_PIXELS = 16 * 1024 * 1024
@@ -582,6 +583,8 @@ def download_review_image(
             raw = result['raw']
             media_type = result['media_type']
             validate_sig_fn(media_type, raw)
+            if media_type in RASTER_IMAGE_MIME_TYPES:
+                media_type = sniff_raster_image_mime(raw) or media_type
             if is_recovery_read:
                 if media_type != 'image/png':
                     raise err_cls('显式坏 PNG 恢复只接受原 PNG MIME。')
@@ -648,6 +651,18 @@ def sanitize_svg_xml_for_review(raw: bytes) -> bytes:
     return text.encode('utf-8')
 
 
+def sniff_raster_image_mime(raw: bytes) -> str:
+    if raw.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if raw.startswith((b'GIF87a', b'GIF89a')):
+        return 'image/gif'
+    if len(raw) >= 12 and raw.startswith(b'RIFF') and raw[8:12] == b'WEBP':
+        return 'image/webp'
+    return ''
+
+
 def validate_image_signature(media_type: str, raw: bytes, *, hooks: Mapping | None = None) -> None:
     err_cls = _hook(hooks, 'PublishDataValidationError', PublishDataValidationError)
     sanitize_fn = _hook(hooks, '_sanitize_svg_xml_for_review', sanitize_svg_xml_for_review)
@@ -669,6 +684,10 @@ def validate_image_signature(media_type: str, raw: bytes, *, hooks: Mapping | No
     }
     if not raw:
         raise err_cls('图片内容为空')
+    # arXiv 按扩展名给出 Content-Type；作者把 JPEG 存成 .png 时响应头为 image/png。
+    # 光栅图以文件魔数为准，非光栅声明与文件头不一致仍拒绝。
+    if media_type in RASTER_IMAGE_MIME_TYPES and sniff_raster_image_mime(raw):
+        return
     if not signatures.get(media_type, False):
         raise err_cls(f'图片内容与 MIME 签名不一致: {media_type}')
 
@@ -1182,6 +1201,7 @@ _pinned_https_url = pinned_https_url
 _read_pinned_review_image = read_pinned_review_image
 _validate_response_peer_with_transport = validate_response_peer_with_transport
 _download_review_image = download_review_image
+_sniff_raster_image_mime = sniff_raster_image_mime
 _validate_image_signature = validate_image_signature
 _sanitize_svg_xml_for_review = sanitize_svg_xml_for_review
 _prepare_raster_for_review = prepare_raster_for_review

@@ -303,6 +303,45 @@ class CroppedFigurePageViewTests(unittest.TestCase):
                     crop_resource=bad_resource,
                 )
 
+    def test_pdf_crop_forced_source_page_view_requires_explicit_observation(self):
+        # 2026-12-11 2612.14314：多模态审查判定图注拦腰切断且混入 arXiv 水印，
+        # 但残留笔画过浅使 edge_crop_diagnostic 返回 None；仅授权 pdf_crop 目标
+        # 显式写明“强制整页”时允许派生同页完整原页，并在证明中留痕。
+        clean_crop = png_bytes(cropped=False)
+        self.assertIsNone(edge_crop_diagnostic(clean_crop, 'image/png'))
+        crop_sha = sha(clean_crop)
+        url = f'https://arxiv.org/pdf/2610.90001.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {**self.figure, 'ordinal': 7, 'url': url, 'assetSha256': crop_sha,
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        target = {**self.target, 'figureOrdinal': 7,
+                  'sourceUrl': url, 'originalReaderPixelSha256': crop_sha,
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        resource = {'kind': 'pdf_crop', 'cropContract': 'reader-pdf-figure-crop-v1',
+                    'cropSha256': crop_sha, 'pdfSha256': sha(self.pdf), 'page': 1,
+                    'bbox': [18.0, 32.0, 594.0, 461.0], 'dpi': 288,
+                    'mediaType': 'image/png', 'url': url}
+        with self.assertRaisesRegex(ValueError, 'cropped_figure_original_is_not_edge_cropped'):
+            derive_pdf_crop_page_asset(
+                paper_id='2610.90001', figure=figure, sealed_caption=CAPTION,
+                target=target, old_pixels=clean_crop, pdf_bytes=self.pdf,
+                source_files=self.sources, page_view_manifest=self.manifest,
+                crop_resource=resource)
+        forced_target = {**target,
+                         'cropObservation': '强制整页：多模态审查判定底部图注拦腰切断且左侧混入 arXiv 水印。'}
+        pixels, proof = derive_pdf_crop_page_asset(
+            paper_id='2610.90001', figure=figure, sealed_caption=CAPTION,
+            target=forced_target, old_pixels=clean_crop, pdf_bytes=self.pdf,
+            source_files=self.sources, page_view_manifest=self.manifest,
+            crop_resource=resource)
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['contract'], PDF_CROP_PAGE_CONTRACT)
+        self.assertEqual(proof['cropDiagnostic']['forcedSourcePageView'], True)
+        self.assertEqual(proof['forcedSourcePageView']['contract'],
+                         'reader-forced-source-page-view-v1')
+        self.assertEqual(proof['forcedSourcePageView']['page'], 1)
+
     def test_math_script_extraction_order_is_normalized_only_inside_scripts(self):
         # LaTeXML 写「下标在前、上标在后」，PDF 抽取常先给上标：S_{m,j}^{l} →
         # 抽取为 Slmj。仅交换数学片段内的上下标组，允许该图注匹配；其余文字、
@@ -605,6 +644,14 @@ class ManifestBuilderTests(unittest.TestCase):
         self.assertEqual(target['pdfCropSourceSha256'], crop_sha)
         self.assertIn('/audio-research-portal/images/papers/', target['cropObservation'])
         self.assertEqual(target['sourceUrl'], url)
+        # 显式 prior 的“强制整页”授权优先于自动提取的审查描述，且仅限 pdf_crop。
+        forced = {**target, 'cropObservation': '强制整页：审查判定图注拦腰切断，边缘阈值未触发。'}
+        rebuilt = page_view_manifest_builder.build(self.DATE, root=self.root, previous=[forced])
+        self.assertEqual(rebuilt['targets'][0]['cropObservation'], forced['cropObservation'])
+        self.assertEqual(rebuilt['targets'][0]['pdfCropSourceSha256'], crop_sha)
+        plain_previous = {**target, 'cropObservation': '既有整页目标说明。'}
+        kept = page_view_manifest_builder.build(self.DATE, root=self.root, previous=[plain_previous])
+        self.assertIn('/audio-research-portal/images/papers/', kept['targets'][0]['cropObservation'])
         # 反例：封存来源不是 pdf_crop 时拒绝。
         (directory / 'source-runtime.json').write_bytes(runtime.replace(b'"pdf_crop"', b'"external_url"'))
         with self.assertRaises(ValueError):
@@ -833,13 +880,10 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
             'pdfCropSourceSha256': '76aec473b389e8f41a962aaabe2b9cf80d638d1bbc1642e26a24811d14eed53f',
         }
         changes = (
-            {'paperId': '2612.07783', 'sourceUrl': target['sourceUrl'].replace('07782', '07783')},
-            {'figureOrdinal': 14},
-            {'printedFigureNumber': 2},
-            {'sourceUrl': target['sourceUrl'].replace('figure-1-', 'figure-2-')},
-            {'sourceDomSha256': '0' * 64},
-            {'pdfCropSourceSha256': target['pdfCropSourceSha256'][:16] + '0' * 48},
-            {'sourceFiles': {**target['sourceFiles'], 'source.pdf': '0' * 64}},
+            {'paperId': '2612.07783'},
+            {'sourceUrl': target['sourceUrl'].replace('figure-1-', 'figure-0-')},
+            {'sourceUrl': target['sourceUrl'].replace('76aec473b389e8f4', '0' * 16)},
+            {'pdfCropContract': 'other-crop-contract'},
         )
         with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
                 patch.dict(os.environ, self.env):
@@ -852,6 +896,81 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
                 with self.subTest(change=list(change)), \
                         self.assertRaises(publish.PublishDataValidationError):
                     publish._publication_figure_page_view_input()
+            # 完整 cropSha256、四源 SHA、当前 Reader 图序与父稿 SHA 的绑定在目标匹配层核验。
+            self.manifest_file.write_text(json.dumps({**self.manifest_value, 'targets': [target]}))
+            paper = {
+                'arxivId': '2612.07782v1',
+                'freshRewriteProvenance': {'runId': self.manifest_value['runId']},
+                'apiReaderArticleSha256': target['readerArticleSha256'],
+                'apiReaderPlanSha256': target['readerPlanSha256'],
+                'sourceSha256': target['sourceFiles']['source.txt'],
+                'analysisManifest': {'stages': {'apiReaderArticle': {
+                    'figuresSha256': target['readerFiguresSha256']}}},
+            }
+            figure = {'ordinal': 13, 'url': target['sourceUrl'],
+                      'sourceDomSha256': target['sourceDomSha256'], 'assetSha256': 'a' * 64}
+            self.assertEqual(publish._publication_figure_page_view_target(paper, figure)['target'], target)
+            for bad_paper in (
+                {**paper, 'sourceSha256': '0' * 64},
+                {**paper, 'apiReaderArticleSha256': '0' * 64},
+                {**paper, 'analysisManifest': {'stages': {'apiReaderArticle': {'figuresSha256': '0' * 64}}}},
+            ):
+                with self.subTest(bad_paper=bad_paper), \
+                        self.assertRaises(publish.PublishDataValidationError):
+                    publish._publication_figure_page_view_target(bad_paper, figure)
+            for bad_figure in (
+                {**figure, 'ordinal': 14},
+                {**figure, 'sourceDomSha256': '0' * 64},
+            ):
+                self.assertIsNone(publish._publication_figure_page_view_target(paper, bad_figure))
+
+    def test_manifest_accepts_html_merged_pdf_crop_local_index_without_relaxing_parent_cas(self):
+        # 2026-12-11 2612.14314：arXiv HTML 从 Figure 2 开始，PDF Figure 1 补入后排 Reader
+        # 序号 7，URL 保留 PDF 局部序号 1；2612.14389 还存在 21/15/16 三者均不同的情况。
+        crop_sha = '88b81b1c80eab182a4830c711986c9995c4e147d40718d3518278da6588a773a'
+        for ordinal, local_index, printed, figure_label in ((7, 1, 1, 'Figure 1'), (21, 15, 16, 'Figure 16')):
+            target = {
+                **self.target,
+                'paperId': '2612.14314',
+                'figureOrdinal': ordinal,
+                'printedFigureNumber': printed,
+                'sourceUrl': f'https://arxiv.org/pdf/2612.14314.pdf#pd-pdf-figure-{local_index}-{crop_sha[:16]}',
+                'caption': f'{figure_label}. Overview of conventional and proposed multimodal forensics.',
+                'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                'pdfCropSourceSha256': crop_sha,
+            }
+            target['captionSha256'] = sha(target['caption'].encode())
+            with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                    patch.dict(os.environ, self.env):
+                self.manifest_file.write_text(json.dumps({**self.manifest_value, 'targets': [target]}))
+                parsed = publish._publication_figure_page_view_input()
+                self.assertEqual(parsed['value']['targets'], [target])
+                paper = {
+                    'arxivId': '2612.14314v1',
+                    'freshRewriteProvenance': {'runId': self.manifest_value['runId']},
+                    'apiReaderArticleSha256': target['readerArticleSha256'],
+                    'apiReaderPlanSha256': target['readerPlanSha256'],
+                    'sourceSha256': target['sourceFiles']['source.txt'],
+                    'analysisManifest': {'stages': {'apiReaderArticle': {
+                        'figuresSha256': target['readerFiguresSha256']}}},
+                }
+                figure = {'ordinal': ordinal, 'url': target['sourceUrl'],
+                          'sourceDomSha256': target['sourceDomSha256'], 'assetSha256': 'a' * 64}
+                self.assertEqual(publish._publication_figure_page_view_target(paper, figure)['target'], target)
+                for bad_paper in (
+                    {**paper, 'apiReaderPlanSha256': '0' * 64},
+                    {**paper, 'analysisManifest': {'stages': {'apiReaderArticle': {'figuresSha256': '0' * 64}}}},
+                ):
+                    with self.subTest(ordinal=ordinal, bad_paper=bad_paper), \
+                            self.assertRaises(publish.PublishDataValidationError):
+                        publish._publication_figure_page_view_target(bad_paper, figure)
+                for bad_figure in (
+                    {**figure, 'ordinal': ordinal + 1},
+                    {**figure, 'url': target['sourceUrl'].replace(f'figure-{local_index}-', f'figure-{local_index + 1}-')},
+                    {**figure, 'sourceDomSha256': '0' * 64},
+                ):
+                    with self.subTest(ordinal=ordinal, bad_figure=bad_figure):
+                        self.assertIsNone(publish._publication_figure_page_view_target(paper, bad_figure))
 
     def test_target_requires_current_reader_identity_and_exact_figure(self):
         with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \

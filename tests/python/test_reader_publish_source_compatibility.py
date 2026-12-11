@@ -105,6 +105,30 @@ class PublicationSourceCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'No trusted original'):
                 replay.replay_saved_inline_svg_pixels(source, 'c'*64)
 
+    def test_v2_replay_bounded_retry_recovers_late_exact_match_and_never_accepts_near_pixels(self):
+        # 2026-12-11 2612.16002：macOS CoreText 跨启动灰度 AA 抖动（maxDelta<=6），
+        # 单次进程内前 16 次可能全部未命中；提高有界重试后仍只接受精确 SHA-256。
+        source = b'<svg width="100" height="100" viewBox="0 0 100 100"/>'
+        png = b'\x89PNG\r\n\x1a\nexact-saved-pixels'
+        near = b'\x89PNG\r\n\x1a\nsubpixel-aa-variant'
+        expected = hashlib.sha256(png).hexdigest()
+        outputs = [near] * 23 + [png]
+        with patch.object(svg, 'render_svg', side_effect=outputs) as producer, \
+                patch.object(replay, '_trusted_renderers', return_value=iter(())):
+            actual, proof = replay.replay_saved_inline_svg_pixels(
+                source, expected, contract=svg.CONTRACT)
+        self.assertEqual(actual, png)
+        self.assertIsNone(proof)
+        self.assertEqual(producer.call_count, 24)
+
+        with patch.object(svg, 'render_svg', return_value=near) as producer, \
+                patch.object(replay, '_trusted_renderers', return_value=iter(())):
+            with self.assertRaisesRegex(ValueError, 'No trusted original'):
+                replay.replay_saved_inline_svg_pixels(source, expected, contract=svg.CONTRACT)
+        self.assertEqual(producer.call_count, 64 + 1 + 24)
+        for call in producer.call_args_list[:64]:
+            self.assertEqual(call.kwargs, {'hidpi': True, 'deterministic_hidpi': True})
+
     def test_replay_security_guard_rejects_external_resources_before_any_producer(self):
         source = b'<svg width="100" height="100" viewBox="0 0 100 100"><use href="https://example.com/a.svg"/></svg>'
         with patch.object(svg, 'render_svg') as producer, patch.object(replay, '_trusted_renderers') as history:

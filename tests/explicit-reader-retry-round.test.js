@@ -1560,8 +1560,30 @@ test('实现迁移不放行实际输入变化：提示词或输入指纹不同�
         // 判定的剥离集一致），提示词升级由恢复层的受控白名单单独把关，不在安装层拒绝。
     }));
 });
+test('实现迁移未预迁移候选（仅在旧身份文件）时直接按原许可装轮并归档旧活动文件', async t => {
+    const f = setup(t);
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        const runtimeIdentity = { ...f.identity, parserImplementationSha256: '2'.repeat(64) };
+        const runtimeFile = path.join(directory, `${repair.hashDraft(runtimeIdentity)}.json`);
+        assert.equal(fs.existsSync(runtimeFile), false);
+        const savedOriginal = fs.readFileSync(f.file);
+        fs.unlinkSync(f.file);
+        assert.throws(() => retry.beginExplicitRound(directory, runtimeIdentity, null, paper), /当前输入与重试许可不一致/);
+        assert.equal(fs.existsSync(runtimeFile), false);
+        fs.writeFileSync(f.file, savedOriginal, { mode: 0o600 });
+        const next = retry.beginExplicitRound(directory, runtimeIdentity, null, paper);
+        assert.equal(next.attempts, 0);
+        assert.equal(next.fullAttempts, 0);
+        assert.equal(fs.existsSync(f.file), false, '旧身份活动文件已归档');
+        assert.equal(fs.existsSync(runtimeFile), true, '新轮安装到运行时身份');
+        const receipt = JSON.parse(fs.readFileSync(next.explicitReaderRetryRound.receiptFile));
+        assert.equal(sha(fs.readFileSync(receipt.currentArchivedFile)), f.grant.envelopeSha256);
+        assert.equal(sha(fs.readFileSync(receipt.archivedFile)), f.grant.envelopeSha256);
+        retry.validatePersistedRound(directory, runtimeIdentity, next);
+    }));
+});
 test('消歧在同输入多候选且实现升级后按最后失败线收敛；完全并列仍拒', async t => {
-    const fsExtra = fs;
+    const f = setup(t);
     fs.rmSync(directory, { recursive: true, force: true });
     fs.mkdirSync(directory, { recursive: true });
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -1579,4 +1601,57 @@ test('消歧在同输入多候选且实现升级后按最后失败线收敛；�
     fs.utimesSync(path.join(directory, `${repair.hashDraft(identityB)}.json`), now, now);
     assert.throws(() => tool.findFailedCandidateEnvelope(directory, '2610.90071', plan.runId, paper.sourceSha256),
         /无法自动消歧/);
+    const identityC = { ...structuredClone(oldEnvelope.identity), parserImplementationSha256: 'c'.repeat(64) };
+    const identityD = { ...structuredClone(oldEnvelope.identity), parserImplementationSha256: 'd'.repeat(64) };
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.mkdirSync(directory, { recursive: true });
+    repair.saveFailedCandidate(directory, identityC, { ...structuredClone(oldEnvelope.payload), attempts: 3, fullAttempts: 1 });
+    repair.saveFailedCandidate(directory, identityD, { ...structuredClone(oldEnvelope.payload), attempts: 2, fullAttempts: 2 });
+    const older = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(directory, `${repair.hashDraft(identityC)}.json`), older, older);
+    const picked = tool.findFailedCandidateEnvelope(directory, '2610.90071', plan.runId, paper.sourceSha256);
+    assert.equal(picked.envelope.identity.parserImplementationSha256, 'd'.repeat(64),
+        '3 repairs + 1 full ties 2 repairs + 2 full at 4 paid responses; newest failed line wins');
+    const identityE = { ...structuredClone(oldEnvelope.identity), parserImplementationSha256: 'e'.repeat(64) };
+    const payloadE = { ...structuredClone(oldEnvelope.payload), attempts: 1, fullAttempts: 0, validationFailureStreak: 2 };
+    repair.saveFailedCandidate(directory, identityE, payloadE);
+    const fileE = path.join(directory, `${repair.hashDraft(identityE)}.json`);
+    const grantE = { ...f.grant, roundId: crypto.randomUUID(),
+        originalIdentitySha256: repair.hashDraft(identityE), identitySha256: repair.hashDraft(identityE),
+        envelopeSha256: sha(fs.readFileSync(fileE)), payloadSha256: repair.hashDraft(payloadE) };
+    await f.locked(() => retry.withExplicitRound(paper, grantE, () =>
+        retry.beginExplicitRound(directory, identityE, payloadE, paper)));
+    const pickedLatest = tool.findFailedCandidateEnvelope(directory, '2610.90071', plan.runId, paper.sourceSha256);
+    assert.equal(pickedLatest.envelope.identity.parserImplementationSha256, 'd'.repeat(64),
+        'newer 7-response failed line beats an older 1-response active round after implementation upgrade');
+});
+test('退休失败候选同步终止其活跃显式轮回执：保留账本、禁止续轮且不再阻断', async t => {
+    const f = setup(t);
+    let next, receiptFile;
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        next = retry.beginExplicitRound(directory, f.identity, f.payload, paper);
+        receiptFile = next.explicitReaderRetryRound.receiptFile;
+        const before = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+        const retiredPath = repair.retireFailedCandidate(directory, f.identity);
+        assert.ok(retiredPath);
+        const envelope = JSON.parse(fs.readFileSync(retiredPath, 'utf8'));
+        assert.equal(retry.retireExplicitRoundForCandidate(directory, envelope), true);
+        assert.equal(retry.retireExplicitRoundForCandidate(directory, envelope), false);
+        const after = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+        assert.equal(after.status, 'retired');
+        assert.equal(after.reservedOutputTokens, before.reservedOutputTokens);
+        assert.deepEqual(after.requests, before.requests);
+        assert.equal(sha(fs.readFileSync(after.archivedFile)), f.grant.envelopeSha256);
+        assert.throws(() => retry.validatePersistedRound(directory, f.identity, next), /不一致|不合法/);
+        const bad = structuredClone(envelope);
+        bad.identity = { ...bad.identity, parserImplementationSha256: '9'.repeat(64) };
+        const reopened = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+        reopened.status = 'active';
+        fs.writeFileSync(receiptFile, JSON.stringify(reopened), { mode: 0o600 });
+        assert.throws(() => retry.retireExplicitRoundForCandidate(directory, bad), /回执身份不一致/);
+    }));
+    const stored = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    stored.status = 'retired';
+    fs.writeFileSync(receiptFile, JSON.stringify(stored), { mode: 0o600 });
+    assert.equal(retry.hasPreparedOrScopedRound(directory, f.identity), false);
 });

@@ -47,6 +47,7 @@ from publish_common import (  # noqa: E402
     is_publish_currency_unit_literal,
     normalize_publish_arxiv_id,
     parse_markdown_images,
+    sanitize_katex_unsupported_commands,
     sanitize_markdown_for_publish,
     strict_source_cell_math_display,
 )
@@ -1041,7 +1042,14 @@ _PDF_CROP_FIGURE_URL = re.compile(
 
 
 def _pdf_crop_page_view_target_identity(target):
-    """认证 PDF 裁切图的整页出版目标：URL/图号/裁切源 SHA 必须互相绑定。"""
+    """认证 PDF 裁切图的整页出版目标：URL 论文号与裁切源 SHA 必须互相绑定。
+
+    片段数字是 PDF 提取器的局部裁切序号；HTML 缺图补齐或跳号合并后，Reader
+    figureOrdinal 与印刷图号均可能不同于该局部序号（如 2612.07782、2612.14314）。
+    真实来源身份由 _publication_figure_page_view_target 核对当前 Reader/计划/四源 SHA，
+    再由 _reader_pdf_crop_page_asset 按 (ordinal, sourceDomSha256) 定位唯一封存条目，
+    重算 cropSha256、核对完整 URL、重裁像素 SHA 与整页图注页号唯一性保证。
+    """
     match = _PDF_CROP_FIGURE_URL.fullmatch(str(target.get('sourceUrl') or ''))
     crop_sha = str(target.get('pdfCropSourceSha256') or '')
     return bool(
@@ -1049,23 +1057,7 @@ def _pdf_crop_page_view_target_identity(target):
         and target.get('pdfCropContract') == 'reader-pdf-figure-crop-v1'
         and re.fullmatch(r'[0-9a-f]{64}', crop_sha)
         and match.group(1) == normalize_publish_arxiv_id(target.get('paperId'))
-        and (
-            int(match.group(2)) == target.get('figureOrdinal')
-            # EMG 的 PDF Figure 1 补入 Reader 来源清单后排第 13，裁图地址仍保留原序号。
-            or (
-                target.get('paperId') == '2612.07782'
-                and target.get('figureOrdinal') == 13
-                and target.get('printedFigureNumber') == 1
-                and target.get('sourceUrl') == (
-                    'https://arxiv.org/pdf/2612.07782.pdf#pd-pdf-figure-1-76aec473b389e8f4')
-                and crop_sha == '76aec473b389e8f41a962aaabe2b9cf80d638d1bbc1642e26a24811d14eed53f'
-                and target.get('sourceDomSha256') == (
-                    'de57a2f252ed9660b32f270190c1acf6f4d419e31717b8549ae1a770dd72a60c')
-                and isinstance(target.get('sourceFiles'), dict)
-                and target['sourceFiles'].get('source.pdf') == (
-                    '168b2d729c6930bfc7d4154faa0a826bd33e880fce595db3035a32cd93307297')
-            )
-        )
+        and int(match.group(2)) >= 1
         and crop_sha.startswith(match.group(3))
     )
 
@@ -2810,9 +2802,11 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
                 r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
                 ' ', rendered_block,
             )
-            occurrence_variants = {rendered_block, published_block}
+            occurrence_variants = {
+                rendered_block, published_block, sanitize_katex_unsupported_commands(published_block),
+            }
             if layout_healed_block != rendered_block:
-                occurrence_variants.add(layout_healed_block)
+                occurrence_variants.add(sanitize_katex_unsupported_commands(layout_healed_block))
             formula_occurrences = sum(display_blocks.count(variant) for variant in occurrence_variants)
             if not isinstance(ordinal, int) or isinstance(ordinal, bool) or ordinal < 1 \
                     or ordinal in seen_ordinals \

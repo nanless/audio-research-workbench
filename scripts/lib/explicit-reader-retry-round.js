@@ -333,6 +333,7 @@ function beginExplicitRound(directory, identity, recovered, paper) {
     let receipt = fs.existsSync(loc.receipt) ? JSON.parse(fs.readFileSync(loc.receipt)) : null;
     if (receipt && (!isBaseRound(receipt) || JSON.stringify(receipt.grant) !== JSON.stringify(grant))) throw new Error('同一新轮编号授权不能变化');
     const activeFile = path.join(directory, `${hashDraft(identity)}.json`);
+    let sourceActiveFile = activeFile;
     // 只恢复同一次已授权事务，不再次开一轮。
     if (receipt?.status === 'active') {
         if (recovered?.explicitReaderRetryRound?.roundId !== grant.roundId) throw new Error('已消费新轮的当前记录缺失');
@@ -346,7 +347,10 @@ function beginExplicitRound(directory, identity, recovered, paper) {
             const boundFile = path.join(directory, `${grant.originalIdentitySha256}.json`);
             if (fs.existsSync(boundFile)) {
                 const bound = JSON.parse(fs.readFileSync(boundFile, 'utf8'));
-                if (hashDraft(bound?.identity) === grant.originalIdentitySha256) old = bound.payload;
+                if (hashDraft(bound?.identity) === grant.originalIdentitySha256) {
+                    old = bound.payload;
+                    sourceActiveFile = boundFile;
+                }
             }
         }
         assertFirstFullRegeneration(grant, old);
@@ -398,7 +402,7 @@ function beginExplicitRound(directory, identity, recovered, paper) {
             status: 'prepared', oldAttempts: old.attempts,
             oldFullAttempts: old.fullAttempts, oldTransportFailures: old.transportFailures || 0,
             physicalRequests: 0, reservedOutputTokens: 0, requests: [], archivedFile: loc.archived,
-            originalLocation, currentArchivedFile: `${loc.archived}.current.json`, currentEnvelopeSha256: hash(fs.readFileSync(activeFile)) };
+            originalLocation, currentArchivedFile: `${loc.archived}.current.json`, currentEnvelopeSha256: hash(fs.readFileSync(sourceActiveFile)) };
         atomic(loc.receipt, receipt);
         fs.copyFileSync(originalLocation, loc.archived, fs.constants.COPYFILE_EXCL);
         fs.chmodSync(loc.archived, 0o600);
@@ -409,10 +413,12 @@ function beginExplicitRound(directory, identity, recovered, paper) {
         fs.chmodSync(loc.archived, 0o600);
     }
     if (!fs.existsSync(receipt.currentArchivedFile)) {
-        if (!fs.existsSync(activeFile) || hash(fs.readFileSync(activeFile)) !== receipt.currentEnvelopeSha256) {
+        const candidateFile = fs.existsSync(activeFile) ? activeFile
+            : (grant.originalIdentitySha256 ? path.join(directory, `${grant.originalIdentitySha256}.json`) : activeFile);
+        if (!fs.existsSync(candidateFile) || hash(fs.readFileSync(candidateFile)) !== receipt.currentEnvelopeSha256) {
             throw new Error('明确新轮事务缺少原稿，拒绝自动首次生成');
         }
-        fs.renameSync(activeFile, receipt.currentArchivedFile);
+        fs.renameSync(candidateFile, receipt.currentArchivedFile);
     }
     const bytes = fs.readFileSync(loc.archived);
     if (hash(bytes) !== grant.envelopeSha256) throw new Error('明确新轮原稿归档 SHA 不一致');
@@ -725,6 +731,22 @@ function consumePhysicalRequest(body, options) {
     atomic(scope.proof.receiptFile, receipt);
 }
 // 只读查询；任何明确新授权均保留原事务路径，不提前消费或改签。
+function retireExplicitRoundForCandidate(directory, envelope) {
+    const proof = envelope?.payload?.explicitReaderRetryRound;
+    if (!proof?.receiptFile || !proof?.roundId) return false;
+    const loc = paths(directory, proof.roundId);
+    if (path.resolve(proof.receiptFile) !== path.resolve(loc.receipt) || !fs.existsSync(loc.receipt)) return false;
+    const receipt = JSON.parse(fs.readFileSync(loc.receipt, 'utf8'));
+    if (receipt?.status === 'retired') return false;
+    if (!['prepared', 'active'].includes(receipt.status)
+        || receipt.grant?.roundId !== proof.roundId
+        || receipt.grant?.identitySha256 !== hashDraft(envelope.identity)) {
+        throw new Error('退休候选的显式轮回执身份不一致');
+    }
+    atomic(loc.receipt, { ...receipt, status: 'retired',
+        retiredAt: new Date().toISOString(), retirementReason: 'reanalyze-selected' });
+    return true;
+}
 function hasPreparedOrScopedRound(directory, identity) {
     if (grantScope.getStore()) return true;
     const root = path.join(directory, 'explicit-retry-rounds');
@@ -736,8 +758,9 @@ function hasPreparedOrScopedRound(directory, identity) {
             let receipt;
             try { receipt = JSON.parse(fs.readFileSync(path.join(root, name))); }
             catch (_) { return true; }
-            if (!receipt || !['prepared', 'active'].includes(receipt.status)
-                || !/^[a-f0-9]{64}$/.test(receipt.grant?.identitySha256 || '')) return true;
+            if (!receipt || !/^[a-f0-9]{64}$/.test(receipt.grant?.identitySha256 || '')) return true;
+            if (receipt.status === 'retired') continue;
+            if (!['prepared', 'active'].includes(receipt.status)) return true;
             if (receipt.status === 'prepared' && receipt.grant.identitySha256 === expected) return true;
         }
         return false;
@@ -745,7 +768,7 @@ function hasPreparedOrScopedRound(directory, identity) {
 }
 
 module.exports = { hasPreparedOrScopedRound, isBaseRound, isLocalGrant, CONTRACT, LOCAL_REPAIR_CONTRACT, PARENT_RECOVERY_CONTRACT: parentRecovery.CONTRACT, withExplicitLocalRepairRound, assertGrant, withExplicitRound, beginExplicitRound,
-    withPhysicalBudget, consumePhysicalRequest, validatePersistedRound, restoreExplicitRoundOriginalDraft,
+    withPhysicalBudget, consumePhysicalRequest, validatePersistedRound, restoreExplicitRoundOriginalDraft, retireExplicitRoundForCandidate,
     sameRoundIdentityAfterPublicMigration, exhaustedInitialFullWithoutLocalDraft };
 
 // 向无依赖叶钩子注册实际请求消费回调（动态派发至 module.exports.consumePhysicalRequest，兼容测试桩化）。

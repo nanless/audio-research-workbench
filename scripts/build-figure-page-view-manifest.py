@@ -199,7 +199,12 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         description = item.get('cropObservation')
         need(isinstance(description, str) and description.strip(),
              f'{paper_id} 图 {ordinal} 的既有整页目标缺少裁切说明')
-        observations.setdefault(figures[0]['url'], description)
+        if '强制整页' in description:
+            need(figures[0].get('pdfCropContract') == 'reader-pdf-figure-crop-v1',
+                 f'{paper_id} 图 {ordinal} 强制整页仅支持已认证 PDF 裁切图')
+            observations[figures[0]['url']] = description
+        else:
+            observations.setdefault(figures[0]['url'], description)
     need(bool(observations) or bool(crop_assets) or bool(explicit_pages), '审查失败记录没有边缘裁切目标')
 
     supplies = {}
@@ -209,11 +214,6 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                 continue
             supplies.setdefault(figure['url'], []).append((paper_id, figure))
 
-    matched = []
-    for url in sorted(observations):
-        matches = supplies.get(url) or []
-        need(len(matches) == 1, f'裁切原图 URL 在当日论文中不唯一或缺失: {url}')
-        matched.append((url, matches[0][0], matches[0][1], observations[url]))
     # 已认证 PDF 裁切图（pd-pdf-figure-*）的审查只给发布资产路径；按论文、图号
     # 与原裁切像素 SHA 反解唯一 Reader 图，不按文件名猜内容。
     for (paper_id, ordinal, pixel_prefix), description in sorted(crop_assets.items()):
@@ -228,7 +228,13 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
              and re.fullmatch(r'[a-f0-9]{64}', figure['pdfCropSourceSha256'])
              and str(figure.get('assetSha256') or '').startswith(pixel_prefix),
              f'{paper_id} 图 {ordinal} 的 PDF 裁切身份与审查资产不符')
-        matched.append((figure['url'], paper_id, figure, description))
+        if '强制整页' not in observations.get(figure['url'], ''):
+            observations[figure['url']] = description
+    matched = []
+    for url in sorted(observations):
+        matches = supplies.get(url) or []
+        need(len(matches) == 1, f'裁切原图 URL 在当日论文中不唯一或缺失: {url}')
+        matched.append((url, matches[0][0], matches[0][1], observations[url]))
     matched_keys = {(paper_id, figure['ordinal'])
                     for _url, paper_id, figure, _description in matched}
     for (paper_id, ordinal), entry in (explicit_pages or {}).items():

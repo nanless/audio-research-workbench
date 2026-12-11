@@ -1461,6 +1461,62 @@ test('失败Reader事实反馈在真实锁内持久绑定，旧成功正文与�
     assert.equal(engine.isSuccessfulAnalysisRecord(forged), false);
 });
 
+test('未消费义务仅允许按当前父稿补全截断表格原句，其余字段/正文/已消费阶段均拒绝', async t => {
+    const fullTable = '| Category | Modality | Tasks |\n| --- | --- | --- |\n'
+        + '| Speech | A–T | transcription, summarization |\n| Music | A–T, V–A | captioning, lyric matching |';
+    const truncated = '| Category | Modality | Tasks |\n| --- | --- | --- |\n|';
+    const makePending = async (claims) => {
+        const s = await createReviewedReaderSample(t);
+        s.paper.apiReaderArticle = `前文。\n\n${fullTable}\n\n后文。`;
+        const base = {
+            ...s.feedback,
+            primaryFeedback: '',
+            rejectedPrimaryClaims: [],
+            readerFeedback: '修正音频语料表碎行，保留全部来源引文。',
+            rejectedReaderClaims: claims,
+        };
+        const bound = facts.validateFeedback(base, s.plan, s.paper);
+        facts.withFactReview(bound, () => undefined);
+        await engine.withPaperAnalysisLock(s.paper, () => pending.register(s.paper, s.plan, base));
+        return { s, base, proof: facts.proofFor(base) };
+    };
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const { s, base, proof } = await makePending(['正文错误原句', truncated]);
+    const amended = { ...base, rejectedReaderClaims: ['正文错误原句', fullTable] };
+    facts.withFactReview(facts.validateFeedback(amended, s.plan, s.paper), () => undefined);
+    assert.throws(() => pending.register(s.paper, s.plan, amended), /论文锁/);
+    await engine.withPaperAnalysisLock(s.paper, () => pending.register(s.paper, s.plan, amended));
+    assert.deepEqual(s.paper[pending.FIELD], facts.proofFor(amended));
+    assert.equal(pending.completed(s.paper, s.plan), false);
+    const directory = daily.factFeedbackDirectory(s.plan);
+    assert.equal(daily.stableHash(facts.readFeedback(path.join(directory, proof.feedbackSha256 + '.json'))), proof.feedbackSha256);
+    assert.equal(daily.stableHash(facts.readFeedback(path.join(directory, facts.proofFor(amended).feedbackSha256 + '.json'))),
+        facts.proofFor(amended).feedbackSha256);
+
+    const expectRejected = async (initialClaims, mutate, setup) => {
+        const item = await makePending(initialClaims);
+        const next = mutate(structuredClone(item.base));
+        if (setup) setup(item.s, item.proof);
+        await engine.withPaperAnalysisLock(item.s.paper, () => {
+            assert.throws(() => pending.register(item.s.paper, item.s.plan, next), /不能用新反馈覆盖尚未完成的原事实反馈义务/);
+        });
+        assert.deepEqual(item.s.paper[pending.FIELD], item.proof);
+    };
+    await expectRejected(['正文错误原句', truncated],
+        b => ({ ...b, readerFeedback: `${b.readerFeedback}放宽。`, rejectedReaderClaims: ['正文错误原句', fullTable] }));
+    await expectRejected(['正文错误原句', truncated],
+        b => ({ ...b, rejectedReaderClaims: ['正文错误原句以及更多内容', fullTable] }));
+    await expectRejected(['正文错误原句', truncated],
+        b => ({ ...b, rejectedReaderClaims: ['正文错误原句', fullTable.replace('captioning', 'translation')] }));
+    await expectRejected(['正文错误原句', truncated],
+        b => ({ ...b, rejectedReaderClaims: ['正文错误原句', fullTable.replace('Tasks', 'Supervision')] }));
+    await expectRejected(['正文错误原句', fullTable],
+        b => ({ ...b, rejectedReaderClaims: ['正文错误原句', `${fullTable}\n\n额外段落`] }));
+    await expectRejected(['正文错误原句', truncated],
+        b => ({ ...b, rejectedReaderClaims: ['正文错误原句', fullTable] }),
+        (s, oldProof) => { s.paper.analysisManifest.stages.apiReaderArticle.factReview = structuredClone(oldProof); });
+});
+
 test('仅真实同反馈stage完整收尾可清义务，原父约束和错Reader反馈SHA仍阻断', async t => {
     const sample = await createReviewedReaderSample(t);
     const pending = require('../scripts/lib/pending-fact-feedback');
@@ -1851,4 +1907,215 @@ test('日更source封装显式透传单句local布尔值，不改变主文与核
     assert.equal(sample.paper.analysis, before.analysis);
     assert.deepEqual(sample.paper.analysisManifest.stages.coreSummaryRepair, before.analysisManifest.stages.coreSummaryRepair);
     assert.deepEqual(sample.paper.analysisManifest.stages.scoringAudit, before.analysisManifest.stages.scoringAudit);
+});
+
+
+test('preDispatchRetry 在已有 operatorHistory 的签名稿上继承旧约束并保留原补丁与历史', async t => {
+    const sample = await createReviewedReaderSample(t);
+    sample.paper = JSON.parse(JSON.stringify(sample.paper));
+    facts.withFactReview(facts.validateFeedback(sample.feedback, sample.plan, sample.paper), () => undefined);
+    sample.paper.analysisManifest.contracts.readerResourceClaims = 'reader-resource-availability-claims';
+    sample.paper.analysisManifest.contracts.apiReaderFigurePersistence = 'ephemeral-no-persisted-figure-assets-v1';
+    Object.assign(sample.paper.analysisManifest.stages.apiReaderArticle,
+        require('../scripts/lib/reader-resource-claims-format').stageFields());
+    const readerStage = sample.paper.analysisManifest.stages.apiReaderArticle;
+    readerStage.readerProtocols = require('../scripts/lib/reader-stage-protocols')
+        .stageFields(sample.paper.apiReaderPlan, readerStage.qualityMetrics).readerProtocols;
+    for (const key of Object.keys(require('../scripts/lib/reader-legacy-records.json').flatStageFields)) {
+        delete readerStage[key];
+    }
+    const idFmt = require('../scripts/lib/reader-identity-format');
+    const authors = sample.paper.apiReaderAuthors;
+    authors.identity = { ...authors.identity, ...idFmt.header('authors') };
+    authors.identitySha256 = daily.stableHash(authors.identity);
+    const { identitySha256: _oldResSha, ...resBody } = sample.paper.apiReaderResources;
+    const modernResources = { ...resBody, ...idFmt.header('resources') };
+    modernResources.identitySha256 = daily.stableHash(modernResources);
+    sample.paper.apiReaderResources = modernResources;
+    sample.paper.analysisManifest.contracts.apiReaderAuthorIdentity = authors.identity.contract;
+    sample.paper.analysisManifest.contracts.apiReaderResourceIdentity = modernResources.contract;
+    Object.assign(readerStage, idFmt.stageFields(authors, modernResources), {
+        readerAuthorsSha256: daily.stableHash(authors),
+        readerAuthorIdentitySha256: authors.identitySha256,
+        resourceIdentitySha256: modernResources.identitySha256,
+    });
+    delete readerStage.readerAuthorIdentityContractVersion;
+    delete readerStage.resourceIdentityContractVersion;
+    idFmt.assignOpenSourceBinding(sample.paper.analysisManifest.stages.openSourceScan, modernResources);
+    sample.paper.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = modernResources.identitySha256;
+    assert.equal(engine.hasValidIntegratedApiReaderRecords(sample.paper), true,
+        JSON.stringify(engine.getIntegratedApiReaderRecordDiagnostics(sample.paper)));
+    require('./reader-signed-draft-fixture').sign(sample.paper);
+    daily.withDailyFreshAnalysisContext(sample.plan, () =>
+        require('./helpers/normal-reader-parent-fingerprints').installCurrentParentFingerprints(sample.paper, sample.source));
+    const ac = require('../scripts/analysis-contract');
+    assert.equal(ac.validateTagStageProof(sample.paper, { parsed: require('../scripts/utils').parseAnalysis(sample.paper.analysis) }), null);
+    assert.equal(ac.validateCoreSummaryStageBinding(sample.paper), null);
+    assert.equal(engine.isSuccessfulAnalysisRecord(sample.paper), true,
+        JSON.stringify(engine.getIntegratedApiReaderRecordDiagnostics(sample.paper)));
+    assert.equal(require('../scripts/lib/saved-fact-feedback').completedReaderUpstream(sample.paper, sample.plan), true);
+    const signed = require('../scripts/lib/daily-reader-signed-correction');
+    const codec = require('../scripts/lib/protocol-codec');
+    const candidateFormat = require('../scripts/lib/reader-candidate-format');
+    const repair = require('../scripts/lib/reader-repair');
+    const baseline = require('./reader-signed-draft-fixture').fixture({
+        noFigures: true, sourceText: sample.source.text }).draft;
+    const stage = sample.paper.analysisManifest.stages.apiReaderArticle;
+    const identity = {
+        paperId: sample.paper.arxivId, sourceSha256: sample.paper.sourceSha256,
+        freshAnalysis: daily.withDailyFreshAnalysisContext(sample.plan, () => fresh.freshAnalysisIdentity(sample.paper.arxivId)),
+        model: { model: stage.model, protocol: stage.protocol, temperature: stage.temperature,
+            maxTokens: stage.maxTokens, maxResponseBytes: stage.maxResponseBytes },
+        promptSha256: stage.promptTemplateSha256, repairPromptSha256: stage.repairPromptTemplateSha256,
+        repairMaxTokens: stage.repairMaxTokens, repairTemperature: stage.repairTemperature,
+    };
+    const payload = {
+        status: 'failed', draft: baseline, rawDraft: JSON.stringify(baseline), issues: [],
+        attempts: stage.attempts, fullAttempts: stage.fullAttempts,
+        transportFailures: stage.transportFailures || 0, noProgress: 2,
+        imageEvidence: [], ephemeralImageEvidence: { imageEvidence: [], directSupplementaryEvidence: [] },
+    };
+    const envelope = { ...candidateFormat.header(), identity, payload, payloadSha256: repair.hashDraft(payload) };
+    stage.attempts = 1;
+    stage.fullAttempts = 1;
+    stage.transportFailures = 0;
+    payload.attempts = 1;
+    payload.fullAttempts = 1;
+    payload.transportFailures = 0;
+    envelope.payloadSha256 = repair.hashDraft(payload);
+    stage.imageEvidenceSha256 = daily.stableHash(payload.imageEvidence);
+    stage.imageEvidenceCount = 0;
+    stage.modelImagePreflightEvidenceSha256 = repair.hashDraft(payload.ephemeralImageEvidence);
+    stage.providerImageExclusions = [];
+    stage.providerImageExclusionCount = 0;
+    stage.providerImageExclusionSha256 = deep.stableFingerprint([]);
+    const retiredFile = path.join(sample.plan.readerAttemptsDir,
+        `${repair.hashDraft(identity)}.${require('node:crypto').randomUUID()}.resolved.json`);
+    fs.mkdirSync(sample.plan.readerAttemptsDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(retiredFile, JSON.stringify(envelope), { mode: 0o600 });
+    const retiredSha = facts.sha(fs.readFileSync(retiredFile));
+    const sourceFiles = sample.feedback.sourceFiles;
+    const sourceDescriptor = sample.source.freshSourceDescriptor;
+    const header = codec.recordHeader(signed.FACT_CONTRACT, signed.FACT_CONTRACT);
+
+    const makeEdit = (secIdx, rawClaim, claim, to) => {
+        const body = baseline.sections[secIdx].body;
+        const start = body.indexOf(rawClaim);
+        assert(start >= 0 && body.indexOf(rawClaim, start + 1) < 0);
+        return { secIdx, claimIndex: 0, rawClaim, claim, claimStart: start, start,
+            end: start + rawClaim.length, from: rawClaim, to,
+            value: body.slice(0, start) + to + body.slice(start + rawClaim.length) };
+    };
+    const first = { ...makeEdit(5, '第1类表中数字只能支持当前数据和控制条件下的净收益',
+        '第 1 类表中数字只能支持当前数据和控制条件下的净收益',
+        '第1类表中数字仅支持当前数据与控制条件下的净收益'), claimIndex: 1 };
+    const second = makeEdit(7, '第2类表中数字只能支持当前数据和控制条件下的净收益',
+        '第 2 类表中数字只能支持当前数据和控制条件下的净收益',
+        '第2类表中数字仅支持当前数据与控制条件下的净收益');
+    const makeFeedback = (claims, text) => {
+        const fb = { ...sample.feedback, primaryFeedback: '', rejectedPrimaryClaims: [],
+            readerFeedback: text, rejectedReaderClaims: claims };
+        facts.withFactReview(facts.validateFeedback(fb, sample.plan, sample.paper), () => undefined);
+        return fb;
+    };
+    const makeRecord = (parent, baseDraft, draft, secIdx, edit, feedback, extra = {}) => ({
+        ...header, paperId: sample.id, runId: sample.plan.runId, batchDate: sample.plan.batchDate,
+        parentPaper: structuredClone(parent), parentPaperSha256: daily.stableHash(parent),
+        parentArticleSha256: parent.apiReaderArticleSha256, parentPlanSha256: parent.apiReaderPlanSha256,
+        feedbackSha256: daily.stableHash(feedback), sourceFiles, sourceDescriptor,
+        retiredCandidateFile: retiredFile, retiredCandidateEnvelopeSha256: retiredSha,
+        baselineDraftSha256: repair.hashDraft(baseDraft), historyParents: [],
+        draft,
+        rangeCorrections: [{ path: `/sections/${secIdx}/body`, oldSha256: repair.hashDraft(baseDraft.sections[secIdx].body),
+            edits: [Object.fromEntries(['claimIndex', 'rawClaim', 'claimStart', 'start', 'end', 'from', 'to']
+                .map(k => [k, edit[k]]))] }],
+        tableCorrections: [],
+        patch: { version: 1, draftSha256: repair.hashDraft(baseDraft), replacements: [
+            { path: `/sections/${secIdx}/body`, oldSha256: repair.hashDraft(baseDraft.sections[secIdx].body), value: edit.value }] },
+        ...extra,
+    });
+    const writeJson = (name, value) => {
+        const file = path.join(sample.plan.runDir, name);
+        fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+        return { file, sha256: facts.sha(fs.readFileSync(file)) };
+    };
+    const applyOne = async (record, feedback, livePaper = sample.paper) => {
+        const rec = writeJson(`record-${require('node:crypto').randomUUID()}.json`, record);
+        const man = writeJson(`manifest-${require('node:crypto').randomUUID()}.json`, {
+            ...header, runId: sample.plan.runId, batchDate: sample.plan.batchDate,
+            authorization: '受控回归：验证签名修正与派发前重试。', correctionFiles: [rec.file] });
+        const handle = await signed.prepare(man.file, sample.plan, [livePaper],
+            new Map([[sample.id, feedback]]), [sample.id]);
+        return daily.withDailyFreshAnalysisContext(sample.plan, () => engine.withPaperAnalysisLock(livePaper,
+            () => daily.withDailyFreshPaperSource(sample.plan, livePaper, source =>
+                fresh.withFreshPaperContext(livePaper, () => signed.apply(handle, livePaper)))));
+    };
+
+    // 第一次签名修正：产生真实 operatorHistory。
+    const draft1 = structuredClone(baseline);
+    draft1.sections[first.secIdx].body = first.value;
+    const fb1 = makeFeedback([...sample.feedback.rejectedReaderClaims, first.claim],
+        `${sample.feedback.readerFeedback}\n修正训练节表述。`);
+    const parent1 = await applyOne(makeRecord(sample.paper, baseline, draft1, first.secIdx, first, fb1), fb1);
+    delete parent1.analysisFactReviewObligation;
+    assert.equal(engine.isSuccessfulAnalysisRecord(parent1), true);
+    assert.equal(parent1.analysisManifest.stages.apiReaderArticle.operatorHistory.length, 1);
+
+    // 第二次修正未继承旧反馈约束，派发前被拒。
+    const draft2 = structuredClone(draft1);
+    draft2.sections[second.secIdx].body = draft1.sections[second.secIdx].body.replace(second.from, second.to);
+    const fb2 = makeFeedback([second.claim], '只修结果节表述，故意遗漏旧约束。');
+    const rec2 = makeRecord(parent1, draft1, draft2, second.secIdx, second, fb2, { historyParents: [null] });
+    const rec2File = writeJson('record-rejected.json', rec2);
+    const man2File = writeJson('manifest-rejected.json', {
+        ...header, runId: sample.plan.runId, batchDate: sample.plan.batchDate,
+        authorization: '受控回归：故意遗漏旧约束。', correctionFiles: [rec2File.file] });
+    const fb2File = writeJson('feedback-rejected.json', fb2);
+    const handle2 = await signed.prepare(man2File.file, sample.plan, [parent1],
+        new Map([[sample.id, fb2]]), [sample.id]);
+    await assert.rejects(daily.withDailyFreshAnalysisContext(sample.plan, () => engine.withPaperAnalysisLock(parent1,
+        () => daily.withDailyFreshPaperSource(sample.plan, parent1, () =>
+            fresh.withFreshPaperContext(parent1, () => signed.apply(handle2, parent1))))),
+    /新Reader反馈遗漏旧Reader事实约束/);
+
+    const interrupted = JSON.parse(JSON.stringify(parent1));
+    Object.assign(interrupted, {
+        latestAnalysisAttemptError: '事实反馈绑定检查未通过：新Reader反馈遗漏旧Reader事实约束',
+        latestAnalysisAttemptAt: new Date().toISOString(),
+        latestAnalysisAttemptErrorCode: 'DAILY_FACT_REVIEW_INTEGRITY',
+        latestAnalysisAttemptRetryable: false,
+        latestAnalysisAttemptErrorCategory: null,
+        latestAnalysisAttemptErrorStatus: null,
+        latestAnalysisAttemptErrorScope: null,
+    });
+    const fb3 = makeFeedback([second.claim, ...sample.feedback.rejectedReaderClaims, first.claim],
+        `${sample.feedback.readerFeedback}\n修正训练节表述。\n只修结果节表述，故意遗漏旧约束。\n本轮继承全部旧约束后重试。`);
+    const retryRecord = {
+        ...rec2, parentPaper: structuredClone(interrupted),
+        parentPaperSha256: daily.stableHash(interrupted), feedbackSha256: daily.stableHash(fb3),
+        preDispatchRetry: {
+            feedbackFile: fb2File.file, feedbackFileSha256: fb2File.sha256,
+            manifestFile: man2File.file, manifestSha256: man2File.sha256,
+            recordFile: rec2File.file, recordSha256: rec2File.sha256,
+        },
+    };
+    // 篡改原获准补丁必须拒绝。
+    const tampered = structuredClone(retryRecord);
+    tampered.draft.sections[second.secIdx].body += '篡改';
+    tampered.patch.replacements[0].value += '篡改';
+    const tamperedRec = writeJson('record-tampered.json', tampered);
+    const tamperedMan = writeJson('manifest-tampered.json', {
+        ...header, runId: sample.plan.runId, batchDate: sample.plan.batchDate,
+        authorization: '受控回归：篡改补丁。', correctionFiles: [tamperedRec.file] });
+    await assert.rejects(signed.prepare(tamperedMan.file, sample.plan, [interrupted],
+        new Map([[sample.id, fb3]]), [sample.id]), /派发前重试不能修改原获准补丁/);
+
+    const completed = await applyOne(retryRecord, fb3, interrupted);
+    delete completed.analysisFactReviewObligation;
+    assert(completed.apiReaderArticle.includes('第 2 类表中数字仅支持当前数据与控制条件下的净收益'));
+    assert(!completed.apiReaderArticle.includes(second.claim));
+    assert(!Object.hasOwn(completed, 'latestAnalysisAttemptError'));
+    assert(!Object.hasOwn(completed, 'analysisFactReviewObligation'));
+    assert.equal(completed.analysisManifest.stages.apiReaderArticle.operatorHistory.length, 2);
+    assert.equal(engine.isSuccessfulAnalysisRecord(completed), true);
 });

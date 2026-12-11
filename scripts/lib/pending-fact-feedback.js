@@ -2,6 +2,7 @@
 // A pending correction is an obligation, never publishability or request credit.
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const daily = require('./daily-fresh-source-plan');
 const facts = require('./daily-fact-review');
 const FIELD = 'analysisFactReviewObligation';
@@ -31,11 +32,52 @@ function completed(paper, plan) {
             paper, pending.feedback, pending.plan);
     } catch (_) { return false; }
 }
+// 反馈包尚未被任何阶段消费时，只允许把当前已签父稿里被截断的 Markdown 表格碎片
+// 补全为该父稿逐字存在的同一张完整原表；其余字段、正文原句与完整表格均不可改。
+function truncatedTableCompletionIndices(previous, next, paper) {
+    if (!previous || !next || typeof paper?.apiReaderArticle !== 'string') return null;
+    const previousProof = facts.proofFor(previous), nextProof = facts.proofFor(next);
+    const consumed = Object.values(paper.analysisManifest?.stages || {}).some(stage => stage && [
+        stage.factReview, stage.scoringFactReview,
+    ].some(proof => proof && daily.stableHash(proof) === daily.stableHash(previousProof)))
+        || (paper.fullStageReanalysis?.currentFeedbackProof
+            && daily.stableHash(paper.fullStageReanalysis.currentFeedbackProof) === daily.stableHash(previousProof));
+    if (consumed) return null;
+    if (!isDeepStrictEqual(Object.keys(previous).sort(), Object.keys(next).sort())) return null;
+    for (const key of Object.keys(previous)) {
+        if (key !== 'rejectedReaderClaims' && !isDeepStrictEqual(previous[key], next[key])) return null;
+    }
+    const before = previous.rejectedReaderClaims, after = next.rejectedReaderClaims;
+    if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length || !before.length) return null;
+    const extract = require('../analysis-contract').extractMarkdownTables;
+    const changed = [];
+    for (let index = 0; index < before.length; index += 1) {
+        if (before[index] === after[index]) continue;
+        const oldClaim = before[index], newClaim = after[index];
+        if (typeof oldClaim !== 'string' || typeof newClaim !== 'string'
+            || !oldClaim.trimStart().startsWith('|')
+            || !newClaim.startsWith(oldClaim) || newClaim.length <= oldClaim.length) return null;
+        const oldTables = extract(oldClaim);
+        if (oldTables.length > 1 || (oldTables.length === 1
+            && oldTables[0].markdown === oldClaim.trim() && oldTables[0].rows.length >= 1)) return null;
+        const tables = extract(newClaim);
+        if (tables.length !== 1 || tables[0].markdown !== newClaim.trim() || tables[0].rows.length < 1
+            || paper.apiReaderArticle.split(newClaim).length !== 2
+            || paper.apiReaderArticle.split(oldClaim).length !== 2) return null;
+        changed.push(index);
+    }
+    return changed.length ? changed : null;
+}
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
     const bound = facts.validateFeedback(feedback, plan, paper);
     if (Object.hasOwn(paper, FIELD) && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)
-        && !completed(paper, plan)) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
+        && !completed(paper, plan)) {
+        const previous = read(paper, plan);
+        const completedIndices = previous && truncatedTableCompletionIndices(previous.feedback, feedback, paper);
+        if (!completedIndices) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
+        console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
+    }
     // Stores the actual packet through its existing verified mechanism first.
     try { facts.withFactReview(bound, () => undefined); }
     catch (error) {

@@ -102,6 +102,28 @@ test('a mis-copied requestToken names the real defect and stays rejected', () =>
         JSON.stringify({ ...ordinal.requestHeader(), requestToken: other, replacements })), /wrong request nonce/);
 });
 
+test('protocol schemaFingerprint single-character echo drop is normalized only with exact requestToken', () => {
+    const input = inputs(cases[0]), replacements = goodReplacements(input);
+    const fp = input.request.schemaFingerprint;
+    const baseline = ordinal.compileReaderTargetOrdinalPatch(input.draft, input.request, ack(input, replacements));
+    for (const index of [0, 21, fp.length - 1]) {
+        const dropped = fp.slice(0, index) + fp.slice(index + 1);
+        const raw = JSON.stringify({ ...ordinal.requestHeader(), schemaFingerprint: dropped,
+            requestToken: input.request.requestToken, replacements });
+        const compiled = ordinal.compileReaderTargetOrdinalPatch(input.draft, input.request, raw);
+        assert.deepEqual(compiled.patch, baseline.patch, `single-char drop at ${index} compiles identically`);
+    }
+    const twoDropped = fp.slice(0, 20) + fp.slice(22);
+    assert.throws(() => ordinal.parseAck(JSON.stringify({ ...ordinal.requestHeader(), schemaFingerprint: twoDropped,
+        requestToken: input.request.requestToken, replacements }), input.request), /ACK contract\/schemaFingerprint/);
+    const substituted = (fp[0] === '0' ? '1' : '0') + fp.slice(1);
+    assert.throws(() => ordinal.parseAck(JSON.stringify({ ...ordinal.requestHeader(), schemaFingerprint: substituted,
+        requestToken: input.request.requestToken, replacements }), input.request), /ACK contract\/schemaFingerprint/);
+    const wrongToken = JSON.stringify({ ...ordinal.requestHeader(), schemaFingerprint: fp.slice(0, 21) + fp.slice(22),
+        requestToken: sha('other request').slice(0, 16), replacements });
+    assert.throws(() => ordinal.parseAck(wrongToken, input.request), /ACK contract\/schemaFingerprint/);
+});
+
 test('the bare-JSON rule rejects fences, prose and a second object; a bare object still parses', () => {
     const input = inputs(cases[0]), replacements = goodReplacements(input), bare = ack(input, replacements);
     assert.doesNotThrow(() => ordinal.parseAck(bare, input.request));

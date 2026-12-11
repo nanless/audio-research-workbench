@@ -57,7 +57,10 @@ def replay_saved_inline_svg_pixels(raw, expected_sha256, *, contract=None):
     # The current security validator still gates every historical producer.
     validate_svg(raw)
     if contract == PIXEL_REPLAY_CONTRACT or contract is None:
-        pixel_replay_attempts = 16 if contract == PIXEL_REPLAY_CONTRACT else 8
+        # macOS CoreText 灰度抗锯齿在部分启动中才会回到保存稿的字形/半像素描边舍入
+        # （实测单进程每次启动约 10–25% 命中，16 次仍有约 14% 概率全未命中）；
+        # 提高有界重试上限消除误拒，仍只接受逐字节 SHA-256 完全一致的像素。
+        pixel_replay_attempts = 64 if contract == PIXEL_REPLAY_CONTRACT else 32
         for attempt in range(pixel_replay_attempts):
             try:
                 pixel_replay_actual = render_svg(raw, hidpi=True, deterministic_hidpi=True)

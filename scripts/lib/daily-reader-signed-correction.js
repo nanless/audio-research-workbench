@@ -236,6 +236,7 @@ function assertParent(record, paper, plan, feedback) {
     if (qualificationParent.latestAnalysisAttemptError || paper.analysisFactReviewObligation
         || !require('../analysis-engine').isSuccessfulAnalysisRecord(qualificationParent)
         || !require('./saved-fact-feedback').completedReaderUpstream(paper, plan)) fail('父稿须为真实已完成的同源整篇');
+    return qualificationParent;
 }
 function applyBoundedTextPatch(original, record) {
     if (record.focusCorrections !== undefined) fail('看图要点范围只允许来源绑定事实修正');
@@ -687,15 +688,15 @@ async function prepare(filename, plan, papers, feedbacks, selectedIds) {
         if (!paper || !feedback || records.has(record.paperId) || !format.sameFormat(record, m)) fail('目标、事实反馈缺失、重复或合同混用');
         facts.validateFeedback(feedback, plan, paper);
         const parentView = signedParentView(record, paper, plan, feedback);
-        assertParent(record, parentView, plan, feedback);
-        if (!isDeepStrictEqual(record.sourceDescriptor, daily.readDailyFreshSource(plan, parentView).freshSourceDescriptor)) fail('原四文件来源描述不同');
+        const replayParent = assertParent(record, parentView, plan, feedback);
+        if (!isDeepStrictEqual(record.sourceDescriptor, daily.readDailyFreshSource(plan, replayParent).freshSourceDescriptor)) fail('原四文件来源描述不同');
         const ref = candidateRef(record);
         let checked = record.legacyBatchRoot === undefined
             ? require('./reader-paid-resolved-render').readResolvedFile(plan.readerAttemptsDir, ref.file, ref.sha256) : null;
-        await daily.withDailyFreshAnalysisContext(plan, () => require('../analysis-engine').withPaperAnalysisLock(paper, () => daily.withDailyFreshPaperSource(plan, structuredClone(parentView), source =>
-            require('./fresh-analysis-context').withFreshPaperContext(parentView, () => {
-                if (!checked) checked = readLegacyRoot(record, parentView, plan, source);
-                const parsed = verifyRoundtrip(record, parentView, source, checked, plan, feedback);
+        await daily.withDailyFreshAnalysisContext(plan, () => require('../analysis-engine').withPaperAnalysisLock(paper, () => daily.withDailyFreshPaperSource(plan, structuredClone(replayParent), source =>
+            require('./fresh-analysis-context').withFreshPaperContext(replayParent, () => {
+                if (!checked) checked = readLegacyRoot(record, replayParent, plan, source);
+                const parsed = verifyRoundtrip(record, replayParent, source, checked, plan, feedback);
                 if (feedback.rejectedReaderClaims.some(claim => parsed.article.includes(claim))) fail('补丁未消除严格反馈的原错误句');
             }),
         { fetchFigure: () => fail('人工修正禁止下载新像素') })));
@@ -715,10 +716,10 @@ async function finalize(handle, paper, persist) {
     if (!item || !require('../analysis-engine').paperAnalysisLockHeld(paper)) fail('缺少原预检句柄或真实论文锁');
     unchanged(active.manifest); unchanged(item.snapshot); item.checked.assertUnchanged();
     const { record, feedback, checked } = item, plan = active.plan;
-    const parentView = signedParentView(record, paper, plan, feedback);
+    const liveParentView = signedParentView(record, paper, plan, feedback);
+    const parentView = assertParent(record, liveParentView, plan, feedback);
     const recoveredParent = parentView !== paper;
     const liveBefore = recoveredParent ? daily.stableHash(paper) : null;
-    assertParent(record, parentView, plan, feedback);
     const fresh = require('./fresh-analysis-context'), direct = require('./direct-rewrite-analysis-context');
     const source = direct.getDirectRewriteSource(paper), context = direct.getDirectRewriteAnalysisContext();
     if (!fresh.isDailyFreshSourceScope() || context?.runId !== plan.runId
