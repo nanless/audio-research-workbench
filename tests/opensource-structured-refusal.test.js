@@ -57,6 +57,7 @@ function scanFixture(error) {
         appendPrimaryFactReviewPrompt: value => value, loadPrompt: () => 'offline fixture',
         currentTextStagePromptPath: () => 'offline fixture', getPaperArxivId: paper => paper.arxivId,
         callModel: async (_messages, maxTokens) => { calls++; observedMaxTokens = maxTokens; throw error; },
+        canUseDeterministicOpenSourceScan: () => false,
         buildDeterministicOpenSourceScan: deep.buildDeterministicOpenSourceScan,
         console: { warn() {} }
     });

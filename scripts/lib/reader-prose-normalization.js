@@ -120,16 +120,24 @@ function isAllowedReaderNarrativeNumeralIssue(issue, article = '', evidence = nu
     // compiledPlanHeader 只是“把计划头钉回保存值”的编译锚点，当前纪元封印
     // （compileCurrent: true）的生成与冷回放都带它；若仅凭它判定历史纪元，
     // 当前稿的冷重放会走窄豁免集（如把「三组」改写成「3 组」），与封印时
-    // 生成侧保留「三组」的宽豁免集不一致，cold replay 逐字节失配。历史纪元
-    // 只能由显式标记（legacyNarrativeNumeralReplay/legacyNaturalCountReplay/
-    // requiredVersion/compileCurrent===false）声明。
+    // 生成侧保留「三组」的宽豁免集不一致，cold replay 逐字节失配。反过来，
+    // 钉回的是历史计划头（如 OLD_PLAN_FP）时，即使调用方传了 compileCurrent: true，
+    // 目标仍是历史纪元，必须与其保存计划的冷重放同走窄豁免集。显式纪元标记
+    // （legacyNarrativeNumeralReplay / legacyNaturalCountReplay / requiredVersion /
+    // compileCurrent===false）优先于计划头推断。
+    const hasHistoricalPlanAnchor = Boolean(
+        evidence && typeof evidence === 'object'
+        && evidence.compiledPlanHeader
+        && evidence.legacyNarrativeNumeralReplay !== false
+        && !require('./protocol-codec').isCurrentHeader(evidence.compiledPlanHeader, 'beginner-researcher')
+    );
     const isSealedOrLegacyReplay = Boolean(
         evidence && typeof evidence === 'object' && (
             evidence.legacyNarrativeNumeralReplay === true
             || evidence.legacyNaturalCountReplay === true
             || evidence.requiredVersion === 3
             || evidence.compileCurrent === false
-            || (Boolean(evidence.compiledPlanHeader) && evidence.compileCurrent !== true)
+            || hasHistoricalPlanAnchor
             || (isParseOptionsObject && evidence.compileCurrent !== true)
         )
     );

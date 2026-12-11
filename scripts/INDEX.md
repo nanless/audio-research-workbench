@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**510** 个运行时文件（顶层 Node 100 · 顶层 Python 111 · `lib/` 内部库 299）。
+总计：**511** 个运行时文件（顶层 Node 100 · 顶层 Python 111 · `lib/` 内部库 300）。
 
 ## 顶层 Node 入口与共享模块（100）
 
@@ -226,7 +226,7 @@
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 
-## 内部支撑库（`scripts/lib/`）（299）
+## 内部支撑库（`scripts/lib/`）（300）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -322,6 +322,7 @@
 | `lib/daily-source-skip.js` | 日更入选后，若某篇论文的官方 PDF 在全部候选地址上都返回 404，这篇论文在当前批次 |
 | `lib/daily-xml-file-stdin.js` | Private transport for the daily XML validators. A finite regular-file fd |
 | `lib/deep-arxiv-source-fetch.js` | arXiv 官方 HTML / PDF / 原文抓取、内容限流与响应清理辅助模块（非 Reader 解析路径）。 |
+| `lib/deep-image-pipeline.js` | 图片下载与缓存、候选筛选、清单 HTTPS 净化、官方原图物化、 |
 | `lib/deep-primary-sections.js` | 主分析 13 章节 Markdown 解析、结构归一化、方法详述检查、 |
 | `lib/digest-live-status.js` | 只读合成一屏的日更运行状态。 |
 | `lib/direct-rewrite-analysis-context.js` | 历史直改的运行器传入的来源对象，要么来自刚抓取的 arXiv generation，要么来自 |

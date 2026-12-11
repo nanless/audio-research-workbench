@@ -3399,7 +3399,7 @@ primary_task_tag: #音视频生成
             apiReaderFigures: boundFigures
         }, boundManifest), false);
         assert.match(
-            fs.readFileSync(path.join(__dirname, '..', 'scripts', 'deep-analyzer.js'), 'utf8'),
+            fs.readFileSync(path.join(__dirname, '..', 'scripts', 'lib', 'deep-image-pipeline.js'), 'utf8'),
             /API_READER_FIGURE_MAX_BYTES = 16 \* 1024 \* 1024/
         );
     });

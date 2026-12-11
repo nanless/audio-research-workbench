@@ -207,6 +207,31 @@ test('D1-1 (Blocker #4.3): executeDualBranchAnalysisAndReader immediately trigge
     });
 });
 
+test('D1-1: classifyModelRequestError honors non-retryable transport errors and primaryFailureResult is not masked by Branch B', async () => {
+    const sentinel = Object.assign(new Error('non-retryable sentinel'), { retryable: false });
+    let calls = 0;
+    await assert.rejects(
+        () => deepAnalyzer.callModelWithConfig([{ role: 'user', content: 'offline' }], 128, 3, {
+            endpoint: 'https://model.example/v1', model: 'muse-spark-1.3-contributor', key: 'offline-test-key',
+            overallTimeoutMs: 5000, sleepFn: async () => assert.fail('non-retryable error must not back off'),
+            requestFn: async () => { calls++; throw sentinel; }
+        }),
+        error => error.code === 'MODEL_REQUEST_FAILED' && error.retryable === false && error.scope !== 'run'
+    );
+    assert.equal(calls, 1);
+
+    const primaryFailureResult = { error: 'non-retryable sentinel', errorCode: 'MODEL_REQUEST_FAILED', errorScope: null };
+    const merged = await deepAnalyzer.executeDualBranchAnalysisAndReader({
+        runBranchA: async () => ({ primaryFailureResult }),
+        runBranchB: async () => {
+            await sleep(5);
+            throw Object.assign(new Error('non-retryable sentinel'), { code: 'MODEL_REQUEST_FAILED', scope: 'paper' });
+        }
+    });
+    assert.equal(merged.branchA.primaryFailureResult, primaryFailureResult);
+    assert.equal(merged.branchB, null);
+});
+
 test('D1-1 (Blocker #4.2): saveAnalysisCheckpoint with omitStageKeys and empty analysis never stamps apiReaderArticle checkpoint', () => {
     const paper = { arxivId: '2611.10099' };
     const manifest = {

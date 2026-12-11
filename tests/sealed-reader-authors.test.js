@@ -236,12 +236,16 @@ test('真实长封存来源正常分析取样只记录局部警告，作者来�
     delete require.cache[file];
     const analyzer = require(file);
     const previousHttpsProxy = process.env.HTTPS_PROXY;
+    const previousParallelBranch = process.env.PD_PARALLEL_READER_BRANCH;
     process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
+    process.env.PD_PARALLEL_READER_BRANCH = '0';
     t.after(() => {
         require.cache[file] = previous;
         Config.ANALYSIS_CONFIG.apiMaxRetries = previousRetries;
         if (previousHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
         else process.env.HTTPS_PROXY = previousHttpsProxy;
+        if (previousParallelBranch === undefined) delete process.env.PD_PARALLEL_READER_BRANCH;
+        else process.env.PD_PARALLEL_READER_BRANCH = previousParallelBranch;
     });
     const analyze = daily.createDailyAnalyzeFn(plan, { analyze: paper => analyzer.analyzePaperDeep(paper) });
     const result = await daily.withDailyFreshAnalysisContext(plan, () => analyze({

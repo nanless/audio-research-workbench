@@ -459,8 +459,10 @@ test('R5-4: historical-outdated-audit 拒绝 type-aware-v1 误放行、修复 5 
     const confSteps = report.recommendedCommands[1].steps;
     assert.ok(dailySteps[0].includes('--ledger') && dailySteps[0].includes('--receipt'));
     assert.ok(dailySteps[1].includes('--blog-root'));
-    assert.ok(dailySteps[5].includes('aggregate --apply --plan-file') && dailySteps[5].includes('--registry-file') && dailySteps[5].includes('--projection-file'));
-    assert.ok(dailySteps[6].includes('--paper-ids') && dailySteps[7].includes('--paper-ids'));
+    assert.ok(dailySteps[4].includes('history:metadata') && dailySteps[4].includes('--plan'));
+    assert.ok(dailySteps[6].includes('aggregate -- projection --apply'));
+    assert.ok(dailySteps[7].includes('aggregate --apply --plan-file') && dailySteps[7].includes('--registry-file') && dailySteps[7].includes('--projection-file'));
+    assert.ok(dailySteps[8].includes('--paper-ids') && dailySteps[9].includes('--paper-ids'));
     assert.ok(confSteps[0].includes('--ledger') && confSteps[0].includes('--receipt'));
     assert.ok(confSteps[1].includes('--blog-root'));
     assert.ok(confSteps[2].includes('--conference-projections ') && !confSteps[2].includes('--conference-projection '));
@@ -483,9 +485,9 @@ test('R5-4: historical-outdated-audit 拒绝 type-aware-v1 误放行、修复 5 
     assert.doesNotThrow(() => inputsCli.parseArgs(subst(confSteps[1])));
     assert.doesNotThrow(() => planCli.parseArgs(subst(dailySteps[2])));
     assert.doesNotThrow(() => planCli.parseArgs(subst(confSteps[2])));
-    assert.doesNotThrow(() => aggregateCli.parseArgs(subst(dailySteps[5])));
-    assert.doesNotThrow(() => pubCli.parseArgs(subst(dailySteps[6])));
-    assert.doesNotThrow(() => pubCli.parseArgs(subst(dailySteps[7])));
+    assert.doesNotThrow(() => aggregateCli.parseArgs(subst(dailySteps[7])));
+    assert.doesNotThrow(() => pubCli.parseArgs(subst(dailySteps[8])));
+    assert.doesNotThrow(() => pubCli.parseArgs(subst(dailySteps[9])));
 });
 
 // =========================================================================

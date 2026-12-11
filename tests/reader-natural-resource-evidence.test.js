@@ -101,14 +101,14 @@ test('真实新正文写入分支与落盘后普通恢复指纹一致，不丢�
     const filename = require.resolve('../scripts/deep-analyzer');
     const code = fs.readFileSync(filename, 'utf8');
     const begin = code.indexOf('            const apiReaderWriteContract = currentPromptTextContract');
-    const end = code.indexOf("            markRecoveryStage(analysisManifest, 'apiReaderArticle'", begin);
+    const end = code.indexOf("            markRecoveryStage(targetManifest, 'apiReaderArticle'", begin);
     assert.ok(begin > 0 && end > begin);
     // 执行实际落盘分支的完整指纹表达式；不另写一个近似实现或替换参数。
     const writeCode = code.slice(begin, end);
     const loaded = new Module(filename, module);
     loaded.filename = filename;
     loaded.paths = Module._nodeModulePaths(path.dirname(filename));
-    loaded._compile(code + `\nmodule.exports.__writeResourceFingerprint = function(analysisManifest, apiReaderEvidenceContext, sourceDetails, readerCapabilityPolicy, arxivId, naturalResourceProse) {\nconst readerResult = { draftOrderMappings: [] };\n${writeCode}\nreturn apiReaderWriteFingerprint;\n};`, filename);
+    loaded._compile(code + `\nmodule.exports.__writeResourceFingerprint = function(targetManifest, apiReaderEvidenceContext, sourceDetails, readerCapabilityPolicy, arxivId, naturalResourceProse) {\nconst targetPaper = { analysisManifest: targetManifest };\nconst readerResult = { draftOrderMappings: [] };\nconst evidenceForReader = apiReaderEvidenceContext;\nconst policyForReader = readerCapabilityPolicy;\nconst naturalProseForReader = naturalResourceProse;\n${writeCode}\nreturn apiReaderWriteFingerprint;\n};`, filename);
     const manifest = { version: 1, stages: {} };
     const fingerprint = loaded.exports.__writeResourceFingerprint(manifest, '', { structuredArtifacts: null }, null, '2609.12345', true);
     deep.markRecoveryStage(manifest, 'apiReaderArticle', 'complete', {
