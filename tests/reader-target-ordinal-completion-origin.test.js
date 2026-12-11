@@ -30,6 +30,19 @@ const REAL_CANDIDATE = path.join(REAL_ATTEMPTS, 'ef4e4ef23ad439975487596be2f8903
 const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
 const deep = require('../scripts/deep-analyzer');
 
+function readSavedPaperById(arxivId, archiveDate) {
+    const candidates = [path.join(ROOT, 'data/current/deep-analysis-result.json')];
+    if (archiveDate) candidates.push(path.join(ROOT, 'data/archive', archiveDate, 'deep-analysis-result.json'));
+    for (const file of candidates) {
+        if (!fs.existsSync(file)) continue;
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const papers = Array.isArray(saved) ? saved : saved.papers;
+        const found = papers.find(paper => paper.arxivId === arxivId);
+        if (found) return found;
+    }
+    return null;
+}
+
 test('superseded ordinal chain history is recorded without any completion marker', () => {
     const stage = { status: 'complete', articleSha256: 'a'.repeat(64), planSha256: 'b'.repeat(64) };
     const records = [{
@@ -214,8 +227,7 @@ test('2026-11-09 saved ordinal candidate: non-terminal chain is refused, termina
     Config.FILES.llmUsageDir = originalRoots.llmUsageDir;
     // 真实分析锁会写生产目录；本用例只读重放，显式按已持锁处理。
     testApi.mock.method(engine, 'paperAnalysisLockHeld', () => true);
-    const resultPaper = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/current/deep-analysis-result.json'), 'utf8'))
-        .papers.find(paper => paper.arxivId === PAPER_ID);
+    const resultPaper = readSavedPaperById(PAPER_ID, '2026-11-09');
     assert.ok(resultPaper?.freshRewriteProvenance, 'actual failing paper provenance must exist');
     const provenance = resultPaper.freshRewriteProvenance;
     const paper = { arxivId: PAPER_ID, freshRewriteProvenance: provenance,
@@ -401,16 +413,14 @@ const INCIDENT_RUN_1210 = 'f8f2a03e-2c1d-42a7-92a7-3494cbd79cc5';
 function retainedCandidateMaterialsAvailable() {
     const runDir = path.join(REAL_ROOT, INCIDENT_RUN_1210);
     return fs.existsSync(path.join(runDir, 'run.json'))
-        && fs.existsSync(path.join(ROOT, 'data/current/deep-analysis-result.json'));
+        && Boolean(readSavedPaperById('2612.12673v1', '2026-12-09'));
 }
 test('2026-12-10 缺陷①: 退休候选不再误判 operator 完成，无完成证明按内容级继续', {
     skip: !retainedCandidateMaterialsAvailable() && '2026-12-09 saved run materials are not present'
 }, () => {
     const Config = require('../scripts/config');
     const repair = require('../scripts/lib/reader-repair');
-    const saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/current/deep-analysis-result.json'), 'utf8'));
-    const savedPapers = Array.isArray(saved) ? saved : saved.papers;
-    const entry = savedPapers.find(paper => paper.arxivId === '2612.12673v1');
+    const entry = readSavedPaperById('2612.12673v1', '2026-12-09');
     assert.ok(entry?.freshRewriteProvenance?.runId, 'real saved paper provenance must exist');
     const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ordinal-retained-candidate-')));
     const originalRunsDir = Config.FILES.dailyFreshSourceRunsDir;
@@ -453,9 +463,7 @@ test('2026-12-10 缺陷①: 退休候选不再误判 operator 完成，无完成
 test('2026-12-10 缺陷②: scientific 表选择显示与生成端同规则；篡改坐标或字节仍拒', {
     skip: !retainedCandidateMaterialsAvailable() && '2026-12-09 saved run materials are not present'
 }, () => {
-    const saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/current/deep-analysis-result.json'), 'utf8'));
-    const savedPapers = Array.isArray(saved) ? saved : saved.papers;
-    const entry = savedPapers.find(paper => paper.arxivId === '2612.12656v1');
+    const entry = readSavedPaperById('2612.12656v1', '2026-12-09');
     const stage = entry?.analysisManifest?.stages?.apiReaderArticle;
     if (!entry?.apiReaderArticle || stage?.status !== 'complete' || !stage?.ordinalCompletionProof
         || !fs.existsSync(stage.ordinalCompletionProof.path)) return;
@@ -491,9 +499,7 @@ test('2026-12-10 缺陷③: scientific 全表绑定含 rowspan 覆盖格时逐�
     skip: !retainedCandidateMaterialsAvailable() && '2026-12-09 saved run materials are not present'
 }, () => {
     const engine = require('../scripts/analysis-engine');
-    const saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/current/deep-analysis-result.json'), 'utf8'));
-    const savedPapers = Array.isArray(saved) ? saved : saved.papers;
-    const entry = savedPapers.find(paper => paper.arxivId === '2612.12656v1');
+    const entry = readSavedPaperById('2612.12656v1', '2026-12-09');
     const stage = entry?.analysisManifest?.stages?.apiReaderArticle;
     assert.ok(entry?.apiReaderArticle && stage?.status === 'complete',
         '12656 saved entry must be complete for this regression test');
