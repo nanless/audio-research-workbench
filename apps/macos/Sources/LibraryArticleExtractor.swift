@@ -25,10 +25,12 @@ extension LibraryService {
         while di + doctypePat.count <= textBytes.count {
             if textBytes[di] == 60 {
                 var matched = true
-                for k in 0..<doctypePat.count {
+                var k = 0
+                while k < doctypePat.count {
                     let b = textBytes[di + k]
                     let lc = (65...90).contains(b) ? b + 32 : b
                     if lc != doctypePat[k] { matched = false; break }
+                    k += 1
                 }
                 if matched {
                     var dj = di + doctypePat.count

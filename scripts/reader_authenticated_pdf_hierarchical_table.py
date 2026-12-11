@@ -287,8 +287,14 @@ def generalized_table_grid(page, caption, document):
     pending_prefix_labels = []
 
     for idx, (y, ws, parsed) in enumerate(parsed_body):
+        prev_rec = records[-1] if records else None
         if parsed is not None:
             label, values = parsed
+            if prev_rec is not None and active_condition:
+                crossing_rules = [ry for ry in wide_rules if prev_rec['lastY'] < ry < y]
+                if crossing_rules:
+                    need(active_condition[-1].get('y', -1) > max(crossing_rules),
+                         'subgroup_rule_band_missing_explicit_divider')
             need(all(bounds[c + 1] < cx(w) < bounds[c + 2] for c, w in enumerate(values)), 'row_column_geometry_changed')
             all_label_words = []
             wrapped_lines = []
@@ -321,7 +327,6 @@ def generalized_table_grid(page, caption, document):
         aligned_deltas = align_wrapped_deltas(right_ws) if right_ws else {}
         is_pure_or_with_deltas = (not right_ws) or (aligned_deltas is not None)
         next_data_y = next((dy for dy in data_ys if dy > y), None)
-        prev_rec = records[-1] if records else None
 
         # Sub-group horizontal divider detection (d):
         # 1) Non-delta text spanning past col-0 into numeric columns (cross-column banner), OR
@@ -346,11 +351,15 @@ def generalized_table_grid(page, caption, document):
         if is_cross_col_banner or is_rule_band_header or is_rule_bounded_divider:
             need(next_data_y is not None, 'subgroup_divider_without_following_rows')
             need(not pending_prefix_labels, 'dangling_prefix_label_before_divider')
+            divider_text = literal(ws)
+            need(not re.match(r'^(?:A|An|The)\s+[a-z]', divider_text)
+                 and not re.search(r'\b(?:is|are|was|were|shows?|demonstrates?|discusses?|presents?)\b', divider_text),
+                 'subgroup_divider_prose_not_explicit')
             before_rules = [ry for ry in [top[1], *wide_rules] if ry < y]
             after_rules = [ry for ry in [*wide_rules, bottom] if ry > y]
             divider = {
                 'kind': 'subgroup_divider',
-                'text': literal(ws),
+                'text': divider_text,
                 'words': ws,
                 'bbox': [line_x0, min(w[1] for w in ws), line_x1, max(w[3] for w in ws)],
                 'y': y,

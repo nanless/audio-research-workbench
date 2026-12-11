@@ -1809,9 +1809,12 @@ function coreSummaryQuantitativeResultState(text, sourceText = null, definedAcro
         // The admitted CCC and source-native aliases lose metric status in an
         // explicitly hypothetical, denied, quoted or foreign result clause.
         // "未来表示" is an observed input type, not a future experiment.
-        const admittedMetricText = /\b(?:if|suppose|assuming|hypothetical|(?:future|planned|proposed)\s+experiments?|not\s+(?:observed|reported)|third[- ]party|quoted|retracted)\b|(?:假设|假想|假定|设想|如果|若(?:在|用|以)|可能|预计|预期|(?:未来|后续)(?:计划|实验|评测|测量)|计划(?:比较|评估|测量|报告)|讨论|提及|引用|引述|转述|他人|第三方|其他研究|先前研究|相关工作|并非|并未|不是|没有|不能|尚未|否认|撤回|不成立|未报告|未观察|(?:未|没有|不)(?:能|曾|实际|真正)?(?:测量|报告|观察到|观察|检验|比较))/iu.test(sentence)
+        const admittedMetricText = (/\b(?:if|suppose|assuming|hypothetical|(?:future|planned|proposed)\s+experiments?|not\s+(?:observed|reported)|third[- ]party|quoted|retracted)\b|(?:假设|假想|假定|设想|如果|若(?:在|用|以)|可能|预计|预期|(?:未来|后续)(?:计划|实验|评测|测量)|计划(?:比较|评估|测量|报告)|讨论|提及|引用|引述|转述|他人|第三方|其他研究|先前研究|相关工作|并非|并未|不是|没有|不能|尚未|否认|撤回|不成立|未报告|未观察|(?:未|没有|不)(?:能|曾|实际|真正)?(?:测量|报告|观察到|观察|检验|比较))/iu.test(sentence)
             ? measuredMetricText.replace(/(?<![A-Za-z0-9_])CCC(?![A-Za-z0-9_])|一致性相关系数/giu, ' ')
-            : measuredMetricText;
+            : measuredMetricText
+        ).replace(/Cohen(?:'s|’s)?\s*(?:κ|kappa)|(?<![A-Za-z0-9_])kappa(?![A-Za-z0-9_])|科恩(?:κ|kappa|卡帕)(?:系数)?|(?<![A-Za-z0-9_])κ(?=\s*(?:系数|一致性|值|为|是|=|达|从|由|升|降|高于|低于|[-+]?\d))/giu, token => (
+            sourceCoderMeasures && !hasBoundCoderAgreement(sentence, sourceCoderMeasures) ? ' ' : token
+        ));
         const hasRecognizedMetric = Boolean(sentence && (
             CORE_SUMMARY_METRIC_PATTERN.test(admittedMetricText.replace(
                 /(?<![A-Za-z0-9_.-])DNSMOS(?:[ \t]+P\.835)?(?:[ \t]+(?:SIG|BAK|OVL)(?:\/(?:SIG|BAK|OVL))*)?(?![A-Za-z0-9_.-])(?:[ \t]*(?:指标|分数|得分))?/giu, ' '))

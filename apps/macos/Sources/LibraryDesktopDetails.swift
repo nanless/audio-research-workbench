@@ -3832,6 +3832,37 @@ extension LibraryService {
         case tag(name: String, nameEnd: Int, end: Int, closing: Bool, selfClosing: Bool, hasValidNameDelimiter: Bool)
     }
 
+    private static let libtidyURLAttributes: Set<String> = [
+        "background", "cite", "classid", "codebase", "data", "datasrc",
+        "href", "longdesc", "lowsrc", "profile", "src", "usemap"
+    ]
+    private static let tidyRcdataElements: Set<String> = ["textarea", "title", "xmp", "iframe", "noembed", "noframes"]
+    private static let tidyForeignBreakoutTags: Set<String> = [
+        "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt",
+        "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li",
+        "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span",
+        "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var"
+    ]
+    private static let tidySvgIntegrationPoints: Set<String> = ["foreignobject", "desc", "title"]
+    private static let tidyMathMLTextIntegrationPoints: Set<String> = ["mi", "mo", "mn", "ms", "mtext"]
+    private static let tidyPClosingBlockTags: Set<String> = [
+        "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir",
+        "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "listing",
+        "main", "menu", "nav", "ol", "p", "plaintext", "pre", "search", "section", "summary",
+        "table", "ul", "xmp"
+    ]
+    private static let tidyObsoleteQuirksBreakers: Set<String> = ["frameset", "frame", "isindex", "layer", "multicol", "bgsound", "nextid"]
+    private static let tidyHeadOnlyTags: Set<String> = ["html", "head", "meta", "link", "base", "title", "style", "script", "noscript"]
+    private static let tidyTableInnerTags: Set<String> = ["caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"]
+    private static let tidyTableCellScopeTags: Set<String> = ["td", "th", "caption"]
+    private static let tidyNonTableScopeBoundaryTags: Set<String> = ["object", "applet", "marquee"]
+    private static let tidyFormFeedAlwaysSplitTags: Set<String> = [
+        "template", "script", "style", "server", "noscript", "plaintext",
+        "textarea", "title", "xmp", "iframe", "noembed", "noframes", "frameset", "frame",
+        "html", "body"
+    ]
+
     /// Shared O(n) Foundation-Tidy-aligned byte-level tag and bogus-comment scanner.
     /// Operates on control-byte-stripped UTF-8 and mirrors macOS Foundation `.documentTidyHTML`
     /// (libtidy) rules for `ParseTagName` non-`IsNamechar` delimiter consumption, bogus end-tags
@@ -3960,10 +3991,6 @@ extension LibraryService {
         // - Unquoted attribute values beginning with `<` (`a=<>`, `a=< `) return `.unquotedLessThan` for fail-closed rejection.
         // - Unquoted attribute values ending in `/>` set `selfClosing = true` EXCEPT for libtidy's 12 URL attributes
         //   (`TidyAttrIsUrl`), where trailing `/` stays part of the URL value (`<style src=https://example.com/>`).
-        let libtidyURLAttributes: Set<String> = [
-            "background", "cite", "classid", "codebase", "data", "datasrc",
-            "href", "longdesc", "lowsrc", "profile", "src", "usemap"
-        ]
         func isInlineServerTagAt(_ i: Int) -> Bool {
             i + 1 < n && (bytes[i + 1] == 63 || bytes[i + 1] == 37 || bytes[i + 1] == 35)
         }
@@ -4037,11 +4064,14 @@ extension LibraryService {
                 while idx < limit && !isWS(bytes[idx]) && bytes[idx] != 62 && bytes[idx] != 60 { idx += 1 }
                 if idx >= limit { return idx < n ? .tooLong : .unclosedEOF }
                 if bytes[idx] == 62 {
-                    let attrLower = String(
-                        decoding: bytes[attrNameStart..<attrNameEnd].map { ($0 >= 65 && $0 <= 90) ? ($0 + 32) : $0 },
-                        as: UTF8.self
-                    )
-                    let isSelfClose = idx > valStart && bytes[idx - 1] == 47 && !libtidyURLAttributes.contains(attrLower)
+                    var isSelfClose = false
+                    if idx > valStart && bytes[idx - 1] == 47 {
+                        let attrLower = String(
+                            decoding: bytes[attrNameStart..<attrNameEnd].map { ($0 >= 65 && $0 <= 90) ? ($0 + 32) : $0 },
+                            as: UTF8.self
+                        )
+                        isSelfClose = !Self.libtidyURLAttributes.contains(attrLower)
+                    }
                     return .tag(name: name, nameEnd: nameEnd, end: idx + 1, closing: false, selfClosing: isSelfClose, hasValidNameDelimiter: validDelim)
                 }
                 if bytes[idx] == 60 {
@@ -4248,9 +4278,9 @@ extension LibraryService {
     /// `<div -" hidden>`), and `libtidy` recovery forms (`=hidden`, `"hidden`, `!hidden`,
     /// `a "x=" hidden`, `a-"x=" hidden`, `a ""x"hidden`) while extracting clean `id` and `class` values.
     private static func parseHiddenAndIdentityAttrs(_ attrBytes: ArraySlice<UInt8>) -> (hasHidden: Bool, idValue: String?, classValue: String?) {
-        let bytes = Array(attrBytes)
-        let n = bytes.count
-        var i = 0
+        let bytes = attrBytes
+        let n = bytes.endIndex
+        var i = bytes.startIndex
         var hasHidden = false
         var idValue: String? = nil
         var classValue: String? = nil
@@ -4311,7 +4341,7 @@ extension LibraryService {
         }
         // Pass 2: Strict WHATWG HTML5 §13.2.5.32-38 union check (quotes do NOT act as '=' and '-"' does NOT end the tag).
         if !hasHidden {
-            var w = 0
+            var w = bytes.startIndex
             while w < n {
                 while w < n && (isWS(bytes[w]) || bytes[w] == 47) { w += 1 }
                 if w >= n || bytes[w] == 62 { break }
@@ -4489,20 +4519,25 @@ extension LibraryService {
         var sawLateHiddenHtml = false
         var sawLateHiddenBody = false
 
-        func startsCI(_ ascii: String, at idx: Int) -> Bool {
-            let pat = Array(ascii.utf8)
-            guard idx + pat.count <= n else { return false }
-            for k in 0..<pat.count {
+        func startsCI(_ pat: [UInt8], at idx: Int) -> Bool {
+            guard idx >= 0, idx + pat.count <= n else { return false }
+            var k = 0
+            while k < pat.count {
                 let b = bytes[idx + k]
                 let lc = (65...90).contains(b) ? b + 32 : b
                 if lc != pat[k] { return false }
+                k += 1
             }
             return true
         }
-        func startsExact(_ ascii: String, at idx: Int) -> Bool {
-            let pat = Array(ascii.utf8)
-            guard idx + pat.count <= n else { return false }
-            return bytes[idx..<(idx + pat.count)].elementsEqual(pat)
+        func startsExact(_ pat: [UInt8], at idx: Int) -> Bool {
+            guard idx >= 0, idx + pat.count <= n else { return false }
+            var k = 0
+            while k < pat.count {
+                if bytes[idx + k] != pat[k] { return false }
+                k += 1
+            }
+            return true
         }
         func findDelimiter(_ delim: String, from start: Int) -> Int {
             let pat = Array(delim.utf8)
@@ -4952,36 +4987,17 @@ extension LibraryService {
             last = tagPos
         }
 
-        let rcdataElements: Set<String> = ["textarea", "title", "xmp", "iframe", "noembed", "noframes"]
-        // WHATWG HTML5 §13.2.6.5 foreign-content breakout start tags
-        let foreignBreakoutTags: Set<String> = [
-            "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt",
-            "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li",
-            "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span",
-            "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var"
-        ]
-        // WHATWG HTML5 §13.2.6.5 SVG/MathML integration point tags
-        let svgIntegrationPoints: Set<String> = ["foreignobject", "desc", "title"]
-        let mathMLTextIntegrationPoints: Set<String> = ["mi", "mo", "mn", "ms", "mtext"]
-        // Tags that close an open `<p>` / `<p hidden>` in WHATWG HTML5 §13.2.6.4.7
-        let pClosingBlockTags: Set<String> = [
-            "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir",
-            "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
-            "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "listing",
-            "main", "menu", "nav", "ol", "p", "plaintext", "pre", "search", "section", "summary",
-            "table", "ul", "xmp"
-        ]
-        // Obsolete/non-HTML5 tags that prematurely close `<p hidden>` / `<div hidden>` in Apple's libtidy
-        let obsoleteQuirksBreakers: Set<String> = ["frameset", "frame", "isindex", "layer", "multicol", "bgsound", "nextid"]
-        let headOnlyTags: Set<String> = ["html", "head", "meta", "link", "base", "title", "style", "script", "noscript"]
-        let tableInnerTags: Set<String> = ["caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"]
-        let tableCellScopeTags: Set<String> = ["td", "th", "caption"]
-        let nonTableScopeBoundaryTags: Set<String> = ["object", "applet", "marquee"]
-        let formFeedAlwaysSplitTags: Set<String> = [
-            "template", "script", "style", "server", "noscript", "plaintext",
-            "textarea", "title", "xmp", "iframe", "noembed", "noframes", "frameset", "frame",
-            "html", "body"
-        ]
+        let rcdataElements = Self.tidyRcdataElements
+        let foreignBreakoutTags = Self.tidyForeignBreakoutTags
+        let svgIntegrationPoints = Self.tidySvgIntegrationPoints
+        let mathMLTextIntegrationPoints = Self.tidyMathMLTextIntegrationPoints
+        let pClosingBlockTags = Self.tidyPClosingBlockTags
+        let obsoleteQuirksBreakers = Self.tidyObsoleteQuirksBreakers
+        let headOnlyTags = Self.tidyHeadOnlyTags
+        let tableInnerTags = Self.tidyTableInnerTags
+        let tableCellScopeTags = Self.tidyTableCellScopeTags
+        let nonTableScopeBoundaryTags = Self.tidyNonTableScopeBoundaryTags
+        let formFeedAlwaysSplitTags = Self.tidyFormFeedAlwaysSplitTags
         let formFeedStructuralTags: Set<String> = Set<String>([
             "select", "option", "optgroup", "object", "applet", "marquee",
             "svg", "math", "desc", "foreignobject", "mi", "mo", "mn", "ms", "mtext",
@@ -4991,6 +5007,11 @@ extension LibraryService {
         let ltEntity = Array("&lt;".utf8)
         let ltJSON = Array("\\u003c".utf8)
         let inertComment = Array("<!-- -->".utf8)
+        let patCommentOpen = Array("<!--".utf8)
+        let patCdataOpen = Array("<![CDATA[".utf8)
+        let patPhpOpen = Array("<?php".utf8)
+        let patAspOpen = Array("<%".utf8)
+        let patJsteOpen = Array("<#".utf8)
 
         while pos < n {
             if bytes[pos] != 60 {
@@ -5004,7 +5025,7 @@ extension LibraryService {
                 pos += 1
                 continue
             }
-            if startsCI("<!--", at: pos) {
+            if startsCI(patCommentOpen, at: pos) {
                 if mathDepth > 0 && templateDepth == 0 {
                     pos = findDelimiter("-->", from: pos + 4)
                 } else {
@@ -5018,7 +5039,7 @@ extension LibraryService {
                 }
                 continue
             }
-            if startsExact("<![CDATA[", at: pos) {
+            if startsExact(patCdataOpen, at: pos) {
                 let inForeignCdata: Bool
                 if templateDepth > 0 {
                     if let tf = templateForeignStack.last, tf.templateLevel == templateDepth {
@@ -5047,7 +5068,7 @@ extension LibraryService {
             if pos + 2 < n, bytes[pos + 1] == 33, bytes[pos + 2] == 91 {
                 throw ServiceError.invalid("文章包含不支持的SGML标记段，未交给HTML解析。")
             }
-            if startsExact("<?php", at: pos) || startsExact("<%", at: pos) || startsExact("<#", at: pos) {
+            if startsExact(patPhpOpen, at: pos) || startsExact(patAspOpen, at: pos) || startsExact(patJsteOpen, at: pos) {
                 throw ServiceError.invalid("文章包含不支持的服务器脚本或模板标签，未交给HTML解析。")
             }
             if pos + 1 < n, bytes[pos + 1] == 33 {

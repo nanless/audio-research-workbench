@@ -79,7 +79,7 @@ require(GUARD_VALUE).assertNoPendingReaderReviewMaintenance=({processDirectory,a
         self.assertEqual(invoke(old), 'ACCEPTED_BEFORE_TARGET_WRITE')
         self.assertEqual(invoke(new), 'ACCEPTED_BEFORE_TARGET_WRITE')
         self.assertEqual(runtime_bytes(), original_runtime)
-        visible_page = r / 'conference-page-staging' / 'fixture'
+        visible_page = Path(f['pageDir'])
         manifest = json.loads((visible_page / 'manifest.json').read_text())
         proof = {key: manifest[key] for key in ('analysisSha256', 'completionReceiptSha256', 'sourceSnapshotSha256', 'authors')}
         visible = (visible_page / 'page.md').read_text()
@@ -112,7 +112,7 @@ require(GUARD_VALUE).assertNoPendingReaderReviewMaintenance=({processDirectory,a
         def read(p):return json.loads(p.read_text())
         def write(p,v):p.write_text(json.dumps(v,ensure_ascii=False,indent=2)+'\n')
         def h(b):return hashlib.sha256(b).hexdigest()
-        pd=r/'conference-processes'/f['processId'];page=r/'conference-page-staging'/'fixture'
+        pd=r/'conference-processes'/f['processId'];page=Path(f['pageDir'])
         saved={file:file.read_bytes() for file in [pd/'state.json',pd/'completion-receipt.json',page/'manifest.json',page/'page.md']}
         m=read(page/'manifest.json');text=(page/'page.md').read_text().replace('机构信息未能从会议 PDF 纯文本可靠映射','Stale Visible University');(page/'page.md').write_text(text);m['contentSha256']=h((page/'page.md').read_bytes());m.pop('manifestSha256');m['manifestSha256']=new.stable(m);write(page/'manifest.json',m)
         state=read(pd/'state.json');state['items'][f['paperId']]['pageProof']['manifestSha256']=m['manifestSha256'];state['items'][f['paperId']]['pageProof']['contentSha256']=m['contentSha256'];completion=read(pd/'completion-receipt.json');completion['items'][0]['pageProof']=state['items'][f['paperId']]['pageProof'];completion.pop('receiptSha256');completion['receiptSha256']=new.stable(completion);state['completionReceiptSha256']=completion['receiptSha256'];write(pd/'state.json',state);write(pd/'completion-receipt.json',completion)
@@ -120,7 +120,7 @@ require(GUARD_VALUE).assertNoPendingReaderReviewMaintenance=({processDirectory,a
         self.assertIn('页面可见作者机构', invoke(new))
         for file,data in saved.items():file.write_bytes(data)
         p=r/'conference-analysis-executions'/f['executionId'];a=read(p/'analysis.json');paper=a['papers'][0];authors=paper['apiReaderAuthors'];authors['authors'][0]['affiliations']=['Invented University'];authors['identity']['authors'][0]['affiliations']=['Invented University'];authors['identity']['authors'][0]['affiliationBindings'][0]['sourceValue']='Invented University';authors['identitySha256']=new.stable(authors['identity']);stage=paper['analysisManifest']['stages']['apiReaderArticle'];stage['readerAuthorIdentitySha256']=authors['identitySha256'];stage['readerAuthorsSha256']=new.stable(authors);write(p/'analysis.json',a);ash=h((p/'analysis.json').read_bytes());run=read(p/'run.json');run['analysisSha256']=ash;receipt=run['completionReceipt'];receipt['analysisSha256']=ash;receipt.pop('receiptSha256');receipt['receiptSha256']=new.stable(receipt);run.pop('runSha256');run['runSha256']=new.stable(run);write(p/'run.json',run)
-        page=r/'conference-page-staging'/'fixture';m=read(page/'manifest.json');m['analysisSha256']=ash;m['completionReceiptSha256']=receipt['receiptSha256'];m['authors']=authors['authors'];text=(page/'page.md').read_text().replace('机构信息未能从会议 PDF 纯文本可靠映射','Invented University');(page/'page.md').write_text(text);m['contentSha256']=h((page/'page.md').read_bytes());m.pop('manifestSha256');m['manifestSha256']=new.stable(m);write(page/'manifest.json',m)
+        page=Path(f['pageDir']);m=read(page/'manifest.json');m['analysisSha256']=ash;m['completionReceiptSha256']=receipt['receiptSha256'];m['authors']=authors['authors'];text=(page/'page.md').read_text().replace('机构信息未能从会议 PDF 纯文本可靠映射','Invented University');(page/'page.md').write_text(text);m['contentSha256']=h((page/'page.md').read_bytes());m.pop('manifestSha256');m['manifestSha256']=new.stable(m);write(page/'manifest.json',m)
         pd=r/'conference-processes'/f['processId'];state=read(pd/'state.json');item=state['items'][f['paperId']];item['analysisProof']['analysisSha256']=ash;item['analysisProof']['completionReceiptSha256']=receipt['receiptSha256'];item['pageProof']['manifestSha256']=m['manifestSha256'];item['pageProof']['contentSha256']=m['contentSha256'];completion=read(pd/'completion-receipt.json');completion['items'][0]['analysisProof']=item['analysisProof'];completion['items'][0]['pageProof']=item['pageProof'];completion.pop('receiptSha256');completion['receiptSha256']=new.stable(completion);state['completionReceiptSha256']=completion['receiptSha256'];write(pd/'state.json',state);write(pd/'completion-receipt.json',completion)
         rejected = invoke(new)
         self.assertIn('会议作者来源只读重放未完整完成', rejected)

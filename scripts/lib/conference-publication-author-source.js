@@ -169,18 +169,22 @@ function preparePublicationAuthorSources({ runtimeRoot, state, completion }) {
         }
     }
     const maxScopedReceipts = Math.max(20000, items.length * 32);
+    if (scopedNames.length + nonCanonicalNames.length > maxScopedReceipts) {
+        fail('来源凭证数量超出只读核验限制');
+    }
     const receipts = new Map();
     let receiptBytes = 0;
+    // 目录内所有 receipt 先只做 lstat 类型与大小检查（不打开 FIFO/符号链接，也不解析无关 JSON），
+    // 避免目标规范 receipt 存在时放过混入的恶意非普通文件。
+    for (const name of [...scopedNames, ...nonCanonicalNames]) {
+        const stat = fs.lstatSync(filename(sourceRoot, name));
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('来源凭证必须为普通文件');
+        receiptBytes += stat.size;
+        if (stat.size > 1024 * 1024 || receiptBytes > 64 * 1024 * 1024) fail('来源凭证超过只读核验字节限制');
+    }
     const inspectReceiptNames = candidateNames => {
-        if (candidateNames.length > maxScopedReceipts) fail('来源凭证数量超出只读核验限制');
         for (const name of candidateNames) {
-            const fullPath = filename(sourceRoot, name);
-            const stat = fs.lstatSync(fullPath);
-            if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('来源凭证必须为普通文件');
-            const size = stat.size;
-            receiptBytes += size;
-            if (size > 1024 * 1024 || receiptBytes > 64 * 1024 * 1024) fail('来源凭证超过只读核验字节限制');
-            const record = readReceipt(fullPath);
+            const record = readReceipt(filename(sourceRoot, name));
             if (record.receiptSha256) {
                 if (receipts.has(record.receiptSha256)) fail('来源凭证 SHA 重复');
                 receipts.set(record.receiptSha256, { name, record });

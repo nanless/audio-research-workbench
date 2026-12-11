@@ -430,6 +430,16 @@ coreSummaryCase(
     EXEC_SUMMARY_TEMPLATE('在公开测试集上，本文方法 WER 从 12.3% 降至 10.1%，且 F1 达到 85%。'),
     'Table 1: WER (%): Baseline 12.3, Ours 10.1. We use batch size 85 and obtain F1 = 0.85.'
 );
+coreSummaryCase(
+    'v4-拒绝-秒单位区间右端点编造',
+    EXEC_SUMMARY_TEMPLATE('在 TestClean 评测集上，本文方法词错误率 WER 降至 5%，低于基线 10%，实测延迟为 8-12.5 s。'),
+    'Table 1: Main Results in WER (%) on TestClean:\nBaseline achieves 10 and Ours achieves 5 with statistical significance (p < 0.05).\nOn AudioSet, CA-SDRi improves from 11.2 dB to 14.6 dB with latency 8-12 s.'
+);
+coreSummaryCase(
+    'v4-拒绝-分钟单位精度编造',
+    EXEC_SUMMARY_TEMPLATE('在 TestClean 评测集上，本文方法词错误率 WER 降至 5%，低于基线 10%，单轮处理耗时 1.5 min。'),
+    'Table 1: Main Results in WER (%) on TestClean:\nBaseline achieves 10 and Ours achieves 5 with statistical significance (p < 0.05).\nEach evaluation run finishes in 3 min.'
+);
 
 const RULE_IDS = new Set(RULES.map(rule => rule.id));
 

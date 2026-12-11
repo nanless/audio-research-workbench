@@ -860,19 +860,32 @@ def _validate_core_summary_source_grounded_claims(summary, source_text):
     cleaned = re.sub(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]*[-_.]\d+(?:\.\d+)*[A-Za-z0-9_.-]*', ' ', cleaned)
     cleaned = re.sub(r'(?:§|第|图|表|式|公式|章节|附录)\s*\d+(?:\.\d+)*', ' ', cleaned)
     for match in re.finditer(
-        r'(?<![A-Za-z0-9._])(?<!(?<![0-9A-Za-z])[+-])([+-]?(?:\d+\.\d+|\d+))(\s*(?:%|％))?(?=\s*(?:dB|ms|s|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|B|M|K|G|倍|点|分)?(?![A-Za-z0-9]|\.\d))',
+        r'(?<![A-Za-z0-9._])(?<!(?<![0-9A-Za-z])[+-])([+-]?(?:\d+\.\d+|\d+))(\s*(?:%|％))?(?=\s*(?:dB|ms|min(?:s|utes?)?|secs?|s|hours?|hrs?|h|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|B|M|K|G|分钟|秒|小时|倍|点|分)?(?![A-Za-z0-9]|\.\d))',
         cleaned,
         re.IGNORECASE,
     ):
         full = match.group(0).strip()
         num = re.sub(r'^[+-]', '', match.group(1))
         has_pct = bool(match.group(2))
-        has_unit_after = bool(re.match(r'^\s*(?:dB|ms|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB)(?![A-Za-z])', cleaned[match.end():], re.IGNORECASE))
+        unit_after_match = re.match(
+            r'^\s*(dB|ms|min(?:s|utes?)?|secs?|s|hours?|hrs?|h|Hz|kHz|MHz|GHz|kbps|bps|fps|GiB|GB|MB|KB|TB|分钟|秒|小时)(?![A-Za-z0-9_])',
+            cleaned[match.end():],
+            re.IGNORECASE,
+        )
+        is_decade_s = bool(
+            unit_after_match
+            and unit_after_match.group(1).lower() == 's'
+            and not unit_after_match.group(0).startswith((' ', '\t', '\n', '\r'))
+            and re.fullmatch(r'(?:19|20)\d{2}', num)
+        )
+        unit_token = unit_after_match.group(1) if unit_after_match and not is_decade_s else ''
+        has_unit_after = bool(unit_token)
         is_decimal = '.' in num
         if not is_decimal and not has_pct and not has_unit_after:
             continue
         if num not in exact_tokens:
-            return f'核心摘要数值“{full}”未在原文中以相同精度出现（禁止编造、四舍五入或转换小数与百分数）'
+            unit_suffix = f' {unit_token}' if unit_token else ''
+            return f'核心摘要数值“{full}{unit_suffix}”未在原文中以相同精度出现（禁止编造、四舍五入或转换小数与百分数）'
         if has_pct and num not in percent_tokens:
             scaled_from_unit_decimal = (
                 bool(re.fullmatch(r'\d{1,2}', num))

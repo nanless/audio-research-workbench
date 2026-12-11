@@ -8,7 +8,7 @@
 //
 // 现状（2026-11-26）：最初登记的 13 条两侧分歧已修 12 条；剩 1 条排名类推文
 // （`manual-numeral/排名第三`，Python 自 2026-09-01 起故意允许自然序数名次，Node exact_rank 未同步）。
-// 144 条语料中 143 条作为硬断言，1 条登记在 KNOWN_DIVERGENCES 并动态跳过。
+// 146 条语料中 145 条作为硬断言，1 条登记在 KNOWN_DIVERGENCES 并动态跳过。
 // 新增的未登记分歧会让测试直接失败。
 //
 // 运行：node --test tests/parity-contract-*.test.js
