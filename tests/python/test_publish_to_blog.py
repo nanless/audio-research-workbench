@@ -10349,7 +10349,8 @@ body
 
             # Text review unavailable
             cb_text = []
-            with mock.patch.object(publish_to_blog, 'review_and_fix_post', return_value=(False, [])), \
+            with mock.patch.object(publish_to_blog, 'blog_runtime_fingerprint', return_value='e' * 64), \
+                    mock.patch.object(publish_to_blog, 'review_and_fix_post', return_value=(False, [])), \
                     mock.patch.object(publish_to_blog, 'llm_review_post',
                                       side_effect=publish_to_blog.PublishLLMUnavailable('timeout')):
                 _fixed, blocking, results = publish_to_blog.review_all_posts(
@@ -10365,7 +10366,8 @@ body
 
             # Image review unavailable
             cb_img = []
-            with mock.patch.object(publish_to_blog, 'review_and_fix_post', return_value=(False, [])), \
+            with mock.patch.object(publish_to_blog, 'blog_runtime_fingerprint', return_value='e' * 64), \
+                    mock.patch.object(publish_to_blog, 'review_and_fix_post', return_value=(False, [])), \
                     mock.patch.object(publish_to_blog, 'llm_review_post', return_value=(True, [], idx_text)), \
                     mock.patch.object(publish_to_blog, 'multimodal_review_images',
                                       side_effect=publish_to_blog.PublishLLMUnavailable('vision 502')) as img_mock:

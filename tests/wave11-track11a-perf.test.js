@@ -47,7 +47,49 @@ test('runPdfExtractorJson rejects mismatched SHA, non-Buffer pdf, and meta.pdfBa
     );
 });
 
+function pdfRuntimeFixture(t) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave11-pdf-runtime-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const venv = path.join(dir, '.venv');
+    for (const [file, text] of Object.entries({
+        'bin/python': 'isolated interpreter',
+        'pyvenv.cfg': 'version = 3.11\ninclude-system-site-packages = false\n',
+        'lib/python3.11/site-packages/fitz/__init__.py': 'from pymupdf import *',
+        'lib/python3.11/site-packages/pymupdf/__init__.py': 'isolated pymupdf',
+        'lib/python3.11/site-packages/pymupdf-1.0.dist-info/METADATA': 'Version: 1.0'
+    })) {
+        const target = path.join(venv, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, text, { mode: file === 'bin/python' ? 0o700 : 0o600 });
+    }
+    fs.writeFileSync(path.join(dir, '.env'), '', { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, '.paper-digest-workspace-role.json'), JSON.stringify({
+        contract: 'paper-digest-workspace-role-v1', version: 1,
+        role: 'daily', workspaceRealpath: ROOT
+    }), { mode: 0o600 });
+    const map = file => {
+        if (typeof file !== 'string') return file;
+        const resolved = path.resolve(file);
+        if (resolved === path.join(ROOT, '.venv') || resolved.startsWith(path.join(ROOT, '.venv') + path.sep)) {
+            return path.join(venv, path.relative(path.join(ROOT, '.venv'), resolved));
+        }
+        return ['.env', '.paper-digest-workspace-role.json'].some(name => resolved === path.join(ROOT, name))
+            ? path.join(dir, path.basename(resolved)) : file;
+    };
+    for (const key of ['accessSync', 'readFileSync', 'readdirSync', 'lstatSync', 'realpathSync', 'openSync']) {
+        const original = fs[key];
+        t.mock.method(fs, key, (file, ...args) => original.call(fs, map(file), ...args));
+    }
+    const disabled = process.env.PD_PYTHON_RUNTIME_DISABLE_VENV;
+    delete process.env.PD_PYTHON_RUNTIME_DISABLE_VENV;
+    t.after(() => {
+        if (disabled === undefined) delete process.env.PD_PYTHON_RUNTIME_DISABLE_VENV;
+        else process.env.PD_PYTHON_RUNTIME_DISABLE_VENV = disabled;
+    });
+}
+
 test('runPdfExtractorJson caches inside withPdfExtractionScope without re-spawning and isolates copies', (t) => {
+    pdfRuntimeFixture(t);
     const program = path.join(ROOT, 'scripts/reader_sealed_pdf_table_evidence.py');
     const pdfBuffer = Buffer.from('%PDF-1.4\nwave11-track11a-test\n');
     const pdfSha256 = sha256(pdfBuffer);

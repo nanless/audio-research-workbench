@@ -324,10 +324,18 @@ class ConferencePublishTests(unittest.TestCase):
     def test_review_hugo_failure_skips_paid_semantic_review(self):
         r = self.record()
         generation = {'files': [r]}
+        real_load_publisher = M.load_publish_to_blog
+
+        def load_publisher_with_runtime():
+            publisher = real_load_publisher()
+            publisher.blog_runtime_fingerprint = mock.Mock(return_value='e' * 64)
+            return publisher
+
         with mock.patch.object(M, 'blog_repo', return_value=self.repo), \
                 mock.patch.object(M, 'image_repo', return_value=self.repo), \
                 mock.patch.object(M, 'validate_generation', return_value=(generation, {}, {})), \
                 mock.patch.object(M, 'require_content_review_runtime'), \
+                mock.patch.object(M, 'load_publish_to_blog', side_effect=load_publisher_with_runtime), \
                 mock.patch.object(M, 'run_hugo', side_effect=M.ConferencePublicationError('Hugo gate 构建失败')), \
                 mock.patch.object(M, 'review_pages') as paid_review:
             with self.assertRaisesRegex(M.ConferencePublicationError, 'Hugo gate 构建失败'):

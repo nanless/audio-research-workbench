@@ -97,6 +97,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends fonts-noto-cjk
 
+      - name: 安装播客转码所需 ffmpeg
+        if: matrix.partition.suite == 'javascript'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+          ffmpeg -version
+
       - name: 安装固定版本 Hugo 并核验官方校验和
         if: matrix.partition.suite != 'static'
         env:

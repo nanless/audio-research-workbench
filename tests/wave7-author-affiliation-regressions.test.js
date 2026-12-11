@@ -713,8 +713,9 @@ test('Wave 7 R2 回归：封存 PDF 无 contract 伪造拦截、无标记多机�
     const sha = buf => crypto.createHash('sha256').update(buf).digest('hex');
 
     // R2 #1 (CRITICAL): sealed source:'pdf' bundle with contract-less readerAuthors MUST fail closed
-    const realPdfPath = path.join(ROOT, 'data/runtime/daily-fresh-source-runs/7c002250-94e3-4988-9018-f38ee7733a27/sources/2611.25489/generation-000001/source.pdf');
-    const realPdfBytes = fs.readFileSync(realPdfPath);
+    // 该 fail-closed 分支只核验 PDF 长度、SHA 与 %PDF- 文件头即拒绝无 contract 记录，不解析 PDF 正文，
+    // 因此使用测试内确定性 PDF 字节，保持干净检出无需依赖 gitignore 的 data/runtime 文件。
+    const realPdfBytes = Buffer.from('%PDF-1.4\n% wave7-r2 synthetic sealed pdf fixture\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n', 'utf8');
     const realPdfSha = sha(realPdfBytes);
     const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wave7-r2-pdf-nocontract-')));
     try {

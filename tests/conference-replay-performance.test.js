@@ -450,7 +450,7 @@ with mock.patch.object(M, 'RUNTIME', runtime), \\
 assert not (pub_root / cid / pid / 'review.json').exists()
 print('CLOSING_FENCE_OK')
 `;
-    const res = child.spawnSync(path.join(root, '.venv/bin/python'), ['-c', pyScript], {
+    const res = child.spawnSync('bash', [path.join(root, 'scripts/python-runtime.sh'), '-c', pyScript], {
         cwd: root, encoding: 'utf8', timeout: 30000
     });
     assert.equal(res.status, 0, res.stderr + res.stdout);

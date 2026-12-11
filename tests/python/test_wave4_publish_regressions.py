@@ -3223,13 +3223,13 @@ class Wave4PublishRegressionsTest(unittest.TestCase):
 
         # R22 #11: Performance bounds (no O(N^3) blowup on nested images or sibling paren links)
         nested_600 = '[![a ' * 300 + '](https://e.org/f.png)' * 300
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         CONF_RENDER.repair_formula_delimiters(nested_600)
-        self.assertLess(time.perf_counter() - t0, 2.0, 'R22 #11 nested_600 must finish well under 2s')
+        self.assertLess(time.process_time() - t0, 2.0, 'R22 #11 nested_600 must finish well under 2s')
         sibs_300 = '![Fig 1: ' + '[1) a](https://e.org/a) ' * 300 + '](https://e.org/f.png)'
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         CONF_RENDER.repair_formula_delimiters(sibs_300)
-        self.assertLess(time.perf_counter() - t0, 1.0, 'R22 #11 sibs_300 must finish well under 1s')
+        self.assertLess(time.process_time() - t0, 1.0, 'R22 #11 sibs_300 must finish well under 1s')
 
     def test_wave4_r23_nested_wrap_memo_idempotence_empty_img_frontmatter_and_perf(self):
         import time
@@ -3302,13 +3302,13 @@ class Wave4PublishRegressionsTest(unittest.TestCase):
 
         # R23 #8a & #8b: eliminate O(N^3) Step 2 performance blowups
         nested_rparen = '[' + '![a ' * 300 + '](https://e.org/f.png) )' * 300 + '](https://e.org/p)'
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         CONF_RENDER.repair_formula_delimiters(nested_rparen)
-        self.assertLess(time.perf_counter() - t0, 0.5, 'R23 #8a nested_rparen N=300 must finish well under 0.5s')
+        self.assertLess(time.process_time() - t0, 0.5, 'R23 #8a nested_rparen N=300 must finish well under 0.5s')
         nested_lparen = '[![a ' * 300 + '](https://e.org/f.png) (' * 300
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         CONF_RENDER.repair_formula_delimiters(nested_lparen)
-        self.assertLess(time.perf_counter() - t0, 0.8, 'R23 #8b nested_lparen N=300 must finish well under 0.8s')
+        self.assertLess(time.process_time() - t0, 0.8, 'R23 #8b nested_lparen N=300 must finish well under 0.8s')
 
     def test_wave4_r24_owning_brk_gate_memo_idempotence_empty_angle_outer_closer_skip_and_perf(self):
         import time
@@ -3385,9 +3385,9 @@ class Wave4PublishRegressionsTest(unittest.TestCase):
             ('8.3 N=250', '[![a ' * 250 + '](https://e.org/f.png) [0, 1)' * 250),
             ('8.4 N=250', ') ' + '![a [' * 250 + '![s](https://e.org/s.png) ' + '[0, 1)](https://e.org/f.png) ' * 250),
         ]:
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             CONF_RENDER.repair_formula_delimiters(s)
-            self.assertLess(time.perf_counter() - t0, 1.0, f'R24 {label} must finish under 1.0s')
+            self.assertLess(time.process_time() - t0, 1.0, f'R24 {label} must finish under 1.0s')
 
     def test_wave4_r25_owning_brk_gate_cache_p2_clean_other_ref_fallback_tok_earlier_and_perf(self):
         import time
@@ -3466,9 +3466,9 @@ class Wave4PublishRegressionsTest(unittest.TestCase):
             ('R25 #9c-A N=250', '![x ' + '[a ' * 250 + '[x](https://e.org/a) ' * 250 + '[1) b](https://e.org/b) ' * 250),
             ('R25 #9c-B N=300', '[' * 300 + 'a ) ' + '![e]() ' * 300 + '](https://e.org/f.png) ' * 300),
         ]:
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             CONF_RENDER.repair_formula_delimiters(s)
-            self.assertLess(time.perf_counter() - t0, 1.0, f'{label} must finish under 1.0s')
+            self.assertLess(time.process_time() - t0, 1.0, f'{label} must finish under 1.0s')
 
 
 if __name__ == '__main__':
