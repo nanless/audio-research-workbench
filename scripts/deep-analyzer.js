@@ -9714,6 +9714,7 @@ function classifyModelRequestError(sourceError, config = DEEP_CONFIG) {
     if ([
         'LLM_ACCOUNT_POOL_EXHAUSTED',
         'LLM_ACCOUNT_AUTH_ERROR',
+        'MODEL_AUTH_ERROR',
         'LLM_ACCOUNT_POOL_CONFIG_ERROR',
         'LLM_ACCOUNT_POOL_STATE_ERROR'
     ].includes(code)) {
@@ -9721,7 +9722,7 @@ function classifyModelRequestError(sourceError, config = DEEP_CONFIG) {
         sourceError.scope = 'run';
         sourceError.category = code === 'LLM_ACCOUNT_POOL_EXHAUSTED'
             ? 'quota_exhausted'
-            : code === 'LLM_ACCOUNT_AUTH_ERROR' ? 'authentication'
+            : (code === 'LLM_ACCOUNT_AUTH_ERROR' || code === 'MODEL_AUTH_ERROR') ? 'authentication'
                 : (code === 'LLM_ACCOUNT_POOL_STATE_ERROR' ? 'state' : 'config');
         sourceError.modelRequestClassified = true;
         sourceError.message = message;

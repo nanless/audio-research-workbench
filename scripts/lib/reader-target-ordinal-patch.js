@@ -576,9 +576,9 @@ function sealCompletion(paper,result){
     stage.ordinalPatchContract=CONTRACT;stage.ordinalPatchSchemaFingerprint=format.wireHeader().schemaFingerprint;stage.ordinalPatchCompilations=structuredClone(origin.records);
     paper.analysisManifest.contracts.readerTargetOrdinalPatch=CONTRACT;
     const value={...format.compilationHeader(),ordinalProtocol:format.wireHeader(),kind:'normal-final-completion',paperId:canonical(paper),sequence,
-        // 冷重放的数字纪元锚：封印侧生成解析（parseCandidate）在当前纪元恒为宽豁免集，
-        // 冷核据此复现同一规则（reader-target-ordinal-patch replayNormalCompletion）。
-        numeralReplayEra:'current',
+        // 冷重放的数字纪元锚：与封印正文实际编译出的计划头纪元一致（当前头为宽豁免集，
+        // 历史头为窄豁免集），冷核据此复现同一规则（replayNormalCompletion）。
+        numeralReplayEra:require('./protocol-codec').isCurrentHeader(result.plan,'beginner-researcher')?'current':'legacy',
         freshRewriteProvenance:structuredClone(paper.freshRewriteProvenance),identity:state.identity,
         articleSha256:sha(result.article),planSha256:stableSha(result.plan),stage:stageCore(stage),records:origin.records,normalization:origin.normalization};
     const ref=store(dir,`${canonical(paper)}-${String(sequence).padStart(8,'0')}.json`,value);
@@ -1059,12 +1059,13 @@ function replayNormalCompletion(paper,{source,last,saved}){
         paperId:paper.arxivId,sourceText:source.text,structuredArtifacts:source.structuredArtifacts,
         pixelFigureOrdinals:saved.normalization.pixelFigureOrdinals,draftOrderMappings:[]},normalized);
     const evidence=deep.buildApiReaderEvidenceContext('',source.text,source.structuredArtifacts,paper.arxivId);
-    // 数字纪元必须与封印侧生成解析（parseCandidate，当前纪元恒为宽豁免集）一致。
-    // 2026-12-10 起的新完成显式记录 numeralReplayEra='current'；更早的完成没有该
-    // 字段，按保存计划头自带的纪元标记冷重放（历史封印如 2026-11-27 的旧计划头
-    // 需要窄豁免集逐字节复现）。忽略纪元会让活跃完成冷核误判（2026-12-09 漂移）。
+    // 数字纪元必须与封印侧生成解析（parseCandidate）一致：2026-12-10 至 2026-12-11 的完成
+    // 恒记 numeralReplayEra='current'（当时 parseCandidate 对旧草稿头也走宽豁免集）；
+    // 此后按实际编译计划头记录 'current'（宽豁免集）或 'legacy'（窄豁免集）。更早的完成
+    // 没有该字段，按保存计划头自带的纪元标记冷重放（如 2026-11-27 的旧计划头走窄豁免集）。
     const eraOptions = saved.numeralReplayEra === 'current'
-        ? { legacyNarrativeNumeralReplay: false } : {};
+        ? { legacyNarrativeNumeralReplay: false }
+        : saved.numeralReplayEra === 'legacy' ? { legacyNarrativeNumeralReplay: true } : {};
     const parsed=deep.parseApiReaderArticleResult(JSON.stringify(normalized.draft),{arxivId:paper.arxivId,
         ...require('./reader-record-format').compilationOptionsForSavedPlan(paper.apiReaderPlan),
         ...eraOptions,

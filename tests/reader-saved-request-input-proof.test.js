@@ -21,7 +21,10 @@ test('public input proof rejects missing authentic source/parent seed before dis
  await assert.rejects(deep.prepareConferenceReaderSavedRequestInput({}, {},{readerReviewParentSeedHandle:{},revisionSeed:{}}),/真实会议来源及原父稿 seed 能力/);
 });
 test('only private symbol enters proof branch; normal transport still shares native body',()=>{
- assert.match(source,/const READER_SAVED_REQUEST_INPUT_PROOF = Symbol/);
+ const imagePipeline=fs.readFileSync(path.join(ROOT,'scripts/lib/deep-image-pipeline.js'),'utf8');
+ assert.match(imagePipeline,/const READER_SAVED_REQUEST_INPUT_PROOF = Symbol/);
+ assert.doesNotMatch(source,/const READER_SAVED_REQUEST_INPUT_PROOF = Symbol/);
+ assert.match(source,/READER_SAVED_REQUEST_INPUT_PROOF[\s\S]{0,400}?= deepImagePipeline;/);
  const once=source.slice(source.indexOf('async function _callModelOnce('),source.indexOf('async function callSecondaryModel',source.indexOf('async function _callModelOnce(')));
  assert.match(once,/const bodyObj = buildConfiguredModelRequestBody\(messages, maxTokens, config, apiType\)/);
  assert.ok(source.indexOf('if (inputProofOnly) {\n            if (attempt !== 1')<source.indexOf('const grantedResponseLease = grantedReaderBudget.reserveReaderResponse'));

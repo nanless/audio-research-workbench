@@ -449,7 +449,7 @@ test('真实核心诊断三文件经生产原核心阶段签发，捕获后可�
     const f = await fixture(t, { coreRejected: true, deferGrant: true });
     const filename = require.resolve('../scripts/deep-analyzer'), raw = fs.readFileSync(filename, 'utf8');
     const begin = raw.indexOf('    let coreSummaryRepairStage = prepareTextRecoveryStage(');
-    const end = raw.indexOf('    // 评分前，先核对资源链接', begin);
+    const end = raw.indexOf('    return { primaryFailureResult: null };', begin);
     assert.ok(begin > 0 && end > begin);
     const Module = require('node:module'), compiled = new Module(filename, module);
     compiled.filename = filename; compiled.paths = Module._nodeModulePaths(path.dirname(filename));
@@ -511,7 +511,7 @@ test('真实核心诊断三文件经生产原核心阶段签发，捕获后可�
 test('追加窗口重入把显式核心复验交给当前子稿真实来源与正常阶段，不借原失败稿或补付请求', async t => {
     const filename = require.resolve('../scripts/deep-analyzer'), raw = fs.readFileSync(filename, 'utf8');
     const begin = raw.indexOf('    let coreSummaryRepairStage = prepareTextRecoveryStage(');
-    const end = raw.indexOf('    // 评分前，先核对资源链接', begin);
+    const end = raw.indexOf('    return { primaryFailureResult: null };', begin);
     assert.ok(begin > 0 && end > begin);
     const Module = require('node:module'), compiled = new Module(filename, module);
     compiled.filename = filename; compiled.paths = Module._nodeModulePaths(path.dirname(filename));
