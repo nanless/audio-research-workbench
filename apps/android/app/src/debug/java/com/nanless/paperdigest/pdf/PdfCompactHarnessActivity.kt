@@ -20,7 +20,7 @@ class PdfCompactHarnessActivity:FragmentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);enableEdgeToEdge()
   val fixture=JSONObject(assets.open("published/sample.json").bufferedReader().use{it.readText()}).getJSONObject("pdf")
-  val temporary=File(cacheDir,"public-pdf-compact-fixture.pdf")
+  val temporary=File(cacheDir.canonicalFile,"public-pdf-compact-fixture.pdf")
   assets.open("published/"+fixture.getString("src")).use{input->temporary.outputStream().use{input.copyTo(it)}}
   val doc=runBlocking{PdfRepository(this@PdfCompactHarnessActivity).importFile(temporary)};temporary.delete()
   setContent{MaterialTheme{

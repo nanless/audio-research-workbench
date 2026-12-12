@@ -75,7 +75,28 @@ class PdfReaderInstrumentedTest {
   };return requireNotNull(result)
  }
  @OptIn(androidx.pdf.ExperimentalPdfApi::class)
- private fun waitPhysicalPage(page:Int){compose.waitUntil(30000){runCatching{var good=false;val (fragment,view)=actualSurface();compose.activityRule.scenario.onActivity{good=fragment.documentReady&&view.isAttachedToWindow&&view.isShown&&view.width>0&&view.height>0&&view.firstVisiblePage==page-1&&view.visiblePagesCount>0};good}.getOrDefault(false)}}
+ private fun positioned(fragment:DigestPdfFragment,view:androidx.pdf.view.PdfView,page:Int):Boolean {
+  if(!fragment.documentReady||fragment.loadedPageCount!=13||!view.isAttachedToWindow||!view.isShown||view.width<=0||view.height<=0)return false
+  val first=view.firstVisiblePage
+  val target=page-1
+  if(first<0||target<first||target-first>=view.visiblePagesCount)return false
+  // AndroidX PDF beta01 centers scrollToPage. On a tall screen the preceding
+  // page can still be visible. Page one can be clamped at the document start.
+  if(page==1)return first==0
+  val x=(view.paddingLeft+view.width-view.paddingRight)/2f
+  val y=(view.paddingTop+view.height-view.paddingBottom)/2f
+  return view.viewToPdfPoint(x,y)?.pageNum==target
+ }
+ @OptIn(androidx.pdf.ExperimentalPdfApi::class)
+ private fun waitPhysicalPage(page:Int){
+  compose.waitUntil(30000){
+   if(compose.onAllNodesWithText("原文已载入 · 物理页 $page / 13").fetchSemanticsNodes().size!=1)return@waitUntil false
+   val (fragment,view)=actualSurface()
+   var good=false
+   compose.activityRule.scenario.onActivity{good=positioned(fragment,view,page)}
+   good
+  }
+ }
  private fun nativeControl(label:String){val described=compose.onAllNodesWithContentDescription(label).fetchSemanticsNodes();if(described.size==1)compose.onNodeWithContentDescription(label).assertIsDisplayed().assertIsEnabled().performClick()else compose.onNodeWithText(label).assertIsDisplayed().assertIsEnabled().performClick()}
  @OptIn(androidx.pdf.ExperimentalPdfApi::class)
  @Test fun composePageUpdatesMoveTheSameLoadedNativeDocument(){
@@ -144,15 +165,29 @@ class PdfReaderInstrumentedTest {
    fun sameObjects(){val (f,v)=actualSurface();assertSame(fragment,f);assertSame(view,v);compose.activityRule.scenario.onActivity{assertSame(nativeDocument,view.pdfDocument);assertEquals(document.sha256,fragment.requireArguments().getString("sha"));assertEquals(5,logicalPage.intValue)}}
    fun resize(value:Float){
     val before=width();compose.runOnIdle{pages.clear();fraction.floatValue=value}
-    compose.waitUntil(30000){var good=false;compose.activityRule.scenario.onActivity{good=view.width>0&&view.width!=before&&view.firstVisiblePage==4&&view.visiblePagesCount>0&&fragment.documentReady&&logicalPage.intValue==5};good}
+    compose.waitUntil(30000){var good=false;compose.activityRule.scenario.onActivity{good=view.width!=before&&logicalPage.intValue==5&&positioned(fragment,view,5)};good}
     compose.waitForIdle();sameObjects()
     compose.activityRule.scenario.onActivity{assertTrue("Resize must not publish transient page changes: $pages; $events",pages.all{it==5})}
    }
    resize(1f);resize(.46f);resize(1f)
    // Geometry has settled: a real native scroll, independent of Compose page
    // input, must still update through the callback rather than remain pinned.
-   compose.activityRule.scenario.onActivity{view.scrollToPage(5)}
-   compose.waitUntil(30000){var good=false;compose.activityRule.scenario.onActivity{good=view.firstVisiblePage==5&&view.visiblePagesCount>0&&logicalPage.intValue==6};good}
+   // The native scroll callback reports the first visible page. Move the
+   // viewport top inside page six, independently of the Compose controls.
+   var aligned=false
+   compose.activityRule.scenario.onActivity{pages.clear();view.scrollToPage(5)}
+   compose.waitUntil(30000){
+    var good=false
+    compose.activityRule.scenario.onActivity{
+     if(!aligned&&positioned(fragment,view,6)){
+      val insideSix=requireNotNull(view.pdfToViewPoint(androidx.pdf.PdfPoint(5,0f,8f)))
+      view.scrollBy(0,(insideSix.y-view.paddingTop).toInt())
+      aligned=true
+     }
+     good=aligned&&view.firstVisiblePage==5&&view.visiblePagesCount>0&&logicalPage.intValue==6&&pages.lastOrNull()==6
+    }
+    good
+   }
    nativeControl("上一页");waitPhysicalPage(5);nativeControl("上一页");waitPhysicalPage(4)
    val (afterFragment,afterView)=actualSurface();assertSame(fragment,afterFragment);assertSame(view,afterView)
    compose.activityRule.scenario.onActivity{assertSame(nativeDocument,view.pdfDocument);assertEquals(4,logicalPage.intValue);assertTrue(events.any{it.startsWith("layout ")})}

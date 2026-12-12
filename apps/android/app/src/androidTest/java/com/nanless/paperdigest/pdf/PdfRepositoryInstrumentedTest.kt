@@ -17,8 +17,8 @@ class PdfRepositoryInstrumentedTest {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         val sample=JSONObject(context.assets.open("published/sample.json").bufferedReader().use{it.readText()})
         val pdf=sample.getJSONObject("pdf");val expected=pdf.getString("sha256")
-        val source=File(context.cacheDir,"Exports/fixture-${UUID.randomUUID()}.pdf");source.parentFile!!.mkdirs();context.assets.open("published/"+pdf.getString("src")).use{input->source.outputStream().use{input.copyTo(it)}}
-        val root=File(context.cacheDir,"PdfRepository-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root)
+        val source=File(context.cacheDir.canonicalFile,"Exports/fixture-${UUID.randomUUID()}.pdf");source.parentFile!!.mkdirs();context.assets.open("published/"+pdf.getString("src")).use{input->source.outputStream().use{input.copyTo(it)}}
+        val root=File(context.cacheDir.canonicalFile,"PdfRepository-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root)
         try{
             val original=source.readBytes();val uri=FileProvider.getUriForFile(context,context.packageName+".files",source)
             val document=repo.importPdf(uri)
@@ -41,9 +41,9 @@ class PdfRepositoryInstrumentedTest {
     }
     @Test fun actualNonzeroCropAndFourRotationsProducePortablePdfKitCoordinates()=runBlocking {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        val root=File(context.cacheDir,"PdfCoordinates-QA-${UUID.randomUUID()}")
+        val root=File(context.cacheDir.canonicalFile,"PdfCoordinates-QA-${UUID.randomUUID()}")
         val repo=PdfRepository(context,root)
-        val source=File(context.cacheDir,"geometry-${UUID.randomUUID()}.pdf")
+        val source=File(context.cacheDir.canonicalFile,"geometry-${UUID.randomUUID()}.pdf")
         try {
             com.tom_roush.pdfbox.pdmodel.PDDocument().use { pdf ->
                 for(rotation in listOf(0,90,180,270)){
@@ -87,7 +87,7 @@ class PdfRepositoryInstrumentedTest {
 
     @Test fun pagesWithoutTextNeverBecomeHeaderOnlyModelEvidence()=runBlocking {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        val root=File(context.cacheDir,"PdfBlank-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root);val source=File(context.cacheDir,"blank-${UUID.randomUUID()}.pdf")
+        val root=File(context.cacheDir.canonicalFile,"PdfBlank-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root);val source=File(context.cacheDir.canonicalFile,"blank-${UUID.randomUUID()}.pdf")
         try{
             com.tom_roush.pdfbox.pdmodel.PDDocument().use{pdf->pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage());pdf.save(source)}
             val doc=repo.importFile(source);assertTrue(repo.readPages(doc).single().text.isBlank())
@@ -97,8 +97,8 @@ class PdfRepositoryInstrumentedTest {
 
     @Test fun actualPdfOutlineUsesNamedAndLocalDestinationsWithNestedPhysicalRanges()=runBlocking {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        val root=File(context.cacheDir,"PdfOutline-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root)
-        val source=File(context.cacheDir,"outline-${UUID.randomUUID()}.pdf")
+        val root=File(context.cacheDir.canonicalFile,"PdfOutline-QA-${UUID.randomUUID()}");val repo=PdfRepository(context,root)
+        val source=File(context.cacheDir.canonicalFile,"outline-${UUID.randomUUID()}.pdf")
         try{
             com.tom_roush.pdfbox.pdmodel.PDDocument().use{pdf->
                 repeat(4){pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage())}

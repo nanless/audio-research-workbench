@@ -25,9 +25,9 @@ class PdfSwitchHarnessActivity:FragmentActivity(){
   val repo=PdfRepository(this)
   runBlocking {
    val meta=JSONObject(assets.open("published/sample.json").bufferedReader().use{it.readText()}).getJSONObject("pdf")
-   val a=File(cacheDir,"switch-public.pdf");assets.open("published/"+meta.getString("src")).use{input->a.outputStream().use{input.copyTo(it)}}
+   val a=File(cacheDir.canonicalFile,"switch-public.pdf");assets.open("published/"+meta.getString("src")).use{input->a.outputStream().use{input.copyTo(it)}}
    first=repo.importFile(a,"A 已封存公开原件");a.delete()
-   val b=File(cacheDir,"switch-synthetic.pdf")
+   val b=File(cacheDir.canonicalFile,"switch-synthetic.pdf")
    com.tom_roush.pdfbox.pdmodel.PDDocument().use{pdf->pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage());pdf.save(b)}
    second=repo.importFile(b,"B 单页合成原件");b.delete();current=first
   }

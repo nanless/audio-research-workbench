@@ -26,9 +26,9 @@ class PdfPageJumpHarnessActivity:FragmentActivity(){
   val repo=PdfRepository(this)
   runBlocking{
    val fixture=JSONObject(assets.open("published/sample.json").bufferedReader().use{it.readText()}).getJSONObject("pdf")
-   val a=File(cacheDir,"page-jump-public.pdf");assets.open("published/"+fixture.getString("src")).use{input->a.outputStream().use{input.copyTo(it)}}
+   val a=File(cacheDir.canonicalFile,"page-jump-public.pdf");assets.open("published/"+fixture.getString("src")).use{input->a.outputStream().use{input.copyTo(it)}}
    first=repo.importFile(a,"公开13页原文");a.delete()
-   val b=File(cacheDir,"page-jump-synthetic.pdf");com.tom_roush.pdfbox.pdmodel.PDDocument().use{pdf->pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage());pdf.save(b)}
+   val b=File(cacheDir.canonicalFile,"page-jump-synthetic.pdf");com.tom_roush.pdfbox.pdmodel.PDDocument().use{pdf->pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage());pdf.save(b)}
    second=repo.importFile(b,"单页合成替换原文");b.delete();current=first
   }
   setContent{MaterialTheme{Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){
