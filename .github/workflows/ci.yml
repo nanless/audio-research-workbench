@@ -174,21 +174,27 @@ jobs:
   test:
     name: test (${{ matrix.node-version }})
     if: always()
-    needs: verify
+    needs: [verify, client-android, client-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         node-version: [20.x, 22.x, 24.x]
     steps:
-      - name: 确认全部支持版本分片通过
+      - name: 确认全部支持版本分片和客户端通过
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
-        run: test "$VERIFY_RESULT" = success
+          ANDROID_RESULT: ${{ needs.client-android.result }}
+          MACOS_RESULT: ${{ needs.client-macos.result }}
+        run: |
+          test "$VERIFY_RESULT" = success
+          test "$ANDROID_RESULT" = success
+          test "$MACOS_RESULT" = success
 
-  # 客户端测试不进服务端分片矩阵，独立作业避免拖慢上述分片检查：
+  # 客户端测试不进服务端分片矩阵，独立作业与服务端并行：
   # Android 需要 JDK、Gradle 与 SDK，macOS 需要 macos-15-intel 运行器，与 Node/Python 分片没有共享资源，
-  # 两个作业都不并入 test 汇总检查。
+  # 两个作业都须通过 test 汇总检查。
   # macOS 的测试固定资产（公开论文 arXiv:2610.27491v1 的 PDF 与三张图）已入库，
   # 干净 checkout 能直接读取；NativeLibraryAccessibility 在无 AX 窗口的环境以 77
   # 退出，test.sh 只把 77 记为跳过，其它非零仍失败。

@@ -180,7 +180,7 @@ test('CI 同一入口分套件隔离运行，三版本Node全覆盖并仅完整�
     assert.match(workflow, /node-version: \[20\.x, 22\.x, 24\.x\]/);
     for (const shard of ['1/4', '2/4', '3/4', '4/4']) assert.ok(workflow.includes(`shard: '${shard}'`));
     for (const suite of ['python', 'static']) assert.ok(workflow.includes(`suite: ${suite}`));
-    assert.match(workflow, /if: always\(\)[\s\S]*needs: verify/);
+    assert.match(workflow, /if: always\(\)[\s\S]*needs: \[verify, client-android, client-macos\]/);
     assert.match(workflow, /needs\.verify\.result/);
     assert.match(workflow, /test "\$VERIFY_RESULT" = success/);
     assert.match(workflow, /cancel-in-progress: true/);
@@ -205,7 +205,7 @@ test('CI普通推送不自动运行，主动验收和PR保留完整且不重复�
         assert.deepEqual(jobs.filter(job => job.partition.suite === suite)
             .map(job => job['node-version']), ['22.x']);
     }
-    assert.equal(workflow.jobs.test.needs, 'verify');
+    assert.deepEqual(workflow.jobs.test.needs, ['verify', 'client-android', 'client-macos']);
     assert.equal(workflow.jobs.test.if, 'always()');
     assert.deepEqual(workflow.jobs.test.strategy.matrix['node-version'], ['20.x', '22.x', '24.x']);
     assert.equal(workflow.jobs['verify-node24'], undefined);
@@ -271,4 +271,33 @@ test('真实Node分片执行恰好覆盖npm test全部普通与兼容文件，�
         pkg.scripts.test = 'node --test tests/*.test.js'; fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg));
         assert.throws(() => javascriptShardArguments('1/4', root), /当前 npm test 命令/);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('三个汇总必须同时等待验证矩阵和两个客户端，取消或跳过不能报绿', () => {
+    const workflow = YAML.parse(fs.readFileSync(path.resolve(__dirname, '../.github/workflows/ci.yml'), 'utf8'));
+    const summary = workflow.jobs.test;
+    assert.deepEqual(summary.needs, ['verify', 'client-android', 'client-macos']);
+    assert.equal(summary.strategy['fail-fast'], false);
+    const step = summary.steps.at(-1);
+    assert.deepEqual(step.env, {
+        VERIFY_RESULT: '${{ needs.verify.result }}',
+        ANDROID_RESULT: '${{ needs.client-android.result }}',
+        MACOS_RESULT: '${{ needs.client-macos.result }}'
+    });
+    const states = ['success', 'failure', 'cancelled', 'skipped'];
+    for (const server of states) for (const android of states) for (const mac of states) {
+        const values = [server, android, mac];
+        const r = spawnSync('bash', ['-e', '-c', step.run], {
+            env: { VERIFY_RESULT: server, ANDROID_RESULT: android, MACOS_RESULT: mac }
+        });
+        assert.ifError(r.error);
+        assert.equal(r.status === 0, values.every(s => s === 'success'), values.join('/'));
+    }
+});
+
+test('保留作者机构和编辑规则的性能断言，单独串行运行这两份文件', () => {
+    const { SERIAL_JS_TEST_FILES } = require('../scripts/lib/test-runner-helpers');
+    for (const name of ['wave7-author-affiliation-regressions', 'r1-w1-core-bugfixes-and-cli']) {
+        assert.ok(SERIAL_JS_TEST_FILES.has('tests/' + name + '.test.js'));
+    }
 });

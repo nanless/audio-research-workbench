@@ -5,7 +5,7 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..', '..');
 
 // 这些测试直接引用工作区固定路径（data/current、真实论文锁或 llm-usage 快照）、
-// 含紧凑耗时断言，或在并行负载下容易触发 60s+ 超时；统一归入串行桶执行以保证零抖动。
+// 含紧凑耗时断言，或在并行负载下容易触发 60s+ 超时；统一归入串行桶执行以减少进程间争用。
 const SERIAL_JS_TEST_FILES = new Set([
     'tests/cancelled-reader-audit-recovery.test.js',
     'tests/completed-analysis-eligibility.test.js',
@@ -36,6 +36,8 @@ const SERIAL_JS_TEST_FILES = new Set([
     'tests/reader-tag-parent-completion.test.js',
     'tests/stage-output-budget.test.js',
     'tests/text-recovery-empty-scan-input.test.js',
+    'tests/r1-w1-core-bugfixes-and-cli.test.js',
+    'tests/wave7-author-affiliation-regressions.test.js',
     'tests/wave3-analysis-reader-regressions.test.js'
 ]);
 

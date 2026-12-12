@@ -155,7 +155,7 @@ test('config.js: resolveBlogBasePath 对齐 path_config.py，readPositiveInt 与
 // 2. editorial-quality.js ReDoS fix
 // =========================================================================
 
-test('editorial-quality: readerNarrative 40+ 逗号输入在线性时间（<20ms）完成且保持判定语义', () => {
+test('editorial-quality: readerNarrative 40+ 逗号输入在线性时间（<10ms）完成且保持判定语义', () => {
     const sourceText = 'On LibriSpeech test-clean, Ours achieves WER (lower is better) 2.5% lower than Baseline (12.0%).';
     const manyCommas = `${'设置，'.repeat(40)}在 LibriSpeech test-clean 上我们的方法较基线的 WER（越低越好）下降 2.5%`;
     const baseClaim = {
