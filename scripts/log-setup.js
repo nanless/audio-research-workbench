@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { StringDecoder } = require('node:string_decoder');
 const path = require('path');
 const { loadProjectEnv } = require('./env-loader.js');
 
@@ -73,7 +74,7 @@ function redactLogText(value) {
 
     // Header、环境变量和 JSON 风格的凭证字段。
     text = text.replace(
-        /((?:["']?(?:authorization|proxy-authorization|x-api-key|api[-_ ]?keys?|key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password|passwd|cookie|set-cookie|paper_analyzer_api_keys?|kimi_api_key|[a-z0-9_-]+_(?:api_keys?|token|secret|password))["']?)\s*[:=]\s*)([^\r\n]+)/gi,
+        /((?:["']?(?:authorization|proxy-authorization|x-api-key|api[-_ ]?keys?|key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password|passwd|cookie|set-cookie|paper_analyzer_api_keys?|kimi_api_key|(?<![a-z0-9_-])[a-z0-9_-]+_(?:api_keys?|token|secret|password))["']?)\s*[:=]\s*)([^\r\n]+)/gi,
         '$1[REDACTED]'
     );
 
@@ -295,20 +296,41 @@ function pruneLogFiles(logsDir, options = {}) {
     return { removed, reclaimedBytes, problems };
 }
 
-function normalizeWriteArgs(chunk, encoding, callback) {
-    let resolvedEncoding = encoding;
-    let resolvedCallback = callback;
-    if (typeof encoding === 'function') {
-        resolvedCallback = encoding;
-        resolvedEncoding = undefined;
+// 一次 write 不一定是一条记录。不同输出流不能共用尚未完成的凭据或 UTF-8 序列。
+const MAX_LOG_LINE_CHARS = 64 * 1024;
+function createLineRedactor() {
+    const decoder = new StringDecoder('utf8');
+    let partial = '';
+    let overflow = false;
+    function consume(text, final) {
+        let output = '';
+        for (let start = 0; start < text.length;) {
+            const end = text.indexOf('\n', start);
+            const limit = end < 0 ? text.length : end;
+            if (!overflow && partial.length + limit - start > MAX_LOG_LINE_CHARS) {
+                partial = '';
+                overflow = true;
+            }
+            if (!overflow) partial += text.slice(start, limit);
+            if (end < 0) break;
+            output += takeLine() + '\n';
+            start = end + 1;
+        }
+        if (final && (partial || overflow)) output += takeLine();
+        return output;
     }
-    const source = Buffer.isBuffer(chunk)
-        ? chunk.toString(typeof resolvedEncoding === 'string' ? resolvedEncoding : 'utf8')
-        : String(chunk);
+    function takeLine() {
+        const safe = overflow ? '[log] 超长记录已省略' : redactLogText(partial);
+        partial = '';
+        overflow = false;
+        return safe;
+    }
     return {
-        text: redactLogText(source),
-        encoding: resolvedEncoding,
-        callback: resolvedCallback
+        write(chunk, encoding) {
+            const bytes = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk;
+            return consume(decoder.write(bytes), false);
+        },
+        finish() { return consume(decoder.end(), true); }
     };
 }
 
@@ -342,7 +364,6 @@ function setupScriptLogging(scriptPath, options = {}) {
     const stderrWrite = process.stderr.write.bind(process.stderr);
     let fileOpen = fd !== null;
     let fileFailed = false;
-    let closing = false;
     let closePromise = null;
 
     function reportFileError(err) {
@@ -359,19 +380,32 @@ function setupScriptLogging(scriptPath, options = {}) {
         }
     }
 
+    const tails = [];
     function wrapWrite(originalWrite) {
         const state = { atLineStart: true };
-        return (chunk, encoding, callback) => {
-            const args = normalizeWriteArgs(chunk, encoding, callback);
-            args.text = timestampLogLines(args.text, state);
-            if (fileOpen && !fileFailed && !closing) {
+        const records = createLineRedactor();
+        function emit(text, callback) {
+            const safe = timestampLogLines(text, state);
+            if (safe && fileOpen && !fileFailed) {
                 try {
-                    fs.writeSync(fd, args.text, null, typeof args.encoding === 'string' ? args.encoding : 'utf8');
+                    fs.writeSync(fd, safe, null, 'utf8');
                 } catch (err) {
                     reportFileError(err);
                 }
             }
-            return originalWrite(args.text, args.encoding, args.callback);
+            // 即便尚未换行，也用空写入保持回调、背压及相对顺序。
+            return originalWrite(safe, 'utf8', callback);
+        }
+        tails.push(() => {
+            const text = records.finish();
+            if (text) emit(text);
+        });
+        return (chunk, encoding, callback) => {
+            if (typeof encoding === 'function') {
+                callback = encoding;
+                encoding = undefined;
+            }
+            return emit(records.write(chunk, encoding), callback);
         };
     }
 
@@ -384,6 +418,7 @@ function setupScriptLogging(scriptPath, options = {}) {
     }
 
     function flushAndClose() {
+        for (const finish of tails.splice(0)) finish();
         if (!fileOpen) return;
         fileOpen = false;
         if (!fileFailed) {
@@ -404,7 +439,6 @@ function setupScriptLogging(scriptPath, options = {}) {
 
     function close() {
         if (closePromise) return closePromise;
-        closing = true;
         restoreWrites();
         flushAndClose();
         closePromise = Promise.resolve();
@@ -477,7 +511,7 @@ function redactStageSummaryText(value) {
     );
     text = text.replace(/(?<![A-Za-z0-9_])(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]');
     text = text.replace(
-        /((?:["']?(?:authorization|proxy-authorization|x-api-key|api[-_ ]?keys?|key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password|passwd|cookie|set-cookie|paper_analyzer_api_keys?|kimi_api_key|[a-z0-9_-]+_(?:api_keys?|token|secret|password))["']?)[ \t]*[:=][ \t]*)([^ \t&;；,，。]+)/gi,
+        /((?:["']?(?:authorization|proxy-authorization|x-api-key|api[-_ ]?keys?|key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password|passwd|cookie|set-cookie|paper_analyzer_api_keys?|kimi_api_key|(?<![a-z0-9_-])[a-z0-9_-]+_(?:api_keys?|token|secret|password))["']?)[ \t]*[:=][ \t]*)([^ \t&;；,，。]+)/gi,
         '$1[REDACTED]'
     );
     text = text.replace(/(?<![A-Za-z0-9_])oc_sk_[A-Za-z0-9_-]+/gi, '[REDACTED]');
