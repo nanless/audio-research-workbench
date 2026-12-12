@@ -394,7 +394,7 @@ Hugo 和正文审查的页面集合只包含单篇及汇总 Markdown。研究工
 
 推送博客和图床后，发布程序自动读取已审页面和全部图片。核验通过后才保存发布完成记录。页面检查 HTTP 200、HTML 类型、最终 URL 与唯一正式地址一致，以及已审正文、图片顺序和表格单元格的对应关系；含公式时还检查数学脚本存在。
 
-图片检查 PNG 类型、实际字节 SHA 和可解码性，允许通过安全核验的重定向，不套用页面最终 URL 必须等于正式地址的条件。线上核验默认并发 4，`PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY` 范围 1–16。
+图片检查 PNG 类型、实际字节 SHA 和可解码性，允许通过安全核验的重定向，不套用页面最终 URL 必须等于正式地址的条件。网页及图片线上核验默认并发 8，`PD_CONFERENCE_URL_VERIFY_CONCURRENCY` 范围 1–16，优先于旧名 `PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY`。附属文件另用 4 路。审查阶段页面默认 5 路，编排器的 `--concurrency` 只传给审查步骤，优先于项目配置。单页图片审查可用 `PD_BLOG_REVIEW_IMAGE_CONCURRENCY` 设为 1–5 路，默认随页面规模调整。
 
 GET 使用项目 HTTP CONNECT，逐跳核验公网地址并限制响应。全链共享 60 秒期限，响应最多 16 MiB；每一跳的瞬时传输最多尝试 6 次。HTTP 状态、哈希和 HTML 不匹配不作为瞬时故障重试。线上尚未符合时保留远端已经推送的事实，继续运行 `verify`，不要重新分析论文。
 
@@ -609,7 +609,7 @@ npm run conference:publish:verify -- --conference-id neurips-2026 --process-id P
 - `review` 阶段自动复用 `passed_image_registry`，避免重审未变页面的已通过图片。
 - `push --review-first` 在同一把博客仓库锁和图床仓库锁内完成独立审查和正式推送。审查结束时按推送规则复核来源与两仓快照，落盘并重读通过凭证后检查两个索引，再提交和核对远端。需要单独检查审查结果时，仍可先运行 `conference:publish:review`，再运行 `conference:publish:push`。
 - 正式 `push` 在提交前核对来源、审查凭证、索引与精确差异。排查问题时可加 `--dry-run` 单独检查，这一步不会创建提交或推送。
-- 正式推送默认每隔 10 秒查询 GitHub Pages 部署状态，最多等待 600 秒。对应设置为 `PD_PAGES_DEPLOY_POLL_SECONDS` 和 `PD_PAGES_DEPLOY_TIMEOUT_SECONDS`。传 `--no-wait-deploy` 可以先返回，再完成部署和网页验收。
+- 正式推送默认每隔 20 秒查询 GitHub Pages 部署状态，最多等待 600 秒。对应设置为 `PD_PAGES_DEPLOY_POLL_SECONDS` 和 `PD_PAGES_DEPLOY_TIMEOUT_SECONDS`。传 `--no-wait-deploy` 只跳过部署等待，仍会立即检查网址，旧站点可能尚未更新。推送已成功时先核对远端提交，再补齐部署和网页验收，不重复推送。
 
 ### 第 4 步：可选批后相对分校准与运行记分卡
 

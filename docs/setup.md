@@ -153,7 +153,9 @@ npm run validate:data -- --allow-empty
 | `PD_BLOG_REVIEW_LLM_MAX_INFLIGHT` | 默认 12，范围 1–32；发布审查进程级 LLM 并发总上限，防止页面并发与图片并发叠乘打满单账号 |
 | `PD_CONFERENCE_EXTRACTOR_PROFILE` | 会议 PDF 抽取器模式，默认 `enhanced`（双栏重排、结构化表与 288 DPI 裁切），可设为 `legacy` 兼容旧抽取器（兼容旧别名 `PD_CONFERENCE_EXTRACTOR_VERSION`） |
 | `PD_CONFERENCE_QUEUE_CONCURRENCY` | 会议队列调度最大并发上限，默认 3，范围 1–32 |
-| `PD_PAGES_DEPLOY_POLL_SECONDS` | 会议发布后等待 GitHub Pages 部署的轮询间隔（秒），默认 10，范围 1–120 |
+| `PD_CONFERENCE_URL_VERIFY_CONCURRENCY` | 会议网页及图片验收并发，默认 8，范围 1–16。未设置时才取旧名 `PD_CONFERENCE_ONLINE_VERIFY_CONCURRENCY` |
+| `PD_BLOG_REVIEW_IMAGE_CONCURRENCY` | 会议单页图片审查并发，范围 1–5，不设置时随页面规模调整 |
+| `PD_PAGES_DEPLOY_POLL_SECONDS` | 会议发布后等待 GitHub Pages 部署的轮询间隔（秒），默认 20，范围 1–120 |
 | `PD_PAGES_DEPLOY_TIMEOUT_SECONDS` | 会议发布后等待 GitHub Pages 部署的超时上限（秒），默认 600，范围 10–1800 |
 | `PD_HISTORY_REVIEW_CONCURRENCY` | 历史独立页面审查默认 16，范围 1–32 |
 | `PD_BLOG_REVIEW_CHUNK_CHARS` | 单页审查分块字符数，默认 20000，范围 4000–24000 |

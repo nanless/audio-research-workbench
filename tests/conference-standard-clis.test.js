@@ -1451,6 +1451,29 @@ describe('6. conference:directory:register', () => {
 });
 
 describe('7. conference:publish:run', () => {
+    it('D09 预览与子进程仅向 review 传递显式并发，省略时使用项目配置', () => {
+        const base = ['--conference-id', CONF_ID, '--process-id', PROCESS_ID];
+        for (const value of [null, '1', '2', '32']) {
+            const options = publishRun.parseArgs([...base, '--no-wait-deploy', ...(value ? ['--concurrency', value] : [])]);
+            const plan = publishRun.buildStepPlan(options, ['generate', 'review', 'push', 'status']);
+            for (const step of plan) {
+                const count = step.step === 'review' && value ? 1 : 0;
+                assert.equal(step.args.filter(v => v === '--concurrency').length, count);
+                assert.equal(step.npmEquivalent.includes('--concurrency'), Boolean(count));
+                assert.equal(step.args.includes('--no-wait-deploy'), step.step === 'push');
+                assert.equal(step.envOverrides.PD_BLOG_REVIEW_CONCURRENCY, undefined);
+                if (count) assert.deepEqual(step.args.slice(-2), ['--concurrency', value]);
+            }
+        }
+        for (const args of [[], ['0'], ['33'], ['-1'], ['1.5'], ['1x'], ['--apply'], ['2', '--concurrency', '3']]) {
+            assert.throws(() => publishRun.parseArgs([...base, '--concurrency', ...args]), /concurrency/);
+        }
+        for (const args of [['--apply', '--dry-run'], ['--no-wait-deploy', '--no-wait-deploy'],
+            ['--image-concurrency', '2'], ['--source-audit-manifest', 'relative.json']]) {
+            assert.throws(() => publishRun.parseArgs([...base, ...args]));
+        }
+    });
+
     it('按 state/generation/review/push-commit/publish 精确推导幂等步骤，支持 DI 与 --step-runner 注入并遇错即停', t => {
         const runtime = makeTempDir(t, 'conf-publish-run-');
         const state = buildCompleteState(runtime, { [PAPER_1]: { paperId: PAPER_1, status: 'complete' } });
@@ -1464,7 +1487,10 @@ describe('7. conference:publish:run', () => {
         assert.equal(plan1.dryRun, true);
         assert.equal(plan1.phase, 'not_generated');
         assert.deepEqual(plan1.remainingSteps, ['generate', 'review', 'push', 'status']);
-        assert.equal(plan1.plan.find(s => s.step === 'review').envOverrides.PD_BLOG_REVIEW_CONCURRENCY, '12');
+        const review = plan1.plan.find(s => s.step === 'review');
+        assert.deepEqual(review.args.slice(-2), ['--concurrency', '12']);
+        assert.equal(review.envOverrides.PD_BLOG_REVIEW_CONCURRENCY, undefined);
+        assert.match(review.npmEquivalent, /--concurrency 12$/);
         assert.ok(plan1.plan.find(s => s.step === 'push').args.includes('--no-wait-deploy'));
 
         // --apply 使用 stepRunner DI 钩子顺序执行

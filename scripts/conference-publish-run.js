@@ -40,6 +40,8 @@ const USAGE = [
     '  - 自动检查 state.json / generation.json / review.json / push-commit.json / publish.json；',
     '  - 严格校验每份已有凭证的自校验 SHA 与逐页 SHA/Hugo 页面集合，任何篡改立即阻断；',
     '  - 传入 --source-audit-manifest 时强制核验清单并执行 review，绝不跳过来源审查；',
+    '  - --concurrency 只控制 review 页面并发，省略时由 Python 从项目配置读取，默认 5；',
+    '  - --no-wait-deploy 只跳过 push 的 Pages 轮询，仍检查线上网址，未通过须续验；',
     '  - 默认 --dry-run 打印精确待执行步骤计划；显式 --apply 依次执行剩余官方 publish-conference.py 阶段。'
 ].join('\n');
 
@@ -437,7 +439,7 @@ function buildStepPlan(options, remainingSteps) {
                 extra.push('--source-audit-manifest', options.sourceAuditManifest);
             }
             if (options.concurrency !== null) {
-                envOverrides.PD_BLOG_REVIEW_CONCURRENCY = String(options.concurrency);
+                extra.push('--concurrency', String(options.concurrency));
             }
         }
         if (step === 'push' && options.noWaitDeploy) {
