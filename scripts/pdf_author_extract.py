@@ -2122,9 +2122,9 @@ def _parse_authors_from_lines(lines: list[dict], defined_markers: set[str], role
                 continue
         # Strip IEEE member grades, LNCS bracketed ORCIDs, & Interspeech ORCID 'ID' icon badges
         cleaned_ann = IEEE_MEMBER_RE.sub(" ", ann)
-        cleaned_ann = re.sub(r"\s*\[\d{4}-\d{4}-\d{4}-\d{3}[\dX]\]", "", cleaned_ann)
+        cleaned_ann = re.sub(r"(?<!\s)\s*\[\d{4}-\d{4}-\d{4}-\d{3}[\dX]\]", "", cleaned_ann)
         # Reattach superscripts separated from the preceding author by a [[GAP]] (e.g. "Young-Joo Suh [[GAP]] [[SUP:5]],[[SUP:6]]")
-        cleaned_ann = re.sub(r"\s*\[\[GAP\]\]\s*(?=\[\[SUP:)", " ", cleaned_ann)
+        cleaned_ann = re.sub(r"(?<!\s)\s*\[\[GAP\]\]\s*(?=\[\[SUP:)", " ", cleaned_ann)
         _sym_esc = re.escape(SYMBOL_MARKER_CHARS)
         cleaned_ann = re.sub(
             r"(?<=[A-Za-z.\u00c0-\u024f\u1e00-\u1eff])((?:[" + _sym_esc + r"]+(?: ?\[\[SUP:[" + _sym_esc + r",\s]+\]\][" + _sym_esc + r"]*)?| ?\[\[SUP:[" + _sym_esc + r",\s]+\]\][" + _sym_esc + r"]*)?)\s+ID(?=\s*(?:[,;]|(?i:\band\b)|&|[" + _sym_esc + r"]|\[\[SUP:|\[\[GAP\]\]|$))",

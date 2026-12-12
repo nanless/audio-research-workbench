@@ -2016,21 +2016,37 @@ process.stdout.write(JSON.stringify({paper,sourceDetails:details}));
             return data
 
         # R13 #4 & #6: Strictly O(n) / O(L log L) on IEEE member repeats & Mode B vertical bands
-        t0 = time.perf_counter()
-        fake_lines = [{
-            "block": 1, "x0": 72.0, "x1": 500.0, "y0": 100.0, "y1": 112.0,
-            "max_size": 11.0, "base_size": 11.0, "base_y": 110.0,
-            "text": "Alice Brown" + " , Member, IEEE" * 4000 + " Bob White",
-            "spans": [{"text": "Alice Brown" + " , Member, IEEE" * 4000 + " Bob White", "size": 11.0, "flags": 0, "origin_y": 110.0, "bbox": (72.0, 100.0, 500.0, 112.0)}],
-        }]
-        pae._parse_authors_from_lines(fake_lines, set(), set(), is_two_col=False)
-        self.assertLess(time.perf_counter() - t0, 0.25)
+        def ieee_member_lines(count):
+            text = "Alice Brown" + " , Member, IEEE" * count + " Bob White"
+            return [{
+                "block": 1, "x0": 72.0, "x1": 500.0, "y0": 100.0, "y1": 112.0,
+                "max_size": 11.0, "base_size": 11.0, "base_y": 110.0,
+                "text": text,
+                "spans": [{"text": text, "size": 11.0, "flags": 0, "origin_y": 110.0, "bbox": (72.0, 100.0, 500.0, 112.0)}],
+            }]
 
-        t1 = time.perf_counter()
-        fw = [{"text": "f", "x0": 50.0, "x1": 550.0, "y0": 600.0 + i * 0.01} for i in range(2000)]
-        loc = [{"text": "l", "x0": 50.0, "x1": 100.0, "y0": 750.0 + i * 0.01} for i in range(2000)]
-        pae._try_mode_thanks([], fw + loc, 612.0)
-        self.assertLess(time.perf_counter() - t1, 0.25)
+        t0 = time.perf_counter()
+        pae._parse_authors_from_lines(ieee_member_lines(1000), set(), set(), is_two_col=False)
+        t1000 = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        pae._parse_authors_from_lines(ieee_member_lines(4000), set(), set(), is_two_col=False)
+        t4000 = time.perf_counter() - t0
+        self.assertLess(t4000, 2.0)
+        self.assertLessEqual(t4000, 6.0 * max(t1000, 0.005), f"IEEE repeats must scale linearly: N=1000 {t1000:.4f}s, N=4000 {t4000:.4f}s")
+
+        def mode_b_vertical_bands(count):
+            fw = [{"text": "f", "x0": 50.0, "x1": 550.0, "y0": 600.0 + i * 0.01} for i in range(count)]
+            loc = [{"text": "l", "x0": 50.0, "x1": 100.0, "y0": 750.0 + i * 0.01} for i in range(count)]
+            return fw + loc
+
+        t0 = time.perf_counter()
+        pae._try_mode_thanks([], mode_b_vertical_bands(500), 612.0)
+        t500 = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        pae._try_mode_thanks([], mode_b_vertical_bands(2000), 612.0)
+        t2000 = time.perf_counter() - t0
+        self.assertLess(t2000, 2.0)
+        self.assertLessEqual(t2000, 6.5 * max(t500, 0.005), f"Mode B bands must scale near-linearly: N=500 {t500:.4f}s, N=2000 {t2000:.4f}s")
 
         # R13 #7 & #8: Bare/[...] email/URL comma multi-institution & wide-gap/3+-space Sesame, CA fail closed
         for bad_line in [

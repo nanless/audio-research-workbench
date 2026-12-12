@@ -56,13 +56,90 @@ function loadRetainedReplayInternals() {
     return compiled.exports;
 }
 
-test('frozen SHA-pinned scripts pdf_author_extract.py and conference_publication_figure_crop.py stay byte-identical to 90d3ec5c', () => {
+const oldAuthorSha = 'f3e91f2c5f718a48c8998dc88a631c3386ae087a257a0483c926db7d75443deb';
+const oldEnhancedSha = 'd8d413f0af932b31429c442f8023507c5486086cd604333415ab8cba801d04a4';
+const newEnhancedSha = '62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548';
+const oldAuthor = () => require('../scripts/lib/git-file-bytes').readGitBlob(root,
+    '6bcbd0d81499aba88620262736ac2e95462275db', oldAuthorSha);
+
+test('pin both author revisions, the ordinary extractor, both enhanced profiles and the unchanged crop', () => {
+    assert.equal(sha(oldAuthor()), oldAuthorSha);
+    assert.equal(extraction.EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256, newEnhancedSha);
+    assert.equal(stable({ ...extraction.EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S,
+        'pdf_author_extract.py': oldAuthorSha }), oldEnhancedSha);
     const expected = {
-        'scripts/pdf_author_extract.py': 'f3e91f2c5f718a48c8998dc88a631c3386ae087a257a0483c926db7d75443deb',
+        'scripts/pdf_author_extract.py': 'bc1c76a3f9e0fa34eded99ca683bc427e8144740ff626bd6ce2fda38ec266a81',
+        'scripts/conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
         'scripts/conference_publication_figure_crop.py': 'feface01c610b4172ed32ae9dd0e374034c1b87cd015c7c5f0cc7c36ed8fdd43'
     };
     for (const [rel, expectedSha] of Object.entries(expected)) {
         assert.equal(sha(fs.readFileSync(path.join(root, rel))), expectedSha, `${rel} must remain byte-identical`);
+    }
+});
+
+test('replay actual pre/post regex extraction bytes without relabelling either profile', t => {
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-author-replay-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scripts = path.join(root, 'scripts');
+    const pinned = path.join(dir, 'pinned');
+    fs.mkdirSync(pinned);
+    for (const name of extraction.EXTRACTOR_ENHANCED_DEPENDENCY_FILES) {
+        fs.writeFileSync(path.join(pinned, name), name === 'pdf_author_extract.py'
+            ? oldAuthor() : fs.readFileSync(path.join(scripts, name)));
+    }
+    for (const [revision, expected] of [[pinned, oldEnhancedSha], [scripts, newEnhancedSha]]) {
+        const generated = runProductionExtraction({ sourceRoot: dir, value: '902',
+            pdfBytes: buildPdf('Conference author version fixture', 150), stamp: '2026-12-09T00:00:00.000Z',
+            discoveryBinding: { catalogSha256: 'a'.repeat(64), metadataSnapshotSha256: 'b'.repeat(64),
+                metadataIndex: 0, metadataRecordSha256: 'c'.repeat(64) } });
+        const { names } = generated;
+        const load = replay => extraction.extractionHandleSnapshot(
+            extraction.loadExtractionHandle(dir, names.receipt, { replay }));
+        assert.equal(load(true).text.provenance.implementationSha256, extraction.EXTRACTOR_IMPLEMENTATION_SHA256);
+        for (const key of ['receipt', 'text', 'artifacts']) fs.unlinkSync(path.join(dir, names[key]));
+        child.execFileSync('bash', [path.join(scripts, 'python-runtime.sh'), '-B', '-c',
+            'import sys; from pathlib import Path; sys.path[:0]=sys.argv[1:3]; from conference_layout_extractor import run_extraction_enhanced; run_extraction_enhanced(sys.argv[3], apply=True, source_root=Path(sys.argv[4]))',
+            revision, scripts, names.request, dir], { cwd: root });
+        const bytes = () => Object.values(names).map(name => sha(fs.readFileSync(path.join(dir, name))));
+        const before = bytes();
+        const file = path.join(dir, names.receipt);
+        const receipt = JSON.parse(fs.readFileSync(file));
+        assert.equal(receipt.extractor.implementationSha256, expected);
+        assert.equal(extraction.isCurrentExtractorReceipt(receipt), expected === newEnhancedSha);
+        for (const replay of [false, true]) {
+            const snapshot = load(replay);
+            assert.equal(snapshot.text.provenance.implementationSha256, expected);
+            assert.equal(snapshot.artifacts.provenance.implementationSha256, expected);
+            assert.equal(snapshot.receipt.receiptSha256, receipt.receiptSha256);
+        }
+        assert.deepEqual(bytes(), before);
+        const writeResealed = changed => {
+            const { receiptSha256, ...body } = changed;
+            fs.writeFileSync(file, JSON.stringify({ ...body, receiptSha256: stable(body) }));
+        };
+        fs.writeFileSync(file, JSON.stringify({ ...receipt, receiptSha256: '0'.repeat(64) }));
+        assert.throws(() => load(false), /凭证自身/);
+        for (const mutate of [
+            ext => { ext.implementationSha256 = expected === oldEnhancedSha ? newEnhancedSha : oldEnhancedSha; },
+            ext => { ext.dependencySha256s['pdf_author_extract.py'] = expected === oldEnhancedSha
+                ? extraction.EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S['pdf_author_extract.py'] : oldAuthorSha; },
+            ext => {
+                ext.dependencySha256s['figure_crop_quality_gate.py'] = '0'.repeat(64);
+                ext.implementationSha256 = stable(ext.dependencySha256s);
+            }
+        ]) {
+            const changed = structuredClone(receipt);
+            mutate(changed.extractor);
+            writeResealed(changed);
+            assert.equal(extraction.isCurrentExtractorReceipt(changed), false);
+            assert.throws(() => load(false), /增强布局抽取器/);
+        }
+        // Same JSON values, different bytes. Even a freshly recomputed receipt cannot pass Python replay.
+        const artifact = path.join(dir, names.artifacts);
+        fs.appendFileSync(artifact, ' ');
+        receipt.artifacts.sha256 = sha(fs.readFileSync(artifact));
+        writeResealed(receipt);
+        assert.throws(() => load(true), /指定 Python 程序重新核验抽取结果失败/);
     }
 });
 

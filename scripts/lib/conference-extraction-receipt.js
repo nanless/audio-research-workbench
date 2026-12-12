@@ -46,6 +46,8 @@ const EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256 = crypto.createHash('sha256')
     .update(JSON.stringify(Object.fromEntries(
         Object.keys(EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S).sort().map(key => [key, EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S[key]])
     ))).digest('hex');
+// ca3888a3 的完整五文件摘要。仅用于重放，不能让旧回执通过 isCurrentExtractorReceipt。
+const PRE_AUTHOR_REGEX_SHA256 = 'd8d413f0af932b31429c442f8023507c5486086cd604333415ab8cba801d04a4';
 const BACKEND_NAME = 'pymupdf';
 const BACKEND_VERSION = '1.27.2.3';
 const OPTIONS = Object.freeze({ minimumTextCharacters: 5000,
@@ -89,7 +91,9 @@ function isCurrentExtractorReceipt(value) {
     if (isEnhancedReceipt(value)) {
         return value.extractor?.contract === EXTRACTOR_ENHANCED_CONTRACT
             && value.extractor?.name === EXTRACTOR_ENHANCED_NAME
-            && value.extractor?.implementationSha256 === EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256;
+            && value.extractor?.implementationSha256 === EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256
+            && plain(value.extractor.dependencySha256s)
+            && stableHash(value.extractor.dependencySha256s) === EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256;
     }
     return value.extractor?.implementationSha256 === EXTRACTOR_IMPLEMENTATION_SHA256
         && codec.isCurrentHeader(value, 'conference-pdf-extraction-receipt');
@@ -546,8 +550,8 @@ function normalizeReceipt(value) {
         if (!depKeysMatch
             || value.extractor.contract !== EXTRACTOR_ENHANCED_CONTRACT
             || value.extractor.name !== EXTRACTOR_ENHANCED_NAME
-            || value.extractor.implementationSha256 !== EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256
-            || stableHash(value.extractor.dependencySha256s) !== EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256
+            || ![EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256, PRE_AUTHOR_REGEX_SHA256].includes(value.extractor.implementationSha256)
+            || stableHash(value.extractor.dependencySha256s) !== value.extractor.implementationSha256
             || value.extractor.backend.name !== BACKEND_NAME
             || value.extractor.backend.version !== BACKEND_VERSION) {
             fail('增强布局抽取器或其依赖实现、底层程序的名称、版本与指定实现不同');
@@ -708,7 +712,7 @@ function loadExtractionHandle(sourceRoot, receiptName, { replay = true } = {}) {
         fail('指定 Python 程序返回的论文身份或文件 SHA 与本次读取的抽取资料不同');
     }
     const provenance = enhanced
-        ? { extractor: EXTRACTOR_ENHANCED_NAME, implementationSha256: EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256 }
+        ? { extractor: EXTRACTOR_ENHANCED_NAME, implementationSha256: receipt.extractor.implementationSha256 }
         : codec.isCurrentHeader(receipt, 'conference-pdf-extraction-receipt')
             ? { extractor: EXTRACTOR_NAME, implementationSha256: EXTRACTOR_IMPLEMENTATION_SHA256 }
             : { extractor: EXTRACTOR_NAME, version: `${receipt.extractor.version}+${BACKEND_NAME}-${BACKEND_VERSION}` };

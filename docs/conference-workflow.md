@@ -571,6 +571,8 @@ npm run conference:validate-run -- --run NAME.json --ledger NAME.json
 - **288 DPI 高清自适应插图裁切**：兼容图注位于图上或图下、跨栏图与旋转页，并保持单图 2 MiB / 整篇 24 MiB 安全上限。
 - **结构化表格与首页作者机构抽取**：覆盖 Booktabs 横线表、严格网格表、旋转 `sidewaystable`、跨页续表拼接与音频指标无框表回退，同时接入 `pdf_author_extract.py` 首页几何作者抽取并保留官方元数据机构字段。
 
+核验作者解析优化前的增强版回执时，`conference-extract.py` 先核对实现摘要和五个依赖文件的摘要，再从本地 Git 读取固定版本，在临时目录运行旧版验证。缺少对应 Git 对象或摘要不符时停止。请保留完整历史。旧回执通过重放后仍属于原版本，不能把它当作本次新抽取的回执。
+
 如需回退旧抽取器验证，可显式设置 `PD_CONFERENCE_EXTRACTOR_PROFILE=legacy` 或向 `conference:extract` 传入 `--extractor legacy`。
 
 ### 第 3 步：依次运行获取、筛选、处理与发布

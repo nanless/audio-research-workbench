@@ -4,12 +4,17 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
+from git_file_bytes import read_git_blob
 from runtime_guard import require_external_runtime
 from conference_extractor import (
     ConferenceExtractionError,
     DEFAULT_STAGING_SOURCE_DIR,
+    MAX_DERIVED_BYTES, MAX_MANIFEST_BYTES, SAFE_JSON_NAME,
+    _open_root, _read_regular_single_link, _safe_name, _stable_hash, _strict_json_object,
     parse_args,
     run_extraction,
     verify_extraction,
@@ -64,30 +69,69 @@ def _split_wrapper_flags(argv):
     return extractor, explicit_source_root, remaining
 
 
-def _detect_existing_receipt_extractor(manifest_name, source_root):
+# ca3888a3 的五个固定 Git 对象只供 --verify。凭证不能提供路径或选择任意代码。
+_PRE_AUTHOR_REGEX_SHA256 = "d8d413f0af932b31429c442f8023507c5486086cd604333415ab8cba801d04a4"
+_PRE_AUTHOR_REGEX_BLOBS = {
+    "conference_layout_extractor.py": "b545ecc86e3e93fe67ea198f080aeaafe7db98aa",
+    "conference_extractor.py": "0ba8d459253d310e4d36faabed5642af1b83cf6e",
+    "pdf_figure_table_extract.py": "d854208c8e4acec04cb6a5d7c1b9553a0aaad551",
+    "pdf_author_extract.py": "6bcbd0d81499aba88620262736ac2e95462275db",
+    "figure_crop_quality_gate.py": "edab770a5047ead5231fa42ed33e93a2805c7481",
+}
+
+
+def _read_routing_receipt(manifest_name, source_root):
     root = Path(source_root or DEFAULT_STAGING_SOURCE_DIR)
+    fd = _open_root(root)
     try:
-        manifest_path = root / manifest_name
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        receipt_name = (manifest.get("outputs") or {}).get("receiptFile")
-        if not isinstance(receipt_name, str) or not receipt_name:
-            return "legacy"
-        receipt_path = root / receipt_name
-        if not receipt_path.is_file():
-            return "legacy"
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        if isinstance(receipt, dict) and receipt.get("contract") == RECEIPT_ENHANCED_CONTRACT:
-            return "enhanced"
-    except Exception:
-        return "legacy"
-    return "legacy"
+        name = _safe_name(manifest_name, SAFE_JSON_NAME, "manifest name")
+        request = _strict_json_object(_read_regular_single_link(fd, name, MAX_MANIFEST_BYTES, "manifest"), "manifest")
+        outputs = request.get("outputs")
+        receipt_name = _safe_name(outputs.get("receiptFile") if isinstance(outputs, dict) else None,
+                                  SAFE_JSON_NAME, "receipt name")
+        raw = _read_regular_single_link(fd, receipt_name, MAX_DERIVED_BYTES, "receipt")
+        return _strict_json_object(raw, "receipt")
+    finally:
+        os.close(fd)
 
 
-def _resolve_extractor_profile(explicit_extractor, mode, manifest_name, source_root):
+def _verify_enhanced(name, receipt, *, source_root):
+    root = Path(source_root or DEFAULT_STAGING_SOURCE_DIR)
+    extractor = receipt.get("extractor")
+    if not isinstance(extractor, dict) or extractor.get("implementationSha256") != _PRE_AUTHOR_REGEX_SHA256:
+        return verify_extraction_enhanced(name, source_root=root)
+    deps = extractor.get("dependencySha256s")
+    if (receipt.get("contract") != RECEIPT_ENHANCED_CONTRACT or not isinstance(deps, dict)
+            or deps.keys() != _PRE_AUTHOR_REGEX_BLOBS.keys() or _stable_hash(deps) != _PRE_AUTHOR_REGEX_SHA256):
+        raise ConferenceExtractionError("旧版增强提取器依赖摘要不匹配")
+    scripts = Path(__file__).resolve().parent
+    # 独立解释器避免复用当前进程已导入的新版作者提取器。旧版核验仍逐字节复算全部产物。
+    with tempfile.TemporaryDirectory(prefix="conference-pinned-replay-") as tmp:
+        pinned = Path(tmp).resolve(strict=True)
+        try:
+            for filename, oid in _PRE_AUTHOR_REGEX_BLOBS.items():
+                (pinned / filename).write_bytes(read_git_blob(scripts.parent, oid, deps[filename]))
+        except ValueError as error:
+            raise ConferenceExtractionError("旧版增强提取器 Git 证据缺失或不匹配") from error
+        code = (
+            "import json, sys\nfrom pathlib import Path\n"
+            "sys.path[:0] = sys.argv[1:3]\n"
+            "from conference_layout_extractor import verify_extraction_enhanced\n"
+            "print(json.dumps(verify_extraction_enhanced(sys.argv[3], source_root=Path(sys.argv[4]))))"
+        )
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(pinned), str(scripts), name, str(root)],
+                                capture_output=True, text=True)
+        if result.returncode:
+            detail = result.stderr.strip().splitlines()[-1:] or [f"exit {result.returncode}"]
+            raise ConferenceExtractionError(f"旧版增强提取器逐字节重放失败，{detail[0][:400]}")
+        return json.loads(result.stdout)
+
+
+def _resolve_extractor_profile(explicit_extractor, mode, receipt):
     if explicit_extractor is not None:
         return explicit_extractor
     if mode == "verify":
-        return _detect_existing_receipt_extractor(manifest_name, source_root)
+        return "enhanced" if receipt.get("contract") == RECEIPT_ENHANCED_CONTRACT else "legacy"
     profile_env = os.environ.get("PD_CONFERENCE_EXTRACTOR_PROFILE", "").strip().lower()
     if profile_env:
         if profile_env not in ("enhanced", "legacy"):
@@ -115,9 +159,10 @@ def main(argv=None):
     require_external_runtime(
         "conference-extract.py" if mode != "verify" else "conference-extraction-replay"
     )
-    extractor_profile = _resolve_extractor_profile(explicit_extractor, mode, manifest_name, source_root)
+    receipt = _read_routing_receipt(manifest_name, source_root) if mode == "verify" else None
+    extractor_profile = _resolve_extractor_profile(explicit_extractor, mode, receipt)
     if extractor_profile == "enhanced":
-        result = (verify_extraction_enhanced(manifest_name, source_root=source_root)
+        result = (_verify_enhanced(manifest_name, receipt, source_root=source_root)
                   if mode == "verify"
                   else run_extraction_enhanced(manifest_name, apply=mode == "apply", source_root=source_root))
     else:
