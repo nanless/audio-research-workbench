@@ -759,6 +759,12 @@
         "prompts/gap-fill.md"
       ]
     },
+    "45166ca6ac26f856764c5b3d73e6fe68c8754fd54fb26f8d09ebe1e515689b6b": {
+      "blobOid": "d2e8b48b7890729cb9e47c5c1db9c8361a78692a",
+      "paths": [
+        "prompts/current/api-reader-article.md"
+      ]
+    },
     "469edf9c673ae3258590888a90b3e3247ca663033f4ad9e89e9bf23b483e6e72": {
       "blobOid": "6f68d1d0f22f9ba40c20e3d8ee95721067b41f16",
       "paths": [
