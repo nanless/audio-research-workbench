@@ -312,11 +312,75 @@ function emptyMetricBucket() {
     };
 }
 
-function accumulate(bucket, event) {
-    const blocked = event.transportStarted === false || event.outcome === 'blocked_before_transport'
+function blockedBeforeTransport(event) {
+    return event.transportStarted === false || event.outcome === 'blocked_before_transport'
         || (event.transportStarted === undefined && event.outcome === 'transport_error'
             && event.errorCode === 'READER_EXPLICIT_ROUND_BUDGET_EXHAUSTED'
             && event.statusCode == null && !event.outputTextSha256 && event.usage?.status !== 'reported');
+}
+
+const CUTOFF_THRESHOLDS = Object.freeze({ streamCutoffMinMs: 290_000, streamCutoffHardMs: 295_000 });
+
+function summarizeRequestDiagnostics(events, thresholds = CUTOFF_THRESHOLDS) {
+    const counts = {
+        streamCutoff300sCount: 0, transportStreamCutoff300sCount: 0,
+        readerRequests: 0, readerRetries: 0,
+        readerTransportRetries: 0, readerUnknownTransportAttempts: 0,
+        readerRepairRequests: 0, readerRepairCompleted: 0,
+        readerBlockedBeforeTransport: 0, readerStreamCutoff300sCount: 0
+    };
+    for (const event of events) {
+        if (!event || typeof event !== 'object') continue;
+        const ms = Number(event.durationMs);
+        const hint = `${event.errorCode || ''} ${event.errorMessage || event.error || ''}`;
+        const legacyCutoff = (event.outcome === 'transport_error' || event.outcome === 'incomplete')
+            && Number.isFinite(ms) && (ms >= thresholds.streamCutoffHardMs
+                || (ms >= thresholds.streamCutoffMinMs
+                    && /ECONNRESET|CONNECTIONRESETERROR|STREAM_CUTOFF|BODY_TIMEOUT|TIMEOUT|ABORT/i.test(hint)));
+        if (legacyCutoff) counts.streamCutoff300sCount += 1;
+        // incomplete 已收到终态。传输层按有效时间标注的断流可早于旧时长阈值。
+        const blocked = blockedBeforeTransport(event);
+        const cutoff = !blocked && event.outcome === 'transport_error'
+            && (event.errorCode === 'STREAM_300S_CUTOFF' || legacyCutoff);
+        if (cutoff) counts.transportStreamCutoff300sCount += 1;
+        const stage = String(event.stage || '');
+        if (!/reader/i.test(stage)) continue;
+        counts.readerRequests += 1;
+        const repair = /repair/i.test(stage);
+        // 历史指标保留旧 attempt 语义，不能用 contentAttempt 推断传输重试。
+        if (event.outcome !== 'completed' || repair || (Number.isInteger(event.attempt) && event.attempt > 1)) {
+            counts.readerRetries += 1;
+        }
+        if (blocked) {
+            counts.readerBlockedBeforeTransport += 1;
+            continue;
+        }
+        if (!Number.isSafeInteger(event.transportAttempt) || event.transportAttempt < 1) {
+            counts.readerUnknownTransportAttempts += 1;
+        } else if (event.transportAttempt > 1) {
+            counts.readerTransportRetries += 1;
+        }
+        if (repair) {
+            counts.readerRepairRequests += 1;
+            if (event.outcome === 'completed') counts.readerRepairCompleted += 1;
+        }
+        if (cutoff) counts.readerStreamCutoff300sCount += 1;
+    }
+    return counts;
+}
+
+function formatReaderDiagnostics(d) {
+    const allStages = d.transportStreamCutoff300sCount == null
+        ? '' : `全阶段疑似300s断流=${d.transportStreamCutoff300sCount} | `;
+    const unknown = d.readerUnknownTransportAttempts
+        ? `（另有 ${d.readerUnknownTransportAttempts} 条传输序号未知）` : '';
+    return `${allStages}Reader 分项（可重叠） 传输重试=${d.readerTransportRetries}${unknown}`
+        + ` | 修复请求=${d.readerRepairRequests}（完成响应=${d.readerRepairCompleted}）`
+        + ` | 疑似300s断流=${d.readerStreamCutoff300sCount} | 发送前拦截=${d.readerBlockedBeforeTransport}`;
+}
+
+function accumulate(bucket, event) {
+    const blocked = blockedBeforeTransport(event);
     bucket.requests += 1;
     if (blocked) bucket.blockedBeforeTransport += 1;
     else if (event.outcome === 'completed') bucket.completed += 1;
@@ -394,6 +458,7 @@ function buildScorecard(events, { dates, source, workflow = null }) {
         source,
         ...(workflow ? { workflow } : {}),
         totals: finalizeBucket(overall),
+        diagnostics: summarizeRequestDiagnostics(events),
         byStage: Object.fromEntries(
             [...byStage.entries()]
                 .sort((a, b) => b[1].requests - a[1].requests || a[0].localeCompare(b[0]))
@@ -419,6 +484,9 @@ function formatTextScorecard(card) {
         `输入 Token: ${t.inputTokens.toLocaleString('en-US')} | 缓存命中: ${t.cachedInputTokens.toLocaleString('en-US')} (${fmtPct(t.cacheHitRatePct)})`,
         `输出 Token: ${t.outputTokens.toLocaleString('en-US')} | 思考占比: ${t.reasoningTokens.toLocaleString('en-US')} (${fmtPct(t.reasoningSharePct)}) | P50=${fmtMs(t.p50DurationMs)} P95=${fmtMs(t.p95DurationMs)}`
     ];
+    if (card.diagnostics) {
+        lines.push(formatReaderDiagnostics(card.diagnostics));
+    }
     const acctEntries = Object.entries(card.observedAccountDistribution || {});
     if (acctEntries.length > 0) {
         lines.push(`匿名账号分布: ${acctEntries.map(([slot, cnt]) => `${slot}=${cnt}`).join(', ')}`);
@@ -507,6 +575,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics,
     VALID_WORKFLOWS,
     classifyEventWorkflow,
     main,

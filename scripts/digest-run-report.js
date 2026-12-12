@@ -518,9 +518,9 @@ function analysisFailureMessage({
     return `深度分析集合未精确覆盖筛选结果：还缺 ${missing} 篇`;
 }
 
+const { CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics } = require('./digest-scorecard.js');
 const SCORECARD_THRESHOLDS = Object.freeze({
-    streamCutoffMinMs: 290_000,
-    streamCutoffHardMs: 295_000,
+    ...CUTOFF_THRESHOLDS,
     readerRetryRateWarnPct: 25,
     readerMinRequests: 2,
     accountSkewMaxShareWarnPct: 75,
@@ -597,9 +597,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
             source,
             requests: 0,
             completed: 0,
-            streamCutoff300sCount: 0,
-            readerRequests: 0,
-            readerRetries: 0,
+            ...summarizeRequestDiagnostics([]),
             readerRetryRatePct: null,
             accountPoolSkew: null,
             papersLedgerBytes,
@@ -609,34 +607,13 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
     }
 
     let completed = 0;
-    let streamCutoff300sCount = 0;
-    let readerRequests = 0;
-    let readerRetries = 0;
+    const diagnostics = summarizeRequestDiagnostics(events, thresholds);
+    const { transportStreamCutoff300sCount, readerRequests, readerRetries } = diagnostics;
     const byAccountRaw = new Map();
 
     for (const ev of events) {
         if (!ev || typeof ev !== 'object') continue;
         if (ev.outcome === 'completed') completed += 1;
-
-        const durationMs = Number(ev.durationMs);
-        const errorHint = `${String(ev.errorCode || '')} ${String(ev.errorMessage || ev.error || '')}`;
-        const isCutoffOutcome = ev.outcome === 'transport_error' || ev.outcome === 'incomplete';
-        if (isCutoffOutcome && Number.isFinite(durationMs) && (
-            durationMs >= thresholds.streamCutoffHardMs
-            || (durationMs >= thresholds.streamCutoffMinMs
-                && /ECONNRESET|CONNECTIONRESETERROR|STREAM_CUTOFF|BODY_TIMEOUT|TIMEOUT|ABORT/i.test(errorHint))
-        )) {
-            streamCutoff300sCount += 1;
-        }
-
-        const stage = String(ev.stage || '');
-        if (/reader/i.test(stage)) {
-            readerRequests += 1;
-            const isRetry = ev.outcome !== 'completed'
-                || /repair/i.test(stage)
-                || (Number.isInteger(ev.attempt) && ev.attempt > 1);
-            if (isRetry) readerRetries += 1;
-        }
 
         if (typeof ev.accountId === 'string' && /^[a-f0-9]{64}$/i.test(ev.accountId)) {
             const key = ev.accountId.toLowerCase();
@@ -644,10 +621,10 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
         }
     }
 
-    if (streamCutoff300sCount > 0) {
+    if (transportStreamCutoff300sCount > 0) {
         warnings.push({
             code: 'stream_cutoff_300s',
-            message: `检测到 ${streamCutoff300sCount} 次疑似 300s 流式断流（请检查代理超时、SSE 心跳或分段推理开销）`
+            message: `检测到 ${transportStreamCutoff300sCount} 次疑似 300s 流式断流（请检查代理超时、SSE 心跳或分段推理开销）`
         });
     }
 
@@ -659,7 +636,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
         && readerRetryRatePct >= thresholds.readerRetryRateWarnPct) {
         warnings.push({
             code: 'reader_retry_rate_high',
-            message: `Reader 重试率偏高 ${readerRetryRatePct}%（${readerRetries}/${readerRequests}，请检查表格/来源校验回归）`
+            message: `Reader 历史综合占比偏高 ${readerRetryRatePct}%（${readerRetries}/${readerRequests}，含修复、未完成或旧 attempt > 1 的记录，每条只计一次）`
         });
     }
 
@@ -705,9 +682,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
         source,
         requests: events.length,
         completed,
-        streamCutoff300sCount,
-        readerRequests,
-        readerRetries,
+        ...diagnostics,
         readerRetryRatePct,
         accountPoolSkew,
         papersLedgerBytes,
@@ -1181,6 +1156,11 @@ function formatDigestRunSummary(report) {
             ? 'N/A'
             : `${sc.papersLedgerMb}MB`;
         lines.push(`  记分卡 请求=${sc.requests ?? 0} | 300s断流=${sc.streamCutoff300sCount ?? 0} | Reader重试率=${retryText} | 账号最高占比=${skewText} | papers.json=${ledgerText}`);
+        // 保留上方旧摘要整行，供已有文本解析器读取。
+        if (sc.readerRetryRatePct != null) {
+            lines.push('  旧口径说明：300s断流可能包含长输出截断，也可能漏计较早断流。Reader重试率合并修复、未完成或旧 attempt > 1 的记录，每条只计一次。');
+        }
+        if (sc.telemetryAvailable && sc.readerTransportRetries != null) lines.push(`  ${formatReaderDiagnostics(sc)}`);
         for (const warning of sc.warnings || []) {
             lines.push(`  记分卡告警 [${warning.code}]: ${warning.message}`);
         }

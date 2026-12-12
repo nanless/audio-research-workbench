@@ -67,6 +67,50 @@ describe('digest-run-report 紧凑记分卡回归摘要与告警', () => {
         assert.doesNotMatch(text, new RegExp(ACCT_B));
     });
 
+    it('保留旧指标与阈值覆盖，缺传输序号时提示未知，旧报告不补造分项', () => {
+        const events = [
+            { stage: 'apiReaderArticle', outcome: 'transport_error', durationMs: 200000, errorCode: 'TIMEOUT' },
+            { stage: 'apiReaderArticle', outcome: 'completed', transportAttempt: 2 },
+            { stage: 'apiReaderRepair', outcome: 'completed', transportAttempt: 1 },
+            { stage: 'apiReaderRepair', outcome: 'transport_error', transportAttempt: 2,
+                errorCode: 'READER_EXPLICIT_ROUND_BUDGET_EXHAUSTED' }
+        ];
+        const summary = buildCompactScorecardSummary('2026-12-11', {
+            events, papersBytes: 0, thresholds: { streamCutoffMinMs: 200000 }
+        });
+        assert.equal(summary.readerRetryRatePct, 75);
+        assert.equal(summary.readerRetries, 3);
+        assert.equal(summary.readerUnknownTransportAttempts, 1);
+        assert.equal(summary.streamCutoff300sCount, 1);
+        const text = formatDigestRunSummary(sampleReportWithScorecard(summary));
+        assert.match(text, /传输重试=1（另有 1 条传输序号未知）.*修复请求=1.*疑似300s断流=1.*发送前拦截=1/);
+        const old = { available: true, telemetryAvailable: true, readerRetries: 3, readerRequests: 4, readerRetryRatePct: 75 };
+        const oldText = formatDigestRunSummary(sampleReportWithScorecard(old));
+        assert.match(oldText, /旧口径说明.*Reader重试率合并修复、未完成/);
+        assert.match(oldText, /75% \(3\/4\)/);
+        assert.doesNotMatch(oldText, /Reader 分项|undefined/);
+    });
+
+    it('新告警排除纯截断和本地拦截，区分全阶段与 Reader 的提前断流', () => {
+        const summarize = events => buildCompactScorecardSummary('2026-12-11', { events, papersBytes: 0 });
+        const reader = { stage: 'apiReaderArticle', transportAttempt: 1 };
+        const truncated = summarize([{ ...reader, outcome: 'incomplete', durationMs: 301000 }]);
+        assert.equal(truncated.streamCutoff300sCount, 1);
+        assert.equal(truncated.transportStreamCutoff300sCount, 0);
+        assert.equal(truncated.readerStreamCutoff300sCount, 0);
+        assert.ok(!truncated.warnings.some(w => w.code === 'stream_cutoff_300s'));
+        assert.match(formatDigestRunSummary(sampleReportWithScorecard(truncated)), /全阶段疑似300s断流=0/);
+
+        const early = { ...reader, outcome: 'transport_error', errorCode: 'STREAM_300S_CUTOFF', durationMs: 275000 };
+        const summary = summarize([early, { ...early, stage: 'primaryAnalysis' },
+            { ...early, transportStarted: false }, { ...early, errorCode: 'ECONNRESET' }]);
+        assert.equal(summary.streamCutoff300sCount, 0);
+        assert.equal(summary.transportStreamCutoff300sCount, 2);
+        assert.equal(summary.readerStreamCutoff300sCount, 1);
+        assert.match(summary.warnings.find(w => w.code === 'stream_cutoff_300s').message, /检测到 2 次/);
+        assert.match(formatDigestRunSummary(sampleReportWithScorecard(summary)), /全阶段疑似300s断流=2/);
+    });
+
     it('精准触发 300s 断流、高 Reader 重试率、账号池偏斜与 papers.json > 30 MB 全部 4 类告警且绝不泄露原始凭据指纹', () => {
         const events = [
             // 2 次 300s 断流（含 1 次 ECONNRESET @ 300.2s 与 1 次 incomplete @ 298s）

@@ -482,3 +482,42 @@ test('digest-scorecard: acct#1..N anonymization hides raw accountId fingerprints
     }
     assert.match(formatted, /匿名账号分布: acct#1=4, acct#2=2, acct#3=1/);
 });
+
+test('digest-scorecard: 传输重试、修复与疑似断流可重叠，内容轮次和本地拦截不算传输重试', () => {
+    const article = { stage: 'apiReaderArticle', outcome: 'completed', transportAttempt: 1 };
+    const repair = { ...article, stage: 'apiReaderRepair' };
+    const cutoff = { outcome: 'transport_error', durationMs: 300100 };
+    const events = [
+        { ...article, contentAttempt: 3 },
+        { ...article, attempt: 2 },
+        { ...article, ...cutoff },
+        { ...repair, transportAttempt: 2, ...cutoff },
+        { ...repair, contentAttempt: 2 },
+        { ...repair, transportAttempt: 2, outcome: 'blocked_before_transport' },
+        { stage: 'primaryAnalysis', ...cutoff }
+    ];
+    const card = scorecard.buildScorecard(events, { dates: ['2026-12-11'], source: 'fixture' });
+    assert.deepEqual(card.diagnostics, {
+        streamCutoff300sCount: 3, transportStreamCutoff300sCount: 3,
+        readerRequests: 6, readerRetries: 5,
+        readerTransportRetries: 1, readerUnknownTransportAttempts: 0,
+        readerRepairRequests: 2, readerRepairCompleted: 1,
+        readerBlockedBeforeTransport: 1, readerStreamCutoff300sCount: 2
+    });
+    assert.match(scorecard.formatTextScorecard(card), /传输重试=1 .*修复请求=2.*疑似300s断流=2/);
+    delete card.diagnostics;
+    assert.doesNotMatch(scorecard.formatTextScorecard(card), /Reader 分项/);
+});
+
+test('digest-scorecard: 长输出截断与明确的提前断流分别计数，历史口径不变', () => {
+    const reader = { stage: 'apiReaderArticle', transportAttempt: 1 };
+    const truncated = { ...reader, outcome: 'incomplete', durationMs: 320000 };
+    const early = { ...reader, outcome: 'transport_error', errorCode: 'STREAM_300S_CUTOFF' };
+    const events = [truncated, { ...early, durationMs: 270000 }, { ...early, durationMs: 294999 }];
+    const card = scorecard.buildScorecard(events, { dates: ['2026-12-11'], source: 'fixture' });
+    assert.equal(card.totals.incomplete, 1);
+    assert.equal(card.diagnostics.streamCutoff300sCount, 1);
+    assert.equal(card.diagnostics.readerStreamCutoff300sCount, 2);
+    assert.equal(card.diagnostics.transportStreamCutoff300sCount, 2);
+    assert.match(scorecard.formatTextScorecard(card), /全阶段疑似300s断流=2/);
+});
