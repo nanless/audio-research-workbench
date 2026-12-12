@@ -537,7 +537,29 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
             }
             let localSnapshotOpened = result["localSnapshotOpened"] as? Bool == true
             row["status"]=(result["status"] as? String=="partial" || (result["isStale"] as? Bool==true && !localSnapshotOpened)) ? "partial":"complete";row["message"]=result["readOnly"] as? Bool==true ? (result["warning"] as? String ?? "旧记录账号未绑定，本次仅只读回读，未继续写入") : localSnapshotOpened ? "已打开本机核验快照" : result["isStale"] as? Bool==true ? "当前来源复验失败，保留可读旧缓存，请核对提示":"操作已结束，请查看实际结果";row["result"]=result.filter{["status","archiveID","parentKey","retryable","reused","sha256","paperCount","recordCount","identity","title","readOnly","warning"].contains($0.key)};row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");return result
-        } catch {jobs[identifier]=nil;row=(store.value["jobs"] as? [[String:Any]])?.first{$0["id"] as? String==identifier} ?? row;row["status"]=(task.isCancelled || error is CancellationError || error is DesktopOperationCancelled) ? "cancelled":"failed";row["message"]=error is CancellationError ? "已取消；已完成的步骤和原材料保留。":(command.hasPrefix("cloud.") || command=="app.export" ? command+" · "+String((error as NSError).code) : error.localizedDescription);row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");throw error}
+        } catch {jobs[identifier]=nil;row=(store.value["jobs"] as? [[String:Any]])?.first{$0["id"] as? String==identifier} ?? row;row["status"]=(task.isCancelled || error is CancellationError || error is DesktopOperationCancelled) ? "cancelled":"failed"
+            // Keep fixed export messages useful without persisting paths or arbitrary error text.
+            let redacted=command+" · "+String((error as NSError).code)
+            if error is CancellationError {
+                row["message"]="已取消；已完成的步骤和原材料保留。"
+            } else if command=="app.export" {
+                switch error {
+                case is DesktopOperationCancelled:
+                    row["message"]="已取消导出"
+                case DesktopError.message(let text) where [
+                    "已取消导出","来源核验失败，未写入","论文已切换，导出未写入",
+                    "论文已切换，未保存其他论文的导出","请先打开当前原文 PDF"
+                ].contains(text):
+                    row["message"]=text
+                case let io as CocoaError where io.code == .fileWriteOutOfSpace:
+                    row["message"]=CocoaError(.fileWriteOutOfSpace).localizedDescription
+                default:
+                    row["message"]=redacted
+                }
+            } else {
+                row["message"]=isCloud ? redacted : error.localizedDescription
+            }
+            row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");throw error}
     }
     func recordProgress(id:String,update:[String:Any]) {
         guard var row=(store.value["jobs"] as? [[String:Any]])?.first(where:{$0["id"] as? String==id}) else{return}

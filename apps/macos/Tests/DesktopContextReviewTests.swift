@@ -81,7 +81,8 @@ actor ContextPublishedFixture {
   check(cancelledOperations==0,"cancellation before first queued model operation prevents operation entry")
   app.terminationPending=false
   // Exact same PDF bytes may be assigned a different published revision identity.
-  let resolved=realpath(dir.path,nil)!;app.directory=URL(fileURLWithPath:String(cString:resolved));free(resolved)
+  // Match openPDF's Foundation path spelling for temporary roots (/private/tmp and /tmp).
+  app.directory=dir.resolvingSymlinksInPath()
   let seed=URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("prototypes/macos-research")
   app.library=try LibraryService(dataDirectory:app.directory,seedDirectory:seed,transport:{_,_ in throw URLError(.notConnectedToInternet)})
   let bytes=try Data(contentsOf:seed.appendingPathComponent("assets/micla-2610.27491v1.pdf")),sameDocument=PDFDocument(data:bytes)!

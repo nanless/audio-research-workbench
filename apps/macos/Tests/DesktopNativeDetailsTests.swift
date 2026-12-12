@@ -127,6 +127,14 @@ private struct NativeDetailNoCredentials:ZoteroCredentialStore {
         let row=(app.store.value["jobs"] as? [[String:Any]] ?? []).first{$0["id"] as? String==identifier}
         try check(row?["status"] as? String=="failed" && row?["message"] as? String==issue.localizedDescription && row?["result"]==nil,"actual job keeps ordinary "+name+" error failed without parsing cancellation words")
     }
+    for issue in [DesktopError.message("已取消导出 /synthetic/PRIVATE-MARK") as Error,
+                  CocoaError(.fileWriteOutOfSpace,userInfo:[NSLocalizedDescriptionKey:"PRIVATE-MARK"])] {
+        let identifier=UUID().uuidString
+        do{_=try await app.runJob("app.export",payload:[:],identifier:identifier){_ in throw issue}}catch{}
+        let row=(app.store.value["jobs"] as? [[String:Any]] ?? []).first{$0["id"] as? String==identifier}
+        try check(row?["status"] as? String=="failed" && (row?["message"] as? String)?.contains("PRIVATE-MARK")==false,
+                  "export failures never persist injected path or provider detail")
+    }
     do{_=try await app.runJob("app.export",payload:[:],identifier:"genuine-task-cancel"){_ in throw CancellationError()}}catch{}
     try check((app.store.value["jobs"] as? [[String:Any]] ?? []).first{$0["id"] as? String=="genuine-task-cancel"}?["status"] as? String=="cancelled","genuine Swift task cancellation still records cancelled")
     let (zotero,zoteroID)=try await show(.zotero)
