@@ -51,18 +51,46 @@ class PublishedWorkbenchTimingInstrumentedTest {
   val instrumentation=InstrumentationRegistry.getInstrumentation()
   val device=androidx.test.uiautomator.UiDevice.getInstance(instrumentation)
   require(device.executeShellCommand("getprop ro.boot.qemu.avd_name").trim()=="PaperDigest_QA_API35")
-  compose.waitUntil(60000){root.state.value.catalogSummary.optInt("recordCount")>1000&&root.state.value.aggregate.catalog!=null}
+  // Controller creation runs on Dispatchers.IO. Include it in the original
+  // readiness budget before reading the application's lateinit property.
+  val deadline=SystemClock.elapsedRealtime()+60000
+  runBlocking { kotlinx.coroutines.withTimeout(60000L) {
+   (instrumentation.targetContext.applicationContext as PaperDigestApplication).awaitController()
+  } }
+  compose.waitUntil((deadline-SystemClock.elapsedRealtime()).coerceAtLeast(1L)){
+   root.state.value.catalogSummary.optInt("recordCount")>1000&&root.state.value.aggregate.catalog!=null
+  }
   val catalog=root.state.value.aggregate.catalog!!
   val daily=catalog.records.filter{it.kind=="daily"}.maxBy{it.displayDate.orEmpty()}
   val results=JSONObject().put("contract","published-workbench-native-timing-v1").put("manifestSHA256",catalog.snapshotSHA256)
    .put("records",root.state.value.catalogSummary.optInt("recordCount")).put("aggregatePages",catalog.records.size).put("pageID",daily.id)
   val phaseOnly=InstrumentationRegistry.getArguments().getString("publishedWorkbenchPhaseOnly")=="true"
+  results.put("controllerAndCatalogReadyMs",60000L+SystemClock.elapsedRealtime()-deadline)
   val samples=JSONArray();results.put("samples",samples)
   val oldIdle=Configurator.getInstance().waitForIdleTimeout
   val oldOffline=root.state.value.settings.optBoolean("offlineMode")
   val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
   fun save(){File(compose.activity.getExternalFilesDir("qa"),"workbench-native-timing.json").writeText(results.toString(2))}
   val maintenance=root.javaClass.getDeclaredField("maintenance").apply{isAccessible=true}.get(root) as Mutex
+  val library=root.javaClass.getDeclaredField("library").apply{isAccessible=true}.get(root) as CatalogRepository
+  val prepare=InstrumentationRegistry.getArguments().getString("preparePublishedTiming")=="true"
+  // The newest daily changes. Use its actual same-site link and native identity,
+  // never a paper ID left over from an earlier release.
+  val targetPaper=runBlocking { withContext(Dispatchers.IO) {
+   val existing=library.aggregateSavedSelection(daily.id)?.document
+   if(prepare) check(!oldOffline) { "关闭离线模式后才能准备真实计时样本" }
+   val bytes=existing ?: if(prepare) library.aggregateDocument(daily.id)
+     else error("请先保存最新日更和其中的导读，再运行离线计时")
+   val view=AggregateDocumentView.verified(bytes,daily,true)
+   val links=AggregateLinkTable.derive(view)
+   val papers=root.state.value.papers.associateBy { it.blogURL.removeSuffix("/") }
+   val paper=(0..2048).asSequence().mapNotNull(links::href).mapNotNull { href ->
+    papers[href.removeSuffix("/")]?.takeIf { AggregateLinkRouting.samePage(href,it.blogURL,daily.sourceURL) }
+   }.firstOrNull() ?: error("最新日更缺少可核验的单篇链接")
+   if(prepare) library.article(paper)
+   paper
+  } }
+  results.put("preparedBeforeTiming",prepare).put("paperID",targetPaper.id)
   val browser=root.javaClass.declaredMethods.first{it.returnType==AggregateBrowser::class.java&&it.parameterTypes.isEmpty()}.apply{isAccessible=true}.invoke(root) as AggregateBrowser
   val portField=browser.javaClass.getDeclaredField("port").apply{isAccessible=true}
   val claimField=browser.javaClass.getDeclaredField("claimReading").apply{isAccessible=true}
@@ -137,7 +165,6 @@ class PublishedWorkbenchTimingInstrumentedTest {
    }
    // Read-only CPU diagnostic against the same Application-owned repository and maintenance mutex.
    runBlocking{root.execute("settings.save",obj("changes" to obj("offlineMode" to true)))}
-   val library=root.javaClass.getDeclaredField("library").apply{isAccessible=true}.get(root) as CatalogRepository
    val reads=JSONArray();results.put("nativeCombinedReads",reads)
    repeat(if(phaseOnly)0 else 3){
     val sample=runBlocking{withContext(Dispatchers.IO){maintenance.withLock {
@@ -166,12 +193,13 @@ class PublishedWorkbenchTimingInstrumentedTest {
      AggregateLinkTable.derive(view);phase("linksMs")
     }
     phase("scopeExitMs")
-    val paper=root.state.value.papers.firstOrNull{it.id=="arxiv:2610.37906"}
-    if(paper!=null){
+    val paper=targetPaper
+    run {
      val view=requireNotNull(selectedView)
      val table=AggregateLinkTable.derive(view)
      val href=(0..2048).mapNotNull{table.href(it)}.firstOrNull{AggregateLinkRouting.samePage(it,paper.blogURL,view.descriptor.sourceURL)}?:error("The real current document has no link to this paper")
-     mark=SystemClock.elapsedRealtime();library.aggregateLink(view,href);phase("actualPaperLinkMs")
+     mark=SystemClock.elapsedRealtime();val linked=library.aggregateLink(view,href);phase("actualPaperLinkMs")
+     check(linked is com.nanless.paperdigest.data.AggregateLinkDestination.PublishedPaper && linked.paper.id==paper.id)
      mark=SystemClock.elapsedRealtime();val cached=library.article(paper);phase("offlineCachedArticleMs")
      row.put("cachedArticleCompleteOffline",cached.completeOffline).put("cachedArticleStale",cached.isStale).put("articleResources",cached.resources.size).put("articleMissingResources",cached.resources.count{it.localPath==null||it.sha256==null})
     }

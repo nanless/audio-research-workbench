@@ -70,6 +70,16 @@
 
 API 28、API 35 是 Android 系统接口级别，不是应用版本号。模拟器能重复检查指定系统和窗口条件，但不能替代各品牌实体设备的后台、电源与文件提供方行为。下表汇总不同历史批次的证据；当前版本的检查范围以页首和该版发行记录为准。
 
+## 在隔离模拟器复核当前源码
+
+在仓库根目录运行 `bash apps/android/test.sh --device "$ANDROID_SERIAL"`。先确认序列号只对应专用测试设备。模拟器名称须为 `PaperDigest_QA_API35` 或 `PaperDigest_QA_API28`。使用合成资料和公开论文，保留已装应用与本轮证据，避免把真实研究库带入会写入笔记、保存文件或恢复备份的测试。
+
+- 验证 `RootFreshStudyInstrumentedTest` 前，在专用设备的应用设置中选择「阅读」，打开离线模式，等待应用撤销自身的后台同步。其他任务未结束时停止，不能替用户取消任务。
+- 验证真实目录时，先关闭离线模式。用 `RealWorkspaceInstrumentedTest` 的 `realPublishedCatalogSyncRecordsActualCountAndManifestWithoutModels` 核对发布清单、快照摘要、导读数和去重后的论文数。若测试要求专用服务账号而设备未配置，记录为缺少前置条件，不能代填。
+- 在已同步的 API 35 专用设备上，单独选择 `PublishedWorkbenchTimingInstrumentedTest` 并传入测试参数 `publishedWorkbenchTiming=true`。首次准备最新一期汇总和对应单篇时可加 `preparePublishedTiming=true`。这一步需要联网，会读取和缓存公开页面。后续测量省略该参数，使用相同的目录快照和已保存材料。
+
+计时报告 `workbench-native-timing.json` 位于应用外部文件目录下的 `qa/`。先核对快照、汇总和论文编号。分别报告控制器与目录就绪、正文可读和首帧显示的耗时。准备材料的时间不计入阅读延迟。模拟器的调试包结果不能用作正式签名包或真机升级的签收证明。
+
 ## 验证范围
 
 | 功能 | 实际完成范围 |
