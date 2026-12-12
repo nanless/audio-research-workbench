@@ -31,8 +31,8 @@ function parseArgs(args) {
     return { command, runName: rest[1], ledgerName: rest[3] };
 }
 
-function safeRuntimeFile(root, name) {
-    if (typeof root !== 'string' || !path.isAbsolute(root) || !SAFE_JSON_NAME.test(String(name || ''))) {
+function checkedDirectory(root) {
+    if (typeof root !== 'string' || !path.isAbsolute(root)) {
         throw new Error('会议运行目录和文件名不合法：目录要写成绝对路径，文件名要是不带子目录的 JSON 名');
     }
     const safeRoot = path.resolve(root);
@@ -40,16 +40,39 @@ function safeRuntimeFile(root, name) {
     if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(safeRoot) !== safeRoot) {
         throw new Error(`Unsafe conference runtime directory: ${safeRoot}`);
     }
+    return safeRoot;
+}
+
+function safeRuntimeFile(root, name) {
+    if (!SAFE_JSON_NAME.test(String(name || ''))) throw new Error('会议运行文件名不合法');
+    const safeRoot = checkedDirectory(root);
     const target = path.resolve(safeRoot, name);
     if (path.dirname(target) !== safeRoot) throw new Error(`会议运行文件名越出配置目录：${name} 解析后不在 ${safeRoot} 里`);
     return target;
+}
+
+function resolveSourceRoot(sourceRoot, ledgerName, ledger) {
+    const prefix = ledgerName.match(/-([a-f0-9]{12})-ledger\.json$/)?.[1];
+    if (!prefix) return sourceRoot;
+    const root = checkedDirectory(sourceRoot);
+    const matches = fs.readdirSync(root).filter(name =>
+        /^generation-[a-f0-9]{64}$/.test(name) && name.startsWith('generation-' + prefix));
+    if (matches.length === 1) return path.join(root, matches[0]);
+    const legacyDir = `${ledger.conference.id}-${ledger.conference.year}/`;
+    if (!matches.length && ledger.version === 'conference-source-ledger-v1'
+        && ledger.members.every(member =>
+            member.provenance?.text?.extractor === 'audio-paper-digest-conference-text'
+            && member.provenance?.artifacts?.extractor === 'audio-paper-digest-conference-text'
+            && ['metadataFile', 'pdfFile', 'textFile', 'artifactsFile']
+                .every(key => member[key]?.startsWith(legacyDir)))) return root;
+    throw new Error(`会议账本需要唯一来源代次 generation-${prefix}，实际匹配 ${matches.length} 个`);
 }
 
 function validateLedgerFile({ ledgerDirectory, sourceRoot, ledgerName, verifyFiles = false }) {
     const filename = safeRuntimeFile(ledgerDirectory, ledgerName);
     const ledgerHandle = ledgerApi.loadLedgerHandle(filename);
     const { ledger, ledgerSha256 } = ledgerApi.ledgerHandleSnapshot(ledgerHandle);
-    if (verifyFiles) ledgerApi.verifyMemberFiles(ledger, sourceRoot);
+    if (verifyFiles) ledgerApi.verifyMemberFiles(ledger, resolveSourceRoot(sourceRoot, ledgerName, ledger));
     return {
         kind: 'conference-source-ledger', conference: ledger.conference.id, year: ledger.conference.year,
         members: ledger.members.length, ledgerSha256, filesVerified: verifyFiles

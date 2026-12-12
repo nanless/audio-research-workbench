@@ -59,3 +59,38 @@ test('会议命令行只校验配置根目录之下的账目文件和运行文�
     fs.symlinkSync(path.join(ledgerDirectory, 'icassp-2026.json'), path.join(ledgerDirectory, 'link.json'));
     assert.throws(() => validateLedgerFile({ ledgerDirectory, sourceRoot, ledgerName: 'link.json' }));
 });
+
+test('会议账本按唯一代次核验全部文件，拒绝同前缀冲突和内容篡改', t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-generation-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const prefix = '123456abcdef';
+    const generation = path.join(root, 'generation-' + prefix.padEnd(64, 'a'));
+    const ledgerName = 'icassp-2026-' + prefix + '-ledger.json';
+    const ledger = createLedger({ id: 'icassp-2026', year: 2026 }, [fixtureMember(generation)]);
+    writeLedger(path.join(root, ledgerName), ledger);
+    const check = () => validateLedgerFile({ ledgerDirectory: root, sourceRoot: root, ledgerName, verifyFiles: true });
+    assert.equal(check().filesVerified, true);
+    fixtureMember(root);
+    fs.writeFileSync(path.join(generation, 'pdf/1001.pdf'), 'changed');
+    assert.throws(check, /SHA-256 mismatch/);
+    fs.mkdirSync(path.join(root, 'generation-' + prefix.padEnd(64, 'b')));
+    assert.throws(check, /实际匹配 2 个/);
+});
+
+test('分代账本缺失代次时不借用根目录副本，拒绝符号链接和非目录', t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-generation-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const ledgerName = 'icassp-2026-aaaaaaaaaaaa-ledger.json';
+    const ledger = createLedger({ id: 'icassp-2026', year: 2026 }, [fixtureMember(root)]);
+    writeLedger(path.join(root, ledgerName), ledger);
+    const opts = { ledgerDirectory: root, sourceRoot: root, ledgerName };
+    assert.equal(validateLedgerFile(opts).filesVerified, false);
+    const verify = () => validateLedgerFile({ ...opts, verifyFiles: true });
+    assert.throws(verify, /实际匹配 0 个/);
+    const generation = path.join(root, 'generation-' + 'a'.repeat(64));
+    fs.symlinkSync(root, generation);
+    assert.throws(verify, /Unsafe ledger source root/);
+    fs.unlinkSync(generation);
+    fs.writeFileSync(generation, 'invalid');
+    assert.throws(verify, /Unsafe ledger source root/);
+});
