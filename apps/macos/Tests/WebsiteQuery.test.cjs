@@ -35,3 +35,17 @@ for(const item of fixture.appIntegrationCases)test('Mac provider extension: '+it
  index.prepare(papers,{query:item.query,filters:item.ordinaryFilters,extraIDs});assert.deepEqual([...index.matching(item.filters)],item.expected.groupKeys);
  const guides=papers.flatMap(paper=>{const matching=index.guides(paper).filter(guide=>guide.matched).map(guide=>guide.row.permalink);return matching.length?[{groupKey:paper.id,permalinks:matching}]:[];});assert.deepEqual(guides,item.expected.matchingGuides);
 });
+
+test('matched guide uses Android ordinal URL ties, newer date and matching default priority',async()=>{
+ const {matchingGuide}=await import('../Resources/library-ui.js');
+ const base='https://example.org/',links=['a_b','a-b','z','default'].map(x=>base+x);
+ const paper={blogURL:links[3],appearances:links};
+ const row=(permalink,date='2026-12-10',matched=true)=>({matched,row:{permalink,date}});
+ const candidates=[row(links[0]),row(links[1]),row(links[2],'2026-12-09'),row(links[3],undefined,false)];
+ for(const order of [candidates,[...candidates].reverse()]){
+   assert.equal(matchingGuide(paper,order).url,links[1]);
+   assert.equal(matchingGuide(paper,[...order,row(links[2],'2026-12-11')]).url,links[2]);
+   assert.equal(matchingGuide(paper,[...order,row(links[3],'2026-01-01')]),null);
+   assert.equal(matchingGuide(paper,[row(base+'foreign'),row('https://other.example.org/a')]),null);
+ }
+});

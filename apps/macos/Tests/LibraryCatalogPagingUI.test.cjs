@@ -1,6 +1,44 @@
 const {chromium}=require('playwright'),assert=require('assert/strict'),fs=require('fs');
 const {server,installFixture}=require('./DesktopUI.test.cjs');let browser;
 (async()=>{try{await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));browser=await chromium.launch({headless:true,executablePath:process.env.PD_MAC_BROWSER||(fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined)});
+ const large=await browser.newPage({viewport:{width:1280,height:900}});
+ await installFixture(large,{});
+ await large.addInitScript(()=>{
+   if(window.top!==window)return;
+   const bridge=window.webkit.messageHandlers.desktop,send=bridge.postMessage,snapshotID='large-test';
+   window.largeOffsets=[];
+   bridge.postMessage=async message=>{
+     if(message.command==='library.status')return {snapshotID,paperCount:50000,recordCount:50000,syncedAt:'2026-11-01T00:00:00Z'};
+     if(message.command==='library.list'){
+       const {offset,limit}=message.payload;
+       largeOffsets.push(offset);
+       const papers=Array.from({length:Math.min(limit,50000-offset)},(_,i)=>offset+i===0?
+         {...window.__fixture.primary,citation:null}:
+         {id:'large:'+(offset+i),title:'Entry '+(offset+i),sourceKind:'arxiv',date:'2026-10-10',authors:[]});
+       return {snapshotID,offset:window.badPage&&offset===40000?39999:offset,total:50000,papers};
+     }
+     if(message.command==='library.tagIndex'){
+       await new Promise(resolve=>window.releaseTags=resolve);
+       return {snapshotID,papers:{}};
+     }
+     if(message.command==='library.paperDetail')return {snapshotID,paper:window.__fixture.primary};
+     return send(message);
+   };
+ });
+ await large.goto('http://127.0.0.1:'+server.address().port+'/');
+ await large.waitForFunction(()=>typeof releaseTags==='function');
+ assert.deepEqual(await large.evaluate(()=>largeOffsets),[0,10000,20000,30000,40000]);
+ await large.locator('.library-preview button').first().click();
+ await large.waitForFunction(()=>paperDigestArchiveHTML()?.paperID===__fixture.primary.id);
+ await large.evaluate(()=>releaseTags());
+ await large.waitForFunction(()=>document.querySelector('.library-preview').hidden);
+ await large.locator('[data-view=library]').click();
+ await large.waitForFunction(()=>document.querySelector('#result-count').innerText.includes('50,000'));
+ await large.evaluate(()=>{window.badPage=true;window.dispatchEvent(new CustomEvent('library.changed'));});
+ await large.waitForFunction(()=>document.querySelector('#library-catalog-status').innerText.includes('分页不完整'));
+ assert.match(await large.locator('#result-count').innerText(),/50,000/);
+ await large.close();
+ console.log('PASS 50000 rows, first preview opens before tags, wrong final offset retains catalog');
  const page=await browser.newPage({viewport:{width:1280,height:900}}),errors=[];page.on('pageerror',error=>errors.push(error.message));
  const papers=Array.from({length:10005},(_,i)=>({id:'synthetic:'+String(i).padStart(5,'0'),title:'Synthetic catalog '+i,titleZh:'明确合成目录 '+i,sourceKind:'arxiv',date:i===10004?'2099-01-01':'2026-10-31',authors:[],localRetained:i===10004}));
  await installFixture(page,{papers,initialPersonal:{favorites:[papers.at(-1).id],reading:[],notes:{},readingState:{},annotations:{},sessions:[]}});

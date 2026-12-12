@@ -4,6 +4,24 @@ const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp
 const fold = value => String(value ?? '').normalize('NFKC').normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase();
 const paperID = paper => paper.paperID || paper.id;
 const sourceLabel = kind => kind === 'arxiv' ? 'arXiv' : kind === 'conference' ? '正式会议' : kind === 'local' ? '本地 PDF' : '待核验来源';
+// Match Kotlin String.compareTo (UTF-16 code units), independent of the system locale.
+const ordinal=(a,b)=>a<b?-1:a>b?1:0;
+export function matchingGuide(paper,guides){
+  if(!paper.blogURL)return null;
+  let best=null;
+  for(const {row,matched} of guides){
+    if(!matched||!row?.permalink)continue;
+    try{
+      const base=new URL(paper.blogURL),url=new URL(row.permalink,base);
+      if(url.href===base.href)return null; // The matching default keeps its normal action.
+      if(url.protocol!=='https:'||url.username||url.password||url.origin!==base.origin||
+         !paper.appearances?.includes(url.href))continue;
+      const date=String(row.date||'');
+      if(!best||date>best.date||(date===best.date&&url.href<best.url))best={...row,date,url:url.href};
+    }catch{continue;}
+  }
+  return best;
+}
 function paperDetails(paper, expanded, classificationGuides=[]) {
   const method = typeof paper.method === 'string' && paper.method.trim() ? paper.method : '未提供方法';
   const authors = Array.isArray(paper.authors) ? paper.authors.filter(name => typeof name === 'string' && name.trim()) : [];
@@ -165,7 +183,9 @@ export function mountLibrary(app, {onVisibilityChange}={}) {
       catalogNotice.hidden=false;catalogRetry.hidden=true;catalogMessage.textContent='正在读取本机目录…';
       const [summary, first, snapshot] = await Promise.all([app.call('library.status', {}), app.call('library.list', {limit:10000,offset:0,compact:true}),app.call('personal.snapshot',{})]);
       if(generation!==refreshGeneration)return;
-      const rows=[...(first.papers||[])],total=first.total??rows.length,stamp=first.snapshotID;
+      if(!Array.isArray(first.papers)||(first.offset!==undefined&&first.offset!==0))
+        throw Error('本机目录首页不完整，上一份列表仍保留');
+      const rows=[...first.papers],total=first.total??rows.length,stamp=first.snapshotID;
       if(stamp!==undefined&&summary.snapshotID!==undefined&&stamp!==summary.snapshotID)throw new Error('目录摘要与列表发生变化，请重新读取；上一份列表仍保留');
       if(!Number.isSafeInteger(total)||total<rows.length||total>1000000)throw new Error('本机目录分页总数无效，上一份列表仍保留');
       if(rows.length<=total){
@@ -177,10 +197,10 @@ export function mountLibrary(app, {onVisibilityChange}={}) {
         const next=await app.call('library.list',{limit:10000,offset:rows.length,compact:true});
         if(generation!==refreshGeneration)return;
         if(next.total!==total || (stamp!==undefined&&next.snapshotID!==stamp))throw new Error('读取期间目录发生变化，请重新读取；上一份列表仍保留');
-        if(!Array.isArray(next.papers)||!next.papers.length||rows.length+next.papers.length>total)throw new Error('本机目录分页不完整，上一份列表仍保留');
+        if((next.offset!==undefined&&next.offset!==rows.length)||!Array.isArray(next.papers)||!next.papers.length||rows.length+next.papers.length>total)throw new Error('本机目录分页不完整，上一份列表仍保留');
         rows.push(...next.papers);
       }
-      if(new Set(rows.map(paperID)).size!==rows.length)throw new Error('本机目录分页身份重复，请重新读取；上一份列表仍保留');
+      if(rows.some(row=>!row||typeof paperID(row)!=="string"||!paperID(row).trim())||new Set(rows.map(paperID)).size!==rows.length)throw new Error('本机目录分页身份重复，请重新读取；上一份列表仍保留');
       if(generation!==refreshGeneration)return;
       const identity=first.websiteTaxonomyIdentity,taxonomyKey=identity&&typeof identity==='object'?[identity.snapshotContentSHA256||'',identity.versionsContentSHA256||''].join('|'):'';
       const evidence=stamp?await guideRecordsFor(stamp,taxonomyKey):null;
@@ -254,7 +274,23 @@ export function mountLibrary(app, {onVisibilityChange}={}) {
     matchingIDs=new Set(papers.map(paperID));
     const sort = $('sort').value;
     const relScores = sort === 'relevance' && tokens.length ? new Map(papers.map(p => [paperID(p), relevanceScore(p, {query, tokens, extraIDs, graph: favoriteTools.graph})])) : null;
-    papers.sort((a,b)=>sort==='relevance'&&relScores?(relScores.get(paperID(b))-relScores.get(paperID(a)))||(b.score??-Infinity)-(a.score??-Infinity)||(b.date||'').localeCompare(a.date||'')||paperID(a).localeCompare(paperID(b)):sort==='favorite-date'?(favoriteDate(personal(),paperID(b))?.getTime()??-Infinity)-(favoriteDate(personal(),paperID(a))?.getTime()??-Infinity)||paperID(a).localeCompare(paperID(b)):sort==='score'?(b.score??-Infinity)-(a.score??-Infinity)||a.id.localeCompare(b.id):sort==='title'?(a.titleZh||a.title).localeCompare(b.titleZh||b.title,'zh-CN')||a.id.localeCompare(b.id):(b.date||'').localeCompare(a.date||'')||a.id.localeCompare(b.id));
+    const alternatives=new Map();
+    for(const p of papers){
+      if(p.appearances?.length>1){
+        const guide=matchingGuide(p,favoriteTools.guides(p));
+        if(guide)alternatives.set(p,guide);
+      }
+    }
+    const displayed=p=>alternatives.get(p)||p;
+    const scoreValue=p=>{const raw=displayed(p).score;return raw==null||raw===''||!Number.isFinite(Number(raw))?-1:Number(raw);};
+    papers.sort((a,b)=>{
+      const byID=()=>ordinal(paperID(a),paperID(b));
+      if(sort==='favorite-date')return (favoriteDate(personal(),paperID(b))?.getTime()??-Infinity)-(favoriteDate(personal(),paperID(a))?.getTime()??-Infinity)||byID();
+      if(sort==='title')return (a.titleZh||a.title).localeCompare(b.titleZh||b.title,'zh-CN')||byID();
+      const relevance=relScores?relScores.get(paperID(b))-relScores.get(paperID(a)):0;
+      const byScore=sort==='score'||relScores?scoreValue(b)-scoreValue(a):0;
+      return relevance||byScore||ordinal(displayed(b).date||'',displayed(a).date||'')||byID();
+    });
     const pageCount = Math.max(1,Math.ceil(papers.length/pageSize)); page = Math.min(page,pageCount-1);
     const visible = papers.slice(page*pageSize,(page+1)*pageSize);
     $('library-title').textContent = {library:'全部论文',directions:'研究方向',today:'日更速递',conference:'会议论文集',favorites:'已收藏','reading-list':'待读'}[view];
@@ -278,12 +314,7 @@ export function mountLibrary(app, {onVisibilityChange}={}) {
       const savedAt=view==='favorites'?favoriteDate(personal(),id):null;
       const section=view==='favorites'&&sort==='favorite-date'?favoriteSection(savedAt,favoriteTools.grouping):null;
       const sectionHTML=section&&section!==previousSection?`<tr class="favorite-section"><th colspan="6">${escape(section)}</th></tr>`:'';previousSection=section;
-      const guideInfo=favoriteTools.guides(p),otherGuideMatch=!!p.blogURL&&guideInfo.some(info=>info.matched)&&!guideInfo.some(info=>{try{return info.matched&&new URL(info.row.permalink,p.blogURL).href===p.blogURL;}catch{return false;}});
-      const firstMatch=otherGuideMatch&&guideInfo.filter(g=>g.matched).map(g=>{
-        try{const url=new URL(g.row.permalink,p.blogURL),base=new URL(p.blogURL);
-          if(url.protocol==='https:'&&!url.username&&!url.password&&url.origin===base.origin&&p.appearances?.includes(url.href))return {...g.row,url:url.href};
-        }catch{}return null;
-      }).filter(Boolean).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||a.url.localeCompare(b.url))[0];
+      const guideInfo=favoriteTools.guides(p),firstMatch=alternatives.get(p),otherGuideMatch=!!firstMatch;
       const matchAction=firstMatch?'<button type="button" class="library-guide-action" data-library-guide="'+escape(firstMatch.url)+'">打开匹配导读 · '+escape(firstMatch.date||'日期未知')+' · '+escape(firstMatch.score??'未评分')+' 分</button>':'';
       const directionMeta=view==='directions'?`<div class="website-row-classification">${escape(favoriteTools.summary(p))}</div>`:'';
       const favoriteMeta=view==='favorites'?`<span class="favorite-row-meta">收藏时间：${savedAt?escape(savedAt.toLocaleString()):'未知（旧版未记录）'} · ${escape(favoriteTools.summary(p))}</span>`:'';

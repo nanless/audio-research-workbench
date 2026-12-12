@@ -1,7 +1,63 @@
 import Foundation
 
 @main struct DesktopStoreTests {
+    // The child creates its own fresh test library. Never accept a caller's library path.
+    @MainActor static func holdLease() throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("LeaseTests-"+UUID().uuidString)
+        let dir=root.appendingPathComponent("library")
+        let lock=try WorkspaceLease(directory:dir)
+        let writer=try DesktopStore(directory:dir)
+        _=try writer.saveNote(id:"a",text:"跨进程原稿",baseRevision:0)
+        withExtendedLifetime(lock) {
+            FileHandle.standardOutput.write(Data((root.path+"\n").utf8))
+            _=FileHandle.standardInput.readData(ofLength:1)
+        }
+    }
+    @MainActor static func processCompetition() throws {
+        let child=Process(),ready=Pipe(),control=Pipe()
+        child.executableURL=URL(fileURLWithPath:CommandLine.arguments[0])
+        child.arguments=["--hold-test-lease"]
+        child.standardOutput=ready
+        child.standardInput=control
+        try child.run()
+        defer { if child.isRunning { child.terminate();child.waitUntilExit() } }
+        let path=String(decoding:ready.fileHandleForReading.availableData,as:UTF8.self)
+        let root=URL(fileURLWithPath:String(path.dropLast()))
+        guard path.hasSuffix("\n"),root.lastPathComponent.hasPrefix("LeaseTests-"),
+              UUID(uuidString:String(root.lastPathComponent.dropFirst("LeaseTests-".count))) != nil,
+              root.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+                  FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        else {throw DesktopError.message("invalid lease fixture")}
+        defer {try? FileManager.default.removeItem(at:root)}
+        let dir=root.appendingPathComponent("library"),file=dir.appendingPathComponent("personal.json")
+        let before=try Data(contentsOf:file)
+        let lock=root.appendingPathComponent(".library.writer.lock")
+        let inode=try FileManager.default.attributesOfItem(atPath:lock.path)[.systemFileNumber] as? NSNumber
+        let other=try WorkspaceLease(directory:root.appendingPathComponent("other"))
+        defer {withExtendedLifetime(other){}}
+        for _ in 0..<100 {
+            do {
+                let duplicate=try WorkspaceLease(directory:dir)
+                withExtendedLifetime(duplicate){}
+                throw DesktopError.message("second process obtained the library")
+            } catch DesktopError.message(let reason) where reason.contains("无法独占资料库") {}
+            guard child.isRunning,try Data(contentsOf:file)==before else {throw DesktopError.message("writer lost data")}
+        }
+        guard kill(child.processIdentifier,SIGKILL)==0 else {throw DesktopError.message("fixture already exited")}
+        child.waitUntilExit()
+        let takeover=try WorkspaceLease(directory:dir)
+        defer {withExtendedLifetime(takeover){}}
+        let reopened=try DesktopStore(directory:dir)
+        let notes=reopened.snapshot()["notes"] as? [String:[String:Any]]
+        guard child.terminationReason == .uncaughtSignal, child.terminationStatus==SIGKILL,
+              inode != nil,try FileManager.default.attributesOfItem(atPath:lock.path)[.systemFileNumber] as? NSNumber == inode,
+              notes?["a"]?["text"] as? String=="跨进程原稿",try Data(contentsOf:file)==before
+        else {throw DesktopError.message("takeover failed")}
+        print("Lease: 100 process conflicts, independent library, crash takeover and unchanged bytes passed")
+    }
     @MainActor static func main() throws {
+        if CommandLine.arguments.dropFirst().first=="--hold-test-lease" {try holdLease();return}
+        try processCompetition()
         let directory=FileManager.default.temporaryDirectory.appendingPathComponent("DesktopStoreTests-\(UUID().uuidString)")
         defer{try? FileManager.default.removeItem(at:directory)}
         let store=try DesktopStore(directory:directory)

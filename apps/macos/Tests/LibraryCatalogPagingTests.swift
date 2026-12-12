@@ -14,6 +14,48 @@ private actor PagingTransport {
     }
     func read(_ url:URL)throws->Data{guard let data=files[url.path] else{throw LibraryService.ServiceError.httpStatus(404)};return data}
 }
+private extension LibraryService {
+    func verifyLargePages() throws {
+        let saved=snapshot
+        defer {snapshot=saved}
+        var sample=saved
+        var row=saved.papers[0]
+        sample.papers=(0..<50000).reversed().map { n in
+            row.id="synthetic:"+String(100000+n)
+            return row
+        }
+        sample.retiredPapers=nil
+        sample.summary.paperCount=50000
+        sample.summary.recordCount=50000
+        sample.summary.snapshotID="large-test"
+        snapshot=sample
+        guard defaultPageOrder==nil else {throw DesktopError.message("cache survived snapshot change")}
+        var firstOrder:[Paper]?
+        var seen=0
+        for offset in stride(from:0,through:50000,by:10000) {
+            let page=listResponse(payload:["offset":offset,"limit":10000,"compact":true])
+            guard let rows=page["papers"] as? [[String:Any]],
+                  page["total"] as? Int==50000,page["snapshotID"] as? String=="large-test",
+                  rows.count==(offset==50000 ? 0 : 10000),let order=defaultPageOrder
+            else {throw DesktopError.message("missing large catalog page")}
+            // Hold the original array alive. A resort produces different backing storage.
+            if let firstOrder {
+                let shared=firstOrder.withUnsafeBufferPointer { original in
+                    order.withUnsafeBufferPointer { $0.baseAddress==original.baseAddress }
+                }
+                guard shared else {throw DesktopError.message("recreated default order on next page")}
+            } else {firstOrder=order}
+            for item in rows {
+                guard item["id"] as? String=="synthetic:"+String(100000+seen) else {
+                    throw DesktopError.message("duplicate, missing or unordered paper")
+                }
+                seen+=1
+            }
+        }
+        guard seen==50000 else {throw DesktopError.message("truncated catalog")}
+        print("PASS 50000 contiguous IDs, five compact pages, empty end, shared sorted array")
+    }
+}
 @main struct LibraryCatalogPagingTests {
     static func main()async throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("LibraryCatalogPaging-\(UUID().uuidString)");defer{try? FileManager.default.removeItem(at:root)}
@@ -46,6 +88,7 @@ private actor PagingTransport {
         try await transport.install(rows);_=try await library.sync();let restored=try await library.handle(command:"library.list",payload:["query":"Synthetic entry 0"])
         let restoredRows=restored["papers"] as! [[String:Any]]
         try check("restored current record wins without duplicate",restoredRows.count==1 && restoredRows[0]["localRetained"] as? Bool==false)
+        try await library.verifyLargePages()
         print("LibraryCatalogPaging: \(passes) checks passed, 0 failed; 10005 synthetic rows, no real transport/account/model")
     }
 }
