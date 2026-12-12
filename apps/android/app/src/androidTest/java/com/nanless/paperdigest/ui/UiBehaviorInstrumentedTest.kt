@@ -22,21 +22,40 @@ class UiBehaviorInstrumentedTest {
   override suspend fun execute(command:String,payload:JSONObject):JSONObject {calls+=command to JSONObject(payload.toString());if(command=="cloud.list")return JSONObject().put("selectionContext",state.value.cloud.getString("selectionContext")).put("month",payload.getString("month")).put("snapshots",org.json.JSONArray().put(JSONObject().put("selectionID","test-cloud-selection").put("createdAt","2026-10-25T00:00:00Z").put("encodedBytes",123).put("sha256","a".repeat(64))))
    if(command=="cloud.restore.prepare"){check(payload.keys().asSequence().toSet()==setOf("selectionID"));check(payload.getString("selectionID")=="test-cloud-selection");return JSONObject().put("restoreID","test-validated-token").put("fileCount",3).put("message","原材料已校验，尚未恢复")}
    if(command=="cloud.restore.commit"){if(restoreFails)throw IllegalStateException("恢复被阻断，当前资料保留");return JSONObject().put("restored",true)}
+   if(command=="personal.reading"){
+    val owner=payload.getString("paperID")
+    val current=state.value
+    val personal=JSONObject(current.personal.toString())
+    val reading=personal.getJSONObject("readingState").getJSONObject(owner)
+    listOf("question","scope","from","to","chapter").forEach{key->reading.put(key,payload.get(key))}
+    state.value=current.copy(personal=personal)
+    return JSONObject().put("saved",true)
+   }
    if(command=="pdf.outline")return JSONObject().put("pdfSHA",state.value.pdfDocument!!.sha256).put("chapters",org.json.JSONArray().put(JSONObject().put("index",0).put("title","第一章").put("page",1).put("endPage",7).put("depth",0)).put(JSONObject().put("index",1).put("title","第二章").put("page",8).put("endPage",13).put("depth",0)))
    if(command=="zotero.collections")return JSONObject().put("collections",org.json.JSONArray().put(JSONObject().put("key","AAAAAAAA").put("data",JSONObject().put("name","音频研究").put("parentCollection",false))).put(JSONObject().put("key","BBBBBBBB").put("data",JSONObject().put("name","优先阅读").put("parentCollection","AAAAAAAA"))))
    if(command=="zotero.save"){state.value=state.value.copy(zotero=JSONObject(payload.toString()));return state.value.zotero}
    if(command=="personal.note"&&noteFails)throw IllegalStateException("笔记冲突，草稿保留");return JSONObject().put("revision",1)}
-  override suspend fun updateSecret(kind:SecretKind,value:String?){}
+  override suspend fun updateSecret(kind:SecretKind,value:String?)=error("此用例不允许写入凭据")
   override suspend fun updatePdfSelection(selection:PdfSelection){}
  }
  @Test fun failedNoteSaveKeepsActualDraftAndRemainsRetryable(){
   val controller=Controller();compose.setContent{val observed by controller.state.collectAsState();androidx.compose.material3.MaterialTheme{ReaderPane(observed,controller,{_,_->})}}
-  compose.onNodeWithText("笔记",useUnmergedTree=true).performClick()
-  compose.onNodeWithText("你的想法、疑问与结论").performTextInput("只属于这个新测试的草稿")
-  compose.onNodeWithText("保存笔记").performClick()
+  val mode=compose.onAllNodesWithContentDescription("选择阅读模式")
+  if(mode.fetchSemanticsNodes().isNotEmpty()){
+   compose.onNodeWithContentDescription("选择阅读模式").assertIsDisplayed().performClick()
+   compose.onNodeWithText("笔记").assertIsDisplayed().performClick()
+   compose.onNodeWithText("笔记 · 真实论文").assertIsDisplayed()
+  }else{
+   compose.onNodeWithText("笔记").performScrollTo().performClick()
+   compose.onNodeWithText("笔记").assertIsSelected()
+  }
+  compose.onNodeWithText("阅读笔记").assertExists()
+  compose.onNodeWithText("你的想法、疑问与结论").performScrollTo().performTextInput("只属于这个新测试的草稿")
+  androidx.test.espresso.Espresso.closeSoftKeyboard()
+  compose.onNodeWithText("保存笔记").performScrollTo().assertIsEnabled().performClick()
   compose.waitForIdle()
-  compose.onNodeWithText("笔记冲突，草稿保留").assertIsDisplayed()
-  compose.onNodeWithText("只属于这个新测试的草稿").assertIsDisplayed()
+  compose.onNodeWithText("笔记冲突，草稿保留").performScrollTo().assertIsDisplayed()
+  compose.onNodeWithText("只属于这个新测试的草稿").performScrollTo().assertIsDisplayed()
   compose.onNodeWithText("保存笔记").assertIsEnabled()
   assertEquals("只属于这个新测试的草稿",controller.calls.single{it.first=="personal.note"}.second.getString("text"))
  }
@@ -44,12 +63,12 @@ class UiBehaviorInstrumentedTest {
   val jobs=(1..43).map{JSONObject().put("id","job-$it").put("kind","任务 $it").put("createdAt","2026-10-25T00:00:${it.toString().padStart(2,'0')}Z").put("status",if(it==43)"running" else "completed")};val calls=mutableListOf<JSONObject>()
   compose.setContent{androidx.compose.material3.MaterialTheme{TasksPane(UiState(jobs=jobs),{_,p->calls+=p})}}
   compose.onNodeWithText("1–20 / 43").assertIsDisplayed();compose.onNodeWithText("取消").performClick();assertEquals("job-43",calls.single().getString("id"))
-  compose.onNodeWithText("下一页").performClick();compose.onNodeWithText("21–40 / 43").assertIsDisplayed();compose.onNodeWithText("下一页").performClick();compose.onNodeWithText("41–43 / 43").assertIsDisplayed();compose.onNodeWithText("下一页").assertIsNotEnabled()
+  compose.onNodeWithContentDescription("下一页").performClick();compose.onNodeWithText("21–40 / 43").assertIsDisplayed();compose.onNodeWithContentDescription("下一页").performClick();compose.onNodeWithText("41–43 / 43").assertIsDisplayed();compose.onNodeWithContentDescription("下一页").assertIsNotEnabled()
  }
  @Test fun validatedRestoreSurvivesRecreationAndClosesOnlyAfterSuccess(){
   val controller=Controller();controller.state.value=controller.state.value.copy(cloud=JSONObject().put("selectionContext","synthetic-cloud-context").put("account","synthetic-account").put("folder","PaperDigest").put("automatic",false));val restoration=StateRestorationTester(compose)
   restoration.setContent{PaperDigestApp(controller)}
-  compose.onNodeWithText("设置").performClick();compose.onNodeWithText("坚果云").performScrollTo().performClick()
+  compose.onNodeWithText("设置").performClick();compose.selectSettingsGroup("坚果云")
   compose.onNodeWithText("读取此月版本").performScrollTo().assertIsEnabled().performClick();compose.waitForIdle()
   compose.onNodeWithText("校验并准备恢复…").performScrollTo().performClick();compose.waitForIdle()
   val selection=controller.calls.single{it.first=="cloud.restore.prepare"}.second
@@ -71,10 +90,10 @@ class UiBehaviorInstrumentedTest {
   val controller=Controller();controller.state.value=controller.state.value.copy(settings=JSONObject().put("endpoint","https://a.invalid/v1").put("model","fixture-model"))
   val restoration=StateRestorationTester(compose)
   restoration.setContent{val observed by controller.state.collectAsState();androidx.compose.material3.MaterialTheme{SettingsPane(observed,controller,{_,_->},{})}}
-  compose.onNodeWithText("模型").performClick()
+  compose.selectSettingsGroup("模型")
   compose.onNodeWithText("API 地址").performScrollTo().performTextReplacement("https://b.invalid/v1")
   compose.onNodeWithText("为已保存连接设置模型密钥…").performScrollTo().assertIsNotEnabled()
-  compose.onNodeWithText("阅读").performClick();compose.onNodeWithText("模型").performClick()
+  compose.selectSettingsGroup("阅读");compose.selectSettingsGroup("模型")
   compose.onNodeWithText("https://b.invalid/v1").assertExists()
   restoration.emulateSavedInstanceStateRestore()
   compose.onNodeWithText("https://b.invalid/v1").assertExists()
@@ -85,11 +104,24 @@ class UiBehaviorInstrumentedTest {
   val controller=Controller();val captured=mutableListOf<JSONObject>()
   val personal=JSONObject().put("notes",JSONObject()).put("annotations",JSONObject()).put("readingState",JSONObject().put("p1",JSONObject().put("mode","analysis").put("scope","range").put("from",2).put("to",3).put("question","Preserved question")))
   val sessions=listOf(JSONObject().put("id","old").put("paperID","p1").put("question","Old question").put("answer","old answer").put("createdAt","2026-10-01T00:00:00Z"),JSONObject().put("id","new").put("paperID","p1").put("question","Newest question").put("answer","new answer").put("createdAt","2026-10-25T00:00:00Z"))
-  val state=controller.state.value.copy(personal=personal,sessions=sessions)
+  controller.state.value=controller.state.value.copy(personal=personal,sessions=sessions)
+  val state=controller.state.value
   compose.setContent{androidx.compose.material3.MaterialTheme{ReaderPane(state,controller,{command,payload->if(command=="personal.reading")captured+=JSONObject(payload.toString())})}}
   compose.onNodeWithText("研究记录 2 · Newest question").assertExists()
   compose.onNodeWithText("页段").assertIsSelected()
-  compose.mainClock.advanceTimeBy(800);compose.waitForIdle();compose.waitUntil(3000){captured.any{it.optString("scope")=="range"}}
+  compose.onNodeWithText("Preserved question").assertExists()
+  assertTrue(controller.calls.none{it.first=="personal.reading"})
+  compose.onNodeWithText("向这篇论文提问").performScrollTo().performTextReplacement("Edited question")
+  compose.mainClock.advanceTimeBy(800);compose.waitForIdle()
+  compose.waitUntil(3000){controller.calls.any{it.first=="personal.reading"}}
+  val saved=controller.calls.single{it.first=="personal.reading"}.second
+  assertEquals("Edited question",saved.getString("question"))
+  assertEquals("p1",saved.getString("paperID"))
+  assertFalse(saved.has("mode"))
+  val persisted=controller.state.value.personal.getJSONObject("readingState").getJSONObject("p1")
+  assertEquals("analysis",persisted.getString("mode"))
+  assertEquals("range",persisted.getString("scope"))
+  captured+=saved
   assertTrue(captured.any{it.optString("mode")=="analysis"})
   assertTrue(captured.any{it.optString("scope")=="range"&&it.optInt("from")==2&&it.optInt("to")==3})
   assertTrue(captured.none{it.optString("mode")=="range"})
@@ -101,7 +133,7 @@ class UiBehaviorInstrumentedTest {
   assertTrue(controller.calls.isEmpty())
   compose.onNodeWithText("读取并选择分类…").performScrollTo().performClick()
   compose.onNodeWithText("音频研究 / 优先阅读").performClick()
-  compose.onNodeWithText("保存目标文库").performScrollTo().performClick();compose.waitForIdle()
+  compose.onNodeWithText("保存文库并填写 API key…").performScrollTo().assertIsEnabled().performClick();compose.waitForIdle()
   val save=controller.calls.single{it.first=="zotero.save"}.second
   assertEquals("users",save.getString("libraryType"));assertEquals("123",save.getString("libraryID"));assertEquals("BBBBBBBB",save.getString("collection"))
   assertEquals(1,controller.calls.count{it.first=="zotero.collections"})
@@ -122,26 +154,29 @@ class UiBehaviorInstrumentedTest {
   assertTrue(controller.calls.isEmpty());assertEquals(0,apiPasswordActions);assertEquals(0,davPasswordActions)
   compose.onNodeWithText("WebDAV 上一级地址（不含末段 zotero）").performScrollTo().performTextReplacement("https://dav.example.invalid/dav/")
   compose.onNodeWithText("WebDAV 独立账号").performScrollTo().performTextReplacement("synthetic-dav-user")
-  compose.onNodeWithText("保存目标文库").performScrollTo().performClick();compose.waitForIdle()
+  compose.onNodeWithText("保存文库并填写 API key…").performScrollTo().assertIsEnabled().performClick();compose.waitForIdle()
+  // 保存目标会提示填写 API key。提示本身不能替代独立的附件密码操作或授予权限。
+  assertEquals(1,apiPasswordActions);assertEquals(0,davPasswordActions)
   val davSave=controller.calls.single{it.first=="zotero.save"}.second
   assertEquals("users",davSave.getString("libraryType"));assertEquals("webdav",davSave.getString("attachmentBackend"));assertEquals("https://dav.example.invalid/dav/",davSave.getString("davBaseURL"));assertEquals("synthetic-dav-user",davSave.getString("davUsername"))
   compose.onNodeWithText("许可状态：需要主动核验").performScrollTo().assertExists()
   compose.onNodeWithText("为已保存附件目标设置独立应用密码…").performScrollTo().assertIsEnabled().performClick();compose.waitForIdle()
-  assertEquals(1,davPasswordActions);assertEquals(0,apiPasswordActions)
+  assertEquals(1,davPasswordActions);assertEquals(1,apiPasswordActions)
   compose.onNodeWithText("许可状态：需要主动核验").assertExists()
   assertTrue(controller.calls.none{it.first in setOf("zotero.check","zotero.archive","zotero.resume")||it.first.startsWith("cloud.")})
   compose.onNodeWithText("Zotero Storage").performScrollTo().performClick()
   compose.onNodeWithText("群组文库").assertIsEnabled()
   compose.onNodeWithText("为已保存附件目标设置独立应用密码…").assertDoesNotExist()
-  compose.onNodeWithText("保存目标文库").performScrollTo().performClick();compose.waitForIdle()
+  compose.onNodeWithText("保存文库并填写 API key…").performScrollTo().assertIsEnabled().performClick();compose.waitForIdle()
   assertEquals("storage",controller.calls.last{it.first=="zotero.save"}.second.getString("attachmentBackend"))
-  assertEquals(1,davPasswordActions);assertEquals(0,apiPasswordActions)
+  assertEquals(1,davPasswordActions);assertEquals(2,apiPasswordActions)
+  assertEquals(listOf("zotero.save","zotero.save"),controller.calls.map{it.first})
   assertTrue(controller.calls.none{it.first=="zotero.check"})
  }
  @Test fun modelSaveChangesOnlyEditedFieldsAndPreservesOtherPreferences(){
   val controller=Controller();controller.state.value=controller.state.value.copy(settings=JSONObject().put("endpoint","https://a.invalid/v1").put("model","fixture-model").put("appearance","dark").put("font",24))
   compose.setContent{val observed by controller.state.collectAsState();androidx.compose.material3.MaterialTheme{SettingsPane(observed,controller,{_,_->},{})}}
-  compose.onNodeWithText("模型").performClick();compose.onNodeWithText("API 地址").performScrollTo().performTextReplacement("https://b.invalid/v1")
+  compose.selectSettingsGroup("模型");compose.onNodeWithText("API 地址").performScrollTo().performTextReplacement("https://b.invalid/v1")
   compose.onNodeWithText("保存连接").performScrollTo().performClick();compose.waitForIdle()
   val changes=controller.calls.single{it.first=="settings.save"}.second.getJSONObject("changes")
   assertEquals(setOf("endpoint"),changes.keys().asSequence().toSet());assertEquals("https://b.invalid/v1",changes.getString("endpoint"));assertFalse(changes.has("appearance"));assertFalse(changes.has("font"))
@@ -175,10 +210,11 @@ class UiBehaviorInstrumentedTest {
  @Test fun readingPreferencesSaveOnlyExplicitIntervalAndMotionFields(){
   val controller=Controller();controller.state.value=controller.state.value.copy(settings=JSONObject().put("font",30).put("syncHours",12));val actions=mutableListOf<Pair<String,JSONObject>>()
   compose.setContent{val observed by controller.state.collectAsState();androidx.compose.material3.MaterialTheme{SettingsPane(observed,controller,{c,p->actions+=c to p},{})}}
+  compose.selectSettingsGroup("阅读")
   compose.onNodeWithContentDescription("减少界面动画").performScrollTo().performClick()
   assertTrue(actions.single().second.getJSONObject("changes").getBoolean("reduceMotion"));assertEquals(setOf("reduceMotion"),actions.single().second.getJSONObject("changes").keys().asSequence().toSet())
-  compose.onNodeWithText("已发布目录同步间隔（1–168 小时）").performScrollTo().performTextReplacement("24")
-  compose.onNodeWithText("保存目录同步间隔").performScrollTo().performClick();compose.waitForIdle()
+  compose.onNodeWithText("后台目录同步间隔（1–168 小时）").performScrollTo().performTextReplacement("24")
+  compose.onNodeWithText("保存后台同步间隔").performScrollTo().performClick();compose.waitForIdle()
   val changes=controller.calls.single{it.first=="settings.save"}.second.getJSONObject("changes");assertEquals(24,changes.getInt("syncHours"));assertEquals(setOf("syncHours"),changes.keys().asSequence().toSet())
  }
 
@@ -196,12 +232,22 @@ class UiBehaviorInstrumentedTest {
   val controller=Controller();val warning="中断状态尚未写盘；原文件保留，不会自动重发已付请求。"
   controller.state.value=controller.state.value.copy(storageWarning=warning,settings=JSONObject().put("endpoint","https://a.invalid/v1").put("model","fixture-model"))
   compose.setContent{PaperDigestApp(controller)}
-  compose.onNodeWithText(warning).assertExists();compose.onNodeWithText("前往资料，导出完整备份").performClick();compose.waitForIdle()
-  compose.onNodeWithText("资料").assertIsSelected();compose.onNodeWithText("完整研究资料").assertExists();assertTrue(controller.calls.isEmpty())
-  compose.onNodeWithText("模型").performClick();compose.onNodeWithText("API 地址").performScrollTo().performTextReplacement("https://b.invalid/v1")
+  fun assertDataSelected(){
+   if(compose.onAllNodesWithContentDescription("选择设置分组：",substring=true).fetchSemanticsNodes().isNotEmpty())
+    compose.onNodeWithContentDescription("选择设置分组：资料").assertIsDisplayed().assert(hasText("资料"))
+   else compose.onNodeWithText("资料").assertIsSelected()
+   compose.onNodeWithText("完整研究资料").assertExists()
+  }
+  compose.onNodeWithText(warning).assertExists()
+  val startup=controller.calls.toList()
+  assertTrue(startup.all{it.first=="aggregate.list"})
+  compose.onNodeWithText("前往资料，导出完整备份").performClick();compose.waitForIdle()
+  assertDataSelected()
+  assertEquals(startup,controller.calls)
+  compose.selectSettingsGroup("模型");compose.onNodeWithText("API 地址").performScrollTo().performTextReplacement("https://b.invalid/v1")
   compose.runOnIdle{controller.state.value=controller.state.value.copy(storageWarning=null)};compose.waitForIdle();compose.onNodeWithText(warning).assertDoesNotExist();compose.onNodeWithText("https://b.invalid/v1").assertExists()
-  compose.runOnIdle{controller.state.value=controller.state.value.copy(storageWarning=warning)};compose.waitForIdle();compose.onNodeWithText("前往资料，导出完整备份").performClick();compose.waitForIdle();compose.onNodeWithText("资料").assertIsSelected()
-  compose.onNodeWithText("模型").performClick();compose.onNodeWithText("https://b.invalid/v1").assertExists();assertTrue(controller.calls.none{it.first=="model.run"||it.first=="model.check"||it.first=="settings.save"})
+  compose.runOnIdle{controller.state.value=controller.state.value.copy(storageWarning=warning)};compose.waitForIdle();compose.onNodeWithText("前往资料，导出完整备份").performClick();compose.waitForIdle();assertDataSelected()
+  compose.selectSettingsGroup("模型");compose.onNodeWithText("https://b.invalid/v1").assertExists();assertTrue(controller.calls.none{it.first=="model.run"||it.first=="model.check"||it.first=="settings.save"})
  }
 
 }
