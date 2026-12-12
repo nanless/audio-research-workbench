@@ -5,6 +5,14 @@ const path = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 const daily = require('./daily-fresh-source-plan');
 const facts = require('./daily-fact-review');
+const dispositions = require('./daily-fact-dispositions');
+function dispositionHead(paper, plan) {
+    const runId = plan?.runId || paper?.freshRewriteProvenance?.runId;
+    const paperId = String(paper?.arxivId || '').replace(/v\d+$/, '');
+    if (!runId || !/^[a-f0-9-]{36}$/i.test(runId) || !/^\d{4}\.\d{4,5}$/.test(paperId)) return null;
+    const dir = plan?.runDir || path.join(require('../config').FILES.dailyFreshSourceRunsDir, runId);
+    return dispositions.readHistory(dir, paperId).at(-1) || null;
+}
 const FIELD = 'analysisFactReviewObligation';
 function planFor(paper) {
     const runId = paper?.freshRewriteProvenance?.runId;
@@ -25,7 +33,10 @@ function read(paper, plan) {
     return { feedback, proof: bound.proof, plan };
 }
 function completed(paper, plan) {
-    if (!Object.hasOwn(paper || {}, FIELD)) return true;
+    if (!Object.hasOwn(paper || {}, FIELD)) {
+        try { return dispositionHead(paper, plan)?.kind !== 'registered'; }
+        catch (_) { return false; }
+    }
     try {
         const pending = read(paper, plan);
         return require('./completed-bound-fact-feedback').hasCompletedBoundFactFeedbackStages(
@@ -71,15 +82,20 @@ function truncatedTableCompletionIndices(previous, next, paper) {
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
     const bound = facts.validateFeedback(feedback, plan, paper);
+    let supersedes = null;
     if (Object.hasOwn(paper, FIELD) && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)
         && !completed(paper, plan)) {
         const previous = read(paper, plan);
         const completedIndices = previous && truncatedTableCompletionIndices(previous.feedback, feedback, paper);
         if (!completedIndices) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
+        supersedes = previous.proof.feedbackSha256;
         console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
     }
     // Stores the actual packet through its existing verified mechanism first.
-    try { facts.withFactReview(bound, () => undefined); }
+    try {
+        facts.withFactReview(bound, () => undefined);
+        dispositions.append({ plan, paper, feedback, proof: bound.proof, kind: 'registered', supersedes });
+    }
     catch (error) {
         // New persistence boundary: retain the original error and stop dispatch.
         error.scope = 'run'; error.retryable = false;
@@ -91,4 +107,27 @@ function register(paper, plan, feedback) {
     if (typeof checkpoint === 'function') checkpoint(paper);
     return bound;
 }
-module.exports = { FIELD, read, completed, register };
+// 只在正常引擎已验证来源、正文及全部阶段后、删除义务之前调用。
+function recordVerified(paper, plan) {
+    if (!Object.hasOwn(paper, FIELD)) return;
+    try {
+        const pending = read(paper, plan);
+        if (!completed(paper, pending.plan)) throw new Error('未完成的事实义务不得登记通过');
+        const identity = { ...pending, paper };
+        const head = dispositionHead(paper, pending.plan);
+        if (head?.kind === 'verified' && head.feedbackSha256 === pending.proof.feedbackSha256
+            && head.articleSha256 === (paper.apiReaderArticle ? facts.sha(paper.apiReaderArticle.trim()) : null)
+            && head.planSha256 === (paper.apiReaderPlanSha256 || null)
+            && head.analysisSha256 === facts.sha(paper.analysis || '')) return;
+        if (!head) {
+            // 老反馈仅能从本次核验时点开始登记，不能倒填旧父稿及当时的处置。
+            dispositions.append({ ...identity, kind: 'registered', legacy: true });
+        }
+        dispositions.append({ ...identity, kind: 'verified' });
+    } catch (error) {
+        error.scope = 'run'; error.retryable = false;
+        error.code ||= 'FACT_FEEDBACK_SAVE_FAILED';
+        throw error;
+    }
+}
+module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead };

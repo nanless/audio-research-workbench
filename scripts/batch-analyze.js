@@ -389,6 +389,9 @@ async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks
             const completed = feedback ? hasCompletedBoundFactFeedback(paper, feedback, plan)
                 : isSuccessfulAnalysisRecord(paper) && dailyFreshSources.isPaperReusableForAnalysis(paper, plan);
             if (!completed && !proofReplayed) return undefined;
+            if (completed && paper.analysisFactReviewObligation) {
+                require('./lib/pending-fact-feedback').recordVerified(paper, plan);
+            }
             const normalized = completed ? mergePapersById([], [paper])[0] : paper;
             const nextPapers = papers.map(item => normalizedId(item) === normalizedId(paper) ? normalized : item);
             return Array.isArray(current) ? nextPapers : { ...current, papers: nextPapers };

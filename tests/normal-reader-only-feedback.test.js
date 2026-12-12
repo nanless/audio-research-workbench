@@ -96,6 +96,16 @@ async function createReviewedReaderSample(t, options = {}) {
 
 const saved = require('../scripts/lib/saved-fact-feedback');
 
+// 旧父稿保留十二节。模拟本轮响应时把相邻的背景、实验和边界说明合并。
+function currentResponse(draft) {
+    const result = structuredClone(draft);
+    for (const index of [10, 8, 1]) {
+        const [part] = result.sections.splice(index, 1);
+        result.sections[index - 1].body += '\n\n' + part.body;
+    }
+    return result;
+}
+
 test('无主文父包的核心纠错正常保存后跨作用域重放、完成判定与普通续跑闭环', async t => {
     // This fixture has no figures. Its normal discovery fallback must be an
     // explicit offline miss, rather than depend on arXiv/proxy availability.
@@ -256,9 +266,13 @@ test('无主文父包的核心纠错正常保存后跨作用域重放、完成�
             return { statusCode: 401, body: { error: { message: '合成测试的Reader认证中断' } } };
         const output = stage === 'coreSummaryRepair' ? '## 核心摘要\n' + fixedSummary
             : stage === 'scoringAudit' ? JSON.stringify(audit)
-                : JSON.stringify(generatedReaderDraft);
-        return { statusCode: 200, body: { status: 'completed', output: [{ type: 'message', role: 'assistant',
+                : JSON.stringify(currentResponse(generatedReaderDraft));
+        const response = { statusCode: 200, body: { status: 'completed', output: [{ type: 'message', role: 'assistant',
             content: [{ type: 'output_text', text: output }] }] } };
+        require('../scripts/lib/llm-usage').recordLlmUsage({ protocol: 'openai_responses', model: _model,
+            request: _body, response: response.body, statusCode: 200, durationMs: 1,
+            context: options.usageContext, outputText: output }, { directory: path.join(sample.plan.runDir, 'usage') });
+        return response;
     };
     t.after(() => { publicReaderRequestObserver = null; });
     const selected = require('../scripts/reanalyze-selected');
@@ -386,7 +400,7 @@ for (const mode of ['deep', 'batch']) {
             const prompt = _body.input[0].content.find(part => part.type === 'input_text').text;
             assert.equal(prompt.includes('structuredSourcePayload'), false);
             assert.ok(prompt.includes('"version":3'));
-            const text = JSON.stringify(signed.draft);
+            const text = JSON.stringify(currentResponse(signed.draft));
             const response = { statusCode: 200, body: { status: 'completed', output: [{ type: 'message', role: 'assistant',
                 content: [{ type: 'output_text', text }] }] } };
             if (requestOptions.usageSink) {
@@ -1523,6 +1537,12 @@ test('仅真实同反馈stage完整收尾可清义务，原父约束和错Reader
     const next = { ...sample.feedback, rejectedPrimaryClaims: [], readerFeedback: '新的已核验Reader修订要求。' };
     await engine.withPaperAnalysisLock(sample.paper, () => pending.register(sample.paper, sample.plan, next));
     const proof = facts.proofFor(next);
+    const history = () => require('../scripts/lib/daily-fact-dispositions').readHistory(sample.plan.runDir, sample.id);
+    const detached = structuredClone(sample.paper);
+    delete detached[pending.FIELD];
+    assert.equal(pending.completed(detached, sample.plan), false);
+    await engine.withPaperAnalysisLock(sample.paper, () => pending.register(sample.paper, sample.plan, next));
+    assert.deepEqual(history().map(e => e.kind), ['registered']);
     const corrected = structuredClone(sample.paper);
     Object.assign(corrected.analysisManifest.stages.apiReaderArticle, {
         factReview: proof, reviewFeedbackSha256: facts.sha(next.readerFeedback.trim())
@@ -1541,6 +1561,16 @@ test('仅真实同反馈stage完整收尾可清义务，原父约束和错Reader
     const reconciled = JSON.parse(fs.readFileSync(Config.FILES.deepAnalysisResult)).papers[0];
     assert.equal(Object.hasOwn(reconciled, pending.FIELD), false);
     assert.equal(reconciled.latestAnalysisAttemptError, undefined);
+    assert.deepEqual(history().map(e => e.kind), ['registered', 'verified']);
+    assert.equal(history()[1].articleSha256, facts.sha(reconciled.apiReaderArticle.trim()));
+    assert.equal(history()[1].feedbackSha256, proof.feedbackSha256);
+    await engine.withPaperAnalysisLock(corrected, () => pending.recordVerified(corrected, sample.plan));
+    assert.equal(history().length, 2, '保存后重试不再生成第二张完成凭证');
+    const stale = structuredClone(corrected);
+    stale.apiReaderArticle += '更改';
+    await engine.withPaperAnalysisLock(stale, () =>
+        assert.throws(() => pending.recordVerified(stale, sample.plan)));
+    assert.equal(history().length, 2);
     const normalized = engine.mergePapersById([], [corrected])[0];
     assert.equal(Object.hasOwn(normalized, pending.FIELD), false, '同反馈已完成后正常merge规范化清义务');
     const databaseMerged = require('../scripts/digest-status').mergeAnalysisDigestPaper(sample.paper, normalized);
@@ -1555,6 +1585,10 @@ test('仅真实同反馈stage完整收尾可清义务，原父约束和错Reader
     assert.equal(returned.result.latestAnalysisAttemptError, undefined);
     assert.equal(engine.isSuccessfulAnalysisRecord(returned.result), true);
     const stored = path.join(daily.factFeedbackDirectory(sample.plan), proof.feedbackSha256 + '.json');
+    const first = path.join(sample.plan.runDir, 'fact-dispositions', sample.id, '00000001.json');
+    fs.writeFileSync(first, JSON.stringify({ ...history()[0], parentArticleSha256: 'a'.repeat(64) }));
+    assert.throws(history, /摘要/);
+    assert.equal(pending.completed(detached, sample.plan), false);
     fs.unlinkSync(stored);
     assert.equal(pending.completed(corrected, sample.plan), false, '丢失原包不能自声明完成');
 });
@@ -2057,7 +2091,12 @@ test('preDispatchRetry 在已有 operatorHistory 的签名稿上继承旧约束�
     const fb1 = makeFeedback([...sample.feedback.rejectedReaderClaims, first.claim],
         `${sample.feedback.readerFeedback}\n修正训练节表述。`);
     const parent1 = await applyOne(makeRecord(sample.paper, baseline, draft1, first.secIdx, first, fb1), fb1);
-    delete parent1.analysisFactReviewObligation;
+    const finish = paper => engine.withPaperAnalysisLock(paper, () => {
+        assert.equal(engine.isSuccessfulAnalysisRecord(paper), true);
+        require('../scripts/lib/pending-fact-feedback').recordVerified(paper, sample.plan);
+        delete paper.analysisFactReviewObligation;
+    });
+    await finish(parent1);
     assert.equal(engine.isSuccessfulAnalysisRecord(parent1), true);
     assert.equal(parent1.analysisManifest.stages.apiReaderArticle.operatorHistory.length, 1);
 
@@ -2111,11 +2150,32 @@ test('preDispatchRetry 在已有 operatorHistory 的签名稿上继承旧约束�
         new Map([[sample.id, fb3]]), [sample.id]), /派发前重试不能修改原获准补丁/);
 
     const completed = await applyOne(retryRecord, fb3, interrupted);
-    delete completed.analysisFactReviewObligation;
+    await finish(completed);
     assert(completed.apiReaderArticle.includes('第 2 类表中数字仅支持当前数据与控制条件下的净收益'));
     assert(!completed.apiReaderArticle.includes(second.claim));
     assert(!Object.hasOwn(completed, 'latestAnalysisAttemptError'));
     assert(!Object.hasOwn(completed, 'analysisFactReviewObligation'));
     assert.equal(completed.analysisManifest.stages.apiReaderArticle.operatorHistory.length, 2);
     assert.equal(engine.isSuccessfulAnalysisRecord(completed), true);
+});
+
+test('D06 已签序号证明确定缺失时保留单篇失败，原窗口不重复派发', async t => {
+    const { paper } = await createReviewedReaderSample(t);
+    assert.equal(engine.getIncompleteAnalysisContentReason(paper), null);
+    const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
+    t.mock.method(ordinal, 'validateCompletion', () => {
+        throw Object.assign(new Error('missing completion'), { code: 'READER_ORDINAL_ORIGIN_MISSING' });
+    });
+    let calls = 0;
+    const result = await engine.analyzePaperWithRetry(paper, {
+        maxRetries: 2, retryDelayMs: 0, analyzeFn: async input => {
+            calls++;
+            return structuredClone({ ...input });
+        }
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.success, false);
+    assert.equal(result.result.latestAnalysisAttemptErrorCode, 'READER_ORDINAL_ORIGIN_MISSING');
+    assert.equal(result.result.latestAnalysisAttemptRetryable, false);
+    assert.notEqual(result.result.latestAnalysisAttemptErrorScope, 'run');
 });

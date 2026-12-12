@@ -93,7 +93,11 @@ function paperAnalysisLockHeld(paper) {
     return Boolean(held?.active && held.id === normalizedId(paper));
 }
 async function withPaperAnalysisLock(paper, callback, options = {}) {
+    const acquired = require('./lib/conference-timing').start('paper_lock');
+    let entered = false;
     return withFileLock(getPaperAnalysisLockPath(paper), async () => {
+        entered = true;
+        acquired();
         const held = { id: normalizedId(paper), active: true };
         try { return await heldPaperAnalysisLock.run(held, callback); }
         finally { held.active = false; }
@@ -102,6 +106,9 @@ async function withPaperAnalysisLock(paper, callback, options = {}) {
         staleMs: PAPER_ANALYSIS_LOCK_STALE_MS,
         recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY,
         ...options
+    }).catch(error => {
+        if (!entered) acquired(true);
+        throw error;
     });
 }
 
@@ -1231,7 +1238,10 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         return false;
     }
     try { require('./lib/reader-target-ordinal-patch').validateCompletion(paper); }
-    catch (error) { options.diagnostics?.push({ check: 'reader_target_ordinal', message: error.message }); return false; }
+    catch (error) {
+        options.diagnostics?.push({ check: 'reader_target_ordinal', code: error.code, message: error.message });
+        return false;
+    }
     // Saved signatures prove identity, not that a retired numeric placeholder
     // table has meaningful result columns. Apply the current shared semantic
     // check to the actual published body, including legacy signed records.
@@ -1933,7 +1943,12 @@ async function analyzePaperWithRetry(paper, options = {}) {
                     enforceTableCommentaryAlignment: true,
                     sourceText: onlineSourceText
                 });
-                const recoveryReason = getIncompleteAnalysisContentReason(candidate);
+                const diagnostics = [];
+                const validationStarted = Date.now();
+                const recoveryReason = getIncompleteAnalysisContentReasonUsingRules(candidate, undefined, { diagnostics });
+                if (process.env.PD_CHECKPOINT_TIMING === '1') console.log('[analysis-round-timing]', JSON.stringify({
+                    phase: 'revalidate', durationMs: Math.max(0, Date.now() - validationStarted)
+                }));
                 // A returned object may omit recovery metadata; the locked
                 // current paper still retains the verified obligation.
                 const pendingFeedbackComplete = require('./lib/pending-fact-feedback').completed(candidate);
@@ -1984,6 +1999,16 @@ async function analyzePaperWithRetry(paper, options = {}) {
                     }
                     lastError = rejectionReason;
                     console.warn(`[analysis-engine] 分析结果未通过完整性检查：${rejectionReason}`);
+                    // 已签阶段缺少或无法匹配序号补丁原始凭证。普通重试不能生成这份旧凭证。
+                    // 其余校验仍按原来规则处理，不能按一条通用的完整性错误停止整批。
+                    const origin = !invalidReason && diagnostics.find(issue => issue.check === 'reader_target_ordinal'
+                        && ['READER_ORDINAL_ORIGIN_MISSING', 'READER_ORDINAL_ORIGIN_MISMATCH'].includes(issue.code));
+                    if (origin) {
+                        lastErrorCode = origin.code;
+                        lastErrorCategory = 'integrity';
+                        lastErrorRetryable = false;
+                        break;
+                    }
                     if (attempt < maxRetries) {
                         if (onRetry) onRetry(attempt + 1, new Error(rejectionReason), paper);
                         await sleep(retryDelayMs);
@@ -2027,6 +2052,9 @@ async function analyzePaperWithRetry(paper, options = {}) {
                     parsed: parsed
                 };
                 delete successfulResult.result.latestAnalysisAttemptError;
+                if (successfulResult.result.analysisFactReviewObligation) {
+                    require('./lib/pending-fact-feedback').recordVerified(successfulResult.result);
+                }
                 delete successfulResult.result.analysisFactReviewObligation;
                 delete successfulResult.result.latestAnalysisAttemptAt;
                 for (const field of ['latestAnalysisAttemptErrorCode', 'latestAnalysisAttemptRetryable',
