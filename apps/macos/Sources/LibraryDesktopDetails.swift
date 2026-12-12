@@ -4996,6 +4996,7 @@ extension LibraryService {
         let headOnlyTags = Self.tidyHeadOnlyTags
         let tableInnerTags = Self.tidyTableInnerTags
         let tableCellScopeTags = Self.tidyTableCellScopeTags
+        let tableRowOrSectionTags: Set<String> = ["tr", "tbody", "thead", "tfoot"]
         let nonTableScopeBoundaryTags = Self.tidyNonTableScopeBoundaryTags
         let formFeedAlwaysSplitTags = Self.tidyFormFeedAlwaysSplitTags
         let formFeedStructuralTags: Set<String> = Set<String>([
@@ -5007,6 +5008,8 @@ extension LibraryService {
         let ltEntity = Array("&lt;".utf8)
         let ltJSON = Array("\\u003c".utf8)
         let inertComment = Array("<!-- -->".utf8)
+        let openSpan = Array("<span>".utf8)
+        let closeSpan = Array("</span>".utf8)
         let patCommentOpen = Array("<!--".utf8)
         let patCdataOpen = Array("<![CDATA[".utf8)
         let patPhpOpen = Array("<?php".utf8)
@@ -5532,7 +5535,6 @@ extension LibraryService {
                             selectDepth = 0
                         }
                     }
-                    let tableRowOrSectionTags: Set<String> = ["tr", "tbody", "thead", "tfoot"]
                     var boundaryCloses = 0
                     if effectiveName == "table" {
                         if tableDepth > 0 { tableDepth -= 1 }
@@ -5640,8 +5642,12 @@ extension LibraryService {
                                 last = effectiveTagEnd
                                 emittedClose = true
                             } else {
-                                out.append(contentsOf: bytes[last..<pos])
-                                out.append(contentsOf: "</\(entry.emittedTag)>".utf8)
+                                if last < pos { out.append(contentsOf: bytes[last..<pos]) }
+                                if entry.emittedTag == "span" {
+                                    out.append(contentsOf: closeSpan)
+                                } else {
+                                    out.append(contentsOf: "</\(entry.emittedTag)>".utf8)
+                                }
                                 last = effectiveTagEnd
                                 emittedClose = true
                             }
@@ -5699,13 +5705,18 @@ extension LibraryService {
 
                     // Check @hidden across both libtidy and O(N) memoized WHATWG HTML5 boundaries
                     // (including `<` in attrs, quote-as-equals `a " b="x>y"`, `-"'`, and `0x0C` split tags).
-                    var attrInfo = parseHiddenAndIdentityAttrs(bytes[t.nameEnd..<effectiveTagEnd])
+                    // Both tokenizers stop immediately at a literal '>'. Form feeds can hide
+                    // a different raw attribute boundary, so retain both scans in that case.
+                    let bareTag = !hasFormFeedInRaw && effectiveTagEnd == t.nameEnd + 1 && bytes[t.nameEnd] == 62
+                    var attrInfo: (hasHidden: Bool, idValue: String?, classValue: String?) = bareTag
+                        ? (false, nil, nil)
+                        : parseHiddenAndIdentityAttrs(bytes[t.nameEnd..<effectiveTagEnd])
                     var effectiveTagName = effectiveName
                     if !attrInfo.hasHidden, let ff = ffInfo, ff.attrInfo.hasHidden {
                         attrInfo = ff.attrInfo
                         effectiveTagName = ff.name
                     }
-                    if !attrInfo.hasHidden && !formFeedSplitTag {
+                    if !bareTag && !attrInfo.hasHidden && !formFeedSplitTag {
                         let wScan = scanWHATWGFromBeforeAttr(bytes, start: t.nameEnd, cache: &cleanWhatwgCache)
                         if wScan.hasHidden && wScan.end > t.nameEnd && wScan.end <= n && bytes[wScan.end - 1] == 62 {
                             let wAttr = parseHiddenAndIdentityAttrs(bytes[t.nameEnd..<wScan.end])
@@ -5932,7 +5943,13 @@ extension LibraryService {
                                 last = effectiveTagEnd
                             } else {
                                 pushRewritten(effectiveTagName, emittedTag: "span")
-                                emitVisibleTagAs("span", stripSelfClose: true)
+                                if bareTag {
+                                    if last < pos { out.append(contentsOf: bytes[last..<pos]) }
+                                    out.append(contentsOf: openSpan)
+                                    last = effectiveTagEnd
+                                } else {
+                                    emitVisibleTagAs("span", stripSelfClose: true)
+                                }
                             }
                         } else {
                             if !htmlVoidTags.contains(effectiveTagName),

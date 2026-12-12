@@ -1773,7 +1773,8 @@ private final class MockZotero: @unchecked Sendable {
                 try require((try dblEscSidecar.nodes(forXPath: "//script[contains(@class,'paper-tools__client-sidecars')]")).isEmpty, "Wave 6 R17 #7: double-escaped <script> must not smuggle client-sidecars")
 
                 // R17 #9: matched 30_000 <time> + </time> must be linear O(n) (no CoW O(n^2) blowup)
-                let matchedStart = Date()
+                // Measure parser work without charging the shared runner's scheduling pauses.
+                let matchedStart = clock()
                 let matched30k = try LibraryService.rewriteHTML5TagsForTidyStrict(
                     String(repeating: "<time>", count: 30_000) + String(repeating: "</time>", count: 30_000),
                     tagMarker: "data-m",
@@ -1781,7 +1782,12 @@ private final class MockZotero: @unchecked Sendable {
                     containerTags: LibraryService.html5BlockContainerTags,
                     inlineContainerTags: LibraryService.html5InlineContainerTags
                 )
-                try require(!matched30k.isEmpty && Date().timeIntervalSince(matchedStart) < 1.0, "Wave 6 R17 #9: matched 30k <time>+</time> must run in O(n) under 1s")
+                let matchedEnd = clock()
+                let matchedCPU = Double(matchedEnd - matchedStart) / Double(CLOCKS_PER_SEC)
+                try require(matchedStart >= 0 && matchedEnd > matchedStart && matchedCPU < 1.0,
+                            "Wave 6 R17 #9: matched 30k <time>+</time> must run in O(n) under 1 CPU second (elapsed=\(matchedCPU)s)")
+                let expectedSpans = String(repeating: "<span>", count: 30_000) + String(repeating: "</span>", count: 30_000)
+                try require(matched30k == expectedSpans, "Wave 6 R17 #9: preserve every matched inline wrapper")
 
                 // Wave 6 R18 regressions (#1..#10)
                 for r18LeakBody in [
