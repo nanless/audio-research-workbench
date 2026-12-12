@@ -26,7 +26,7 @@ for(const name of ['deep-analyzer.js','analysis-engine.js','publish-to-blog.py',
 if(process.env.TEST_METADATA_PUBLICATION_SOURCE)fs.copyFileSync(process.env.TEST_METADATA_PUBLICATION_SOURCE,path.join(workspace,'scripts/lib/reader-request-diagnostics.js'));
 process.env.NODE_PATH=path.join(project,'node_modules');require('node:module').Module._initPaths();
 const guardPath=path.join(project,'tests/helpers/isolated-tmp-write-guard.cjs');
-assert.equal(sha(fs.readFileSync(guardPath)),'83911c6b829bcdb0c94bcea82cd86818eee3f9fa4a30289e5ef561398d7518b1');
+assert.equal(sha(fs.readFileSync(guardPath)),'2c190900b59aa986ffce5e62b2c68cbfa9968ec1bd967eac76e5679033789562');
 const oldTransport=JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(project,'tests/fixtures/reader-transport-continuation-2610-34220.json.gz'))));
 const originalCanonicalParent=path.join(project,'data/runtime/daily-fresh-source-runs',oldTransport.runId,'reader-attempts/explicit-retry-rounds',oldTransport.parentReceipt.basename);
 const canonicalParent=fs.existsSync(originalCanonicalParent)?originalCanonicalParent:path.join(project,'tests/fixtures/reader-transport-continuation-2610-34220.json.gz');
