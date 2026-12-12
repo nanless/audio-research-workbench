@@ -96,7 +96,10 @@ private actor IntegrationDAV {
             app.library=try LibraryService(dataDirectory:d,seedDirectory:d.appendingPathComponent("NoSeed"));app.storage=DesktopStorage(directory:d,store:app.store)
             app.model=ModelService(directory:d,store:app.store,keyProvider:{throw DesktopError.message("Fixture forbids model credentials")})
             app.window=NSWindow(contentRect:NSRect(x:0,y:0,width:1100,height:750),styleMask:[.titled,.closable],backing:.buffered,defer:false);app.window.alphaValue=0;app.window.isReleasedWhenClosed=false;app.window.title="Isolated cloud integration fixture"
-            app.disclosurePrompt={ _ in .alertFirstButtonReturn }
+            app.disclosurePrompt={ alert in
+                let scope=CloudLocalStore.Disclosure.backup.description
+                return alert.informativeText.contains(scope) ? .alertFirstButtonReturn : .alertSecondButtonReturn
+            }
             apps.append(app);return app
         }
         func wait(_ name:String,_ condition:()async throws->Bool)async throws{
@@ -123,7 +126,10 @@ private actor IntegrationDAV {
         func credentialApp(_ name:String)throws->PaperDigestApp {
             let d=try folder(name),app=PaperDigestApp();app.directory=d;app.store=try DesktopStore(directory:d)
             app.model=ModelService(directory:d,store:app.store,keyProvider:{throw DesktopError.message("Credential fixture forbids model keys")})
-            app.disclosurePrompt={ _ in .alertFirstButtonReturn }
+            app.disclosurePrompt={ alert in
+                let scope=CloudLocalStore.Disclosure.scheduledBackup.description
+                return alert.informativeText.contains(scope) ? .alertFirstButtonReturn : .alertSecondButtonReturn
+            }
             apps.append(app);return app
         }
         // Public synthetic fixtures only: restore keeps destination-local seals,
@@ -188,9 +194,34 @@ private actor IntegrationDAV {
             let unapproved=try makeApp("authorization")
             let destination=try unapproved.cloudLocalStore()
             try destination.save(account:"fixture@example.invalid",folder:"Scratch",automatic:true,intervalHours:24)
-            unapproved.disclosurePrompt={_ in .alertSecondButtonReturn}
+            var disclosures=[String]()
+            let unexpectedAccess=IntegrationCredentialWait()
+            unapproved.cloudVaultLoadOverride={_ in await unexpectedAccess.enter();throw DesktopError.message("No vault access expected")}
+            unapproved.cloudServiceTransportOverride={_,_ in await unexpectedAccess.enter();throw DesktopError.message("No transfer expected")}
+            unapproved.disclosurePrompt={alert in disclosures.append(alert.informativeText);return .alertSecondButtonReturn}
+            await unapproved.performScheduledCloudBackupIfDue()
+            try check(disclosures.isEmpty && !unapproved.cloudBusy && unapproved.jobs.isEmpty,
+                      "an unattended backup cannot ask for permission or start work")
             try await rejected("refusal before upload"){_=try await unapproved.dispatchCloud("cloud.upload",payload:[:])}
             try check(!destination.approved(.scheduledBackup),"no automatic permission on cancellation")
+            try check(disclosures.count==1 && disclosures[0].contains(CloudLocalStore.Disclosure.scheduledBackup.description),
+                      "only an explicit upload prompts for scheduled scope")
+            try destination.save(account:"fixture@example.invalid",folder:"Scratch",automatic:false,intervalHours:24)
+            let declined:[(String,CloudLocalStore.Disclosure)]=[
+                ("cloud.upload",.backup),("cloud.syncPersonal",.personal),
+                ("cloud.syncWorkspace",.workspace),("cloud.syncAll",.workspace)
+            ]
+            for (command,scope) in declined {
+                disclosures.removeAll()
+                do {
+                    _=try await unapproved.dispatchCloud(command,payload:[:])
+                    throw DesktopError.message("unexpected transfer after refusal")
+                } catch is DesktopOperationCancelled {}
+                let accessed=await unexpectedAccess.entered()
+                try check(disclosures.count==1 && disclosures[0].contains(scope.description) &&
+                          !destination.approved(scope) && !unapproved.cloudBusy && unapproved.jobs.isEmpty && !accessed,
+                          command+" stops on the first declined scope without vault access, transport or jobs")
+            }
             try destination.approve(.personal)
             try check(!destination.approved(.workspace) && !destination.approved(.backup),"no scope expansion")
             try destination.save(account:"fixture@example.invalid",folder:"Other",automatic:true,intervalHours:24)
