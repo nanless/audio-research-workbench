@@ -1466,6 +1466,21 @@ class DesktopDetailsRepositoryTest {
             )
         }
 
+        // One large input with many numeric fields, as in the published manifest.
+        val rows = (0 until 10_528).joinToString(",") { "[$it,-0,1.25E+2,-2e-3]" }
+        val (full, streamed) = parseBoth("""{"rows":[$rows]}""")
+        assertEquals(10_528, full.getJSONArray("rows").length())
+        for (index in listOf(0, 4096, 10527)) {
+            val row = full.getJSONArray("rows").getJSONArray(index)
+            assertEquals(index, row.getInt(0))
+            assertEquals(125.0, row.getDouble(2), 0.0)
+            assertEquals(-0.002, row.getDouble(3), 0.0)
+            assertEquals(row.toString(), streamed.getJSONArray("rows").getJSONArray(index).toString())
+        }
+        for (bad in listOf("+1", "-01", "1.", ".1", "2e", "1E--1", "3e+2.0", "2+3", "1x2", "１")) {
+            assertBothReject("malformed number", """{"n":[$bad,3]}""")
+        }
+
         // Valid RFC 8259 inputs: surrogate pairs, \u0000 escape, -0, scientific notation, safe 53-bit integers, across 8192-char boundary!
         val pad8185 = "x".repeat(8180) // Pushes surrogate pair right across the 8192-char StrictStreamJson buffer boundary!
         val validJson = "{\"pad\":\"$pad8185\\uD83D\\uDE00😀\",\"nul\":\"a\\u0000b\",\"negZero\":-0,\"sci\":1.25e-5,\"maxSafe\":9007199254740991,\"minSafe\":-9007199254740991}"

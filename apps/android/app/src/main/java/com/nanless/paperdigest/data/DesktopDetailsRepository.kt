@@ -2802,10 +2802,17 @@ class DesktopDetailsRepository(
                     JSONObject.NULL
                 }
                 else -> {
-                    val match = NUMBER_REGEX.find(text, i)
-                    require(match != null && match.range.first == i) { "$label JSON 数值格式非法" }
-                    val token = match.value
-                    i = match.range.last + 1
+                    // Android's native matcher can copy its entire input for each
+                    // match. Give it only this candidate, keeping the same grammar.
+                    val start = i
+                    while (i < text.length) {
+                        when (text[i]) {
+                            in '0'..'9', '-', '+', '.', 'e', 'E' -> i++
+                            else -> break
+                        }
+                    }
+                    val token = text.substring(start, i)
+                    require(NUMBER_REGEX.matches(token)) { "$label JSON 数值格式非法" }
                     parseStrictNumberToken(token, label)
                 }
             }

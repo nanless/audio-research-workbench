@@ -1529,21 +1529,35 @@ internal class StrictStreamJson(private val input: Reader) {
 
     private fun readStringLiteral(): String {
         expectChar('"')
-        val sb = StringBuilder()
+        var pending: StringBuilder? = null
         while (true) {
-            val code = next()
-            require(code >= 0x20) { "目录JSON字符串未闭合或含控制字符" }
-            val c = code.toChar()
+            require(peek() >= 0x20) { "目录JSON字符串未闭合或含控制字符" }
+            val start = pos
+            var end = start
+            while (end < limit) {
+                val c = buf[end]
+                if (c == '"' || c == '\\' || c < ' ' || c in '\uD800'..'\uDFFF') break
+                end++
+            }
+            val length = end - start
+            pos = end
+            // Most keys and values fit in one buffer. Copy their validated span
+            // directly; a refill must never overwrite a pending prefix.
+            if (end < limit && buf[end] == '"' && pending == null) {
+                pos++
+                return String(buf, start, length)
+            }
+            val sb = pending ?: StringBuilder(length + 16).also { pending = it }
+            if (length > 0) sb.append(buf, start, length)
+            if (end == limit) continue
+            val c = buf[pos++]
+            require(c >= ' ') { "目录JSON字符串未闭合或含控制字符" }
             if (c == '"') return sb.toString()
             if (c != '\\') {
-                if (c.isHighSurrogate()) {
-                    val low = next()
-                    require(low >= 0 && low.toChar().isLowSurrogate()) { "目录JSON代理对无效" }
-                    sb.append(c).append(low.toChar())
-                } else {
-                    require(!c.isLowSurrogate()) { "目录JSON代理对无效" }
-                    sb.append(c)
-                }
+                require(c.isHighSurrogate()) { "目录JSON代理对无效" }
+                val low = next()
+                require(low >= 0 && low.toChar().isLowSurrogate()) { "目录JSON代理对无效" }
+                sb.append(c).append(low.toChar())
                 continue
             }
             val escCode = next()
