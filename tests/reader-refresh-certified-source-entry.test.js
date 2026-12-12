@@ -58,6 +58,7 @@ function loadRefresh(f, mutateAtLock = () => {}, saveError = null) {
         },
         './lib/daily-fresh-source-plan.js': wrappedDaily,
         './lib/reader-tables.js': {}, './digest-status.js': {},
+        './lib/reader-refresh-options': require('../scripts/lib/reader-refresh-options'),
         './lib/analysis-failure-rounds.js': require('../scripts/lib/analysis-failure-rounds'),
         './lib/analysis-batch-report.js': { writeAnalysisBatchReport: () => 'test-diagnostics' },
         './utils.js': { normalizedId: item => typeof item === 'string' ? item : item.arxivId },

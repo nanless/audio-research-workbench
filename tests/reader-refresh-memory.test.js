@@ -53,6 +53,7 @@ async function probe() {
             withDailyFreshPaperSource: (_, paper, fn) => fn({ text: paper.analysis })
         },
         './lib/reader-tables.js': {},
+        './lib/reader-refresh-options': require('../scripts/lib/reader-refresh-options'),
         './lib/analysis-failure-rounds.js': require('../scripts/lib/analysis-failure-rounds'),
         './lib/analysis-batch-report.js': { writeAnalysisBatchReport: () => 'test-diagnostics' },
         './digest-status.js': {},

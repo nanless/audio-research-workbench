@@ -191,32 +191,28 @@ test('B-C1: mergePapersById 失败保留原 Reader 时同步恢复全部 Reader 
 });
 
 test('B-L3: analyzeBatch 成功路径清除内存中遗留的 paper.analysisFactReviewObligation', async t => {
-    const { analyzeBatch } = require('../scripts/analysis-engine');
-    const pendingFeedback = require('../scripts/lib/pending-fact-feedback');
-    const { validAnalysisPaper } = require('./valid-analysis-fixture');
-    const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave3-bl3-lock-'));
-    const origCompleted = pendingFeedback.completed;
-    pendingFeedback.completed = () => true;
-    t.after(() => {
-        pendingFeedback.completed = origCompleted;
-        fs.rmSync(lockDir, { recursive: true, force: true });
-    });
-    const completed = validAnalysisPaper('2611.99908');
-    const paper = {
-        arxivId: '2611.99908',
-        title: completed.title,
-        analysisFactReviewObligation: { feedbackSha256: 'f'.repeat(64) },
-        latestAnalysisAttemptError: '旧错误'
-    };
-    const batch = await analyzeBatch([paper], {
-        concurrency: 1,
-        maxRounds: 1,
-        paperLockOptions: { lockDir },
+    const engine = require('../scripts/analysis-engine');
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const history = require('../scripts/lib/daily-fact-dispositions');
+    const { paper, plan, feedback, id } = await require('./reviewed-reader-sample').createReviewedReaderSample(t);
+    const paperLockOptions = { lockDir: path.join(plan.runDir, 'locks') };
+    await engine.withPaperAnalysisLock(paper, () => pending.register(paper, plan, feedback), paperLockOptions);
+    const completed = structuredClone(paper);
+    delete completed.analysisFactReviewObligation;
+    paper.latestAnalysisAttemptError = '旧错误';
+    const proof = paper.analysisFactReviewObligation;
+    assert.equal(pending.completed(completed, plan), false, '仅删除字段不能解除登记');
+    assert.deepEqual(history.readHistory(plan.runDir, id).map(row => row.kind), ['registered']);
+    const batch = await engine.analyzeBatch([paper], {
+        concurrency: 1, maxRounds: 1, paperLockOptions,
         analyzeFn: async () => structuredClone(completed)
     });
     assert.equal(batch.stats.success, 1, '分析应成功完成');
     assert.equal(Object.hasOwn(paper, 'analysisFactReviewObligation'), false);
     assert.equal(Object.hasOwn(paper, 'latestAnalysisAttemptError'), false);
+    const records = history.readHistory(plan.runDir, id);
+    assert.deepEqual(records.map(row => row.kind), ['registered', 'verified']);
+    assert.ok(records.every(row => row.feedbackSha256 === proof.feedbackSha256));
 });
 
 test('B-H1: applyReaderPatch 事实局部补丁线性匹配无 ReDoS 且等价校验所有边界', () => {
