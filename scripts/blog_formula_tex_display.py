@@ -23,6 +23,7 @@ _SHARED_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SHARED_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SHARED_SCRIPTS_DIR)
 
+from reader_display_rules import project_layout  # noqa: E402
 from publish_common import (  # noqa: E402
     PublishDataValidationError,
     extract_markdown_tables,

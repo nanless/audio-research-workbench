@@ -856,7 +856,7 @@ def _rendered_currency_dollar_positions(text):
     只有真实表格行里的直接纯文本才算数。嵌套标记、注释、公式和多个美元
     符号都不继承货币例外。这里产出的是只读诊断视图，绝不改动渲染字节。
     """
-    if '$' not in text:
+    if '$' not in text or not re.search(r'<t[dh]\b', text, re.I):
         return set()
     offsets = _html_line_offsets(text)
 
@@ -959,6 +959,18 @@ def mask_closed_code_for_format_gate(text, *, rendered_html=False):
                 self.math_depth = 0
                 self.katex_depth = 0
                 self.svg_depth = 0
+                self._previous_open = None
+
+            def parse_starttag(self, i):
+                # HTMLParser 仍处理首次出现的标记和所有不规则写法。连续相同的短标签
+                # 只复用分词结果，父节点、闭合关系和错误传播仍逐层重新检查。
+                cached = self._previous_open
+                if cached and self.rawdata.startswith(cached[0], i):
+                    raw, tag, attrs = cached
+                    self.handle_starttag(tag, attrs)
+                    return i + len(raw)
+                self._previous_open = None
+                return super().parse_starttag(i)
 
             def position_offset(self):
                 line, column = self.getpos()
@@ -992,6 +1004,10 @@ def mask_closed_code_for_format_gate(text, *, rendered_html=False):
                         top['katex_valid'] = False
 
             def handle_starttag(self, tag, attrs):
+                if self._previous_open is None and tag in ('span', 'math', 'mrow'):
+                    raw = self.get_starttag_text()
+                    if raw and len(raw) <= 128 and raw.endswith('>') and not raw.endswith('/>'):
+                        self._previous_open = (raw, tag, attrs)
                 attr_map = dict(attrs)
                 unique_attrs = len(attr_map) == len(attrs)
                 class_tokens = set(str(attr_map.get('class') or '').split())
@@ -1091,7 +1107,7 @@ def mask_closed_code_for_format_gate(text, *, rendered_html=False):
                 start = self.position_offset()
                 end = text.find('>', start)
                 raw = text[start:end + 1] if end >= 0 else ''
-                if not re.fullmatch(r'</\s*' + re.escape(tag) + r'\s*>', raw, re.I):
+                if raw != '</' + tag + '>' and not re.fullmatch(r'</\s*' + re.escape(tag) + r'\s*>', raw, re.I):
                     node['valid'] = False
                     node['prop_code_invalid'] = True
                     node['prop_math_invalid'] = True
@@ -1232,6 +1248,9 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False, reject_math_fa
         issues.extend(_rendered_math_error_issues(
             text, label, reject_math_fallback=reject_math_fallback,
         ))
+        # 错误节点已经核过。余下的 HTML 检查只涉及 TeX 定界符、美元符和双星号。
+        if '\\' not in clean and '$' not in clean and '**' not in clean:
+            return issues
     for opening, closing, name in (
             (r'\(', r'\)', r'\(…\)'), (r'\[', r'\]', r'\[…\]')):
         # 真正的定界符可能跟在偶数长度的 TeX 转义串后面，例如以 ``\\`` 结尾的
