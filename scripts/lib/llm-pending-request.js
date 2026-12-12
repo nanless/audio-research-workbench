@@ -10,7 +10,12 @@ function beginPendingLlmRequest(input, options = {}) {
         ...usage.usageEventHeader(), kind: 'request_started', eventId, at, runtime: 'node',
         runId: terminalShape.runId, paperId: terminalShape.paperId,
         stage: terminalShape.stage, unitId: terminalShape.unitId,
+        ...(terminalShape.filterBatchId ? { filterBatchId: terminalShape.filterBatchId } : {}),
         contentAttempt: terminalShape.contentAttempt, transportAttempt: terminalShape.transportAttempt,
+        ...(terminalShape.batchDate ? { batchDate: terminalShape.batchDate } : {}),
+        ...(terminalShape.workflow ? { workflow: terminalShape.workflow } : {}),
+        ...(terminalShape.logicalRequestId ? { logicalRequestId: terminalShape.logicalRequestId } : {}),
+        ...require('./reader-dispatch-audit').safeReaderAudit(terminalShape),
         protocol: terminalShape.protocol, model: terminalShape.model,
         inputSha256: terminalShape.inputSha256, estimates: terminalShape.estimates,
         phase: 'authorized_before_transport', outcome: 'result_unknown', chargeState: 'unknown'

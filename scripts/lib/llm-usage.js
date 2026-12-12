@@ -8,6 +8,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const scope = new AsyncLocalStorage();
+const terminalScope = new AsyncLocalStorage();
+
+// 仅在本次调用内关联真正落盘的终态。多次同摘要不能按时间猜最后一次。
+function captureRequestEvents(callback) {
+    const rows = [];
+    return Promise.resolve(terminalScope.run(rows, callback)).then(result => ({
+        result,
+        requestEventId(outputTextSha256) {
+            const ids = rows.filter(row => row.outputTextSha256 === outputTextSha256).map(row => row.eventId);
+            return ids.length === 1 ? ids[0] : null;
+        }
+    }));
+}
 const persistedRecords = new AsyncLocalStorage();
 function withPersistedLlmUsageRecords(callback) {
     if (typeof callback !== 'function') throw new TypeError('Usage capture requires a callback');
@@ -104,13 +117,19 @@ function withLlmUsageContext(context, callback) {
 function usageContext(context = {}) {
     const value = { ...(scope.getStore() || {}), ...context };
     const batchDate = validBatchDate(value.batchDate);
-    const workflow = normalizeWorkflow(value.workflow);
+    const workflow = normalizeWorkflow(value.workflow) || (value.stage === 'dailyFilter' ? 'daily' : null);
     return {
         runId: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(String(value.runId || '')) ? value.runId : null,
         paperId: normalizeUsagePaperId(value.paperId),
         stage: label(value.stage) || 'unknown', unitId: digest(value.unitId),
         contentAttempt: count(value.contentAttempt), transportAttempt: count(value.transportAttempt),
         ...(batchDate ? { batchDate } : {}),
+        ...(typeof value.logicalRequestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.logicalRequestId)
+            ? { logicalRequestId: value.logicalRequestId } : {}),
+        ...(value.stage === 'dailyFilter' && /^[a-f0-9]{16}$/.test(value.filterBatchId || '')
+            ? { filterBatchId: value.filterBatchId } : {}),
+        ...(['apiReaderArticle','apiReaderRepair'].includes(value.stage)
+            ? require('./reader-dispatch-audit').safeReaderAudit(value) : {}),
         ...(workflow ? { workflow } : {})
     };
 }
@@ -130,7 +149,7 @@ function inputStatistics(body) {
 }
 
 function buildLlmUsageEvent({ protocol, model, request, response, statusCode, durationMs, errorCode, transportStarted,
-    context, outputText, accountId, eventId = crypto.randomUUID(), at = new Date().toISOString() }) {
+    context, outputText, accountId, timing, eventId = crypto.randomUUID(), at = new Date().toISOString() }) {
     const terminal = response?.status === 'incomplete' || response?.stop_reason === 'max_tokens'
         || (Array.isArray(response?.choices) && response.choices.some(choice => choice?.finish_reason === 'length'));
     const responseStatus = protocol === 'openai_responses' ? response?.status : undefined;
@@ -156,6 +175,9 @@ function buildLlmUsageEvent({ protocol, model, request, response, statusCode, du
         ...(typeof transportStarted === 'boolean' ? { transportStarted } : {}),
         statusCode: count(statusCode), errorCode: label(errorCode),
         durationMs: count(Math.round(durationMs)),
+        ...require('./request-timing').safeTiming(timing),
+        ...(['minimal','low','medium','high','xhigh'].includes(request?.reasoning?.effort)
+            ? { reasoningEffort: request.reasoning.effort } : {}),
         inputSha256: hash(JSON.stringify(request || {})),
         outputTextSha256: typeof outputText === 'string' ? hash(outputText) : null,
         ...(context?.stage === 'primaryAnalysis' && model === 'mimo-v2.6-flash'
@@ -266,6 +288,9 @@ function writeLlmUsageEvent(event, options = {}) {
             // 日索引仅为加速只读汇总；写失败不阻断已安全落盘的主账本文件。
         }
     }
+    if (event.kind === 'request' && event.outcome === 'completed') {
+        terminalScope.getStore()?.push({ eventId: event.eventId, outputTextSha256: event.outputTextSha256 });
+    }
     const capture = persistedRecords.getStore();
     if (capture) capture.push({ file: target,
         sha256: crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex'),
@@ -291,6 +316,10 @@ function recordLlmDisposition(input, options = {}) {
     const event = { ...usageEventHeader(), kind: 'disposition', eventId: crypto.randomUUID(),
         at: new Date().toISOString(), runtime: 'node', ...usageContext(input),
         outputTextSha256: input.outputTextSha256, disposition: input.disposition,
+        ...(typeof input.requestEventId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.requestEventId)
+            ? { requestEventId: input.requestEventId } : {}),
+        ...(digest(input.parentDraftSha256) ? { parentDraftSha256: input.parentDraftSha256 } : {}),
+        ...(digest(input.candidateSha256) ? { candidateSha256: input.candidateSha256 } : {}),
         errorCode: label(input.errorCode) };
     try { writeLlmUsageEvent(event, options); } catch (cause) {
         throw require('./llm-response-recovery').persistenceError(cause, event,
@@ -302,17 +331,7 @@ function recordLlmDisposition(input, options = {}) {
 function summarizeLlmUsage(events, options = {}) {
     const groups = new Map();
     const seen = new Set();
-    const dispositionKey = event => JSON.stringify([event.runId || null, event.paperId || null, event.stage || 'unknown',
-        event.unitId || null, event.contentAttempt ?? null, event.outputTextSha256]);
-    const dispositions = new Map();
-    for (const event of events) {
-        if (!isUsageEventFormat(event) || event.kind !== 'disposition' || !digest(event.outputTextSha256)
-            || !['accepted', 'rejected'].includes(event.disposition)) continue;
-        const key = dispositionKey(event);
-        const values = dispositions.get(key) || new Set();
-        values.add(event.disposition);
-        dispositions.set(key, values);
-    }
+    const reconciled = require('./usage-reconciliation').reconcileUsage(events);
     for (const event of events) {
         if (!isUsageEventFormat(event) || event.kind !== 'request' || !event.eventId || seen.has(event.eventId)) continue;
         seen.add(event.eventId);
@@ -335,9 +354,8 @@ function summarizeLlmUsage(events, options = {}) {
         group.transportErrors += event.outcome === 'transport_error' && !blocked ? 1 : 0;
         group.unsuccessfulRequests += event.outcome !== 'completed' ? 1 : 0;
         group.requestsWithUsage += event.usage?.status === 'reported' ? 1 : 0;
-        const matches = digest(event.outputTextSha256) ? dispositions.get(dispositionKey(event)) : null;
-        const adoption = !matches ? 'unknown' : matches.size > 1 ? 'conflicting' : [...matches][0];
-        group.dispositions[adoption] += 1;
+        const adoption = reconciled.adoption(event.eventId);
+        group.dispositions[adoption] = (group.dispositions[adoption] || 0) + 1;
         for (const [name, aggregate] of Object.entries(group.usage)) {
             const value = count(event.usage?.[name]);
             if (value !== null) { aggregate.sum += value; aggregate.reportedRequests += 1; }
@@ -346,10 +364,14 @@ function summarizeLlmUsage(events, options = {}) {
         group.durationMs += count(event.durationMs) || 0;
     }
     const pendingUnknownRequests = require('./llm-pending-request').orphanedPendingLlmRequests(events, options.pairingEvents || events);
-    return { ...formats.recordHeader('llm-usage-report', 'llm-usage-report'), pendingUnknownRequestCount: pendingUnknownRequests.length, pendingUnknownRequests, note: 'pendingUnknownRequests 是已授权但缺终态的传输记录，结果与费用未知；requests 是已有终态的调用记录总数，包含发送前被本地拦截的 blockedBeforeTransport；transportErrors 单列连接错误。用量总计只累加服务商已提供的数值；字符估算不等于计费 token。缓存和推理数量属于小计，不额外加到总量。',
+    const filterEvents = events.filter(e => e.stage === 'dailyFilter' && isUsageEventFormat(e));
+    const filterTransports = filterEvents.length ? require('./daily-filter-counts').filterTransports(
+        filterEvents, undefined, options.pairingEvents || filterEvents) : null;
+    return { ...formats.recordHeader('llm-usage-report', 'llm-usage-report'),
+        ...(filterTransports ? { filterTransports } : {}), pendingUnknownRequestCount: pendingUnknownRequests.length, pendingUnknownRequests, note: 'pendingUnknownRequests 是已授权但缺终态的传输记录，结果与费用未知；requests 是已有终态的调用记录总数，包含发送前被本地拦截的 blockedBeforeTransport；transportErrors 单列连接错误。用量总计只累加服务商已提供的数值；字符估算不等于计费 token。缓存和推理数量属于小计，不额外加到总量。',
         groups: [...groups.values()].map(group => ({ ...group, usage: Object.fromEntries(Object.entries(group.usage)
             .map(([name, value]) => [name, { ...value, sum: value.reportedRequests ? value.sum : null }])) })) };
 }
 
-module.exports = { withPersistedLlmUsageRecords, usageEventHeader, isUsageEventFormat, normalizeUsagePaperId, usagePaperKey, normalizeLlmUsage, withLlmUsageContext, usageContext, inputStatistics,
+module.exports = { captureRequestEvents, withPersistedLlmUsageRecords, usageEventHeader, isUsageEventFormat, normalizeUsagePaperId, usagePaperKey, normalizeLlmUsage, withLlmUsageContext, usageContext, inputStatistics,
     buildLlmUsageEvent, writeLlmUsageEvent, recordLlmUsage, recordLlmDisposition, summarizeLlmUsage };

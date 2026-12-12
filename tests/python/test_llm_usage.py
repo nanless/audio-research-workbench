@@ -181,5 +181,33 @@ class UsageTests(unittest.TestCase):
                 llm_usage.write_llm_usage_event(llm_usage.usage_event_header(), user_link)
 
 
+
+class DailyUsageContextTests(unittest.TestCase):
+    def test_stream_clock_never_serializes_text(self):
+        from publish_llm_client import _ResponseClock
+        clock = _ResponseClock()
+        clock.observe(b'data: {"type":"response.', 9)
+        clock.observe(b'created"}\n', 12)
+        clock.observe(b'data: {"type":"response.output_text.delta","delta":"example"}\r\n', 14)
+        clock.observe(b'data: ' + b'x' * 70000 + b'\n', 15)
+        event = llm_usage.build_llm_usage_event(protocol='openai_responses', model='test',
+            request={'reasoning': {'effort': 'high'}}, status_code=200,
+            timing={**clock.values, 'raw': 'example', 'headersMs': -1})
+        self.assertEqual(event['timing'], dict(firstChunkMs=9, firstEventMs=12, lastTextDeltaMs=14, lastChunkMs=15))
+        self.assertEqual(event['reasoningEffort'], 'high')
+
+
+    def test_same_workflow_and_logical_request_on_start_and_terminal(self):
+        context = dict(batchDate='2026-12-01', workflow='daily',
+                       logicalRequestId='11111111-1111-4111-8111-111111111111', transportAttempt=2)
+        with llm_usage.with_llm_usage_context(context), tempfile.TemporaryDirectory() as tmp:
+            args = dict(protocol='openai_responses', model='example', request={})
+            start = llm_usage.begin_pending_llm_request(**args, directory=Path(tmp).resolve())
+            terminal = llm_usage.build_llm_usage_event(**args, status_code=200, event_id=start['eventId'])
+            for name, value in context.items():
+                self.assertEqual(start[name], value)
+                self.assertEqual(terminal[name], value)
+
+
 if __name__ == '__main__':
     unittest.main()

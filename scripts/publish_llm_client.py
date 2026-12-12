@@ -437,6 +437,36 @@ def resolve_stage_reasoning_effort(value, model=None, *, stage=None):
     return allowed[min(allowed.index(base), allowed.index(mapped_tier))]
 
 
+class _ResponseClock:
+    # 仅完整单行事件可用作时钟标记，超长行跳过，原解析器仍接收全部字节。
+    def __init__(self):
+        self.values = {}
+        self.tail = b''
+        self.overflow = False
+
+    def observe(self, chunk, ms):
+        self.values.setdefault('firstChunkMs', ms)
+        self.values['lastChunkMs'] = ms
+        lines = chunk.split(b'\n')
+        for i, line in enumerate(lines):
+            self.overflow = self.overflow or len(self.tail) + len(line) > 65536
+            if not self.overflow:
+                self.tail += line
+            if i == len(lines) - 1:
+                break
+            if not self.overflow and self.tail.startswith(b'data:'):
+                try:
+                    event = json.loads(self.tail[5:])
+                    if isinstance(event, dict) and isinstance(event.get('type'), str):
+                        self.values.setdefault('firstEventMs', ms)
+                        if event['type'] == 'response.output_text.delta' and isinstance(event.get('delta'), str) and event['delta']:
+                            self.values['lastTextDeltaMs'] = ms
+                except (ValueError, RecursionError):
+                    pass
+            self.tail = b''
+            self.overflow = False
+
+
 class PublishSseTerminalEventMissingError(RuntimeError):
     code = 'SSE_TERMINAL_EVENT_MISSING'
 
@@ -853,6 +883,7 @@ def _open_publish_json_with_account_pool(
             method='POST',
         )
         usage_started = _H.time.monotonic()
+        response_clock = _ResponseClock()
         usage_status = None
         usage_body = None
         usage_raw = None
@@ -864,6 +895,7 @@ def _open_publish_json_with_account_pool(
         )
         try:
             with opener.open(request, timeout=remaining) as response:
+                response_clock.values['headersMs'] = round((_H.time.monotonic() - usage_started) * 1000)
                 status = response.status
                 usage_status = status
                 if response.status < 200 or response.status >= 300:
@@ -910,6 +942,7 @@ def _open_publish_json_with_account_pool(
                             raise
                         if not chunk:
                             break
+                        response_clock.observe(chunk, round((_H.time.monotonic() - usage_started) * 1000))
                         chunks.append(chunk)
                         total_read += len(chunk)
                     raw_response = b''.join(chunks)
@@ -984,7 +1017,7 @@ def _open_publish_json_with_account_pool(
                 usage_text = _H.parse_publish_response_text(api_type, usage_body) if isinstance(usage_body, dict) else None
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 usage_text = None
-            _H.record_llm_usage(
+            usage_event = _H.record_llm_usage(
                 protocol=api_type, model=model, request=payload, response=usage_body,
                 status_code=usage_status, duration_ms=(_H.time.monotonic() - usage_started) * 1000,
                 error_code=usage_error,
@@ -992,9 +1025,11 @@ def _open_publish_json_with_account_pool(
                 sink=usage_sink, directory=usage_directory,
                 raw_response=usage_raw,
                 raw_response_truncated=usage_raw_truncated,
-                event_id=pending_usage['eventId'], transport_started=True,
+                event_id=pending_usage['eventId'], transport_started=True, timing=response_clock.values,
                 account_id=selected_account_id,
             )
+            from publication_review_trace import terminal
+            terminal(usage_event)
     earliest = min(blocked_until_values) if blocked_until_values else None
     suffix = '' if earliest is None else (
         '，最早恢复时间 '
@@ -1158,6 +1193,7 @@ def call_publish_llm_api(
     )
     request_prompt = prompt
     structured_recovery_used = False
+    usage_context = {'logicalRequestId': str(uuid.uuid4()), **(usage_context or {})}
     for attempt in range(max_retries):
         started_at = _H.time.monotonic()
         retry_immediately = False

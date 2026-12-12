@@ -153,7 +153,7 @@ def with_llm_usage_context(context):
 
 def build_llm_usage_event(*, protocol, model, request, response=None, status_code=None,
                           duration_ms=0, error_code=None, output_text=None, context=None,
-                          event_id=None, at=None, transport_started=None, account_id=None):
+                          event_id=None, at=None, transport_started=None, account_id=None, timing=None):
     context = {**_SCOPE.get(), **(context or {})}
     raw_account_id = account_id if account_id is not None else context.get('accountId')
     resolved_account_id = (
@@ -202,6 +202,10 @@ def build_llm_usage_event(*, protocol, model, request, response=None, status_cod
     else:
         outcome = 'completed'
     paper_id = context.get('paperId')
+    safe_timing = {key: value for key, value in (timing or {}).items()
+                   if key in ('headersMs', 'firstChunkMs', 'lastChunkMs', 'firstEventMs', 'lastTextDeltaMs')
+                   and type(value) is int and 0 <= value <= 2**53 - 1}
+    effort = (request.get('reasoning') or {}).get('effort') if isinstance(request.get('reasoning'), dict) else None
     resolved_batch_date = _valid_batch_date(context.get('batchDate'))
     resolved_workflow = _valid_workflow(context.get('workflow'))
     return {
@@ -214,7 +218,12 @@ def build_llm_usage_event(*, protocol, model, request, response=None, status_cod
         'contentAttempt': _count(context.get('contentAttempt')), 'transportAttempt': _count(context.get('transportAttempt')),
         **({'batchDate': resolved_batch_date} if resolved_batch_date else {}),
         **({'workflow': resolved_workflow} if resolved_workflow else {}),
+        **({'logicalRequestId': context['logicalRequestId']} if re.fullmatch(
+            r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',
+            str(context.get('logicalRequestId') or '')) else {}),
         'protocol': _label(protocol), 'model': _label(model), 'outcome': outcome,
+        **({'timing': safe_timing} if safe_timing else {}),
+        **({'reasoningEffort': effort} if effort in ('minimal','low','medium','high','xhigh') else {}),
         **({'accountId': resolved_account_id} if resolved_account_id else {}),
         'statusCode': _count(status_code), 'errorCode': _label(error_code), 'durationMs': _count(round(duration_ms)),
         'inputSha256': _digest(json.dumps(request, ensure_ascii=False, separators=(',', ':'))),
@@ -387,7 +396,7 @@ def begin_pending_llm_request(*, directory=None, **kwargs):
     shape = build_llm_usage_event(**kwargs)
     labels = ('runId', 'paperId', 'stage', 'unitId', 'contentAttempt', 'transportAttempt',
               'protocol', 'model', 'inputSha256', 'estimates')
-    optional_labels = ('batchDate', 'workflow', 'accountId')
+    optional_labels = ('batchDate', 'workflow', 'accountId', 'logicalRequestId')
     event = {**usage_event_header(), 'kind': 'request_started', 'eventId': shape['eventId'],
              'at': shape['at'], 'runtime': 'python', **{key: shape[key] for key in labels},
              **{key: shape[key] for key in optional_labels if key in shape},

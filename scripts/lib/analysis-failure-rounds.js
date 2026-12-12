@@ -81,6 +81,11 @@ async function runFailureRounds(items, options = {}) {
     if (ids.some(id => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length) {
         throw new Error('Failure-round item identities must be nonempty and unique');
     }
+    const timing = (phase, begin, round, index = null) => {
+        const sample = { phase, round, index, durationMs: Math.max(0, Date.now() - begin) };
+        if (typeof options.onTiming === 'function') options.onTiming(sample);
+        if (process.env.PD_CHECKPOINT_TIMING === '1') console.log('[analysis-round-timing]', JSON.stringify(sample));
+    };
     const outcomes = new Array(items.length);
     const attempts = items.map(() => 0);
     const progress = items.map(item => ({ key: getProgressKey(item, null), noProgressRounds: 0 }));
@@ -150,7 +155,10 @@ async function runFailureRounds(items, options = {}) {
                 const attempt = ++attempts[index];
                 outcomes[index] = undefined;
                 try {
+                    timing('queue', startedAt, round, index);
+                    const itemStart = Date.now();
                     const outcome = await runItem(items[index], { index, round, maxRounds, attempt });
+                    timing('item', itemStart, round, index);
                     if (!outcome || (typeof outcome.success !== 'boolean' && outcome.skipped !== true)) {
                         throw new Error('runItem must return an explicit success, failure or skipped outcome');
                     }
@@ -185,12 +193,18 @@ async function runFailureRounds(items, options = {}) {
         rounds.push(record);
         const manualHandoff = handoff();
         try {
-            if (onRoundDone) await onRoundDone({ ...record, maxRounds, outcomes: outcomes.slice(), manualHandoff });
+            if (onRoundDone) {
+                const saveStarted = Date.now();
+                await onRoundDone({ ...record, maxRounds, outcomes: outcomes.slice(), manualHandoff });
+                timing('round_callback', saveStarted, round);
+            }
         } catch (error) { halt(error); }
         if (await checkStop() || (manualHandoff.eligible
             && manualHandoff.items.every(item => item.noProgressRounds >= manualHandoffNoProgressRounds))) break;
         if (pending.length && round < maxRounds && roundDelayMs) {
+            const backoff = Date.now();
             await new Promise(resolve => setTimeout(resolve, roundDelayMs));
+            timing('backoff', backoff, round);
         }
     }
     const result = { ...ROUND_HEADER, outcomes, rounds, stopped: Boolean(halted), manualHandoff: handoff(),

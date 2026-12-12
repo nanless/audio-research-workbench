@@ -421,6 +421,12 @@ function filterSnapshotsAreConsistent(raw, decisions, filtered, targetDate, { em
 
     const decisionStats = decisions.stats || {};
     const filteredStats = filtered.stats || {};
+    if (decisionStats.filterBreakdown !== undefined || filteredStats.filterBreakdown !== undefined) {
+        const counts = decisionStats.filterBreakdown;
+        const expected = require('./lib/daily-filter-counts').filterCounts(rawIds.size, decisions.decisions, counts?.reused).filterBreakdown;
+        const equal = require('node:util').isDeepStrictEqual;
+        if (!equal(expected, counts) || !equal(counts, filteredStats.filterBreakdown)) return false;
+    }
     if (
         decisionStats.complete !== true
         || decisionStats.retryable !== 0
@@ -518,7 +524,7 @@ function analysisFailureMessage({
     return `深度分析集合未精确覆盖筛选结果：还缺 ${missing} 篇`;
 }
 
-const { CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics } = require('./digest-scorecard.js');
+const { CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics, isValidDate } = require('./digest-scorecard.js');
 const SCORECARD_THRESHOLDS = Object.freeze({
     ...CUTOFF_THRESHOLDS,
     readerRetryRateWarnPct: 25,
@@ -535,6 +541,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
     const thresholds = { ...SCORECARD_THRESHOLDS, ...(options.thresholds || {}) };
     let events = null;
     let source = 'unavailable';
+    let coverage = null;
     if (Array.isArray(options.events)) {
         events = options.events;
         source = 'injected';
@@ -554,6 +561,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
                 });
                 events = Array.isArray(loaded?.events) ? loaded.events : [];
                 source = loaded?.source || 'fast';
+                coverage = loaded?.coverage || null;
             } catch (_error) {
                 events = null;
                 source = 'unavailable';
@@ -594,7 +602,7 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
         return {
             available: papersLedgerBytes !== null,
             telemetryAvailable: false,
-            source,
+            coverage, source,
             requests: 0,
             completed: 0,
             ...summarizeRequestDiagnostics([]),
@@ -679,7 +687,9 @@ function buildCompactScorecardSummary(targetDate, options = {}) {
     return {
         available: true,
         telemetryAvailable: true,
-        source,
+        costBreakdown: require('./lib/llm-usage-summary').usageCostBreakdown(events, options.prices),
+        coverage, source,
+        unknownBatch: events.filter(event => !isValidDate(event.batchDate)).length,
         requests: events.length,
         completed,
         ...diagnostics,
@@ -847,6 +857,7 @@ function buildDigestRunReport(targetDate, options = {}) {
             date: targetDate,
             currentDir,
             manifestSha: generationManifestSha256,
+            requireCoverage: Boolean(review?.reviewDetails),
             receiptCommit
         })
         : { verified: false, reason: 'publication_unverified' };
@@ -865,6 +876,7 @@ function buildDigestRunReport(targetDate, options = {}) {
     );
     // 官方 PDF 全部候选地址 404 的论文按规则少量跳过；跳过记录保存在封存来源运行目录里。
     const dailySourceIssues = [];
+    const factDispositions = [];
     let sourceSkipRecord = null;
     if (deep && !Array.isArray(deep) && deep.dailyFreshSourceRun) {
         try {
@@ -896,6 +908,12 @@ function buildDigestRunReport(targetDate, options = {}) {
                 }
             }
             if (planBindingOk) {
+                const { factStatus } = require('./lib/publication-fact-status');
+                for (const paper of deepBatch) {
+                    const state = factStatus(plan.runDir, paper, targetDate);
+                    if (state.status !== 'unrecorded') factDispositions.push(state);
+                    if (state.blocked) dailySourceIssues.push(state.paperId + '：' + state.reason);
+                }
                 const dailySourceSkip = require('./lib/daily-source-skip.js');
                 sourceSkipRecord = dailySourceSkip.readDailySourceSkips(plan, { limit: dailySourceSkip.MAX_LIMIT });
             }
@@ -987,8 +1005,12 @@ function buildDigestRunReport(targetDate, options = {}) {
     if (!reviewComplete) errors.push('博客审查或远端发布验证尚未完成。');
     if (!visualGateComplete) errors.push('TOP 10 论文长图状态或资产校验未完成');
     if (!coverGateComplete) errors.push('汇总封面状态或资产校验未完成');
+    // 旧批次保留原完成口径。带逐页明细的新凭证须另有同一提交的部署和网页证明。
+    const onlineRequired = Boolean(review?.reviewDetails);
+    if (onlineRequired && !webVerification) errors.push('本批部署和逐页完整标题尚未核验，请执行 verify:web --wait');
     const overallComplete = (
-        fetchComplete
+        (!onlineRequired || Boolean(webVerification))
+        && fetchComplete
         && filteredComplete
         && analysisComplete
         && reviewComplete
@@ -1031,11 +1053,13 @@ function buildDigestRunReport(targetDate, options = {}) {
             decided: decisionStats.decided ?? null,
             keywordRejected: decisionStats.keywordRejected ?? null,
             llmCandidates: decisionStats.llmCandidates ?? null,
+            filterBreakdown: decisionStats.filterBreakdown ?? null,
             // 尚未保存决定的候选与已标为可重试的决定分开计数。
             pendingDecisions: undecidedDecisionCount,
             retryableDecisions: decisionStats.retryable ?? null
         },
         analysis: {
+            factDispositions,
             complete: analysisComplete,
             publicationMode: analysisPublicationMode,
             total: deepBatch.length,
@@ -1130,6 +1154,12 @@ function formatDigestRunSummary(report) {
         `[digest-status] ${report.batchDate} 本报告状态=${displayStatus(report.overallStatus)} 问题数=${report.errors.length}`,
         `  抓取 ${state(report.fetch.complete)} | 候选数=${report.fetch.rawCandidateCount ?? '?'}`,
         `  筛选 ${state(report.filter.complete)} | 入选数=${report.filter.selectedCount} | 候选数=${report.filter.totalCandidates ?? '?'} | 尚未保存决定数=${report.filter.pendingDecisions ?? '?'}`,
+        ...(report.filter.filterBreakdown ? [
+            '  筛选分层 | 题摘排除=' + report.filter.filterBreakdown.keyword +
+            ' | 正文排除=' + report.filter.filterBreakdown.body + ' | 筛选404=' + report.filter.filterBreakdown.pdf404 +
+            ' | 模型入选=' + report.filter.filterBreakdown.modelAccept + ' | 模型拒绝=' + report.filter.filterBreakdown.modelReject +
+            ' | 复用=' + (report.filter.filterBreakdown.reused ?? '未知')
+        ] : []),
         `  分析 ${state(report.analysis.complete)} | 通过分析检查数=${report.analysis.successful}/${report.analysis.total} | 预期入选数=${report.analysis.expected ?? '?'} | 缺少分析记录数=${report.analysis.missing ?? '?'} | 已跳过=${report.analysis.skipped || 0} | 已豁免分析数=${report.analysis.waived || 0} | 失败数=${report.analysis.failed}`,
         ...(report.analysis.scoringStabilityUnresolvedIds?.length
             ? [`  评分稳定性 尚未解决的论文=${report.analysis.scoringStabilityUnresolvedIds.join(',')}`]
@@ -1156,6 +1186,15 @@ function formatDigestRunSummary(report) {
             ? 'N/A'
             : `${sc.papersLedgerMb}MB`;
         lines.push(`  记分卡 请求=${sc.requests ?? 0} | 300s断流=${sc.streamCutoff300sCount ?? 0} | Reader重试率=${retryText} | 账号最高占比=${skewText} | papers.json=${ledgerText}`);
+        lines.push(sc.telemetryAvailable
+            ? '  用量快查仅覆盖已读事件，缺批次标签 ' + (sc.unknownBatch ?? '未知') + '，坏记录 ' + (sc.coverage?.invalidRecords ?? '未知')
+            : '  用量记录不可用，不能由请求计数推断零消耗。');
+        if (sc.costBreakdown?.cumulative) {
+            const costs = sc.costBreakdown;
+            lines.push('  快查累计已知令牌 ' + (costs.cumulative.knownTokens ?? '未知') +
+                '，各篇长文最后观测窗口已知令牌 ' + (costs.latestObservedReaderWindows?.knownTokens ?? '未知')
+                + '，无法定位窗口 ' + (costs.unassignedReaderRequests ?? '未知') + ' 笔，窗口不代表最终采用。');
+        }
         // 保留上方旧摘要整行，供已有文本解析器读取。
         if (sc.readerRetryRatePct != null) {
             lines.push('  旧口径说明：300s断流可能包含长输出截断，也可能漏计较早断流。Reader重试率合并修复、未完成或旧 attempt > 1 的记录，每条只计一次。');

@@ -554,6 +554,7 @@ function clearUsageSummaryCache(cache = defaultCache) {
 }
 
 module.exports = {
+    usageCostBreakdown: require('./usage-cost-breakdown').usageCostBreakdown,
     DEFAULT_MTIME_SLACK_MS,
     beijingDateFromMs,
     isValidDate,

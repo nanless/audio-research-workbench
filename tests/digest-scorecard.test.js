@@ -521,3 +521,46 @@ test('digest-scorecard: 长输出截断与明确的提前断流分别计数，�
     assert.equal(card.diagnostics.transportStreamCutoff300sCount, 2);
     assert.match(scorecard.formatTextScorecard(card), /全阶段疑似300s断流=2/);
 });
+
+test('D04 主账按运行追到第三日，诊断坏行和快查未知', t => {
+    const dir = makeTempDir('usage-third-day-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const usageDir = path.join(dir, 'usage');
+    const runId = '11111111-1111-4111-8111-111111111111';
+    const event = { ...makeUsageEvent({ eventId: 'a', at: '2026-12-03T08:00:00+08:00' }),
+        runId, batchDate: '2026-12-01', workflow: 'daily' };
+    const shard = path.join(usageDir, '2026-12-03');
+    fs.mkdirSync(shard, { recursive: true });
+    fs.writeFileSync(path.join(shard, 'a.json'), JSON.stringify(event));
+    fs.writeFileSync(path.join(usageDir, 'start.json'), JSON.stringify({ ...event, kind: 'request_started' }));
+    fs.writeFileSync(path.join(shard, 'b.json'), JSON.stringify({ ...event, eventId: 'b', workflow: 'conference' }));
+    writeDailyIndexLines(usageDir, '2026-12-01', ['{']);
+    const opts = { runId, batchDate: event.batchDate, workflow: 'daily' };
+    const fast = scorecard.loadEventsForDates(usageDir, [opts.batchDate], { ...opts, fast: true });
+    assert.equal(fast.coverage.invalidRecords, 1);
+    assert.equal(scorecard.buildScorecard(fast.events, fast).coverage.status, 'unknown');
+    const all = scorecard.loadEventsForDates(usageDir, [opts.batchDate], { ...opts, canonical: true });
+    assert.equal(all.events.length, 1);
+    assert.equal(all.reconciliation.openStarts, 0);
+    assert.equal(all.reconciliation.missingStart, 0);
+    const card = scorecard.buildScorecard(all.events, all);
+    assert.equal(card.byBatchDate[opts.batchDate], 1);
+    assert.equal(card.byDate['2026-12-03'].requests, 1);
+});
+
+test('D04 主账与日索引对照缺项、多项、字段漂移、坏行，不能据索引改主账', t => {
+    const dir = makeTempDir('usage-compare-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const usageDir = path.join(dir, 'usage');
+    const date = '2026-12-01';
+    fs.mkdirSync(usageDir);
+    const row = id => makeUsageEvent({ eventId: id, at: date + 'T10:00:00+08:00' });
+    for (const id of ['a', 'b']) fs.writeFileSync(path.join(usageDir, id + '.json'), JSON.stringify(row(id)));
+    writeDailyIndexLines(usageDir, date, ['{', JSON.stringify({ ...row('a'), durationMs: 7777 }), JSON.stringify(row('c'))]);
+    const result = scorecard.loadEventsForDates(usageDir, [date], { canonical: true });
+    const comparison = result.reconciliation.index;
+    assert.deepEqual(result.events.map(row => row.eventId).sort(), ['a','b']);
+    assert.deepEqual([comparison.badLines, comparison.ledgerOnly.count, comparison.indexOnly.count, comparison.changed.count],
+        [1,1,1,1]);
+    assert.equal(comparison.status, 'partial');
+});

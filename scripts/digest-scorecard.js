@@ -86,6 +86,58 @@ function parseEventDate(at) {
     return Number.isFinite(ms) ? beijingDateFromMs(ms) : null;
 }
 
+// 主账决定计数。日索引仅用于差异检查，任何索引缺失都不能改变主账总量。
+function compareDailyIndex(directory, dates, options, requests) {
+    const index = new Map();
+    let badLines = 0, duplicates = 0;
+    const missingDates = [];
+    const root = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (root && !root.isDirectory()) return { status: 'unsafe', missingDates: dates };
+    const files = new Set(dates);
+    if (root && (options.runId || options.batchDate) && !options.explicitWindow) {
+        for (const name of fs.readdirSync(directory)) {
+            if (name.endsWith('.jsonl') && isValidDate(name.slice(0,-6))) files.add(name.slice(0,-6));
+        }
+    }
+    const differed = new Set();
+    for (const date of files) {
+        const filename = path.join(directory, date + '.jsonl');
+        let fd, text;
+        try {
+            fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            const stat = fs.fstatSync(fd);
+            if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024 * 1024) {
+                missingDates.push(date); continue;
+            }
+            text = fs.readFileSync(fd, 'utf8');
+        } catch { missingDates.push(date); continue; }
+        finally { if (fd !== undefined) fs.closeSync(fd); }
+        for (const line of text.split('\n')) {
+            if (!line.trim()) continue;
+            let event;
+            try { event = JSON.parse(line); } catch { badLines++; continue; }
+            if (!isUsageEventFormat(event)) { badLines++; continue; }
+            if (event.kind !== 'request') continue;
+            if (!event.eventId || parseEventDate(event.at) !== date) { badLines++; continue; }
+            if (!filterEventsByRunAndBatch([event], options).length) continue;
+            if (index.has(event.eventId)) duplicates++;
+            index.set(event.eventId, true);
+            if (requests.has(event.eventId) && !require('node:util').isDeepStrictEqual(requests.get(event.eventId), event)) {
+                differed.add(event.eventId);
+            }
+        }
+    }
+    // 不回显原始行或任意标识，只输出合法请求 UUID。
+    const describe = ids => ({ count: ids.length,
+        requestIds: ids.filter(id => /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id)).sort() });
+    const ledgerOnly = [...requests.keys()].filter(id => !index.has(id));
+    const indexOnly = [...index.keys()].filter(id => !requests.has(id));
+    return { status: !requests.size && !index.size ? 'unknown'
+        : badLines || duplicates || differed.size || ledgerOnly.length || indexOnly.length || missingDates.length ? 'partial' : 'matched',
+        badLines, duplicates, missingDates, ledgerOnly: describe(ledgerOnly),
+        indexOnly: describe(indexOnly), changed: describe([...differed]) };
+}
+
 function loadEventsForDates(usageDir, targetDates, options = {}) {
     const dateSet = new Set(targetDates);
     const seenEventIds = new Set();
@@ -93,6 +145,14 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
     const loadedDatesFromIndex = new Set();
     const canonical = Boolean(options.canonical);
     const fast = Boolean(options.fast) && !canonical;
+    const byIdentity = canonical && (options.runId || options.batchDate) && !options.explicitWindow;
+    let invalidRecords = 0;
+    const ledger = [];
+    const coverage = () => ({
+        mode: canonical ? 'canonical' : 'partial',
+        invalidRecords, missingDates: canonical ? [] :
+            targetDates.filter(day => !loadedDatesFromIndex.has(day) && !scannedSubdirDates.has(day))
+    });
 
     const dailyIndexDir = path.join(path.dirname(usageDir), `${path.basename(usageDir)}-daily`);
     let dailyIndexDirOk = false;
@@ -116,7 +176,7 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
             for (const line of lines) {
                 if (!line.trim()) continue;
                 let event;
-                try { event = JSON.parse(line); } catch (_) { continue; }
+                try { event = JSON.parse(line); } catch (_) { invalidRecords++; continue; }
                 if (!isUsageEventFormat(event) || event.kind !== 'request') continue;
                 if (parseEventDate(event.at) !== date) continue;
                 if (event.eventId) {
@@ -152,7 +212,7 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
                 try { stat = fs.lstatSync(filePath); } catch (_) { continue; }
                 if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_EVENT_BYTES) continue;
                 let event;
-                try { event = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { continue; }
+                try { event = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { invalidRecords++; continue; }
                 if (!isUsageEventFormat(event) || event.kind !== 'request') continue;
                 if (parseEventDate(event.at) !== date) continue;
                 if (event.eventId) {
@@ -166,7 +226,7 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
 
     if (fast) {
         return {
-            events: filterEventsByRunAndBatch(events, options),
+            coverage: coverage(), events: filterEventsByRunAndBatch(events, options),
             source: loadedDatesFromIndex.size > 0
                 ? (scannedSubdirDates.size > 0 ? 'daily-index+date-shard-fast' : 'daily-index-fast')
                 : (scannedSubdirDates.size > 0 ? 'date-shard-fast' : 'empty-fast')
@@ -206,7 +266,7 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
     if (scanDates.length === 0 || !fs.existsSync(usageDir)) {
         const filteredEvents = filterEventsByRunAndBatch(events, options);
         return {
-            events: filteredEvents,
+            coverage: coverage(), events: filteredEvents,
             source: (loadedDatesFromIndex.size > 0 || scannedSubdirDates.size > 0)
                 ? (fast
                     ? 'daily-index-fast'
@@ -234,10 +294,16 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
             if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_EVENT_BYTES) continue;
             if (!skipMtimeFilter && (stat.mtimeMs < minMs || stat.mtimeMs > maxMs)) continue;
             let event;
-            try { event = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { continue; }
-            if (!isUsageEventFormat(event) || event.kind !== 'request') continue;
+            try { event = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { invalidRecords++; continue; }
+            if (!isUsageEventFormat(event)) { invalidRecords++; continue; }
             const evDate = parseEventDate(event.at);
-            if (!evDate || !scanDateSet.has(evDate)) continue;
+            if (!evDate) { invalidRecords++; continue; }
+            if (!byIdentity && !scanDateSet.has(evDate)) continue;
+            if (canonical) {
+                if (!filterEventsByRunAndBatch([event], options).length) continue;
+                ledger.push(event);
+            }
+            if (event.kind !== 'request') continue;
             if (event.eventId) {
                 if (seenEventIds.has(event.eventId)) continue;
                 seenEventIds.add(event.eventId);
@@ -246,7 +312,8 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
         }
     };
 
-    for (const date of scanDates) {
+    const shardDates = byIdentity ? fs.readdirSync(usageDir).filter(isValidDate) : scanDates;
+    for (const date of shardDates) {
         const subDir = path.join(usageDir, date);
         let subStat;
         try { subStat = fs.lstatSync(subDir); } catch (_) { continue; }
@@ -255,7 +322,11 @@ function loadEventsForDates(usageDir, targetDates, options = {}) {
         }
     }
     scanDir(usageDir, canonical);
+    const checked = canonical ? require('./lib/usage-reconciliation').reconcileUsage(ledger) : null;
+    const reconciliation = checked ? { ...checked.summary,
+        index: compareDailyIndex(dailyIndexDir, targetDates, options, checked.requests) } : null;
     return {
+        reconciliation, coverage: coverage(),
         events: filterEventsByRunAndBatch(events, options),
         source: canonical
             ? 'canonical-usage-dir'
@@ -273,7 +344,7 @@ function filterEventsByRunAndBatch(events, options = {}) {
         out = out.filter(ev => ev && (
             ev.batchDate
                 ? ev.batchDate === options.batchDate
-                : parseEventDate(ev.at) === options.batchDate
+                : Boolean(options.runId && options.canonical) || parseEventDate(ev.at) === options.batchDate
         ));
     }
     if (options.workflow) {
@@ -424,14 +495,17 @@ function finalizeBucket(bucket) {
     };
 }
 
-function buildScorecard(events, { dates, source, workflow = null }) {
+function buildScorecard(events, { dates, source, workflow = null, coverage, reconciliation, prices = [] }) {
     const overall = emptyMetricBucket();
     const byStage = new Map();
     const byDate = new Map();
     const byAccountRaw = new Map();
+    const batches = new Map();
 
     for (const event of events) {
         accumulate(overall, event);
+        const batch = isValidDate(event.batchDate) ? event.batchDate : 'unknown';
+        batches.set(batch, (batches.get(batch) || 0) + 1);
         const stage = event.stage || 'unknown';
         if (!byStage.has(stage)) byStage.set(stage, emptyMetricBucket());
         accumulate(byStage.get(stage), event);
@@ -458,6 +532,13 @@ function buildScorecard(events, { dates, source, workflow = null }) {
         source,
         ...(workflow ? { workflow } : {}),
         totals: finalizeBucket(overall),
+        timing: require('./lib/request-timing').timingSummary(events),
+        costBreakdown: require('./lib/llm-usage-summary').usageCostBreakdown(events, prices),
+        byBatchDate: Object.fromEntries([...batches].sort(([a], [b]) => a.localeCompare(b))),
+        coverage: { ...coverage, status: !events.length ? 'unknown'
+            : coverage?.mode === 'canonical' && !coverage.invalidRecords && !reconciliation?.inconsistentIds
+                ? 'canonical' : 'partial' },
+        ...(reconciliation ? { reconciliation } : {}),
         diagnostics: summarizeRequestDiagnostics(events),
         byStage: Object.fromEntries(
             [...byStage.entries()]
@@ -484,6 +565,29 @@ function formatTextScorecard(card) {
         `输入 Token: ${t.inputTokens.toLocaleString('en-US')} | 缓存命中: ${t.cachedInputTokens.toLocaleString('en-US')} (${fmtPct(t.cacheHitRatePct)})`,
         `输出 Token: ${t.outputTokens.toLocaleString('en-US')} | 思考占比: ${t.reasoningTokens.toLocaleString('en-US')} (${fmtPct(t.reasoningSharePct)}) | P50=${fmtMs(t.p50DurationMs)} P95=${fmtMs(t.p95DurationMs)}`
     ];
+    if (card.coverage) lines.push('记录范围 ' + ({ unknown: '缺少可核记录，不能认定零请求', canonical: '主账扫描', partial: '部分覆盖' })[card.coverage.status]
+        + '，损坏记录 ' + (card.coverage.invalidRecords ?? 0) + '，批次未知 ' + (card.byBatchDate.unknown ?? 0));
+    if (card.reconciliation) lines.push('仅见开始 ' + card.reconciliation.openStarts
+        + '，发送前拦截 ' + card.reconciliation.blocked + '，其余缺开始 ' + card.reconciliation.missingStart);
+    if (card.timing) {
+        const { intervalUnionMs, unobservedGapMs, success, failure } = card.timing;
+        lines.push('请求区间并集 ' + fmtMs(intervalUnionMs) + '，期间未覆盖 ' + fmtMs(unobservedGapMs)
+            + '，完成 P50/P95 ' + fmtMs(success.p50Ms) + '/' + fmtMs(success.p95Ms)
+            + '，失败 P50/P95 ' + fmtMs(failure.p50Ms) + '/' + fmtMs(failure.p95Ms));
+    }
+    if (card.costBreakdown) {
+        const { cumulative: c, latestObservedReaderWindows: last, unassignedReaderRequests } = card.costBreakdown;
+        lines.push('所选范围完成响应令牌 ' + (c.completedTokens ?? '未知') + '，其他终态 ' + (c.otherTokens ?? '未知')
+            + '，有总量 ' + c.withTotal + '/' + c.requests + '，实报金额 ' + c.reported + ' 笔，估算 '
+            + c.estimated + ' 笔，订阅 ' + c.subscription + ' 笔，金额未知 ' + c.unknownAmount + ' 笔');
+        lines.push('长文各篇最后观测窗口已知令牌 ' + (last?.knownTokens ?? '未知')
+            + '，未绑定窗口 ' + unassignedReaderRequests + ' 笔，不代表最终采用。');
+    }
+    if (card.reconciliation?.index) {
+        const index = card.reconciliation.index;
+        lines.push('日索引核对 ' + index.status + '，仅主账 ' + (index.ledgerOnly?.count ?? '未知')
+            + '，仅索引 ' + (index.indexOnly?.count ?? '未知') + '，字段不同 ' + (index.changed?.count ?? '未知'));
+    }
     if (card.diagnostics) {
         lines.push(formatReaderDiagnostics(card.diagnostics));
     }
@@ -548,14 +652,15 @@ function main(argv = process.argv.slice(2)) {
     const options = parseArgs(argv);
     const dates = resolveTargetDates(options);
     const usageDir = path.resolve(options.dir || Config.FILES.llmUsageDir);
-    const { events, source } = loadEventsForDates(usageDir, dates, {
+    const { events, source, coverage, reconciliation } = loadEventsForDates(usageDir, dates, {
+        explicitWindow: Boolean(options.days || options.date),
         canonical: options.canonical,
         fast: options.fast,
         runId: options.runId,
         batchDate: options.batchDate,
         workflow: options.workflow
     });
-    const card = buildScorecard(events, { dates, source, workflow: options.workflow || null });
+    const card = buildScorecard(events, { dates, source, coverage, reconciliation, workflow: options.workflow || null });
     if (options.json) {
         console.log(JSON.stringify(card, null, 2));
     } else {
@@ -576,7 +681,7 @@ if (require.main === module) {
 
 module.exports = {
     CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics,
-    VALID_WORKFLOWS,
+    VALID_WORKFLOWS, isValidDate,
     classifyEventWorkflow,
     main,
     parseArgs,

@@ -89,6 +89,24 @@ describe('digest-run-report 紧凑记分卡回归摘要与告警', () => {
         assert.match(oldText, /旧口径说明.*Reader重试率合并修复、未完成/);
         assert.match(oldText, /75% \(3\/4\)/);
         assert.doesNotMatch(oldText, /Reader 分项|undefined/);
+        assert.match(oldText, /缺批次标签 未知，坏记录 未知/);
+    });
+
+    it('紧凑记分卡和完整记分卡按相同价目、窗口与批次规则统计', () => {
+        const base = { kind: 'request', eventId:'a', at:'2026-12-09T01:00:00Z', batchDate:'2026-12-09',
+            workflow:'daily', stage:'apiReaderArticle', outcome:'completed', durationMs:30,
+            model:'demo', transportAttempt:1, usage:{status:'reported',totalTokens:11},
+            runId:'r',paperId:'p',readerWindowSha256:'a'.repeat(64) };
+        const events = [base, { ...base, eventId:'b', outcome:'incomplete', batchDate:'2026-11-31',
+            readerWindowSha256:null, usage:{status:'reported',totalTokens:13} }];
+        const prices = [{ model:'demo',version:'v1',mode:'subscription',from:'2026-12-01',until:'2027-01-01' }];
+        const compact = buildCompactScorecardSummary('2026-12-09', {events,prices,papersBytes:0});
+        const full = require('../scripts/digest-scorecard').buildScorecard(events, {prices, dates:['2026-12-09']});
+        assert.deepEqual(compact.costBreakdown,full.costBreakdown);
+        assert.equal(compact.costBreakdown.cumulative.subscription,2);
+        assert.equal(compact.unknownBatch,full.byBatchDate.unknown);
+        assert.match(formatDigestRunSummary(sampleReportWithScorecard(compact)),
+            /累计已知令牌 24，.*最后观测窗口已知令牌 11，无法定位窗口 1 笔/);
     });
 
     it('新告警排除纯截断和本地拦截，区分全阶段与 Reader 的提前断流', () => {
