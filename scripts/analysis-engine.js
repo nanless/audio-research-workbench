@@ -182,42 +182,49 @@ function getIncompleteAnalysisContentReason(paper) {
 }
 
 function getIncompleteAnalysisContentReasonUsingRules(paper, tagRules, readerOptions = {}) {
+    const reject = (check, message) => {
+        if (readerOptions.validationFailure) readerOptions.validationFailure.check = check;
+        return message;
+    };
     if (Object.hasOwn(paper || {}, 'dailyScoringRefreshCheckpoint')
         || require('./lib/daily-scoring-refresh-checkpoint').hasPreservedCheckpoint(paper))
-        return '日更新评分已保存但Reader反馈尚未完成，须使用原评分与Reader恢复入口。';
+        return reject('daily_scoring_refresh', '日更新评分已保存但Reader反馈尚未完成，须使用原评分与Reader恢复入口。');
     const localValidationIssue = require('./lib/primary-local-validation-replay').validateColdOperation(paper);
-    if (localValidationIssue) return localValidationIssue;
+    if (localValidationIssue) return reject('primary_local_validation', localValidationIssue);
     const local = require('./lib/conference-source-resource-correction');
     if (local.isSourceCorrectionRecord(paper)) {
         try { local.withSavedPaper(paper, () => local.assertVerified(paper)); }
-        catch (error) { return `本次来源纠正的原包、来源及完整输出未闭合：${error.message}`; }
+        catch (error) {
+            recordValidationException(readerOptions, 'source_correction', error);
+            return `本次来源纠正的原包、来源及完整输出未闭合：${error.message}`;
+        }
     }
-    if (!hasValidAnalysisBodyUsingRules(paper, { tagRules })) return '分析正文未通过内容检查。';
+    if (!hasValidAnalysisBodyUsingRules(paper, { tagRules })) return reject('analysis_body', '分析正文未通过内容检查。');
     if (!qualityFormats.manifestHeader(paper.analysisManifest)) {
-        return '分析阶段记录 analysisManifest 缺失，或其版本无效。';
+        return reject('analysis_manifest', '分析阶段记录 analysisManifest 缺失，或其版本无效。');
     }
     const stages = paper.analysisManifest.stages;
     if (!stages || typeof stages !== 'object' || REQUIRED_RECOVERY_STAGES.some(stage =>
         !isRecoveryStageTerminal(stage, stages[stage]?.status))) {
-        return '仍有必需的分析阶段未达到允许的完成状态。';
+        return reject('required_stages', '仍有必需的分析阶段未达到允许的完成状态。');
     }
     const tagStageProofIssue = !paper.analysisManifest.manualTakeover
         ? validateTagStageProof(paper, { parsed: parseAnalysis(paper.analysis, { tagRules }), tagRules })
         : null;
-    if (tagStageProofIssue) return `标签阶段记录未通过核验：${tagStageProofIssue}`;
+    if (tagStageProofIssue) return reject('tag_stage_proof', `标签阶段记录未通过核验：${tagStageProofIssue}`);
     const coreSummaryBindingIssue = validateCoreSummaryStageBinding(paper,
         readerOptions.conferenceReaderRefreshUpstream === true
             ? { sourceText: readerOptions.sourceText } : {});
-    if (coreSummaryBindingIssue) return `核心摘要的对应记录未通过核验：${coreSummaryBindingIssue}`;
+    if (coreSummaryBindingIssue) return reject('core_summary_binding', `核心摘要的对应记录未通过核验：${coreSummaryBindingIssue}`);
     if (validateManualTakeoverManifest(
         paper.analysisManifest,
         paper.analysisManifest.sourceAcquisition?.sourceSha256 || paper.sourceSha256 || '',
         { analysis: paper.analysis, imageManifest: paper.imageManifest }
-    )) return '人工接续分析的记录未通过核验。';
+    )) return reject('manual_takeover', '人工接续分析的记录未通过核验。');
     const scoring = stages.scoringAudit;
     if (hasScoringAuditFormat(scoring)) {
-        if (!scoringAuditBindsFinalAnalysis(paper)) return '评分审查记录与最终正文不一致。';
-        if (!scoringStabilityIsResolved(scoring, paper)) return '评分稳定性检查未通过。';
+        if (!scoringAuditBindsFinalAnalysis(paper)) return reject('scoring_analysis_binding', '评分审查记录与最终正文不一致。');
+        if (!scoringStabilityIsResolved(scoring, paper)) return reject('scoring_stability', '评分稳定性检查未通过。');
         if (readerOptions.conferenceReaderRefreshUpstream !== true
             && !hasValidIntegratedApiReaderRecords(paper, readerOptions)) return '读者文章与论文来源及分析记录的对应关系未通过核验。';
     }
@@ -264,6 +271,9 @@ const LEGACY_CORE_SUMMARY_READ_ONLY_COMPATIBILITY_CUTOFF_MS = Date.parse(
  * API 结果。生产分析、调度和跳过判断仍然必须用 isSuccessfulAnalysisRecord。
  */
 function isLegacyApiAnalysisSuccessForReadOnlyValidation(paper) {
+    return checkLegacyReadOnlyRecord(paper);
+}
+function checkLegacyReadOnlyRecord(paper, readerOptions) {
     if (Object.hasOwn(paper || {}, 'dailyScoringRefreshCheckpoint')
         || require('./lib/daily-scoring-refresh-checkpoint').hasPreservedCheckpoint(paper)) return false;
     const manifest = paper?.analysisManifest;
@@ -294,7 +304,7 @@ function isLegacyApiAnalysisSuccessForReadOnlyValidation(paper) {
     return hasScoringAuditFormat(scoring)
         && scoringAuditBindsFinalAnalysis(paper)
         && scoringStabilityIsResolved(scoring, paper)
-        && hasValidIntegratedApiReaderRecords(paper)
+        && hasValidIntegratedApiReaderRecords(paper, readerOptions)
         && !validateManualTakeoverManifest(
             manifest,
             manifest.sourceAcquisition?.sourceSha256 || paper.sourceSha256 || '',
@@ -327,12 +337,36 @@ function canRepairCoreSummaryFromSavedAnalysis(paper) {
         && hasValidIntegratedApiReaderRecords(paper);
 }
 
-function getReadOnlyValidationAnalysisRunSummary(papers) {
+// 只给只读校验返回程序定义的检查名和异常码，不传递原文、路径或异常消息。
+const VALIDATION_ERROR_CODES = new Set([
+    'ETIMEDOUT', 'ENOENT', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE', 'EIO', 'EAGAIN',
+    'ENOBUFS', 'ENOMEM', 'ENOSPC', 'READER_ORDINAL_ORIGIN_MISSING', 'READER_ORDINAL_ORIGIN_MISMATCH',
+    'READER_TARGET_ORDINAL_REJECTED', 'READER_VERSION_METADATA_EVIDENCE_INVALID', 'READER_DIAGNOSTIC_FAILED'
+]);
+function recordValidationException(options, check, error) {
+    const failure = options.validationFailure;
+    if (!failure) return;
+    failure.check = check;
+    // 不读取可能抛错的异常属性 getter，不转发自定义异常码。
+    try {
+        const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
+        if (VALIDATION_ERROR_CODES.has(code)) failure.code = code;
+    } catch { /* 检查名仍然可用 */ }
+}
+function getReadOnlyValidationAnalysisRunSummary(papers, reportFailure) {
     const records = Array.isArray(papers) ? papers : [];
-    const remaining = records.filter(paper => !(
-        isSuccessfulAnalysisRecord(paper)
-        || isLegacyApiAnalysisSuccessForReadOnlyValidation(paper)
-    )).length;
+    const remaining = records.filter(paper => {
+        const failure = typeof reportFailure === 'function' ? {} : null;
+        const options = failure ? { validationFailure: failure } : undefined;
+        const reason = getIncompleteAnalysisContentReasonUsingRules(paper, undefined, options);
+        if (isSuccessfulAnalysisRecordWithContentReason(paper, reason)
+            || checkLegacyReadOnlyRecord(paper, options)) return false;
+        if (failure) {
+            if (reason === null) reportFailure('analysis_record');
+            else reportFailure(failure.check || 'analysis_content', failure.code);
+        }
+        return true;
+    }).length;
     const success = records.length - remaining;
     return { success, remaining, status: getAnalysisRunStatus({ success }, remaining) };
 }
@@ -1192,6 +1226,7 @@ function extractVisibleDisplayFormulaBlocks(article) {
 
 function hasValidIntegratedApiReaderRecords(paper, options = {}) {
     try {
+        if (options.validationFailure) options.validationFailure.check = 'reader_record_bindings';
         const local = require('./lib/conference-source-resource-correction');
         const route = local.isSourceCorrectionRecord(paper)
             ? local : require('./lib/conference-reader-operator-correction');
@@ -1203,6 +1238,7 @@ function hasValidIntegratedApiReaderRecords(paper, options = {}) {
                         () => require('./lib/reader-authenticated-pdf-table-evidence').withSavedPaper(paper,
                             () => hasValidIntegratedApiReaderRecordsUnchecked(paper, options)))))));
     } catch (error) {
+        recordValidationException(options, 'saved_evidence_replay', error);
         if (Array.isArray(options.diagnostics)) options.diagnostics.push({
             check: 'saved_evidence_replay', message: String(error?.message || error).slice(0, 2000) });
         return false;
@@ -1234,11 +1270,13 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         || !resources || typeof resources !== 'object' || Array.isArray(resources)) return false;
     try { require('./lib/reader-request-diagnostics').validateReaderVersionMetadataCompletion(paper); }
     catch (error) {
+        recordValidationException(options, 'reader_version_metadata_replay', error);
         if (Array.isArray(options.diagnostics)) options.diagnostics.push({ check: 'reader_version_metadata_replay', message: error.message });
         return false;
     }
     try { require('./lib/reader-target-ordinal-patch').validateCompletion(paper); }
     catch (error) {
+        recordValidationException(options, 'reader_target_ordinal', error);
         options.diagnostics?.push({ check: 'reader_target_ordinal', code: error.code, message: error.message });
         return false;
     }
@@ -1249,6 +1287,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         sections: [{ body: article }], tableBindings: plan.tableBindings
     });
     if (resultTableIssues.length) {
+        if (options.validationFailure) options.validationFailure.check = 'reader_result_table_semantics';
         if (Array.isArray(options.diagnostics)) options.diagnostics.push(...resultTableIssues.map(issue => ({
             check: 'reader_result_table_semantics', code: issue.code, message: issue.message,
             path: issue.path.startsWith('/tableBindings/')
@@ -1357,6 +1396,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
     const claimsFormat = require('./lib/reader-resource-claims-format');
     const requiresResourceClaimsReplay = claimsFormat.requiredForSavedPaper(paper);
     if (requiresResourceClaimsReplay && !claimsFormat.matches(manifest, stage)) {
+        if (options.validationFailure) options.validationFailure.check = 'resource_claims_contract';
         if (Array.isArray(options.diagnostics)) options.diagnostics.push({ check: 'resource_claims_contract',
             message: '资源声明协议在清单与 Reader 阶段中的声明不一致。' });
         return false;
@@ -1377,6 +1417,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         });
     }
     if (requiresResourceClaimsReplay && !resourceClaimSource) {
+        if (options.validationFailure) options.validationFailure.check = 'resource_claim_source_unavailable';
         if (Array.isArray(options.diagnostics)) options.diagnostics.push({ check: 'resource_claim_source_unavailable',
             message: '资源声明需要已核验的封存来源作用域，当前没有可重放的来源。' });
         return false;
@@ -1563,6 +1604,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
     const failedDiagnosticChecks = Object.entries(diagnosticChecks)
         .filter(([, passed]) => !passed).map(([name]) => name);
     if (failedDiagnosticChecks.length > 0) {
+        if (options.validationFailure) options.validationFailure.check = failedDiagnosticChecks.join(',');
         if (Array.isArray(options.diagnostics)) options.diagnostics.push(...failedDiagnosticChecks
             .map(check => ({ check, message: `Reader 核验项未通过：${check}` })));
         console.warn(`[analysis-engine] 完整读者文章的以下核验项未通过：${failedDiagnosticChecks.join(', ')}`);

@@ -81,7 +81,11 @@ function getReadOnlyValidationAnalysisRunSummary(papers) {
     }
     const paper = papers[0];
     if (store.readOnlySummaryByPaper.has(paper)) return store.readOnlySummaryByPaper.get(paper);
-    const summary = rawGetReadOnlyValidationAnalysisRunSummary(papers);
+    let failure;
+    const summary = rawGetReadOnlyValidationAnalysisRunSummary(papers, (check, code) => {
+        failure = code ? `${check} (${code})` : check;
+    });
+    if (failure) summary.failure = failure;
     store.readOnlySummaryByPaper.set(paper, summary);
     // Both isSuccessfulAnalysisRecord (when hasScoringAuditFormat is true) and
     // isLegacyApiAnalysisSuccessForReadOnlyValidation unconditionally prove
@@ -943,7 +947,9 @@ function validateDeepAnalysisMetadata(filePath, data, papers, issues, options = 
     }
     if (['complete', 'partial_failed', 'failed'].includes(data.status)) {
         const waivedIds = options.analysisWaiver?.paperIds || new Set();
+        const failures = [];
         const rawSummary = getValidationAnalysisRunSummary(papers, {
+            failures,
             allowLegacyCoreSummarySuccess: options.allowLegacyCoreSummarySuccess === true
         });
         const hasWaiver = waivedIds.size > 0;
@@ -955,11 +961,13 @@ function validateDeepAnalysisMetadata(filePath, data, papers, issues, options = 
             : rawSummary;
         const matchesRaw = rawSummary.status === data.status;
         const matchesWaived = hasWaiver && waivedSummary.status === data.status;
-        if (!matchesRaw && !matchesWaived) {
+        // 仅补充已有的不一致报告，不改变通过、豁免或失败判定。
+        const mismatch = !matchesRaw && !matchesWaived;
+        if (mismatch) {
             addIssue(
                 issues,
                 filePath,
-                `status (${data.status}) 与逐篇检查得到的批次状态 (${rawSummary.status}) 不一致`
+                `status (${data.status}) 与逐篇检查得到的批次状态 (${rawSummary.status}) 不一致` + failures.join('')
             );
         }
         if (stats.remainingFailed !== undefined) {
@@ -972,7 +980,7 @@ function validateDeepAnalysisMetadata(filePath, data, papers, issues, options = 
                 addIssue(
                     issues,
                     filePath,
-                    `stats.remainingFailed (${stats.remainingFailed}) 与逐篇检查得到的未完成数量 (${expectedRemaining}) 不一致`
+                    `stats.remainingFailed (${stats.remainingFailed}) 与逐篇检查得到的未完成数量 (${expectedRemaining}) 不一致` + (mismatch ? '' : failures.join(''))
                 );
             }
         }
@@ -988,11 +996,18 @@ function validateDeepAnalysisMetadata(filePath, data, papers, issues, options = 
 function getValidationAnalysisRunSummary(papers, options = {}) {
     const records = Array.isArray(papers) ? papers : [];
     const waivedIds = options.waivedIds || new Set();
-    const isSuccess = paper => options.allowLegacyCoreSummarySuccess === true
-        ? getReadOnlyValidationAnalysisRunSummary([paper]).success === 1
-        : getAnalysisRunSummary([paper]).success === 1;
-    const remaining = records.filter(paper => (
-        !waivedIds.has(normalizedId(paper)) && !isSuccess(paper)
+    const isSuccess = (paper, index) => {
+        if (options.allowLegacyCoreSummarySuccess !== true) return getAnalysisRunSummary([paper]).success === 1;
+        const summary = getReadOnlyValidationAnalysisRunSummary([paper]);
+        if (summary.failure && options.failures) {
+            const id = normalizedId(paper);
+            const label = /^\d{4}\.\d{4,5}$/.test(id) ? id : 'papers[' + index + ']';
+            options.failures.push('\n  - ' + label + ' 校验未通过，检查项 ' + summary.failure);
+        }
+        return summary.success === 1;
+    };
+    const remaining = records.filter((paper, index) => (
+        !waivedIds.has(normalizedId(paper)) && !isSuccess(paper, index)
     )).length;
     const success = records.length - remaining;
     return { success, remaining,
