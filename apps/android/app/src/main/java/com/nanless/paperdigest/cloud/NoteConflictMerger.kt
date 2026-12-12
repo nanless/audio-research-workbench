@@ -31,6 +31,14 @@ data class RemoteNoteCandidate(
     }
 }
 
+data class NoteHead(val device:String, val revision:Long, val text:String?) {
+    init {
+        require(PersonalWebDavSync.validDevice(device) && revision in 1..PersonalWebDavSync.MAX_REVISION)
+        require(text == null || Charsets.UTF_8.newEncoder().canEncode(text))
+    }
+    fun json() = JSONObject().put("device",device).put("revision",revision).put("text",text ?: JSONObject.NULL)
+}
+
 /** In-memory representation of a concurrent heterogeneous note edit observed during WebDAV sync. */
 data class NoteConflictItem @JvmOverloads constructor(
     val paperId: String,
@@ -39,6 +47,7 @@ data class NoteConflictItem @JvmOverloads constructor(
     val remoteDeviceId: String,
     val remoteRevision: Long,
     val additionalRemotes: List<RemoteNoteCandidate> = emptyList(),
+    val heads: List<NoteHead> = emptyList(),
 ) {
     init {
         require(paperId.isNotEmpty()) { "冲突笔记缺少论文编号" }
@@ -56,6 +65,9 @@ data class NoteConflictItem @JvmOverloads constructor(
         .put("remoteDeviceId", remoteDeviceId)
         .put("remoteRevision", remoteRevision)
         .put("additionalRemotes", JSONArray(additionalRemotes.map { it.json() }))
+        .apply { if (heads.isNotEmpty()) put("heads",JSONArray(heads.map { it.json() })) }
+
+    fun identity(): String = BackupCodec.hash(json().toString().toByteArray())
 
     companion object {
         fun fromJson(json: JSONObject): NoteConflictItem {
@@ -69,6 +81,13 @@ data class NoteConflictItem @JvmOverloads constructor(
                 remoteDeviceId = json.getString("remoteDeviceId"),
                 remoteRevision = json.getLong("remoteRevision"),
                 additionalRemotes = extras,
+                heads = json.optJSONArray("heads")?.let { rows ->
+                    List(rows.length()) { index ->
+                        val row = rows.getJSONObject(index)
+                        NoteHead(row.getString("device"), row.getLong("revision"),
+                            if (row.get("text") == JSONObject.NULL) null else row.getString("text"))
+                    }
+                }.orEmpty(),
             )
         }
     }
@@ -157,6 +176,20 @@ object NoteConflictMerger {
     }
 
     private fun formatMergedBoth(conflict: NoteConflictItem): String {
+        if (conflict.heads.isNotEmpty()) {
+            // Same byte-level ordering as macOS. Never interpret user text as a merge marker.
+            val ordered = conflict.heads.sortedWith(compareBy<NoteHead> { it.device }.thenBy { it.revision })
+            require(ordered.distinctBy { it.device }.size == ordered.size) { "笔记来源重复，请重新同步" }
+            val parts = ordered.filterNot { it.text.isNullOrEmpty() }.distinctBy { it.text }
+            require(conflict.localNote.isEmpty() || parts.any { it.text == conflict.localNote }) {
+                "同步版本中没有本机稿，请先另存后重新核对"
+            }
+            if (parts.size < 2) return parts.firstOrNull()?.text.orEmpty()
+            return parts.joinToString("\n\n") {
+                "--- 并发笔记（设备 ${it.device} · 版本 ${it.revision}）---\n" + it.text
+            }
+        }
+        // Legacy in-memory callers do not have causal heads.
         val distinctRemotes = LinkedHashMap<String, RemoteNoteCandidate>()
         for (candidate in conflict.allRemoteCandidates()) {
             if (candidate.remoteNote != conflict.localNote) {

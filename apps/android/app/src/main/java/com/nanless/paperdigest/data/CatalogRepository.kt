@@ -562,12 +562,9 @@ class CatalogRepository(private val context: Context?, private val personal: Per
             descriptors.forEachIndexed { i, s ->
                 operationContext.ensureActive()
                 val file = File(directory, "index/${s.getString("sha256")}.json")
-                var bytes = if (file.isFile) JsonFiles.read(file, 1024 * 1024L) else byteArrayOf()
-                if (bytes.size != s.getInt("bytes") || sha256(bytes) != s.getString("sha256")) {
-                    bytes = read(sameSite(URI(indexURL).resolve(s.getString("url")).toASCIIString()), 1024 * 1024)
-                    require(bytes.size == s.getInt("bytes") && sha256(bytes) == s.getString("sha256")) { "网站分片与清单不符，原资料库保留" }
-                    JsonFiles.write(file, bytes)
-                }
+                val cached = SearchShardCache.read(file, s.getInt("bytes"), s.getString("sha256"))
+                val bytes = cached ?: read(sameSite(URI(indexURL).resolve(s.getString("url")).toASCIIString()), s.getInt("bytes"))
+                require(bytes.size == s.getInt("bytes") && sha256(bytes) == s.getString("sha256")) { "网站分片与清单不符，原资料库保留" }
                 var shardRecords = 0
                 PublishedUtf8.reader(ByteArrayInputStream(bytes)).use { rawReader ->
                     val reader = StrictStreamJson(rawReader)
@@ -576,6 +573,11 @@ class CatalogRepository(private val context: Context?, private val personal: Per
                     reader.endArray(); reader.expectEndDocument()
                 }
                 require(shardRecords == s.getInt("recordCount")) { "网站分片记录数量不符" }
+                if (cached == null) {
+                    operationContext.ensureActive()
+                    SearchShardCache.checkPath(file)
+                    JsonFiles.write(file, bytes)
+                }
                 progress(i + 1, descriptors.size, "正在读取论文目录 ${i + 1}/${descriptors.size}")
             }
             require(recordCount == manifest.getInt("recordCount")) { "完整目录记录数不符" }
@@ -683,7 +685,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
                 return@withContext hydrateReading(loaded.article)
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
-                if (previous != null && (offline || e is java.io.IOException || (e is AppFailure && e.category in setOf("transport", "dns")))) {
+                if (previous != null && previewMatches && mayShowPreviousArticle(e, offline)) {
                     return@withContext hydrateReading(previous.copy(
                         isStale = true,
                         completeOffline = resourcesValid(previous),
@@ -763,6 +765,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
             coroutineContext.ensureActive(); saveArticle(file, result); hydrateReading(result)
         } catch (e: Exception) {
             coroutineContext.ensureActive()
+            if (!sourceMatches || !mayShowPreviousArticle(e, personal.settings().optBoolean("offlineMode"))) throw e
             val old = previous ?: throw e
             hydrateReading(old.copy(isStale = true, completeOffline = resourcesValid(old), notices = (old.notices + (if (parserCurrent) emptyList() else listOf("这份旧 HTML 未经过公式结构保真读取，部分 MathML 可能缺失；原稿保留，请联网刷新。")) + "网站当前修订复验未完成，正在读取 ${old.fetchedAt} 保存的旧导读；原文版本 ${old.sourceVersion ?: "未标注"}。").distinct()))
         }
@@ -1639,4 +1642,13 @@ internal class StrictStreamJson(private val input: Reader) {
     companion object {
         private val NUMBER_PATTERN = Regex("^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
     }
+}
+
+internal fun mayShowPreviousArticle(error: Exception, offline: Boolean): Boolean = when (error) {
+    is PublishedHttpStatus -> error.status in setOf(408, 429, 500, 502, 503, 504)
+    is AppFailure -> error.category in setOf("transport", "dns")
+    is java.io.IOException -> error !is javax.net.ssl.SSLException
+    else -> offline && error is IllegalArgumentException && error.message?.let {
+        it == "当前为离线模式" || it.startsWith("当前为离线模式，") || it == "离线模式下缺少未缓存捆绑资源"
+    } == true
 }

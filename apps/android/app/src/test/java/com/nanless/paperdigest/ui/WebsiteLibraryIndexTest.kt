@@ -46,4 +46,14 @@ class WebsiteLibraryIndexTest {
         assertFalse(websiteDateMatches("2026-10-30","2026-11-01","2026-10-01"));assertTrue(websiteDateMatches("","",""))
     }
 
+
+    @Test fun sortByMatchedGuideWithoutReplacingTheDefault() {
+        val a=Paper("a","a",blogURL="default",score=7.5)
+        val b=Paper("b","b",blogURL="another",score=8.0)
+        val guides=listOf(PublishedGuideLink("older","old","2026-04-01",10.0))
+        val view=WebsiteLibraryView(listOf(b,a),emptyMap(),0,matchingGuides=mapOf(a.id to guides))
+        assertEquals(listOf(a,b),view.sortedForDisplay(WebsiteLibraryIndex(null,listOf(a,b)),"评分","").papers)
+        assertEquals("older",view.displayGuide(a)?.url)
+        assertEquals(7.5,a.score)
+    }
 }

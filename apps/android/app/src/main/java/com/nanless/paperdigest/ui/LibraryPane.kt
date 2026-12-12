@@ -43,7 +43,7 @@ import java.time.ZoneId
     val index=if(indexProvided)providedIndex else rememberWebsiteLibraryIndex(state.papers,state.websiteTaxonomy)
     scopes.SaveableStateProvider(contentScope){LibraryScopePane(state,controller,action,importPDF,contentScope,{contentScope=it},index,pendingDirectory,{pendingDirectory=false},searchMemo)}
 }
-private data class LibraryProjectionRequest(val index:WebsiteLibraryIndex?,val papers:List<Paper>,val criteria:WebsiteLibraryCriteria,val direction:WebsiteDirection)
+private data class LibraryProjectionRequest(val index:WebsiteLibraryIndex?,val papers:List<Paper>,val criteria:WebsiteLibraryCriteria,val direction:WebsiteDirection,val sort:String,val epoch:String?,val snapshot:String)
 private data class LibraryProjection(val request:LibraryProjectionRequest,val view:WebsiteLibraryView)
 
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalLayoutApi::class)
@@ -58,17 +58,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
     var directoryOpen by rememberSaveable{mutableStateOf(false)};var showFilters by rememberSaveable{mutableStateOf(false)};var showSearchInfo by rememberSaveable{mutableStateOf(false)}
     var choosing by rememberSaveable{mutableStateOf(false)};var picked by rememberSaveable{mutableStateOf(listOf<String>())};var tools by remember{mutableStateOf(false)}
     var infoPaperID by rememberSaveable{mutableStateOf<String?>(null)}
-    var badgesSyncStamp by rememberSaveable{mutableStateOf<String?>(null)}
     LaunchedEffect(openDirectory){if(openDirectory){directoryOpen=true;consumeDirectory()}}
-    LaunchedEffect(state.nativeResourceBadgesEnabled,state.catalogSyncedAt){
-        if(state.nativeResourceBadgesEnabled){
-            val isPostSyncRefresh=badgesSyncStamp!=null&&badgesSyncStamp!=state.catalogSyncedAt&&!state.settings.optBoolean("offlineMode")
-            badgesSyncStamp=state.catalogSyncedAt?:""
-            try{controller.execute("library.resourceBadges",obj("refresh" to isPostSyncRefresh))}
-            catch(cancelled:kotlinx.coroutines.CancellationException){throw cancelled}
-            catch(_:Exception){}
-        }
-    }
     LaunchedEffect(query){if(query.isBlank()&&sort=="相关度")sort=if(filter=="收藏")"收藏时间"else"最新"}
     val directoryScroll=rememberLazyListState()
     val changeDirectoryFacet:(String)->Unit={if(it!=directoryFacet){directoryFacet=it;directoryScroll.requestScrollToItem(0)}}
@@ -93,28 +83,21 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
     }
     val venueOptions=remember(scoped){collectConferenceVenues(scoped)}
     LaunchedEffect(venueOptions){if(venue.isNotBlank()&&venueOptions.none{it.first.key==venue})venue=""}
-    val request=remember(index,scoped,criteria,direction){LibraryProjectionRequest(index,scoped,criteria,direction)}
-    val projection by produceState<LibraryProjection?>(null,request){val captured=request;val current=captured.index;if(current!=null)value=withContext(Dispatchers.Default){LibraryProjection(captured,current.select(captured.papers,captured.criteria,captured.direction))}}
+    val snapshot=state.catalogSummary.optString("snapshotID")
+    val request=remember(index,scoped,criteria,direction,sort,state.workspaceEpoch,snapshot){
+        LibraryProjectionRequest(index,scoped,criteria,direction,sort,state.workspaceEpoch,snapshot)
+    }
+    val projection by produceState<LibraryProjection?>(null,request) {
+        val current=request.index ?: return@produceState
+        value=withContext(Dispatchers.Default) {
+            val filtered=current.select(request.papers,request.criteria,request.direction)
+            LibraryProjection(request,filtered.sortedForDisplay(current,request.sort,request.criteria.query))
+        }
+    }
     val ready=projection?.request===request
     val fallback=query.isBlank()&&source.isBlank()&&minimum.isBlank()&&venue.isBlank()&&resource.isBlank()&&from.isBlank()&&until.isBlank()&&direction==WebsiteDirection()
     val view=if(ready)projection!!.view else WebsiteLibraryView(if(fallback)scoped else emptyList(),emptyMap(),0)
-    val papers=remember(view.papers,sort,query,index){
-        when {
-            sort=="相关度"&&query.isNotBlank() -> {
-                val queryTokens=tokenizeLibraryQuery(query)
-                val scoreMap=view.papers.associate { p ->
-                    p.id to (index?.relevanceScore(p,query,queryTokens)?:libraryRelevanceScore(p,query,queryTokens))
-                }
-                view.papers.sortedWith(
-                    compareByDescending<Paper>{scoreMap[it.id]?:0}
-                        .thenByDescending{it.score?:-1.0}
-                        .thenByDescending{it.date}
-                )
-            }
-            sort=="评分" -> view.papers.sortedByDescending{it.score?:-1.0}
-            else -> view.papers.sortedByDescending{it.date}
-        }
-    }
+    val papers=view.papers
     val zone=ZoneId.systemDefault();val today=LocalDate.now(zone)
     val sections=remember(papers,favoriteView,monthly,sort,zone,today){if(filter=="收藏"&&sort=="收藏时间")favoriteLibrarySections(papers,favoriteView,monthly,zone,today)else listOf(FavoriteLibrarySection("all","",papers))}
     val scroll=rememberLazyListState();val loadingScroll=rememberLazyListState();val key=JSONArray(listOf(query,source,minimum,venue,resource,from,until,sort,monthly.toString(),selectedDirections.sorted().joinToString(),subtree.toString(),primary.toString(),domain,research,unclassified.toString())).toString()
@@ -193,10 +176,10 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
                     sections.forEach{section->
                         if(section.label.isNotEmpty())item("favorite-section-${section.key}"){Text("${section.label} · ${section.papers.size} 篇",style=MaterialTheme.typography.titleSmall,modifier=Modifier.padding(top=8.dp))}
                         items(section.papers,key={it.id}){paper->
-                            val matches=view.matchingGuides[paper.id].orEmpty();val otherGuide=matches.isNotEmpty()&&matches.none{it.url==paper.blogURL};val matchedGuide=matches.firstOrNull{it.url==paper.blogURL}?:matches.firstOrNull();val cardAuthors=matchedGuide?.authors?:paper.authors;val cardScore=matchedGuide?.score?:if(otherGuide)null else paper.score
+                            val matches=view.matchingGuides[paper.id].orEmpty();val otherGuide=matches.isNotEmpty()&&matches.none{it.url==paper.blogURL};val matchedGuide=view.displayGuide(paper);val cardAuthors=matchedGuide?.authors?:paper.authors;val cardScore=matchedGuide?.score?:if(otherGuide)null else paper.score
                             val cardVenue=parseConferenceVenue(paper.id)
                             val cardResources=resolvePaperResources(paper,state.resourceBadges,state.cachedDemoIds)
-                            val displayTitle=if(otherGuide)matches.first().title.ifBlank{paper.titleZh}else paper.titleZh
+                            val displayTitle=if(otherGuide)matchedGuide?.title?.ifBlank{paper.titleZh}?:paper.titleZh else paper.titleZh
                             val showEnSubtitle=!otherGuide&&paper.title.isNotBlank()&&paper.title!=displayTitle
                             EditorialCard(
                                 onClick={if(choosing)picked=if(paper.id in picked)picked-paper.id else picked+paper.id else if(otherGuide)infoPaperID=paper.id else action("paper.open",obj("paperID" to paper.id))},
@@ -211,6 +194,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
                                     Spacer(Modifier.weight(1f))
                                     cardScore?.let{ScoreTierBadge(it)}
                                 }
+                                if(otherGuide) Text("命中其他导读 · 默认版 ${paper.date} · ${paper.score?.toString()?:"未评分"}，点此选择版本",style=MaterialTheme.typography.labelSmall)
                                 if(paper.id in retiredIDs)Text("本机保留 · 未列入最新网站快照（不表示撤稿）",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.tertiary)
                                 // Layer 2: Semibold Chinese title + muted English subtitle
                                 Column(verticalArrangement=Arrangement.spacedBy(2.dp)){
@@ -294,10 +278,10 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
     AlertDialog(onDismissRequest=close,title={Text("论文与已发布导读")},text={Column(Modifier.heightIn(max=460.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
         Text(paper.titleZh,style=MaterialTheme.typography.titleMedium);if(paper.title!=paper.titleZh)Text(paper.title,style=MaterialTheme.typography.bodySmall);Text(paper.authors.joinToString(" · "),style=MaterialTheme.typography.bodySmall)
         if(matches.isNotEmpty()&&matches.none{it.url==paper.blogURL})Text("当前筛选命中了这篇论文的其他导读。可在网站打开对应页面；本机默认导读仍单独保留。",style=MaterialTheme.typography.bodySmall)
-        paper.appearances.ifEmpty{listOf(paper.blogURL)}.filter{it.isNotBlank()}.distinct().forEach{address->val safe=runCatching{CatalogRepository.sameSite(address)}.getOrNull();if(safe!=null){
+        (matches.map{it.url}+paper.blogURL+paper.appearances).filter{it.isNotBlank()}.distinct().forEach{address->val safe=runCatching{CatalogRepository.sameSite(address)}.getOrNull();if(safe!=null){
             val record=WebsiteTaxonomy.records(paper).firstOrNull{runCatching{CatalogRepository.sameSite(it.optString("permalink"))}.getOrNull()==safe}
             OutlinedButton({try{context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(safe)))}catch(_:Exception){error="此设备没有可打开网站的应用。"}},Modifier.fillMaxWidth()){
-                Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(3.dp)){Text(record?.optString("titleZh")?.ifBlank{null}?:record?.optString("title")?.ifBlank{null}?:"已发布导读",maxLines=2,overflow=TextOverflow.Ellipsis);Text((record?.optString("date").orEmpty())+if(matches.any{it.url==safe})" · 当前条件匹配"else"",style=MaterialTheme.typography.labelSmall);Text(safe,style=MaterialTheme.typography.labelSmall,maxLines=2,overflow=TextOverflow.Ellipsis)}
+                Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(3.dp)){Text(record?.optString("titleZh")?.ifBlank{null}?:record?.optString("title")?.ifBlank{null}?:"已发布导读",maxLines=2,overflow=TextOverflow.Ellipsis);Text(record?.optString("date").orEmpty()+" · "+(Paper.score(record?.opt("score"))?.toString()?:"未评分")+(if(safe==paper.blogURL)" · 本机默认" else "")+(if(matches.any{it.url==safe})" · 当前条件匹配"else""),style=MaterialTheme.typography.labelSmall);Text(safe,style=MaterialTheme.typography.labelSmall,maxLines=2,overflow=TextOverflow.Ellipsis)}
             }
         }}
         error?.let{Text(it,color=MaterialTheme.colorScheme.error)}
@@ -374,7 +358,15 @@ private data class MetadataBadgeSpec(
     val pills=buildList{
         if(venue!=null)add(MetadataBadgeSpec(venue.label,"venue"))
         if(resources?.hasDemo==true)add(MetadataBadgeSpec("试听 Demo","demo",Icons.Outlined.GraphicEq))
-        if(!rankBucket.isNullOrBlank())add(MetadataBadgeSpec(rankBucket,"teal"))
+        // No rubric version in the sidecar. Do not infer a numeric interval.
+        val band = when (rankBucket?.trim()) {
+            "前10%" -> "A"
+            "前25%" -> "B"
+            "前50%" -> "C"
+            "后50%" -> "D"
+            else -> null
+        }
+        if (band != null) add(MetadataBadgeSpec("固定评分档 $band","teal"))
         if(resources?.hasCode==true)add(MetadataBadgeSpec("开源代码","teal",Icons.Outlined.Code))
         if(resources?.hasModel==true)add(MetadataBadgeSpec("模型权重","sage",Icons.Outlined.Memory))
         if(resources?.hasDataset==true)add(MetadataBadgeSpec("数据集","sage",Icons.Outlined.Storage))

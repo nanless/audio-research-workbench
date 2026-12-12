@@ -109,17 +109,19 @@ object RestorePolicy {
             }
             check();apply(effective,current,check);check()
             val before=File(current.parentFile,"${current.name}-BeforeRestore-${UUID.randomUUID()}")
+            RestoreJournal.begin(current,effective,before,check)
             // No cancellation checks within the two-renames/initialize/rollback transaction.
             Files.move(current.toPath(),before.toPath(),ATOMIC_MOVE)
             try{Files.move(effective.toPath(),current.toPath(),ATOMIC_MOVE)}
-            catch(t:Throwable){try{Files.move(before.toPath(),current.toPath(),ATOMIC_MOVE)}catch(_:Throwable){throw IllegalStateException("恢复安装失败，原资料仍保留在恢复前副本，请手动核对")};throw t}
+            catch(t:Throwable){try{Files.move(before.toPath(),current.toPath(),ATOMIC_MOVE);RestoreJournal.finish(current)}catch(_:Throwable){throw IllegalStateException("恢复安装失败，原资料仍保留在恢复前副本，请手动核对")};throw t}
             try{initialize()}
-            catch(t:Throwable){val failed=File(current.parentFile,"${current.name}-FailedRestore-${UUID.randomUUID()}");try{Files.move(current.toPath(),failed.toPath(),ATOMIC_MOVE);Files.move(before.toPath(),current.toPath(),ATOMIC_MOVE);initialize()}catch(_:Throwable){throw IllegalStateException("恢复初始化失败，原资料与失败副本已保留，请手动核对")};throw t}
+            catch(t:Throwable){val failed=File(current.parentFile,"${current.name}-FailedRestore-${UUID.randomUUID()}");try{Files.move(current.toPath(),failed.toPath(),ATOMIC_MOVE);Files.move(before.toPath(),current.toPath(),ATOMIC_MOVE);initialize();RestoreJournal.finish(current)}catch(_:Throwable){throw IllegalStateException("恢复初始化失败，原资料与失败副本已保留，请手动核对")};throw t}
             committed=true
+            RestoreJournal.finish(current)
             // The caller's original preflight was unchanged until the atomic transaction completed.
             staged.directory.deleteRecursively()
             return before
-        }finally{if(!committed&&effective.exists())effective.deleteRecursively()}
+        }finally{if(!committed&&!RestoreJournal.pending(current)&&effective.exists())effective.deleteRecursively()}
     }
 }
 

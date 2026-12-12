@@ -142,13 +142,13 @@ class NoteConflictMergerTest {
         val mergedThreeWay = NoteConflictMerger.resolve(threeWayItem, NoteConflictStrategy.MERGE_BOTH)
         assertTrue(mergedThreeWay.contains("iPad 端阅读批注汇总"))
         assertTrue(mergedThreeWay.contains("Android 补充的新实验记录"))
-        assertTrue(mergedThreeWay.contains(NoteConflictMerger.remoteSectionHeader(ipadDevice, threeWayItem.remoteRevision)))
-        assertTrue(mergedThreeWay.contains(NoteConflictMerger.remoteSectionHeader(androidDevice, 1L)))
-        // Idempotent when re-applied
-        assertEquals(
-            mergedThreeWay,
+        assertEquals("--- 并发笔记（设备 $ipadDevice · 版本 2）---\niPad 端阅读批注汇总\n\n" +
+            "--- 并发笔记（设备 $androidDevice · 版本 1）---\nAndroid 补充的新实验记录", mergedThreeWay)
+        assertEquals(mergedThreeWay,NoteConflictMerger.resolve(threeWayItem.copy(heads=threeWayItem.heads.reversed()),NoteConflictStrategy.MERGE_BOTH))
+        // A previously merged draft is a new local edit, not one of the captured heads.
+        assertThrows(IllegalArgumentException::class.java) {
             NoteConflictMerger.resolve(threeWayItem.copy(localNote = mergedThreeWay), NoteConflictStrategy.MERGE_BOTH)
-        )
+        }
 
         // JSON round-trip preserves additionalRemotes
         assertEquals(threeWayItem, NoteConflictItem.fromJson(threeWayItem.json()))

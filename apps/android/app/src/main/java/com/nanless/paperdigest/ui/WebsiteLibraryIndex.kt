@@ -396,3 +396,28 @@ internal fun websiteDirectionFromJSON(value:JSONObject,taxonomy:WebsiteTaxonomy)
     facets.keys().forEach{facet->require(facet in WebsiteTaxonomy.facets);val array=facets.getJSONArray(facet);for(i in 0 until array.length()){val id=array.get(i);require(id is String&&taxonomy.nodes[id]?.facet==facet&&taxonomy.nodes[id]?.active==true);ids+=id as String}}
     return WebsiteDirection(ids,scope=="subtree",role=="primary",domain,research)
 }
+
+internal fun WebsiteLibraryView.displayGuide(paper:Paper):PublishedGuideLink? {
+    val matches = matchingGuides[paper.id].orEmpty()
+    return matches.firstOrNull { it.url == paper.blogURL }
+        ?: matches.minWithOrNull(compareByDescending<PublishedGuideLink> { it.date }.thenBy { it.url })
+}
+
+internal fun WebsiteLibraryView.sortedForDisplay(index:WebsiteLibraryIndex, order:String, query:String):WebsiteLibraryView {
+    val links = papers.associate { it.id to displayGuide(it) }
+    val byScore = compareByDescending<Paper> { paper ->
+        val guide = links[paper.id]
+        if (guide != null) guide.score ?: -1.0 else paper.score ?: -1.0
+    }
+    val byDate = compareByDescending<Paper> { links[it.id]?.date ?: it.date }.thenBy { it.id }
+    val comparator = when {
+        order == "相关度" && query.isNotBlank() -> {
+            val tokens = tokenizeLibraryQuery(query)
+            val scores = papers.associate { it.id to index.relevanceScore(it,query,tokens) }
+            compareByDescending<Paper> { scores[it.id] ?: 0 }.then(byScore).then(byDate)
+        }
+        order == "评分" -> byScore.then(byDate)
+        else -> byDate
+    }
+    return copy(papers = papers.sortedWith(comparator))
+}

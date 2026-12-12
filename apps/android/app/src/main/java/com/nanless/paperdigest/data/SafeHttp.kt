@@ -405,7 +405,7 @@ class SafeHttp private constructor(
         }
 
         private fun connectionFailure(error: IOException) = if (error is UnknownHostException)
-            AppFailure("dns", "网络地址解析未完成，请检查网络或 VPN 的 DNS 设置；已保存内容仍可阅读。")
+            AppFailure("dns", "网络地址解析未完成，请检查网络或 VPN 的 DNS 设置。可在资料设置中查看是否有已保存的离线包。")
         else AppFailure("transport", "连接未完成；保留已有结果，请检查网络或代理。")
         fun isPublic(address: InetAddress): Boolean {
             if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress || address.isMulticastAddress) return false

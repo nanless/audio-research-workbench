@@ -41,44 +41,58 @@ class ResourceBadgesRepository(
     @Volatile private var loaded: Boolean = false
     @Volatile private var cachedSignals: Map<String, ResourceBadgeSignals>? = null
 
-    fun scanCachedAudioDemoPaperIds(): Set<String> {
+    private data class Mark(val paper: String = "", val article: String = "", val demo: Boolean = false)
+    private data class Stamp(val key: Any?, val modified: java.nio.file.attribute.FileTime, val length: Long)
+    private data class Memo(val stamp: Stamp, val digest: String, val mark: Mark)
+    private var marks: Map<File, Memo> = emptyMap()
+    internal var scannedFiles = 0
+        private set
+
+    @Synchronized fun scanCachedAudioDemoPaperIds(): Set<String> {
         val hits = linkedSetOf<String>()
-        val articlesDir = File(publishedLibraryDir, "articles")
-        articlesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }?.forEach { file ->
-            if (file.length() > 32L * 1024L * 1024L) return@forEach
-            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return@forEach
-            if (!raw.contains("audio-demo-cta-btn")) return@forEach
-            val pid = runCatching { JSONObject(raw).nullableString("paperID") }.getOrNull().orEmpty()
-            if (pid.isNotEmpty()) hits.add(pid)
+        val articles = mutableSetOf<String>()
+        val next = mutableMapOf<File, Memo>()
+        fun stamp(file: File): Stamp {
+            val attrs = java.nio.file.Files.readAttributes(file.toPath(),
+                java.nio.file.attribute.BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            require(attrs.isRegularFile)
+            return Stamp(attrs.fileKey(),attrs.lastModifiedTime(),attrs.size())
         }
-        val desktopArticlesDir = File(publishedLibraryDir, "desktop-details/articles")
-        val desktopPapersDir = File(publishedLibraryDir, "desktop-details/papers")
-        if (desktopArticlesDir.isDirectory && desktopPapersDir.isDirectory) {
-            val demoArticleShas = hashSetOf<String>()
-            desktopArticlesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".html") }?.forEach { htmlFile ->
-                if (htmlFile.length() > 16L * 1024L * 1024L) return@forEach
-                val raw = runCatching { htmlFile.readText(Charsets.UTF_8) }.getOrNull() ?: return@forEach
-                if (raw.contains("audio-demo-cta-btn")) {
-                    demoArticleShas.add(htmlFile.name.removeSuffix(".html"))
-                }
-            }
-            if (demoArticleShas.isNotEmpty()) {
-                desktopPapersDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }?.forEach { detailFile ->
-                    if (detailFile.length() > 2L * 1024L * 1024L) return@forEach
-                    val obj = runCatching { JSONObject(detailFile.readText(Charsets.UTF_8)) }.getOrNull() ?: return@forEach
-                    val articleSha = obj.optJSONObject("articleRevision")
-                        ?.optJSONObject("articleDescriptor")
-                        ?.nullableString("sha256")
-                        .orEmpty()
-                    val pid = obj.nullableString("paperId")?.takeIf { it.isNotBlank() }
-                        ?: obj.nullableString("appearanceId")?.takeIf { it.isNotBlank() }?.let { raw ->
-                            runCatching { "page:" + URI(CatalogRepository.sameSite(raw)).path }.getOrNull()
-                        }
-                        ?: ""
-                    if (articleSha in demoArticleShas && pid.isNotEmpty()) hits.add(pid)
-                }
+        fun scan(path: String, extension: String, limit: Long, parse: (String) -> Mark, accept: (File,Mark) -> Unit) {
+            val directory = File(publishedLibraryDir,path)
+            if (generateSequence(directory) { if (it == publishedLibraryDir) null else it.parentFile }.any { java.nio.file.Files.isSymbolicLink(it.toPath()) }) return
+            directory.listFiles()?.filter { it.extension == extension }?.forEach { file ->
+                val memo = try {
+                    val current = stamp(file)
+                    if (current.length !in 1..limit) return@forEach
+                    val old = marks[file]
+                    if (current.key != null && current == old?.stamp) old else {
+                        val bytes = JsonFiles.read(file,limit)
+                        scannedFiles++
+                        require(current == stamp(file))
+                        val digest = sha256(bytes)
+                        Memo(current,digest,if (old?.digest == digest) old.mark else parse(PublishedUtf8.decode(bytes)))
+                    }
+                } catch (_: Exception) { return@forEach }
+                next[file] = memo
+                accept(file,memo.mark)
             }
         }
+        scan("articles","json",32L*1024*1024,{ raw ->
+            val obj = JSONObject(raw)
+            Mark(paper=obj.nullableString("paperID").orEmpty(),demo=obj.optString("html").contains("audio-demo-cta-btn"))
+        }) { _, row -> if (row.demo && row.paper.isNotBlank()) hits.add(row.paper) }
+        scan("desktop-details/articles","html",16L*1024*1024,{ Mark(demo=it.contains("audio-demo-cta-btn")) }) { file, row ->
+            if (row.demo) articles.add(file.nameWithoutExtension)
+        }
+        if (articles.isNotEmpty()) scan("desktop-details/papers","json",2L*1024*1024,{ raw ->
+            val obj = JSONObject(raw)
+            val article = obj.optJSONObject("articleRevision")?.optJSONObject("articleDescriptor")?.nullableString("sha256").orEmpty()
+            val id = obj.nullableString("paperId")?.takeIf { it.isNotBlank() }
+                ?: obj.nullableString("appearanceId")?.let { "page:" + URI(CatalogRepository.sameSite(it)).path }.orEmpty()
+            Mark(id,article)
+        }) { _,row -> if (row.article in articles && row.paper.isNotBlank()) hits.add(row.paper) }
+        marks = next
         return hits
     }
 

@@ -57,7 +57,7 @@ pre code{padding:0;background:transparent;font-size:.88em}
 figure{margin:1em 0;text-align:center}
 figcaption{margin-top:.45em;font-size:.88em;line-height:1.5;color:$mutedInk;text-align:left}
 $figureImgCss
-table{margin:.85em 0;border-radius:8px}
+table{margin:.85em 0;border-radius:8px;background:linear-gradient(to right,$cardAltBg 65%,transparent) left center/30px 100% no-repeat local,linear-gradient(to left,$cardAltBg 65%,transparent) right center/30px 100% no-repeat local,linear-gradient(to right,$borderCol,transparent) left center/12px 100% no-repeat scroll,linear-gradient(to left,$borderCol,transparent) right center/12px 100% no-repeat scroll}
 td,th{padding:6px 9px;border:1px solid $borderCol}
 thead th{background:$thBg;font-weight:600}
 tbody tr:nth-child(even) td{background:$cardAltBg}

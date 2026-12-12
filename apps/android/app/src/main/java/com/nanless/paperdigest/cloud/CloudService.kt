@@ -28,7 +28,8 @@ class CloudService(
     private val now: () -> Long = System::currentTimeMillis,
     private val scheduleChanged: (JSONObject) -> Unit = {},
     private val sleep: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
-    private val borrowing: CloudCredentialBorrowing? = null
+    private val borrowing: CloudCredentialBorrowing? = null,
+    private val workspaceEpoch: () -> String = { "" },
 ) {
     private val lock = Mutex(); @Volatile private var busy = false
     @Volatile private var credentialState = "unknown"; @Volatile private var memoryPaused = false
@@ -118,7 +119,7 @@ class CloudService(
         catch (e: CloudFailure) { if (e.code == "authentication" || e.code == "credentialsUnavailable") pause(true); throw e }
         finally { busy = false; lock.unlock() }
     }
-    suspend fun save(account: String, folder: String, automatic: Boolean, intervalHours: Int, credentialMutation: CloudCredentialMutation? = null): JSONObject {
+    suspend fun save(account: String, folder: String, automatic: Boolean, intervalHours: Int, credentialMutation: CloudCredentialMutation? = null, acceptScope:Boolean=false): JSONObject {
         val owned = credentialMutation == null
         val token = credentialMutation ?: if (credentialsTargetWouldChange(account, folder)) beginCredentialMutation() else null
         try {
@@ -130,7 +131,9 @@ class CloudService(
         val next = copyProfile().put("account", trimmed).put("folder", folder).put("automatic", automatic).put("intervalHours", intervalHours)
         if (changed) { next.put("destinationID", UUID.randomUUID().toString()).remove("lastBackup"); next.remove("lastAttemptAt"); next.put("automaticPaused", false) }
         validateProfile(next); require(!automatic || trimmed.isNotEmpty()) { "先保存账号再开启自动备份" }
+        if (!automatic || changed) TransferPrivacy.revoke(controlRoot)
         persistProfile(next)
+        if (automatic && acceptScope) TransferPrivacy.authorize(controlRoot,destinationID,workspaceEpoch())
         if (changed) { cached = null; credentialState = "unknown"; memoryPaused = false }
         scheduleChanged(state()); state()
             }
@@ -158,6 +161,9 @@ class CloudService(
         // A queued worker's target is authority, not a hint. Check after the
         // operation mutex is held, before obtaining credentials or a snapshot.
         if (destinationID != expectedDestinationID) throw CloudFailure("targetChanged")
+        if (automatic) require(TransferPrivacy.authorized(controlRoot,destinationID,workspaceEpoch())) {
+            "自动备份范围尚未确认，请在坚果云设置中核对后保存。"
+        }
         if (automatic) require(profile.optBoolean("automatic") && !profile.optBoolean("automaticPaused") && !memoryPaused) { "自动备份已暂停" }
         val capturedContext=coroutineContext;val check={capturedContext.ensureActive()}
         val archive = archive(); var pendingRecord = pending()
@@ -256,6 +262,8 @@ class CloudService(
         coroutineContext.ensureActive()
         commit(original, plan)
         JSONObject().put("favorites", plan.personal.getJSONArray("favorites").length())
+            .put("reading", plan.personal.getJSONArray("reading").length())
+            .put("personalUploadVerified",plan.upload != null)
             .put("conflicts", plan.conflicts)
             .put("noteConflicts", JSONArray(plan.noteConflicts.map { it.json() }))
     }

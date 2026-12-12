@@ -166,4 +166,101 @@ class PersonalWebDavSyncTest {
         assertEquals(0, merged.conflicts)
         assertTrue(merged.noteConflicts.isEmpty())
     }
+
+    @Test fun simultaneousMergeConvergesBothOrdersEvenWithEmptyText() {
+        for ((x,y) in listOf("甲" to "乙", "" to "乙", "甲" to "")) for (reverse in listOf(false,true)) {
+            val first=PersonalWebDavSync.plan(local(a).also{note(it,"base")},mac,emptyMap())
+            val initial=mapOf(mac to first.upload!!)
+            val other=PersonalWebDavSync.plan(local(),android,initial)
+            note(first.personal,x); note(other.personal,y)
+            val left=PersonalWebDavSync.plan(first.personal,mac,initial)
+            val right=PersonalWebDavSync.plan(other.personal,android,initial)
+            val heads=mapOf(mac to left.upload!!,android to right.upload!!)
+            val peers=listOf(mac to left, android to right).map { (owner,version) ->
+                val conflict=PersonalWebDavSync.plan(version.personal,owner,heads)
+                val item=conflict.noteConflicts.single()
+                assertEquals(2,item.heads.size)
+                val merged=NoteConflictMerger.resolve(item,NoteConflictStrategy.MERGE_BOTH)
+                assertTrue(merged.isNotEmpty())
+                val currentNote = conflict.personal.getJSONObject("notes").getJSONObject(a)
+                currentNote.put("text",merged).put("revision",currentNote.getInt("revision")+1)
+                owner to PersonalWebDavSync.plan(conflict.personal,owner,heads)
+            }
+            val remote=(if(reverse)peers.reversed() else peers).associate{it.first to it.second.upload!!}
+            val texts=peers.map{ (owner,plan) ->
+                val adopted=PersonalWebDavSync.plan(plan.personal,owner,remote)
+                assertEquals(0,adopted.conflicts)
+                adopted.personal.getJSONObject("notes").getJSONObject(a).getString("text")
+            }
+            assertEquals(texts.first(),texts.last())
+        }
+    }
+
+    @Test fun favoriteRemovalDoesNotEraseConcurrentNoteAndExplicitReAddSurvivesTenRounds() {
+        val first = PersonalWebDavSync.plan(local(a),mac,emptyMap())
+        val remote = mutableMapOf(mac to first.upload!!)
+        val second = PersonalWebDavSync.plan(local(),android,remote)
+        first.personal.put("favorites",JSONArray())
+        note(second.personal,"独立保存")
+        val left = PersonalWebDavSync.plan(first.personal, mac,remote)
+        val right = PersonalWebDavSync.plan(second.personal, android,remote)
+        remote[mac] = left.upload!!
+        remote[android] = right.upload!!
+        val pulled = PersonalWebDavSync.plan(right.personal,android,remote)
+        assertEquals(0,pulled.personal.getJSONArray("favorites").length())
+        pulled.personal.put("favorites",JSONArray(listOf(a)))
+        val again=PersonalWebDavSync.plan(pulled.personal,android,remote)
+        remote[android]=again.upload!!
+        var latest=left.personal
+        repeat(10) {
+            val next=PersonalWebDavSync.plan(latest,mac,remote)
+            assertNull(next.upload)
+            latest=next.personal
+            assertEquals(a,latest.getJSONArray("favorites").getString(0))
+            assertEquals("独立保存",latest.getJSONObject("notes").getJSONObject(a).getString("text"))
+        }
+    }
+
+    @Test fun simultaneousChoicesRemainConflictsExactlyWhenTheChosenBodiesDiffer() {
+        var both=0
+        var solo=0
+        val choices=NoteConflictStrategy.entries
+        for ((x,y) in listOf("甲" to "乙", "" to "乙", "甲" to "")) {
+            val base=PersonalWebDavSync.plan(local(a).also{note(it,"original")},mac,emptyMap())
+            val seed=mapOf(mac to base.upload!!)
+            val right=PersonalWebDavSync.plan(local(),android,seed)
+            note(base.personal,x);note(right.personal,y)
+            val prepared=mapOf(mac to PersonalWebDavSync.plan(base.personal,mac,seed),
+                android to PersonalWebDavSync.plan(right.personal,android,seed))
+            val before=prepared.mapValues{it.value.upload!!}
+            fun resolve(owner:String, choice:NoteConflictStrategy): Pair<String,PersonalWebDavSync.Plan> {
+                val pull=PersonalWebDavSync.plan(prepared.getValue(owner).personal,owner,before)
+                val text=NoteConflictMerger.resolve(pull.noteConflicts.single(),choice)
+                val row=pull.personal.getJSONObject("notes").getJSONObject(a)
+                row.put("text",text).put("revision",row.getInt("revision")+1)
+                return text to PersonalWebDavSync.plan(pull.personal,owner,before)
+            }
+            for (first in choices) for(second in choices) for(reverse in listOf(true,false)) {
+                val leftResult=resolve(mac,first)
+                val rightResult=resolve(android,second)
+                val results=listOf(mac to leftResult, android to rightResult)
+                val remote=(if(reverse)results.reversed() else results).associate{it.first to it.second.second.upload!!}
+                for((owner,result) in results) {
+                    val final=PersonalWebDavSync.plan(result.second.personal,owner,remote)
+                    assertEquals(leftResult.first!=rightResult.first,final.conflicts>0)
+                }
+                both++
+            }
+            for (owner in prepared.keys) for (choice in choices) {
+                val chosen=resolve(owner,choice)
+                val peer=if(owner==mac)android else mac
+                val final=PersonalWebDavSync.plan(prepared.getValue(peer).personal,peer,before+(owner to chosen.second.upload!!))
+                assertEquals(0,final.conflicts)
+                assertEquals(chosen.first,final.personal.getJSONObject("notes").getJSONObject(a).getString("text"))
+                solo++
+            }
+        }
+        assertEquals(54,both)
+        assertEquals(18,solo)
+    }
 }

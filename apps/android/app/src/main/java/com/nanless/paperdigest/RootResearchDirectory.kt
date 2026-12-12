@@ -16,6 +16,11 @@ internal object RootResearchDirectory {
             checkDirectory(current.toFile())
         }
         val research = File(base, "PaperDigest")
+        try {
+            com.nanless.paperdigest.cloud.RestoreJournal.recover(research)
+        } catch (_: Exception) {
+            throw AppFailure("storage", "上次恢复尚未完成，无法唯一确认资料版本。所有副本已保留，未新建或覆盖资料。")
+        }
         if (!Files.exists(research.toPath(), NOFOLLOW_LINKS)) {
             // One fixed child only. Recheck after a concurrent create; never mkdirs through an unknown child.
             if (!research.mkdir() && !Files.exists(research.toPath(), NOFOLLOW_LINKS)) {

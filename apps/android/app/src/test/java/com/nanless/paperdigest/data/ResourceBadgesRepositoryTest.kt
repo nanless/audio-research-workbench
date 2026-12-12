@@ -164,4 +164,21 @@ class ResourceBadgesRepositoryTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun cachedMarkersRefreshOnlyChangedFiles() {
+        val dir = tempDir().canonicalFile
+        try {
+            val repo = ResourceBadgesRepository(dir)
+            fun entry(i:Int) = File(dir,"articles/$i.json")
+            repeat(256) { i -> JsonFiles.write(entry(i),JSONObject().put("paperID","p$i")
+                .put("html",if (i%8==0) "audio-demo-cta-btn" else "plain")) }
+            repeat(20) { assertEquals(32,repo.scanCachedAudioDemoPaperIds().size) }
+            assertEquals(256,repo.scannedFiles)
+            JsonFiles.write(entry(0),JSONObject().put("paperID","p0").put("html","plain"))
+            entry(8).delete()
+            JsonFiles.write(entry(16),byteArrayOf(1))
+            assertEquals(29,repo.scanCachedAudioDemoPaperIds().size)
+            assertEquals(258,repo.scannedFiles)
+        } finally { dir.deleteRecursively() }
+    }
 }

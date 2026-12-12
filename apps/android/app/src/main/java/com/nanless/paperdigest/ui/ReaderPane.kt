@@ -181,7 +181,10 @@ import org.json.JSONObject
    Row(Modifier.weight(1f).fillMaxWidth()){
     if(showText)key(paper.id,"reading-text"){
      Box((if(split&&hingePair!=null)Modifier.width(hingePair.left.width.dp)else Modifier.weight(if(split)geometry.leftPercent else 1f)).fillMaxHeight()){
-      tabStates.SaveableStateProvider(tab){when(tab){"导读"->if(state.article!=null)ArticleDocument(state.article,state.settings.optInt("font",18),guideScroll,{guideScroll=it})else EmptyPane("导读尚未载入","本地 PDF 可直接开始研究；公开导读可在联网后同步。");"研究"->ResearchPane(state,controller,action);else->NotesPane(state,controller,action)}}
+      tabStates.SaveableStateProvider(tab){when(tab){"导读"->if(state.article!=null)ArticleDocument(state.article,state.settings.optInt("font",18),guideScroll,{guideScroll=it})else Column {
+       Text("导读尚未载入。可联网同步，也可查看独立保存的离线版本。")
+       OutlinedButton({action("ui.settings",obj("pane" to "资料"))}) { Text("查看完整离线研究包") }
+      };"研究"->ResearchPane(state,controller,action);else->NotesPane(state,controller,action)}}
      }
     }
     if(split&&hingePair!=null)Spacer(Modifier.width(hingePair.gap.dp).fillMaxHeight())
@@ -209,6 +212,12 @@ import org.json.JSONObject
     Text(paper.titleZh,style=MaterialTheme.typography.titleMedium);if(paper.title!=paper.titleZh)Text(paper.title)
     Text(paper.authors.joinToString(" · "))
     Text("目录日期：${paper.date.ifBlank{"未标注"}}\n打开时目录版本：${paper.sourceVersion?:"未标注"}\n当前目录版本：${latestCatalog?.sourceVersion?:"未标注"}\n来源编号：${paper.id}")
+    Text("目录核验时间：" + (state.catalogCheckedAt ?: state.catalogSyncedAt ?: "未核验"))
+    state.article?.let { article ->
+        Text("正文修订：" + article.revisionSHA256)
+        Text("本地读取时间：" + (state.articleReadAt ?: "未记录"))
+        if (article.isStale) Text("此版本仍待联网核验")
+    }
     val infoAssessment=state.article?.researchContext?.optJSONObject("assessment")
     val infoRankBucket=infoAssessment?.optString("rankBucket")?.takeIf{it.isNotBlank()&&it!="null"}
     val infoDocType=infoAssessment?.optString("documentType")?.takeIf{it.isNotBlank()&&it!="null"}
@@ -256,10 +265,21 @@ internal fun readerSourceNotices(state:UiState,paperID:String,pdfError:String?):
  val context=LocalContext.current;val id=state.selectedPaperId.orEmpty()
  var freshDraftRevision by remember(id){mutableLongStateOf(0)}
  val reading=state.personal.optJSONObject("readingState")?.optJSONObject(id)?:JSONObject()
- var question by rememberSaveable(id){mutableStateOf(reading.optString("question"))};var evidence by rememberSaveable(id){mutableStateOf(reading.optString("scope","guide"))};var from by rememberSaveable(id){mutableStateOf(reading.optInt("from",reading.optInt("fromPage",1)).toString())};var to by rememberSaveable(id){mutableStateOf(reading.optInt("to",reading.optInt("toPage",1)).toString())}
+ val drafts = LocalReaderDrafts.current
+ var question by remember(id,state.workspaceEpoch){mutableStateOf(drafts?.entries?.get("question:$id")?.text ?: reading.optString("question"))};var evidence by rememberSaveable(id){mutableStateOf(reading.optString("scope","guide"))};var from by rememberSaveable(id){mutableStateOf(reading.optInt("from",reading.optInt("fromPage",1)).toString())};var to by rememberSaveable(id){mutableStateOf(reading.optInt("to",reading.optInt("toPage",1)).toString())}
  var chapter by rememberSaveable(id){mutableIntStateOf(reading.optInt("chapter",0))}
  var chapters by remember(state.pdfDocument?.sha256){mutableStateOf<List<JSONObject>>(emptyList())};var chapterLoading by remember{mutableStateOf(false)};var chapterError by remember{mutableStateOf<String?>(null)};var chapterMenu by remember{mutableStateOf(false)};val chapterScope=rememberCoroutineScope()
- LaunchedEffect(question,evidence,from,to,chapter){delay(600);action("personal.reading",obj("paperID" to id,"question" to question,"scope" to evidence,"from" to from.toIntOrNull(),"to" to to.toIntOrNull(),"chapter" to chapter))}
+ var writeError by remember { mutableStateOf(false) }
+ LaunchedEffect(state.workspaceEpoch,id,freshDraftRevision){
+  if(freshDraftRevision==0L)return@LaunchedEffect
+  val pending=ReaderDraft(id,"question",question,0)
+  delay(600)
+  try {
+   val result=controller.execute("personal.reading",obj("paperID" to id,"question" to pending.text,"scope" to evidence,"from" to from.toIntOrNull(),"to" to to.toIntOrNull(),"chapter" to chapter))
+   if(result.optBoolean("saved")) {drafts?.saved(pending);writeError=false}
+   else writeError=true
+  }catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){writeError=true}
+ }
  var chosen by rememberSaveable(id){mutableStateOf<String?>(null)}
  val originalSessions=state.sessions.filter{it.optString("paperID")==id}
  val uniqueRecords=remember(state.sessions){uniqueStudySessionIndex(state.sessions)}
@@ -271,7 +291,8 @@ internal fun readerSourceNotices(state:UiState,paperID:String,pdfError:String?):
  LaunchedEffect(answerBinding){if(session!=null)try{val rendered=ResearchRenderer.render(context,sessionAnswer(session));if(currentAnswerBinding==answerBinding){html=rendered;renderError=null}}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;if(currentAnswerBinding==answerBinding)renderError=e.message}}
  Column(Modifier.fillMaxSize()){
  Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()).padding(16.dp)){
- OutlinedTextField(question,{question=it.take(16000);freshDraftRevision++},Modifier.fillMaxWidth(),shape=MaterialTheme.shapes.medium,label={Text("向这篇论文提问")},placeholder={Text("例如：这项方法依赖哪些假设？")},minLines=2,maxLines=6)
+ if(writeError) Text("问题未写入资料库，请核对草稿后重试。")
+ OutlinedTextField(question,{question=it.take(16000);drafts?.edit(ReaderDraft(id,"question",question,0));freshDraftRevision++},Modifier.fillMaxWidth(),shape=MaterialTheme.shapes.medium,label={Text("向这篇论文提问")},placeholder={Text("例如：这项方法依赖哪些假设？")},minLines=2,maxLines=6)
  Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(4.dp)){listOf("guide" to "导读","selection" to "选区","page" to "当前页","chapter" to "章节","range" to "页段","full" to "全文").forEach{(v,l)->FilterChip(evidence==v,{evidence=v;freshDraftRevision++},label={Text(l)})}}
  Text(if(evidence=="guide")"导读证据：${state.article?.sourceVersion?:"版本未标注"} · ${state.article?.revisionSHA256?.take(12).orEmpty()}" else "PDF 证据：${state.pdfReceipt.optString("version").ifBlank{"原版本未标注"}} · ${state.pdfDocument?.sha256?.take(12).orEmpty()} · 物理页",style=MaterialTheme.typography.labelSmall)
  if(evidence=="chapter"){
@@ -300,14 +321,18 @@ internal fun readerSourceNotices(state:UiState,paperID:String,pdfError:String?):
  val id=state.selectedPaperId.orEmpty();val note=state.personal.optJSONObject("notes")?.optJSONObject(id)?:JSONObject()
  val noteConflict=state.noteConflicts.firstOrNull{it.paperId==id}
  var showConflictDiff by remember(id,noteConflict?.remoteDeviceId,noteConflict?.remoteRevision){mutableStateOf(false)}
- var draft by rememberSaveable(id){mutableStateOf(note.optString("text"))};var revision by rememberSaveable(id){mutableIntStateOf(note.optInt("revision"))};var dirty by rememberSaveable(id){mutableStateOf(false)}
+ val drafts=LocalReaderDrafts.current
+ val pending=remember(id,state.workspaceEpoch){drafts?.entries?.get("note:$id")}
+ var draft by remember(id,state.workspaceEpoch){mutableStateOf(pending?.text ?: note.optString("text"))}
+ var revision by remember(id,state.workspaceEpoch){mutableIntStateOf(pending?.revision ?: note.optInt("revision"))}
+ var dirty by remember(id,state.workspaceEpoch){mutableStateOf(pending!=null)}
  LaunchedEffect(note.toString()){if(!dirty){draft=note.optString("text");revision=note.optInt("revision")}}
  var reloadNote by remember{mutableStateOf(false)};var edit by remember{mutableStateOf<JSONObject?>(null)};var editText by remember{mutableStateOf("")};var removeCount by remember{mutableIntStateOf(1)};var remove by remember{mutableStateOf<JSONObject?>(null)};var saving by remember{mutableStateOf(false)};var error by remember{mutableStateOf<String?>(null)};val saveScope=rememberCoroutineScope()
  var annotationError by remember{mutableStateOf<String?>(null)}
  fun resolveConflict(strategy:String){
   val base=revision;saving=true
   saveScope.launch{try{
-   val result=controller.execute("cloud.noteConflict.resolve",obj("paperID" to id,"strategy" to strategy,"baseRevision" to base))
+   val result=controller.execute("cloud.noteConflict.resolve",obj("paperID" to id,"strategy" to strategy,"baseRevision" to base,"conflictID" to noteConflict?.identity()))
    draft=result.optString("text",draft);revision=result.optInt("revision",base+1);dirty=false;error=null
   }catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;error=e.message}finally{saving=false}}
  }
@@ -315,6 +340,11 @@ internal fun readerSourceNotices(state:UiState,paperID:String,pdfError:String?):
  Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
   Text("阅读笔记",style=MaterialTheme.typography.titleLarge,modifier=Modifier.weight(1f))
   PaperLabel(if(dirty)"有未保存更改" else if(note.has("text"))"已保存内容" else "尚无笔记")
+ }
+ NoteOriginalPicker(controller,id,!dirty&&!saving&&!state.busy) { original ->
+  draft=original
+  dirty=true
+  drafts?.edit(ReaderDraft(id,"note",draft,revision))
  }
  if(noteConflict!=null){
   val remoteCandidates=noteConflict.allRemoteCandidates()
@@ -353,14 +383,14 @@ internal fun readerSourceNotices(state:UiState,paperID:String,pdfError:String?):
     }
   }
  }
- OutlinedTextField(draft,{draft=it;dirty=true},Modifier.fillMaxWidth().heightIn(min=200.dp),shape=MaterialTheme.shapes.medium,label={Text("你的想法、疑问与结论")})
+ OutlinedTextField(draft,{draft=it;dirty=true;drafts?.edit(ReaderDraft(id,"note",it,revision))},modifier=Modifier.fillMaxWidth().heightIn(min=200.dp),enabled=!saving,shape=MaterialTheme.shapes.medium,label={Text("你的想法、疑问与结论")})
  error?.let{Text(it,color=MaterialTheme.colorScheme.error);TextButton({reloadNote=true}){Text("查看并重新读取已保存版本…")}}
- Button({val submitted=draft;val base=revision;saving=true;saveScope.launch{try{val result=controller.execute("personal.note",obj("paperID" to id,"text" to submitted,"baseRevision" to base));revision=result.optInt("revision",base+1);if(draft==submitted)dirty=false;error=null}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;error=e.message}finally{saving=false}}},enabled=dirty&&!saving&&!state.busy){Text(if(saving)"正在保存…" else "保存笔记")}
+ Button({val submitted=draft;val base=revision;saving=true;saveScope.launch{try{val result=controller.execute("personal.note",obj("paperID" to id,"text" to submitted,"baseRevision" to base));revision=result.optInt("revision",base+1);if(draft==submitted){dirty=false;drafts?.saved(ReaderDraft(id,"note",submitted,base))};error=null}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;error=e.message}finally{saving=false}}},enabled=dirty&&!saving&&!state.busy){Text(if(saving)"正在保存…" else "保存笔记")}
  state.pdfSelection?.takeIf{it.text.isNotBlank()}?.let{selection->EditorialCard{Text("原文选区 · 物理页 ${selection.pages.joinToString()}",style=MaterialTheme.typography.titleSmall);Text(selection.text,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);Button({action("pdf.highlight",obj("comment" to "","color" to "yellow"))}){Text("保存高亮标注")}}}
  Text("PDF 标注",style=MaterialTheme.typography.titleLarge)
  annotationGroups(state.personal.optJSONObject("annotations")?.rows(id)?:emptyList()).forEach{group->val a=group.first();EditorialCard{Text(group.map{it.optString("text")}.filter{it.isNotBlank()}.distinct().joinToString("\n"));Text(group.map{it.optString("comment",it.optString("note"))}.filter{it.isNotBlank()}.distinct().joinToString("\n"),color=MaterialTheme.colorScheme.onSurfaceVariant);Text("${group.size} 个原页位置",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant);FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp)){TextButton({action("pdf.annotation.open",obj("id" to a.optString("id")))}){Text("回到原文")};TextButton({edit=a;editText=group.map{it.optString("comment",it.optString("note"))}.filter{it.isNotBlank()}.distinct().joinToString("\n")}){Text("编辑批注…")};TextButton({removeCount=group.size;remove=a}){Text("删除标注…")}}}}
  }
- if(reloadNote)AlertDialog(onDismissRequest={reloadNote=false},title={Text("读取已保存笔记？")},text={Column{Text("当前草稿将被以下已保存版本替换。取消会保留草稿。");Text(note.optString("text"))}},confirmButton={TextButton({draft=note.optString("text");revision=note.optInt("revision");dirty=false;error=null;reloadNote=false}){Text("替换当前草稿")}},dismissButton={TextButton({reloadNote=false}){Text("保留草稿")}})
+ if(reloadNote)AlertDialog(onDismissRequest={reloadNote=false},title={Text("读取已保存笔记？")},text={Column{Text("当前草稿将被以下已保存版本替换。取消会保留草稿。");Text(note.optString("text"))}},confirmButton={TextButton({drafts?.saved(ReaderDraft(id,"note",draft,revision));draft=note.optString("text");revision=note.optInt("revision");dirty=false;error=null;reloadNote=false}){Text("替换当前草稿")}},dismissButton={TextButton({reloadNote=false}){Text("保留草稿")}})
  edit?.let{a->AlertDialog(onDismissRequest={if(!saving){edit=null;annotationError=null}},title={Text("编辑标注批注")},text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){OutlinedTextField(editText,{editText=it},label={Text("批注")},enabled=!saving);annotationError?.let{Text(it,color=MaterialTheme.colorScheme.error)}}},confirmButton={TextButton({val submitted=editText;saving=true;annotationError=null;saveScope.launch{try{controller.execute("personal.annotationNote",obj("paperID" to id,"id" to a.optString("id"),"comment" to submitted));edit=null;annotationError=null}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;annotationError=e.message}finally{saving=false}}},enabled=!saving){Text(if(saving)"正在保存…"else"保存")}},dismissButton={TextButton({edit=null;annotationError=null},enabled=!saving){Text("取消")}})}
  remove?.let{a->AlertDialog(onDismissRequest={remove=null},title={Text("删除这个标注？")},text={Text("删除这组标注的 $removeCount 个原页位置及批注。导出完整备份后可从备份恢复。")},confirmButton={TextButton({action("pdf.removeAnnotation",obj("id" to a.optString("id")));remove=null}){Text("删除")}},dismissButton={TextButton({remove=null}){Text("取消")}})}
 }

@@ -154,4 +154,13 @@ class AggregateLinksTest {
         }
     }
 
+
+    @Test fun anotherAppearanceAndFragmentsKeepTheExactAddress() = runBlocking {
+        val f=fixture()
+        val old=site+"posts/older/"
+        val p=f.paper.copy(appearances=listOf(f.paper.blogURL,old))
+        for(url in listOf(old, old.dropLast(1), f.paper.blogURL+"#results", f.paper.blogURL+"?v=2")) {
+            assertEquals(AggregateLinkDestination.External(url),resolve(f,url,listOf(p),valid={ it==p }))
+        }
+    }
 }

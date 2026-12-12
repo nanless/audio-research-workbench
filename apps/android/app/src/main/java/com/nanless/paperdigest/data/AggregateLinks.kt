@@ -47,14 +47,17 @@ internal object AggregateLinkRouting {
         val page=withoutFragment(target);val source=document.descriptor.sourceURL
         if(samePage(page,source,source))return AggregateLinkDestination.Anchor(target.rawFragment.orEmpty())
         // A query remains an ordinary browser address, never an alias for a native entry.
-        if(target.rawQuery==null) {
+        if(target.rawQuery==null && target.rawFragment==null) {
             catalog.records.firstOrNull{samePage(page,it.sourceURL,source)}?.let {
                 require(current());return AggregateLinkDestination.Aggregate(it.id)
             }
             val paper=papers.firstOrNull{p->p.identityStatus=="verified"&&(p.appearances+p.blogURL).any{samePage(page,it,source)}}
             if(paper!=null) {
                 require(verifiedOriginal(paper)){"原目录论文记录尚未核验"}
-                require(current());return AggregateLinkDestination.PublishedPaper(paper)
+                require(current())
+                // The native reader is bound to the default appearance, not just the paper ID.
+                if (!samePage(page,paper.blogURL,source)) return AggregateLinkDestination.External(href)
+                return AggregateLinkDestination.PublishedPaper(paper)
             }
         }
         require(current());return AggregateLinkDestination.External(href)

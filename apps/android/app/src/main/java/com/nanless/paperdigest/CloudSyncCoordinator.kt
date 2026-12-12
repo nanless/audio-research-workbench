@@ -121,6 +121,9 @@ internal class CloudSyncCoordinator(
         workspaceEpoch: String,
     ): JSONObject = maintenance().withLock {
         requireCurrentEpoch(workspaceEpoch)
+        synchronized(noteConflictLock) { pendingNoteConflicts[paperId] }?.let {
+            NoteOriginals(cloud.controlRoot,workspaceEpoch,paperId).preserve(it,baseRevision,"manual")
+        }
         personal.saveNote(paperId, text, baseRevision).also {
             clearNoteConflict(paperId)
         }
@@ -151,7 +154,12 @@ internal class CloudSyncCoordinator(
         }
         val snapshot = personal.snapshot()
         val resolvedText = NoteConflictMerger.resolve(conflict, strategy, snapshot)
+        if (payload.has("conflictID")) require(payload.getString("conflictID") == conflict.identity()) {
+            "远端冲突版本已变化，请重新核对"
+        }
+        NoteOriginals(cloud.controlRoot,workspaceEpoch,paperId).preserve(conflict,baseRevision,strategy.name)
         val saved = personal.saveNote(paperId, resolvedText, baseRevision)
+        onNotice("已在本机保存，冲突原稿已保留。请再次同步上传并回读。")
         val remaining = synchronized(noteConflictLock) {
             pendingNoteConflicts.remove(paperId)
             pendingNoteConflicts.size
@@ -183,12 +191,18 @@ internal class CloudSyncCoordinator(
                 payload.optString("folder", "PaperDigest"),
                 payload.optBoolean("automatic"),
                 payload.optInt("intervalHours", 24),
-                cloudMutation
+                cloudMutation,acceptScope=payload.optBoolean("acceptAutomaticScope")
             )
             if (targetChanging) clearNoteConflicts()
             saved
         }
         "cloud.check" -> runTask(command, {}) { cloud.check() }
+        "cloud.noteOriginals", "cloud.noteOriginal" -> maintenance().withLock {
+            requireCurrentEpoch(workspaceEpoch)
+            val history = NoteOriginals(cloud.controlRoot,workspaceEpoch,payload.getString("paperID"))
+            if (command == "cloud.noteOriginals") JSONObject().put("files",JSONArray(history.list()))
+            else history.open(payload.getString("name"))
+        }
         "cloud.noteConflicts" -> JSONObject().put(
             "noteConflicts",
             JSONArray(noteConflictsSnapshot().map { it.json() })
@@ -322,6 +336,8 @@ internal class CloudSyncCoordinator(
             }
             onNotice(
                 "$summary · 收藏 ${result.getInt("favorites")} 篇" +
+                    (if (!personalFailed) " · 待读 ${result.optInt("reading")} 篇 · 笔记冲突 ${result.optJSONArray("noteConflicts")?.length() ?: 0} 项" else "") +
+                    (if (result.optBoolean("personalUploadVerified")) " · 个人修订已上传回读，其他设备待拉取" else "") +
                     (if (result.getInt("conflicts") > 0) " · ${result.getInt("conflicts")} 项编辑冲突，两端版本已保留" else "") +
                     (if (artifactConflicts > 0) " · $artifactConflicts 项原件冲突，可在资料设置中导出保留快照" else "")
             )

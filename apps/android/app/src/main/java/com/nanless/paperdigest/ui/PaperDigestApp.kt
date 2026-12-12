@@ -65,6 +65,14 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
         }
     }
     val scope = rememberCoroutineScope(); val context = LocalContext.current
+    val drafts = remember(nativeController, renderedEpoch) {
+        renderedEpoch?.let { (nativeController as? com.nanless.paperdigest.RootController)?.readerDrafts(it) }
+    }
+    var draftLoadError by remember(drafts) { mutableStateOf(false) }
+    LaunchedEffect(drafts) {
+        try { drafts?.load() } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { draftLoadError = true }
+    }
     val librarySearchMemo=remember(controller){CachedGuideSearchMemo()}
     val websiteIndex=rememberWebsiteLibraryIndex(state.papers,state.websiteTaxonomy)
     var libraryDirectoryRequest by rememberSaveable{mutableIntStateOf(0)}
@@ -75,6 +83,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
     var readerReturnLabel by rememberSaveable { mutableStateOf("返回来源汇总") }
     var readerReturnTitle by rememberSaveable { mutableStateOf("") }
     var pendingAggregateReturn by rememberSaveable { mutableStateOf<String?>(null) }
+    var resourcesOrigin by rememberSaveable { mutableStateOf("library") }
     var selectedSessionID by rememberSaveable{mutableStateOf<String?>(null)}
     var settingsPaneRequest by rememberSaveable{mutableStateOf<String?>(null)}
     var settingsRequestID by rememberSaveable{mutableIntStateOf(0)}
@@ -121,7 +130,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
         onDispose{nativeController.readingViewVisible(readingViewOwner,false)}
     }
     DisposableEffect(nativeController){onDispose{nativeController.retireAggregateView()}}
-    val action: Action = action@{ command,payload ->
+    val executeAction: Action = action@{ command,payload ->
         val viewSensitive=command.startsWith("aggregate.")||command.startsWith("ui.")||command in setOf("paper.open","storage.openPackage","pdf.studySource.open")
         if(viewSensitive&&(renderedRouteRevision!=routeRevision||(route=="aggregates"&&renderedAggregateLease!=controller.captureAggregateView())))return@action
         when(command) {
@@ -146,7 +155,8 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
             }
             "ui.library" -> {navigateCurrent("library");return@action}
             "ui.library.directory" -> {libraryDirectoryRequest++;navigateCurrent("library");return@action}
-            "ui.resources" -> {navigateCurrent("resources");return@action}
+            "ui.resources" -> { resourcesOrigin=if(route=="aggregates") route else "library";navigateCurrent("resources");return@action }
+            "ui.resources.return" -> {navigateCurrent(resourcesOrigin);return@action}
             "ui.tasks" -> {navigateCurrent("tasks");return@action}
             "ui.session.open" -> {val id=payload.getString("id");if(state.sessions.none{it.optString("id")==id})return@action;selectedSessionID=id;navigateCurrent("session");return@action}
             "ui.settings" -> {settingsPaneRequest=payload.optString("pane").takeIf{it in setOf("开始","阅读","模型","资料","坚果云","Zotero","关于")};settingsRequestID++;navigateCurrent("settings");return@action}
@@ -182,6 +192,14 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
             }
         } catch(e:CancellationException) { throw e } catch(e:Exception){localError=e.message ?: "操作未完成，已有资料保留"}finally{if(guarded)pendingActions.remove(command)}
     } }
+    var transfer by remember(renderedEpoch,state.cloud.optString("selectionContext"),state.selectedPaperId,route) {
+        mutableStateOf<Pair<String,JSONObject>?>(null)
+    }
+    val action:Action = {command,payload ->
+        if (com.nanless.paperdigest.cloud.TransferPrivacy.description(command,payload.optString("format")) == null)
+            executeAction(command,payload)
+        else transfer=command to JSONObject(payload.toString())
+    }
     LaunchedEffect(route,pendingAggregateReturn) {
         val id=pendingAggregateReturn
         if(route=="aggregates"&&id!=null) {
@@ -233,13 +251,14 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
     MaterialTheme(colorScheme=scheme,typography=paperTypography,shapes=paperShapes) {
         val tabs=listOf("daily" to "日更","library" to "论文库","conference" to "会议","tasks" to "任务","settings" to "设置")
         val icons=listOf(Icons.Outlined.Today,Icons.Outlined.LibraryBooks,Icons.Outlined.Groups,Icons.Outlined.Checklist,Icons.Outlined.Settings)
-        fun tabSelected(tab:String)=when(tab){"daily","conference"->route=="aggregates"&&aggregateSection==tab;"library"->route in setOf("library","reader","session","resources");else->route==tab}
+        fun tabSelected(tab:String)=tab==navigationOwner(route,aggregateSection,resourcesOrigin,readerReturnID!=null)
         val navigate:(String)->Unit={next->if(renderedRouteRevision==routeRevision){
             if(next in setOf("daily","conference"))action("ui.aggregates",obj("section" to next))else navigateCurrent(next)
         }}
         BackHandler(route!="library"){
             if(route=="aggregates"&&state.aggregate.selected!=null)action("aggregate.back",JSONObject())
             else if(route=="reader"&&readerReturnID!=null)action("ui.reader.return",JSONObject())
+            else if(route=="resources")action("ui.resources.return",JSONObject())
             else navigate(if(route=="session")"tasks"else"library")
         }
         BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -247,6 +266,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
             Row(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 if(wide) {
                     NavigationRail(containerColor=MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Column(Modifier.verticalScroll(rememberScrollState()),horizontalAlignment=androidx.compose.ui.Alignment.CenterHorizontally){
                         Spacer(Modifier.height(20.dp))
                         Surface(
                             shape=MaterialTheme.shapes.small,
@@ -257,6 +277,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                         }
                         tabs.forEachIndexed {i,t->NavigationRailItem(tabSelected(t.first),{navigate(t.first)},{Icon(icons[i],t.second)},label={Text(t.second)})}
                     }
+                    }
                     VerticalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.7f))
                 }
                 Scaffold(
@@ -264,7 +285,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbar) },
                     bottomBar = {
-                        Column(Modifier.fillMaxWidth()) {
+                        SafeBottomControls {
                             PodcastPlayerBar(
                                 podcast = state.podcast,
                                 offlineMode = state.settings.optBoolean("offlineMode"),
@@ -283,7 +304,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                     },
                 ) { padding ->
                     Column(Modifier.fillMaxSize().padding(padding)) {
-                        if(setupReminder&&route in setOf("library","aggregates")&&(state.cloud.optString("account").isBlank()||state.zotero.optString("libraryID").isBlank())) {
+                        if(setupReminder&&!(route=="aggregates"&&state.aggregate.catalog==null)&&route in setOf("library","aggregates")&&(state.cloud.optString("account").isBlank()||state.zotero.optString("libraryID").isBlank())) {
                             Surface(color=MaterialTheme.colorScheme.surfaceContainerLow,modifier=Modifier.fillMaxWidth()) {
                                 Column {
                                     Row(Modifier.padding(horizontal=14.dp,vertical=6.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
@@ -308,7 +329,7 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                         }
 
                         (localError ?: state.error)?.let { message -> Surface(color=MaterialTheme.colorScheme.errorContainer,contentColor=MaterialTheme.colorScheme.onErrorContainer,modifier=Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){Text(message,Modifier.weight(1f),style=MaterialTheme.typography.bodySmall);TextButton({localError=null;action("app.bootstrap",JSONObject())}){Text("重新载入")}} }}
-                        savedScreens.SaveableStateProvider(if(route=="reader")"reader-${state.selectedPaperId}" else route){when(route){
+                        savedScreens.SaveableStateProvider(if(route=="reader")"reader-$renderedEpoch-${state.selectedPaperId}" else route){when(route){
                             "library" -> LibraryPane(state,controller,action,{importPDF.launch(arrayOf("application/pdf"))},websiteIndex,true,libraryDirectoryRequest,librarySearchMemo)
                             "resources" -> WebsiteResourcesPane(state,action)
                             "aggregates" -> AggregatePane(state,action,aggregateLink,aggregateLinkCurrent,aggregateSection,aggregateSectionRequest,pendingAggregateReturn==null)
@@ -317,7 +338,16 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                                     TextButton({action("ui.reader.return",JSONObject())}){Icon(Icons.Outlined.ArrowBack,null);Spacer(Modifier.width(6.dp));Text(readerReturnLabel)}
                                     Text(readerReturnTitle,Modifier.weight(1f).padding(end=12.dp),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                                 };HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.6f))}}
-                                Box(Modifier.weight(1f)){ReaderPane(state,controller,action)}
+                                Box(Modifier.weight(1f)){
+                                    if (draftLoadError) Text("本机草稿读取失败，原稿保留。请检查存储后重新打开。")
+                                    else if (drafts?.ready == false) CircularProgressIndicator()
+                                    else CompositionLocalProvider(LocalReaderDrafts provides drafts) {
+                                        Column {
+                                            if (drafts?.failed == true) Text("草稿暂存失败，请先手动保存，暂勿退出。")
+                                            key(renderedEpoch, state.selectedPaperId) { ReaderPane(state,controller,action) }
+                                        }
+                                    }
+                                }
                             }
                             "tasks" -> NonOccludingViewport{TasksPane(state,action)}
                             "session" -> NonOccludingViewport{SessionPane(state,selectedSessionID,controller,action)}
@@ -358,17 +388,49 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
                 confirmButton={TextButton({action("export.retained.confirm",obj("confirmationID" to id))},enabled=pendingActions["export.retained.confirm"]!=true&&!state.busy){Text("确认保留材料并结束准备")}},
                 dismissButton={TextButton({action("export.retained.confirm.discard",obj("confirmationID" to id))},enabled=pendingActions["export.retained.confirm"]!=true){Text("取消确认")}})
         }
+        transfer?.let { (command,payload) ->
+            val target=if(command.startsWith("cloud.")) "坚果云 · ${state.cloud.optString("account")} / ${state.cloud.optString("folder")}" else "下一步在系统文件选择器指定位置"
+            AlertDialog(onDismissRequest={transfer=null},title={Text("核对资料范围")},text={
+                Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Text(target)
+                    Text(com.nanless.paperdigest.cloud.TransferPrivacy.description(command,payload.optString("format")).orEmpty())
+                    Text(com.nanless.paperdigest.cloud.TransferPrivacy.warning)
+                }
+            },confirmButton={TextButton({transfer=null;executeAction(command,payload)}){Text("确认继续")}},
+                dismissButton={TextButton({transfer=null}){Text("取消")}})
+        }
         preparedRestore?.let { prepared ->
             fun cancelRestore(){if(!restoreBusy){action("restore.discard",obj("restoreID" to prepared.optString("restoreID")));preparedRestoreJSON=null;restoreError=null}}
             AlertDialog(onDismissRequest={cancelRestore()},title={Text("恢复完整研究资料？")},text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
                 Text(prepared.optString("message","将以已校验快照替换研究资料。当前资料会先保留恢复前副本；本机连接与密钥独立保留。")+"\n实际文件：${prepared.optInt("fileCount")}")
+                if (drafts != null && drafts.entries.isNotEmpty()) {
+                    Text("以下草稿尚未保存。可先保存到当前资料库，或取消恢复后单独另存。")
+                    Column(Modifier.heightIn(max=140.dp).verticalScroll(rememberScrollState())) {
+                        drafts.entries.values.toList().forEach { draft ->
+                            TextButton(enabled=!restoreBusy, onClick={
+                                restoreBusy = true
+                                scope.launch {
+                                    try {
+                                        val result = if (draft.kind == "note") controller.execute("personal.note",draft.payload())
+                                            else controller.execute("personal.reading",obj("paperID" to draft.paper,"question" to draft.text))
+                                        check(result.has("revision") || result.optBoolean("saved"))
+                                        drafts.saved(draft)
+                                    } catch(e:CancellationException){throw e}
+                                    catch(_:Exception){restoreError="草稿未保存。请取消恢复，核对原文后再试。"}
+                                    finally {restoreBusy=false}
+                                }
+                            }) { Text("保存" + (if (draft.kind=="note") "笔记" else "问题") + " · " + draft.paper) }
+                        }
+                    }
+                }
+                if (draftLoadError) Text("草稿未能读取，暂不替换本机资料。")
                 restoreError?.let{Text(it,color=MaterialTheme.colorScheme.error)}
                 if(restoreBusy)LinearProgressIndicator(Modifier.fillMaxWidth())
             }},confirmButton={TextButton({
                 restoreBusy=true;restoreError=null
                 val token=prepared.optString("restoreID")
                 scope.launch{try{val restored=controller.execute(restoreCommand,obj("restoreID" to token));require(restored.optBoolean("restored")){"恢复尚未确认完成，原确认材料仍保留"};if(preparedRestoreJSON?.let{JSONObject(it).optString("restoreID")}==token)preparedRestoreJSON=null;snackbar.showSnackbar("完整研究资料已恢复")}catch(e:CancellationException){throw e}catch(e:Exception){restoreError=e.message?:"恢复未完成，原资料保留"}finally{restoreBusy=false}}
-            },enabled=!restoreBusy&&!state.busy){Text(if(restoreBusy)"正在恢复…" else "确认恢复")}},dismissButton={TextButton({cancelRestore()},enabled=!restoreBusy){Text("取消")}})
+            },enabled=!restoreBusy&&!state.busy&&!draftLoadError&&drafts?.ready!=false&&drafts?.entries.isNullOrEmpty()){Text(if(restoreBusy)"正在恢复…" else "确认恢复")}},dismissButton={TextButton({cancelRestore()},enabled=!restoreBusy){Text("取消")}})
         }
     }
 }

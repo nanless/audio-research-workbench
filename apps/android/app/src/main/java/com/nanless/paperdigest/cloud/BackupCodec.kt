@@ -144,11 +144,17 @@ object BackupCodec {
             require(Files.isRegularFile(p, NOFOLLOW_LINKS)) { "备份不能包含特殊文件" }
             val relative = root.toPath().relativize(p).toString().replace(File.separatorChar, '/')
             if (isLocalOnlyIntegrityPath(relative) || !include(relative)) return@forEach
+            // Never silently drop arbitrary dot files from a portable archive.
+            require(!p.fileName.toString().matches(Regex("[.].+[.][0-9a-f-]{36}[.]tmp|[.]write-[0-9a-f-]{36}"))) {
+                "存在未完成的原子写入，稍后再备份。"
+            }
             val source = if (relative == "personal.json" && personal != null) personal else p.toFile()
             paths.add(relative); total += source.length(); require(total <= MAX_DECODED && entries.size < MAX_ENTRIES) { "完整备份超过512MiB或100000项" }; entries += relative to source
         } }
         paths.finish(); require(entries.any { it.first == "personal.json" }) { "研究资料缺少personal.json" }
-        validatePersonal(JSONObject((personal ?: checkedFile(root, "personal.json")).readText()))
+        val portablePersonal = JSONObject((personal ?: checkedFile(root, "personal.json")).readText())
+        validatePersonal(portablePersonal)
+        TransferPrivacy.requireNoControlFields(portablePersonal)
         entries.firstOrNull { it.first == ROOTS_FILE }?.let { validateRoots(listOf(root.absolutePath) + roots(it.second.readBytes()).filter { r -> r != root.absolutePath }) }
         output.parentFile?.mkdirs(); val temporary = File(output.parentFile, ".${output.name}-${UUID.randomUUID()}")
         try {

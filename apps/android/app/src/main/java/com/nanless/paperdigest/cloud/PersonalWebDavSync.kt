@@ -238,6 +238,9 @@ internal object PersonalWebDavSync {
                                 remoteDeviceId = primary.remoteDeviceId,
                                 remoteRevision = primary.remoteRevision,
                                 additionalRemotes = candidates.drop(1),
+                                heads = heads.sortedBy { it.device }.map {
+                                    NoteHead(it.device, it.revision, if (it.value == JSONObject.NULL) null else noteText(it.value))
+                                },
                             )
                         }
                     }

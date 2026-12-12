@@ -55,3 +55,13 @@ internal fun readingHingePair(regions:List<ViewportRegion>,fontScale:Float,pdfAv
   if(left.right+1f<right.left&&left.top==right.top&&left.bottom==right.bottom&&left.width>=pane&&right.width>=pane&&left.height>=minimumHeight&&regions.none{middle->middle!==left&&middle!==right&&middle.top==left.top&&middle.bottom==left.bottom&&middle.left>=left.right&&middle.right<=right.left})ReadingHingePair(left,right)else null
  }}.maxWithOrNull(compareBy<ReadingHingePair>{it.left.width*it.left.height+it.right.width*it.right.height}.thenBy{-it.left.top}.thenBy{-it.left.left})
 }
+
+internal fun navigationOwner(route:String,section:String,resourcesOrigin:String,readerFromAggregate:Boolean):String {
+    val source = when (route) {
+        "session" -> "tasks"
+        "resources" -> resourcesOrigin
+        "reader" -> if(readerFromAggregate) "aggregates" else "library"
+        else -> route
+    }
+    return if (source=="aggregates") when(section) { "conference","daily" -> section; else -> "library" } else source
+}

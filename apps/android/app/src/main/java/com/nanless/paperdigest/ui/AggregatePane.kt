@@ -64,6 +64,9 @@ import org.json.JSONObject
                     Text(when(filter){"daily"->"每日音频研究";"conference"->"会议论文集";else->"网站页面"},style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
                     IconButton({action("ui.resources",JSONObject())}){Icon(Icons.Outlined.Language,"网站全部成果")}
                 } }
+                if (aggregate.catalog == null && !aggregate.offlineMode) item("first-sync") {
+                    Button({action("library.sync",JSONObject())},enabled=!state.busy&&!aggregate.loading) { Text("同步已发布内容") }
+                }
                 item("scope"){Text("与网站同步浏览日更、会议论文集和说明。会议先列总览，再列各研究方向。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
                 item("filters") { FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) { for((key,label)in listOf("daily" to "日更","conference" to "会议论文集","page" to "关于与资源","all" to "全部")){val count=if(key=="all")records.size else records.count{workbenchAggregateInSection(it,key)};FilterChip(filter==key,{filter=key;action("ui.aggregates.section",obj("section" to key))},label={Text("$label $count")})} } }
                 item("search"){OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),shape=MaterialTheme.shapes.medium,label={Text("搜索汇总标题、日期与标签")},leadingIcon={Icon(Icons.Outlined.Search,null)},trailingIcon={if(query.isNotEmpty())IconButton({query=""}){Icon(Icons.Outlined.Close,"清除搜索")}},singleLine=true)}
@@ -76,10 +79,10 @@ import org.json.JSONObject
                             if(aggregate.offlineMode && aggregate.catalog!=null) {
                                 OutlinedButton({action("aggregate.list",JSONObject())},enabled=!aggregate.loading,shape=MaterialTheme.shapes.small){Text("重读本机目录")}
                             }
-                            if(!aggregate.offlineMode) {
+                            if(!aggregate.offlineMode && aggregate.catalog!=null) {
                                 OutlinedButton({action("library.sync",JSONObject())},enabled=!aggregate.loading&&!state.busy,shape=MaterialTheme.shapes.small){
                                     Icon(Icons.Outlined.Sync,null,Modifier.size(16.dp));Spacer(Modifier.width(6.dp))
-                                    Text(if(aggregate.catalog==null)"同步已发布内容" else "刷新日更与网站目录")
+                                    Text("刷新日更与网站目录")
                                 }
                             }
                         }

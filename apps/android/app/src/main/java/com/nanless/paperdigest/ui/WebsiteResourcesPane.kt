@@ -36,7 +36,7 @@ internal val websiteDestinations=listOf(
 @Composable internal fun WebsiteResourcesPane(state:UiState,action:Action){
     val context=LocalContext.current;var error by remember{mutableStateOf<String?>(null)}
     NonOccludingViewport{Box(Modifier.fillMaxSize(),contentAlignment=Alignment.TopCenter){LazyColumn(Modifier.widthIn(max=820.dp).fillMaxHeight(),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-        item("heading"){Row(verticalAlignment=Alignment.CenterVertically){IconButton({action("ui.library",JSONObject())}){Icon(Icons.Outlined.ArrowBack,"返回论文库")};Column(Modifier.weight(1f)){Text("网站全部成果",style=MaterialTheme.typography.headlineSmall);Text("从研究方向，到每一次更新",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}}}
+        item("heading"){Row(verticalAlignment=Alignment.CenterVertically){IconButton({action("ui.resources.return",JSONObject())}){Icon(Icons.Outlined.ArrowBack,"返回来源页")};Column(Modifier.weight(1f)){Text("网站全部成果",style=MaterialTheme.typography.headlineSmall);Text("从研究方向，到每一次更新",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}}}
         error?.let{item("error"){Text(it,color=MaterialTheme.colorScheme.error)}}
         item("native") {Text("在工作台阅读",style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary,modifier=Modifier.padding(top=6.dp))}
         item("directions"){ResourceCard("研究方向","完整九维目录 · ${state.websiteTaxonomy?.nodes?.size?:0} 个方向",Icons.Outlined.AccountTree,MaterialTheme.colorScheme.primaryContainer,MaterialTheme.colorScheme.onPrimaryContainer){action("ui.library.directory",JSONObject())}}

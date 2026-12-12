@@ -33,8 +33,8 @@ internal val LocalReadingHingePairAvailable=compositionLocalOf{false}
     val left=(bounds.left-start.x)/density.density;val right=(bounds.right-start.x)/density.density
     val top=(bounds.top-start.y)/density.density;val bottom=(bounds.bottom-start.y)/density.density
     // A non-occluding flexible fold has zero thickness: it must not waste half the screen.
-    if(hinge.isVertical){if(right<=left||bottom<0f||top>maxHeight.value)null else ViewportHinge(true,left,right)}
-    else{if(bottom<=top||right<0f||left>maxWidth.value)null else ViewportHinge(false,top,bottom)}
+    if(hinge.isVertical){if(right<left||bottom<0f||top>maxHeight.value)null else ViewportHinge(true,left,maxOf(right,left+0.01f))}
+    else{if(bottom<top||right<0f||left>maxWidth.value)null else ViewportHinge(false,top,maxOf(bottom,top+0.01f))}
    }
   }
   val regions=remember(maxWidth,maxHeight,exclusions){nonOccludingRegions(maxWidth.value,maxHeight.value,exclusions)}
@@ -48,4 +48,22 @@ internal val LocalReadingHingePairAvailable=compositionLocalOf{false}
    else BoxWithConstraints(Modifier.offset(region.left.dp,region.top.dp).width(region.width.dp).height(region.height.dp)){content()}
   }
  }
+}
+
+/** Constrain bottom chrome independently so a split PDF reader retains both regions. */
+@Composable internal fun SafeBottomControls(content:@Composable ColumnScope.()->Unit) {
+    val density=LocalDensity.current.density
+    val hinges=currentWindowAdaptiveInfoV2().windowPosture.hingeList.filter { it.isSeparating || it.isOccluding }
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    BoxWithConstraints(Modifier.fillMaxWidth().onGloballyPositioned { origin=it.positionInWindow() }) {
+        val exclusions=hinges.mapNotNull { h ->
+            val box=h.bounds
+            if(h.isVertical) {
+                val start=(box.left-origin.x)/density
+                ViewportHinge(true,start,maxOf(start+0.01f,(box.right-origin.x)/density))
+            } else null
+        }
+        val region=nonOccludingRegions(maxWidth.value,1f,exclusions).maxByOrNull { it.width }
+        if(region!=null) Column(Modifier.absoluteOffset(x=region.left.dp).width(region.width.dp),content=content)
+    }
 }

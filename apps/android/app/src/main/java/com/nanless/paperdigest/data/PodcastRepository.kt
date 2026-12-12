@@ -2,6 +2,10 @@ package com.nanless.paperdigest.data
 
 import com.nanless.paperdigest.protocols.ClientProtocols
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import org.json.JSONArray
@@ -89,6 +93,24 @@ class PodcastRepository(
     private val maxCacheBytes: Long = MAX_CACHE_BYTES,
     private val maxCachedEpisodes: Int = MAX_CACHED_EPISODES,
 ) {
+    private val transfers = java.util.concurrent.ConcurrentHashMap.newKeySet<kotlinx.coroutines.Job>()
+    @Volatile private var offline = false
+
+    fun setOffline(enabled: Boolean) {
+        offline = enabled
+        if (enabled) transfers.forEach { it.cancel() }
+    }
+
+    private suspend fun <T> online(block: suspend () -> T): T = coroutineScope {
+        val owner = currentCoroutineContext().job
+        transfers.add(owner)
+        try {
+            if (offline) throw AppFailure("offline","离线模式下暂停播客下载")
+            owner.ensureActive()
+            block().also { owner.ensureActive() }
+        } finally { transfers.remove(owner) }
+    }
+
     private val episodesDir = File(cacheDir, "episodes").also { it.mkdirs() }
     private val indexFile = File(cacheDir, "cache-index.json")
     private val feedCacheFile = File(cacheDir, "feed.json")
@@ -121,7 +143,7 @@ class PodcastRepository(
     }
 
     suspend fun fetchFeed(forceRefresh: Boolean = false, offlineMode: Boolean = false): PodcastFeedResult {
-        if (offlineMode) {
+        if (offlineMode || offline) {
             val existing = cachedFeed
             return PodcastFeedResult(available = existing != null && existing.episodes.isNotEmpty(), feed = existing, fromCache = true)
         }
@@ -132,10 +154,11 @@ class PodcastRepository(
             }
         }
         val url = CatalogRepository.sameSite("client/podcast/feed.json")
-        val response = if (feedTransport != null) {
+        val response = online { if (feedTransport != null) {
             feedTransport.invoke(url, MAX_FEED_BYTES)
         } else {
             publishedHttp.execute(Request.Builder().url(url).header("Cache-Control", "no-cache").get().build(), MAX_FEED_BYTES)
+        }
         }
         if (response.code == 404 || response.code == 410) {
             mutex.withLock {
@@ -183,7 +206,7 @@ class PodcastRepository(
         mutex.withLock {
             verifiedCachedAudioFileLocked(episode)?.let { return it }
         }
-        if (offlineMode) {
+        if (offlineMode || offline) {
             throw AppFailure("offline", "当前处于离线模式，且该播客节目尚未缓存到本地。")
         }
         require(isValidInitialAudioUrl(episode.audioUrl)) { "播客音频地址未通过 GitHub Release HTTPS 白名单校验。" }
@@ -191,7 +214,7 @@ class PodcastRepository(
 
         val stageFile = File(episodesDir, ".stage-${UUID.randomUUID()}.tmp")
         try {
-            fetchVerifiedReleaseAudioToFile(episode.audioUrl, episode.bytes, proxy, stageFile)
+            online { fetchVerifiedReleaseAudioToFile(episode.audioUrl, episode.bytes, proxy, stageFile) }
             streamVerifyAudioFile(stageFile, episode.bytes, episode.sha256)
             return mutex.withLock {
                 val target = episodeFile(episode.sha256)
@@ -222,6 +245,8 @@ class PodcastRepository(
         val limit = minOf(MAX_AUDIO_BYTES, maxOf(expectedBytes, 1))
         val http = if (audioTransport == null) SafeHttp.podcastRelease(proxy = proxy) else null
         for (hop in 0..MAX_REDIRECTS) {
+            currentCoroutineContext().ensureActive()
+            if (offline) throw AppFailure("offline","离线模式下暂停播客下载")
             if (hop == 0) {
                 require(isValidInitialAudioUrl(currentUrl)) { "播客初始音频链接不在受控仓库 Release 白名单内。" }
             } else {

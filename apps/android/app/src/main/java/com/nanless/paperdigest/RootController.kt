@@ -98,6 +98,15 @@ class RootController private constructor(
 
     /** Application lifetime work. A screen awaiting a result never owns the producer. */
     private val exportScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var draftEpoch: String? = null
+    private var drafts: ReaderDrafts? = null
+    internal fun readerDrafts(epoch: String): ReaderDrafts {
+        if (epoch != draftEpoch) {
+            drafts = ReaderDrafts(context.noBackupFilesDir.canonicalFile, epoch, exportScope)
+            draftEpoch = epoch
+        }
+        return requireNotNull(drafts)
+    }
     private val podcastRepository: PodcastRepository by lazy {
         PodcastRepository(File(context.cacheDir, "podcast-cache"))
     }
@@ -207,6 +216,7 @@ class RootController private constructor(
                     library.reload()
                     if (adopting) dispatch.rotate()
                 }, check = { restoreContext.ensureActive() })
+                podcastRepository.setOffline(personal.settings().optBoolean("offlineMode"))
                 studyCoordinator.workspaceRestored()
                 catalogCoordinator.workspaceRestored()
                 cloudCoordinator.clearNoteConflicts()
@@ -215,6 +225,8 @@ class RootController private constructor(
                 _state.update {
                     it.copy(
                         selectedPaperId = null,
+                        articleReadAt = null,
+                        catalogCheckedAt = null,
                         article = null,
                         pdfDocument = null,
                         pdfMode = false,
@@ -267,6 +279,7 @@ class RootController private constructor(
         workspace,
         scheduleChanged = { scheduleCloud(it) },
         borrowing = cloudCredentialBorrowing,
+        workspaceEpoch = { dispatch.epoch },
     )
 
     private val cloudCoordinator: CloudSyncCoordinator = CloudSyncCoordinator(
@@ -518,6 +531,8 @@ class RootController private constructor(
     override fun readingViewVisible(owner: Any, visible: Boolean) = catalogCoordinator.readingViewVisible(owner, visible)
     fun foregroundStarted(owner: Any) = catalogCoordinator.foregroundStarted(owner)
     fun foregroundStopped(owner: Any) = catalogCoordinator.foregroundStopped(owner)
+
+    internal suspend fun catalogWorkerOutcome() = catalogCoordinator.catalogOutcome()
 
     internal suspend fun performAutomaticCatalogSync(initialDelayMillis: Long = 0, registeredOwner: Job? = null): Boolean =
         catalogCoordinator.performAutomaticCatalogSync(initialDelayMillis, registeredOwner)
@@ -1033,6 +1048,7 @@ class RootController private constructor(
                                     selectedPaperId = opened.paper.id,
                                     viewedPaper = Paper.fromJson(opened.paper.json()),
                                     article = library.prepareOfflineArticle(opened.article),
+                                    articleReadAt = now(),
                                     pdfMode = false,
                                     pdfDocument = null,
                                     pdfReceipt = JSONObject(),
@@ -1054,6 +1070,7 @@ class RootController private constructor(
                     val changes = payload.optJSONObject("changes") ?: payload
                     SettingsValidator.validate(changes, personal.settings())
                     personal.updateSettings(changes)
+                    if (changes.has("offlineMode")) podcastRepository.setOffline(personal.settings().optBoolean("offlineMode"))
                     catalogCoordinator.scheduleCatalog()
                     JSONObject().put("saved", true)
                 }
@@ -1184,6 +1201,13 @@ class RootController private constructor(
         expectedEpoch: String = dispatch.epoch,
     ): JSONObject {
         if (dispatch.epoch != expectedEpoch) return JSONObject().put("status", "not-adopted")
+        if (refresh && !personal.settings().optBoolean("offlineMode") && paper(requestedId).blogURL.isNotEmpty()) {
+            val opening = generation.get()
+            val sync = catalogCoordinator.executeManualLibrarySync("library.sync")
+            require(sync.optString("status") != "sync-in-progress") { "目录正在更新，请完成后重新刷新导读" }
+            dispatch.requireCurrent(expectedEpoch)
+            if (generation.get() != opening) return JSONObject().put("status","not-adopted")
+        }
         val p = paper(requestedId)
         val id = p.id
         if (admissionGuard == null) leaveAggregateView()
@@ -1244,6 +1268,7 @@ class RootController private constructor(
                                     Paper.fromJson(enriched.json())
                                 } else current.viewedPaper,
                                 article = article,
+                                articleReadAt = now(),
                                 loading = false,
                             ).let { it.copy(readingMaterialID = readingID(it)) }
                         }

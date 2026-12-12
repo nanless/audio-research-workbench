@@ -223,31 +223,34 @@ internal class CatalogMaintenanceCoordinator(
     }
 
     suspend fun performAutomaticCatalogSync(initialDelayMillis: Long = 0, registeredOwner: Job? = null): Boolean =
+        catalogOutcome(initialDelayMillis, registeredOwner) in setOf(CatalogOutcome.CHECKED, CatalogOutcome.UPDATED)
+
+    suspend fun catalogOutcome(initialDelayMillis: Long = 0, registeredOwner: Job? = null): CatalogOutcome =
         withContext(Dispatchers.IO) {
             val job = registeredOwner ?: currentCoroutineContext()[Job]!!
             if (registeredOwner == null) {
-                if (!automaticCatalogJob.compareAndSet(null, job)) return@withContext false
+                if (!automaticCatalogJob.compareAndSet(null, job)) return@withContext CatalogOutcome.YIELDED
             } else if (automaticCatalogJob.get() !== registeredOwner) {
-                return@withContext false
+                return@withContext CatalogOutcome.YIELDED
             }
             var admitted = false
             var previewsPaused = false
             var attempt: Long? = null
             try {
                 if (initialDelayMillis > 0) delay(initialDelayMillis)
-                if (initialDelayMillis > 0 && foregroundOwners.isEmpty()) return@withContext false
-                if (foregroundOwners.isNotEmpty() && (readingViewOwners.isNotEmpty() || hasSelectedAggregate())) return@withContext false
-                if (foregroundOperations.get() > 0 || hasActiveTasks() || hasActiveArticleReadJobs()) return@withContext false
-                if (!catalogSyncAdmission.tryLock()) return@withContext false
+                if (initialDelayMillis > 0 && foregroundOwners.isEmpty()) return@withContext CatalogOutcome.YIELDED
+                if (foregroundOwners.isNotEmpty() && (readingViewOwners.isNotEmpty() || hasSelectedAggregate())) return@withContext CatalogOutcome.YIELDED
+                if (foregroundOperations.get() > 0 || hasActiveTasks() || hasActiveArticleReadJobs()) return@withContext CatalogOutcome.YIELDED
+                if (!catalogSyncAdmission.tryLock()) return@withContext CatalogOutcome.YIELDED
                 admitted = true
                 val input = automaticCatalogInputs()
                 val nowMillis = currentTimeMillis()
                 val probe = initialDelayMillis > 0 && catalogProbeDue()
                 val fullSync = CatalogRefreshPolicy.due(input.second, input.third, input.first.hours, nowMillis)
-                attempt = automaticCatalogPolicy.begin(input.first, input.second, input.third, nowMillis, probe) ?: return@withContext false
+                attempt = automaticCatalogPolicy.begin(input.first, input.second, input.third, nowMillis, probe) ?: return@withContext CatalogOutcome.NOT_DUE
                 if (!fullSync && !library.hasPublishedCatalogUpdate()) {
                     catalogCheckCompleted()
-                    return@withContext true
+                    return@withContext CatalogOutcome.CHECKED
                 }
                 drainBackground(publishedPreload)
                 currentCoroutineContext().ensureActive()
@@ -264,13 +267,13 @@ internal class CatalogMaintenanceCoordinator(
                 }
                 catalogCheckCompleted()
                 schedulePublishedPreload()
-                true
+                CatalogOutcome.UPDATED
             } catch (cancelled: CancellationException) {
                 automaticCatalogPolicy.cancelled(attempt)
                 throw cancelled
-            } catch (_: Exception) {
-                onNotice("自动检查暂未完成，已保存的目录仍可阅读；联网恢复后会自动检查。")
-                false
+            } catch (failure: Exception) {
+                onNotice("自动检查未完成，保留原目录。请检查连接或稍后手动同步。")
+                catalogFailure(failure)
             } finally {
                 if (previewsPaused) resumeAggregatePreviews()
                 if (admitted) catalogSyncAdmission.unlock()
@@ -426,4 +429,16 @@ internal class CatalogMaintenanceCoordinator(
             finishForegroundOperation(command)
         }
     }
+}
+
+internal enum class CatalogOutcome { YIELDED, NOT_DUE, CHECKED, UPDATED, TRANSIENT, FAILED }
+
+internal fun catalogFailure(error: Exception): CatalogOutcome {
+    val transient = when (error) {
+        is PublishedHttpStatus -> error.status in setOf(408, 429, 500, 502, 503, 504)
+        is AppFailure -> error.category in setOf("transport", "dns")
+        is java.net.SocketTimeoutException, is java.net.ConnectException, is java.net.UnknownHostException -> true
+        else -> false
+    }
+    return if (transient) CatalogOutcome.TRANSIENT else CatalogOutcome.FAILED
 }

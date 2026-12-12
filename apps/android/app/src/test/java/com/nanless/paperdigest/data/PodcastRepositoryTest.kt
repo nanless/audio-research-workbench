@@ -1,6 +1,7 @@
 package com.nanless.paperdigest.data
 
 import com.nanless.paperdigest.protocols.ClientProtocols
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -523,5 +524,25 @@ class PodcastRepositoryTest {
         val poisonRepo = PodcastRepository(poisonCacheDir)
         assertTrue(poisonRepo.cachedEpisodeIds().isEmpty())
         assertEquals(0L, poisonRepo.cachedTotalBytes())
+    }
+
+    @Test fun offlineCancelsActiveFeedAndBlocksEvenForcedRefresh() = runBlocking {
+        var calls=0
+        val started=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val repo=PodcastRepository(temp.newFolder("offline-policy"),feedTransport={ _,_ ->
+            calls++
+            if (calls==1) { started.complete(Unit); kotlinx.coroutines.awaitCancellation() }
+            HttpBytes(410,emptyMap(),byteArrayOf())
+        })
+        val work=launch { repo.fetchFeed(true) }
+        started.await()
+        repo.setOffline(true)
+        work.join()
+        assertTrue(work.isCancelled)
+        assertTrue(repo.fetchFeed(true).fromCache)
+        assertEquals(1,calls)
+        repo.setOffline(false)
+        assertFalse(repo.fetchFeed(true).available)
+        assertEquals(2,calls)
     }
 }

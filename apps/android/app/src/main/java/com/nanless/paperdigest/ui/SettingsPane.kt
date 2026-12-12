@@ -47,10 +47,10 @@ import java.time.ZoneOffset
   VerticalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.6f))
  }
  Column(Modifier.weight(1f).fillMaxHeight()){
- if(!wide)Row(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+ if(!wide)Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically){
   Text("设置",style=MaterialTheme.typography.headlineSmall,modifier=Modifier.weight(1f))
   Box{
-   FilledTonalButton({categoryMenu=true},modifier=Modifier.semantics{contentDescription="选择设置分组：$pane"}){SettingsCategoryIcon(pane);Spacer(Modifier.width(8.dp));Text(settingsCategoryLabel(pane));Icon(Icons.Outlined.ArrowDropDown,null)}
+   FilledTonalButton({categoryMenu=true},modifier=Modifier.widthIn(max=210.dp).semantics{contentDescription="选择设置分组：$pane"}){SettingsCategoryIcon(pane);Spacer(Modifier.width(8.dp));Text(settingsCategoryLabel(pane));Icon(Icons.Outlined.ArrowDropDown,null)}
    DropdownMenu(categoryMenu,{categoryMenu=false}){
     categories.forEach{category->DropdownMenuItem(text={Text(settingsCategoryLabel(category))},leadingIcon={SettingsCategoryIcon(category)},onClick={pane=category;categoryMenu=false})}
    }
@@ -66,7 +66,7 @@ import java.time.ZoneOffset
  LaunchedEffect(state.settings.optInt("syncHours",12)){if(!syncDirty)syncHours=state.settings.optInt("syncHours",12).toString()}
  OutlinedTextField(syncHours,{syncHours=it.filter(Char::isDigit);syncDirty=true},label={Text("后台目录同步间隔（1–168 小时）")},singleLine=true)
  Button({val submitted=syncHours;syncSaving=true;syncScope.launch{try{controller.execute("settings.save",obj("changes" to obj("syncHours" to submitted.toInt())));if(syncHours==submitted)syncDirty=false;syncError=null}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;syncError=e.message}finally{syncSaving=false}}},enabled=syncDirty&&!syncSaving&&(syncHours.toIntOrNull()?:0)in 1..168){Text("保存后台同步间隔")};syncError?.let{Text(it,color=MaterialTheme.colorScheme.error)}
- Text("首次打开会自动同步网站目录；之后回到应用时按间隔检查更新，并预加载近期内容。Android 后台同步可能因电量与网络延后；离线模式不会联网。同步只读取已发布内容，不调用模型。",style=MaterialTheme.typography.bodySmall)}
+ Text("首次打开会尝试同步网站目录。定期同步与前台空闲检查分别调度，阅读期间会让路。Android 后台同步可能因电量与网络延后；离线模式不会联网。同步只读取已发布内容，不调用模型。",style=MaterialTheme.typography.bodySmall)}
  "模型"->ModelSettings(state,controller,{secret=SecretKind.MODEL})
  "资料"->{Text("完整研究资料",style=MaterialTheme.typography.titleLarge);Text("备份包含已保存论文、导读、PDF、笔记、标注、研究输入与原始用量；密钥留在本机。恢复前会校验原件并保留恢复前副本。")
  Button({action("export.prepare",obj("format" to "backup"))}){Text("保存完整备份…")};OutlinedButton(restore){Text("从完整备份恢复…")};OutlinedButton({action("export.prepare",obj("format" to "diagnostics"))}){Text("导出不含凭据与正文的诊断…")}
@@ -177,8 +177,17 @@ import java.time.ZoneOffset
  Text("2. 填写账号，再安全保存应用密码",style=MaterialTheme.typography.titleMedium)
  Text("保存全部研究空间。独立目录与 Zotero 附件同步分开；资料上限 512 MiB，编码快照上限 750 MiB。自动任务由 Android 调度，可能延后；强制停止应用后不会继续。")
  OutlinedTextField(account,{account=it;dirty=true;retireList()},Modifier.fillMaxWidth(),label={Text("坚果云账号")},enabled=!busy,singleLine=true);OutlinedTextField(folder,{folder=it;dirty=true;retireList()},Modifier.fillMaxWidth(),label={Text("备份目录")},supportingText={Text("例如 PaperDigest；不能使用 Zotero 的附件目录。")},enabled=!busy,singleLine=true)
+ var accepted by remember(account,folder,automatic,state.workspaceEpoch){mutableStateOf(false)}
+ if(automatic) {
+  Text(com.nanless.paperdigest.cloud.TransferPrivacy.backup)
+  Text(com.nanless.paperdigest.cloud.TransferPrivacy.warning)
+  Row(verticalAlignment=Alignment.CenterVertically) {
+   Checkbox(accepted,{accepted=it;dirty=true},enabled=!busy)
+   Text("允许向上述账号和目录自动发送完整备份。恢复后须重新确认。")
+  }
+ }
  Row{Text("自动完整备份",Modifier.weight(1f));Switch(automatic,{automatic=it;dirty=true;retireList()},enabled=!busy)};OutlinedTextField(interval,{interval=it.filter(Char::isDigit);dirty=true;retireList()},label={Text("备份间隔（6–168 小时）")},enabled=!busy)
- Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button({retireList();val submitted=obj("account" to account,"folder" to folder,"automatic" to automatic,"intervalHours" to interval.toIntOrNull());saving=true;scope.launch{try{controller.execute("cloud.save",submitted);if(account==submitted.optString("account")&&folder==submitted.optString("folder")&&automatic==submitted.optBoolean("automatic")&&interval==submitted.optString("intervalHours"))dirty=false;error=null;if(targetChanged)password()}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;error=e.message}finally{saving=false}}},enabled=dirty&&!busy&&account.isNotBlank()&&CloudArchive.validFolder(folder)&&(interval.toIntOrNull()?:0)in 6..168){Text(if(targetChanged)"保存账号并填写应用密码…" else "保存备份设置")};TextButton({retireList();account=cloud.optString("account");folder=cloud.optString("folder","PaperDigest");automatic=cloud.optBoolean("automatic");interval=cloud.optInt("intervalHours",24).toString();dirty=false},enabled=dirty&&!busy){Text("撤销未保存更改")}}
+ Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button({retireList();val submitted=obj("account" to account,"folder" to folder,"automatic" to automatic,"acceptAutomaticScope" to accepted,"intervalHours" to interval.toIntOrNull());saving=true;scope.launch{try{controller.execute("cloud.save",submitted);if(account==submitted.optString("account")&&folder==submitted.optString("folder")&&automatic==submitted.optBoolean("automatic")&&interval==submitted.optString("intervalHours"))dirty=false;error=null;if(targetChanged)password()}catch(e:Exception){if(e is kotlinx.coroutines.CancellationException)throw e;error=e.message}finally{saving=false}}},enabled=dirty&&!busy&&(!automatic||accepted)&&account.isNotBlank()&&CloudArchive.validFolder(folder)&&(interval.toIntOrNull()?:0)in 6..168){Text(if(targetChanged)"保存账号并填写应用密码…" else "保存备份设置")};TextButton({retireList();account=cloud.optString("account");folder=cloud.optString("folder","PaperDigest");automatic=cloud.optBoolean("automatic");interval=cloud.optInt("intervalHours",24).toString();dirty=false},enabled=dirty&&!busy){Text("撤销未保存更改")}}
  OutlinedButton(password,enabled=!dirty&&!busy&&cloud.optString("account").isNotBlank()){Text("填写或更换应用密码并检查…")}
  Text("3. 双向同步或保存完整备份",style=MaterialTheme.typography.titleMedium)
  Button({action("cloud.syncWorkspace",JSONObject())},enabled=!dirty&&!busy&&!state.settings.optBoolean("offlineMode")&&cloud.optString("account").isNotBlank()){
