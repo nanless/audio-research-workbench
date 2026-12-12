@@ -25,6 +25,7 @@ const {
     mergePapersDatabases,
     applyAnalysisDigestStatuses,
     savePapersDatabase,
+    updateAnalysisDigestStatuses,
     verifyPapersBackup
 } = require('../scripts/digest-status.js');
 const { normalizePaperForLedger } = require('../scripts/full-fetch.js');
@@ -1544,6 +1545,133 @@ describe('Wave 14.6A Part B: compact-papers-ledger.js 参数、安全闸门、�
             assert.strictEqual(second.receiptPath, null);
             assert.strictEqual(sha256(fs.readFileSync(fx.papersFile)), shaAfterFirst);
             assert.deepStrictEqual(fs.readdirSync(fx.receiptDir).sort(), filesAfterFirst);
+        } finally {
+            fs.rmSync(fx.rootDir, { recursive: true, force: true });
+        }
+    });
+
+    it('锁内检查同一账本的待办，断链也阻断，不妨碍另一账本写入', t => {
+        const fx = createCompactionFixtureWorkspace();
+        try {
+            const pending = fx.papersFile + '.compaction-pending';
+            fs.symlinkSync('missing-intent', pending);
+            const lstat = fs.lstatSync;
+            let checked = false;
+            t.mock.method(fs, 'lstatSync', (file, ...args) => {
+                if (file === pending) {
+                    checked = true;
+                    assert.ok(fs.existsSync(fx.papersFile + '.lock'));
+                }
+                return lstat(file, ...args);
+            });
+            assert.throws(() => savePapersDatabase(fx.database, fx.papersFile), /压缩待办/);
+            assert.ok(checked);
+            assert.ok(!fs.existsSync(fx.papersFile + '.lock'));
+            const other = path.join(fx.currentDir, 'other.json');
+            assert.strictEqual(savePapersDatabase({ papers: {} }, other).generation, 1);
+            assert.ok(lstat(pending).isSymbolicLink());
+        } finally {
+            fs.rmSync(fx.rootDir, { recursive: true, force: true });
+        }
+    });
+
+    it('回执写入失败后重放原计划，跨日只补回执并保留旧文件', () => {
+        const fx = createCompactionFixtureWorkspace();
+        try {
+            const opts = { ...fx, write: true, referenceDate: '2026-11-24' };
+            const fail = () => {
+                assert.ok(fs.existsSync(path.join(fx.currentDir, '.full-fetch-run.lock')));
+                assert.ok(fs.existsSync(fx.papersFile + '.lock'));
+                throw new Error('receipt interrupted');
+            };
+            assert.throws(() => compactPapersLedger({ ...opts, backupHooks: { beforeReceiptWrite: fail } }), /receipt interrupted/);
+            const interrupted = fs.readFileSync(fx.papersFile);
+            const data = JSON.parse(interrupted);
+            assert.strictEqual(data.generation, 8);
+            assert.throws(() => savePapersDatabase(data, fx.papersFile), /压缩待办/);
+            assert.throws(() => updateAnalysisDigestStatuses([{ arxivId: '2611.00012', error: 'test' }],
+                { filePath: fx.papersFile }), /压缩待办/);
+            assert.strictEqual(data.generation, 8);
+            assert.deepStrictEqual(fs.readFileSync(fx.papersFile), interrupted);
+            const stat = fs.statSync(fx.papersFile);
+            const files = fs.readdirSync(fx.receiptDir);
+            assert.strictEqual(files.length, 2);
+            assert.throws(() => compactPapersLedger({ ...opts, write: false }), /未完成/);
+            const result = compactPapersLedger({ ...opts, referenceDate: '2026-11-25' });
+            assert.strictEqual(result.recovered, true);
+            assert.strictEqual(result.after.generation, 8);
+            assert.strictEqual(fs.statSync(fx.papersFile).ino, stat.ino);
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(result.receiptPath)).after, result.after);
+            assert.strictEqual(fs.readdirSync(fx.receiptDir).length, 3);
+            assert.strictEqual(compactPapersLedger(opts).noOp, true);
+            assert.strictEqual(savePapersDatabase(data, fx.papersFile).generation, 9);
+        } finally {
+            fs.rmSync(fx.rootDir, { recursive: true, force: true });
+        }
+    });
+
+    it('恢复拒绝篡改、路径或参数漂移和回执冲突，已有正确回执仅清除待办', () => {
+        const fx = createCompactionFixtureWorkspace();
+        try {
+            const opts = { ...fx, write: true, referenceDate: '2026-11-24' };
+            const pending = fx.papersFile + '.compaction-pending';
+            const interrupt = ({ receiptPath }) => fs.writeFileSync(receiptPath, 'conflict');
+            assert.throws(() => compactPapersLedger({ ...opts, backupHooks: { beforeReceiptWrite: interrupt } }), /EEXIST/);
+            const intent = fs.readFileSync(pending);
+            const { report } = JSON.parse(intent);
+            const { receiptPath, backup } = report;
+            assert.throws(() => compactPapersLedger(opts), /回执冲突/);
+            assert.strictEqual(fs.readFileSync(receiptPath, 'utf8'), 'conflict');
+            assert.throws(() => compactPapersLedger({ ...opts, profile: 'safe-blobs' }), /停止恢复/);
+            assert.throws(() => compactPapersLedger({ ...opts, receiptDir: fx.rootDir }), /停止恢复/);
+            for (const file of [pending, fx.papersFile, backup.manifestPath, backup.backupPath]) {
+                const original = fs.readFileSync(file);
+                fs.appendFileSync(file, '!');
+                assert.throws(() => compactPapersLedger(opts), /无法解析|备份校验失败/);
+                assert.deepStrictEqual(fs.readFileSync(file), Buffer.concat([original, Buffer.from('!')]));
+                fs.writeFileSync(file, original);
+            }
+            const live = fs.readFileSync(fx.papersFile);
+            fs.appendFileSync(fx.papersFile, ' ');
+            assert.throws(() => compactPapersLedger(opts), /停止恢复/);
+            fs.writeFileSync(fx.papersFile, live);
+            fs.writeFileSync(receiptPath, JSON.stringify(report, null, 2) + '\n');
+            const inode = fs.statSync(receiptPath).ino;
+            assert.strictEqual(compactPapersLedger(opts).recovered, true);
+            assert.strictEqual(fs.statSync(receiptPath).ino, inode);
+            assert.strictEqual(fs.existsSync(pending), false);
+            fs.unlinkSync(receiptPath);
+            // Without an intent, a legacy backup never authorizes a synthetic receipt.
+            assert.strictEqual(compactPapersLedger(opts).noOp, true);
+            assert.strictEqual(fs.existsSync(receiptPath), false);
+            assert.deepStrictEqual(fs.readFileSync(fx.papersFile), live);
+        } finally {
+            fs.rmSync(fx.rootDir, { recursive: true, force: true });
+        }
+    });
+
+    it('待办落盘后账本替换前中断，重试复用原备份且仍检查豁免', () => {
+        const fx = createCompactionFixtureWorkspace();
+        try {
+            const opts = { ...fx, write: true, referenceDate: '2026-11-24' };
+            const original = fs.readFileSync(fx.papersFile);
+            const beforeLedgerWrite = () => { throw new Error('ledger interrupted'); };
+            assert.throws(() => compactPapersLedger({ ...opts, backupHooks: { beforeLedgerWrite } }), /ledger interrupted/);
+            const pending = fx.papersFile + '.compaction-pending';
+            const { report } = JSON.parse(fs.readFileSync(pending));
+            const waiverDir = path.join(fx.currentDir, 'analysis-waivers');
+            fs.mkdirSync(waiverDir, { recursive: true });
+            const waiver = path.join(waiverDir, '2026-11-24.json');
+            fs.writeFileSync(waiver, '{}');
+            assert.throws(() => compactPapersLedger(opts), /活动分析豁免/);
+            assert.deepStrictEqual(fs.readFileSync(fx.papersFile), original);
+            fs.unlinkSync(waiver);
+            const result = compactPapersLedger(opts);
+            assert.strictEqual(result.recovered, true);
+            assert.deepStrictEqual(result.backup, report.backup);
+            assert.strictEqual(sha256(fs.readFileSync(fx.papersFile)), report.after.sha256);
+            assert.strictEqual(fs.readdirSync(fx.receiptDir).length, 3);
+            assert.strictEqual(fs.existsSync(pending), false);
         } finally {
             fs.rmSync(fx.rootDir, { recursive: true, force: true });
         }

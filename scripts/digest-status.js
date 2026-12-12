@@ -483,8 +483,27 @@ function mergePapersDatabases(currentData, incomingData) {
     return merged;
 }
 
-function savePapersDatabase(data, filePath = Config.FILES.papers) {
+function papersCompactionPendingPath(filePath) {
+    return filePath + '.compaction-pending';
+}
+
+// 与压缩共用账本锁。只有压缩命令能校验并完成待办，其他写入不能推进代次。
+function assertNoPendingCompaction(filePath) {
+    const pending = papersCompactionPendingPath(filePath);
+    if (fs.lstatSync(pending, { throwIfNoEntry: false })) {
+        throw new Error(`存在压缩待办 ${pending}，已阻止账本写入。请按原路径和参数运行 npm run papers:compact -- --write 恢复`);
+    }
+}
+
+function withPapersDatabaseWriteLock(filePath, callback, options) {
     return withFileLockSync(filePath, () => {
+        assertNoPendingCompaction(filePath);
+        return callback();
+    }, options);
+}
+
+function savePapersDatabase(data, filePath = Config.FILES.papers) {
+    return withPapersDatabaseWriteLock(filePath, () => {
         const currentRaw = readJsonFileStrict(filePath, { allowMissing: true });
         const current = currentRaw === null ? normalizePapersDatabase({ papers: {} }) : normalizePapersDatabase(currentRaw);
         const saved = mergePapersDatabases(current, data);
@@ -570,7 +589,7 @@ function applyAnalysisDigestStatuses(papersData, analyzedPapers, options = {}) {
 
 function updateAnalysisDigestStatuses(analyzedPapers, options = {}) {
     const filePath = options.filePath || Config.FILES.papers;
-    return withFileLockSync(filePath, () => {
+    return withPapersDatabaseWriteLock(filePath, () => {
         let raw = readJsonFileStrict(filePath, { allowMissing: true });
         if (raw === null && options.legacyPath && fs.existsSync(options.legacyPath)) {
             raw = readJsonFileStrict(options.legacyPath);
@@ -610,7 +629,7 @@ async function synchronizeCompletedAnalysisDigestStatuses(resultPath, entryPlan,
     // 等待论文锁时只保留ID，不让完整论文库与锁内的新读副本同时存活。
     const ids = collectIds();
     if (!ids.length) return { updated: 0 };
-    const synchronizeLocked = () => withFileLockSync(filePath, () => {
+    const synchronizeLocked = () => withPapersDatabaseWriteLock(filePath, () => {
         const latest = readJsonFileStrict(resultPath);
         const plan = daily.requireFinalDailyFreshSourceRecoveryPlan(latest, { entryPlan,
             label: '成功分析状态同步' });
@@ -652,6 +671,9 @@ module.exports = {
     normalizePapersDatabase,
     validatePapersDatabaseSchema,
     mergePapersDatabases,
+    papersCompactionPendingPath,
+    assertNoPendingCompaction,
+    withPapersDatabaseWriteLock,
     savePapersDatabase,
     markPaperDigestStatus,
     mergeAnalysisDigestPaper,

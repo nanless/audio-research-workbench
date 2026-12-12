@@ -37,6 +37,7 @@ const {
     PAPERS_BACKUP_MAX_RAW_BYTES,
     normalizeCompatibleBatchDate,
     validatePapersDatabaseSchema,
+    papersCompactionPendingPath,
     serializePapersDatabase
 } = require('./digest-status.js');
 
@@ -296,7 +297,7 @@ function normalizePlatformRootSymlink(resolvedPath) {
     return resolvedPath;
 }
 
-function ensureSafeDirectoryChain(targetDir, label) {
+function ensureSafeDirectoryChain(targetDir, label, { create = true } = {}) {
     const absolute = normalizePlatformRootSymlink(path.resolve(targetDir));
     const root = path.parse(absolute).root;
     const parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
@@ -310,6 +311,7 @@ function ensureSafeDirectoryChain(targetDir, label) {
             }
             continue;
         }
+        if (!create) throw new Error(`${label} 缺失: ${current}`);
         fs.mkdirSync(current, { mode: 0o700 });
         const created = fs.lstatSync(current);
         if (!created.isDirectory() || created.isSymbolicLink()) {
@@ -322,6 +324,7 @@ function ensureSafeDirectoryChain(targetDir, label) {
 function checkActiveWaiverGuard({
     currentDir,
     papersSha256,
+    liveSha256 = papersSha256,
     deepBatchDate = '',
     filteredBatchDate = '',
     currentDeepSha256 = '',
@@ -355,7 +358,7 @@ function checkActiveWaiverGuard({
         if (activeDates.has(fileDate) || (waiverBatchDate && activeDates.has(waiverBatchDate))) {
             reasons.push(`匹配当前活动批次日期 (${waiverBatchDate || fileDate})`);
         }
-        if (papersSha256 && typeof source.papersDatabaseSha256 === 'string' && source.papersDatabaseSha256 === papersSha256) {
+        if (papersSha256 && typeof source.papersDatabaseSha256 === 'string' && [papersSha256, liveSha256].includes(source.papersDatabaseSha256)) {
             reasons.push(`source.papersDatabaseSha256=${source.papersDatabaseSha256} 绑定当前 papers.json`);
         }
         if (currentDeepSha256 && typeof source.deepAnalysisResultSha256 === 'string' && source.deepAnalysisResultSha256 === currentDeepSha256) {
@@ -930,6 +933,73 @@ function resolveCompactionPaths(options = {}) {
     return { papersFile, currentDir, archiveDir, receiptDir };
 }
 
+// Only an explicit intent can authorize recovery. Legacy backups alone prove no write.
+function loadCompactionIntent(file, paths, profile, retainDays, liveSha) {
+    const { parsed: intent } = readJsonStrictFile(file, '压缩待办');
+    const { report, digest } = intent;
+    if (intent.contract !== 'papers-compaction-intent-v1' || !isPlainObject(report)
+        || digest !== stringSha256(JSON.stringify(report))
+        || report.contract !== COMPACTION_RECEIPT_CONTRACT || report.mode !== 'write' || report.noOp !== false
+        || Object.entries(paths).some(([key, value]) => report[key] !== value)
+        || report.profile !== profile || report.retainDays !== retainDays
+        || ![report.before?.sha256, report.after?.sha256].includes(liveSha)) {
+        throw new Error('压缩待办与账本、路径或参数不一致，停止恢复');
+    }
+    const dir = ensureSafeDirectoryChain(paths.receiptDir, '回执目录', { create: false });
+    const b = report.backup;
+    const name = path.basename(b.backupPath);
+    const match = /^papers-pre-compact-(\d{8}-\d{6})-([a-f0-9]{12})-([a-f0-9]{8})\.json\.gz$/.exec(name);
+    if (!match || match[2] !== report.before.sha256.slice(0, 12)
+        || b.backupPath !== path.join(dir, name) || b.manifestPath !== b.backupPath + '.manifest.json'
+        || report.receiptPath !== receiptForBackup(b, report.after.sha256)) {
+        throw new Error('压缩待办备份或回执路径异常');
+    }
+    const { parsed: m } = readJsonStrictFile(b.manifestPath, '压缩前备份清单');
+    const gz = readRegularFileStrict(b.backupPath, '压缩前备份');
+    if (m.contract !== PAPERS_BACKUP_CONTRACT || m.backupFile !== name || m.compression !== 'gzip'
+        || m.createdAt !== report.compactedAt || m.sourceFile !== path.basename(paths.papersFile)
+        || m.sourceSha256 !== report.before.sha256 || m.sourceBytes !== report.before.bytes
+        || m.compressedSha256 !== sha256Buffer(gz) || m.compressedBytes !== gz.length
+        || ['sourceSha256', 'sourceBytes', 'compressedSha256', 'compressedBytes'].some(k => m[k] !== b[k])) {
+        throw new Error('压缩待办备份校验失败');
+    }
+    const raw = zlib.gunzipSync(gz, { maxOutputLength: PAPERS_BACKUP_MAX_RAW_BYTES });
+    if (raw.length !== m.sourceBytes || sha256Buffer(raw) !== m.sourceSha256) {
+        throw new Error('压缩待办原文校验失败');
+    }
+    return { report, raw };
+}
+
+function syncRecordDirectory(file) {
+    if (process.platform === 'win32') return;
+    const fd = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try {
+        fs.fsyncSync(fd);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+// Publish complete bytes without replacing a conflicting file, even if it appeared after lstat.
+function publishExclusive(file, bytes) {
+    const staging = path.join(path.dirname(file), `.compact-${crypto.randomUUID()}.tmp`);
+    writeFileAtomic(staging, bytes, { mode: 0o600 });
+    try {
+        fs.linkSync(staging, file);
+    } finally {
+        fs.unlinkSync(staging);
+    }
+    if (!readRegularFileStrict(file, '压缩记录').equals(bytes)) {
+        throw new Error(`压缩记录回读校验失败: ${file}`);
+    }
+}
+
+function receiptForBackup(backup, afterSha) {
+    const name = path.basename(backup.backupPath).replace('papers-pre-compact-', 'papers-compaction-receipt-')
+        .replace(/-[a-f0-9]{12}-([a-f0-9]{8})\.json\.gz$/, '-' + afterSha.slice(0, 12) + '-$1.json');
+    return path.join(path.dirname(backup.backupPath), name);
+}
+
 function compactPapersLedger(options = {}) {
     const write = options.write === true;
     const profile = options.profile || DEFAULT_PROFILE;
@@ -945,17 +1015,22 @@ function compactPapersLedger(options = {}) {
 
     const { papersFile, currentDir, archiveDir, receiptDir } = resolveCompactionPaths(options);
 
-    // Scan immutable data/archive/ BEFORE acquiring papers.json.lock to keep lock hold minimal.
-    const archiveScan = scanVerifiedArchiveProofs(archiveDir);
-
-    const execute = () => {
+    const execute = archiveScan => {
         if (!fs.existsSync(papersFile)) {
             throw new Error(`目标论文库文件不存在: ${papersFile}`);
         }
 
         // Gate 2: Input database schema validation (strict O_NOFOLLOW single read + pure in-memory checks).
-        const { raw: beforeRawBuffer, parsed: beforeData } = readJsonStrictFile(papersFile, 'papers.json');
-        const beforeSha256 = sha256Buffer(beforeRawBuffer);
+        const live = readJsonStrictFile(papersFile, 'papers.json');
+        const liveSha256 = sha256Buffer(live.raw);
+        const pendingPath = papersCompactionPendingPath(papersFile);
+        const hasIntent = fs.lstatSync(pendingPath, { throwIfNoEntry: false });
+        if (hasIntent && !write) throw new Error('存在未完成的压缩待办，请核对原参数后用 --write 恢复');
+        const pending = hasIntent && loadCompactionIntent(pendingPath,
+            { papersFile, currentDir, archiveDir, receiptDir }, profile, retainDays, liveSha256);
+        const beforeRawBuffer = pending ? pending.raw : live.raw;
+        const beforeData = pending ? JSON.parse(beforeRawBuffer.toString('utf8')) : live.parsed;
+        const beforeSha256 = pending ? pending.report.before.sha256 : liveSha256;
         validatePapersDatabaseSchema(beforeData);
         const preValidationIssues = validatePapersDatabaseRecords(beforeData, path.basename(papersFile));
         if (preValidationIssues.length > 0) {
@@ -969,6 +1044,7 @@ function compactPapersLedger(options = {}) {
         const waiverGuard = checkActiveWaiverGuard({
             currentDir,
             papersSha256: beforeSha256,
+            liveSha256,
             deepBatchDate: currentContext.deepBatchDate,
             filteredBatchDate: currentContext.filteredBatchDate,
             currentDeepSha256: currentContext.currentDeepSha256,
@@ -980,8 +1056,8 @@ function compactPapersLedger(options = {}) {
             {
                 profile,
                 retainDays,
-                referenceDate,
-                nowIso,
+                referenceDate: pending ? pending.report.referenceDate : referenceDate,
+                nowIso: pending ? pending.report.compactedAt : nowIso,
                 beforeRawBuffer,
                 activeCurrentIds: currentContext.activeCurrentIds,
                 verifiedArchivedProofs: archiveScan.verifiedArchivedProofs
@@ -991,7 +1067,7 @@ function compactPapersLedger(options = {}) {
         const fullReport = {
             contract: COMPACTION_RECEIPT_CONTRACT,
             mode: write ? 'write' : 'dry-run',
-            compactedAt: nowIso,
+            compactedAt: pending ? pending.report.compactedAt : nowIso,
             papersFile,
             currentDir,
             archiveDir,
@@ -1014,21 +1090,43 @@ function compactPapersLedger(options = {}) {
             receiptPath: null
         };
 
+        if (pending && noOp) throw new Error('压缩待办无法重放');
         if (!write || noOp) {
             return fullReport;
         }
 
         // Gate 5: Mandatory pre-compaction verified gzip backup + manifest BEFORE writing papers.json.
         const compactTs = getBeijingCompactTimestamp();
-        const backup = writeVerifiedPreCompactionBackup(papersFile, beforeRawBuffer, receiptDir, {
+        const backup = pending ? pending.report.backup : writeVerifiedPreCompactionBackup(papersFile, beforeRawBuffer, receiptDir, {
             compactTimestamp: compactTs,
             createdAt: nowIso,
             hooks: options.backupHooks
         });
         fullReport.backup = backup;
+        const receiptPath = receiptForBackup(backup, fullReport.after.sha256);
+        fullReport.receiptPath = receiptPath;
+        const receipt = Buffer.from(JSON.stringify(fullReport, null, 2) + '\n');
+        const alreadyWritten = pending && live.raw.equals(afterSerialized);
+        if (pending && JSON.stringify(fullReport) !== JSON.stringify(pending.report)) {
+            throw new Error('压缩待办重放结果不一致，停止恢复');
+        }
+        const existing = fs.lstatSync(receiptPath, { throwIfNoEntry: false });
+        if (existing && (!alreadyWritten || !readRegularFileStrict(receiptPath, '压缩回执').equals(receipt))) {
+            throw new Error('压缩回执冲突，拒绝覆盖');
+        }
+        if (!pending) {
+            const intent = { contract: 'papers-compaction-intent-v1', report: fullReport,
+                digest: stringSha256(JSON.stringify(fullReport)) };
+            publishExclusive(pendingPath, Buffer.from(JSON.stringify(intent)));
+        }
+
+        syncRecordDirectory(pendingPath);
 
         // Gate 6: Atomic write + zero-key-loss post-check + post-write schema validation + receipt.
-        writeFileAtomic(papersFile, afterSerializedString, { mode: 0o600 });
+        if (!alreadyWritten) {
+            options.backupHooks?.beforeLedgerWrite?.();
+            writeFileAtomic(papersFile, afterSerializedString, { mode: 0o600 });
+        }
 
         const writtenRaw = readRegularFileStrict(papersFile, '压缩后 papers.json');
         const writtenSha256 = sha256Buffer(writtenRaw);
@@ -1050,22 +1148,22 @@ function compactPapersLedger(options = {}) {
             throw new Error(`压缩后 generation 不一致: expected=${compactedDatabase.generation}, actual=${writtenData.generation}`);
         }
 
-        const safeReceiptDir = ensureSafeDirectoryChain(receiptDir, 'receipt 目录');
-        const receiptName = `papers-compaction-receipt-${compactTs}-${writtenSha256.slice(0, 12)}-${crypto.randomBytes(4).toString('hex')}.json`;
-        const receiptPath = path.join(safeReceiptDir, receiptName);
-        fullReport.receiptPath = receiptPath;
-        writeFileAtomic(receiptPath, `${JSON.stringify(fullReport, null, 2)}\n`, { mode: 0o600 });
-
-        return fullReport;
+        if (!existing) {
+            options.backupHooks?.beforeReceiptWrite?.({ receiptPath });
+            publishExclusive(receiptPath, receipt);
+        }
+        syncRecordDirectory(receiptPath);
+        fs.unlinkSync(pendingPath);
+        return pending ? { ...fullReport, recovered: true } : fullReport;
     };
 
-    // Gate 1: Acquire papers.json file lock for --write; strictly zero writes for --dry-run.
-    if (write) {
-        return withFileLockSync(papersFile, execute, {
-            recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY
-        });
-    }
-    return execute();
+    if (!write) return execute(scanVerifiedArchiveProofs(archiveDir));
+    // 锁顺序与日更相同。归档扫描期间禁止切换当前批次，写账本前再取得内层锁。
+    const lockOptions = { recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY };
+    return withFileLockSync(path.join(currentDir, '.full-fetch-run'), () => {
+        const archiveScan = scanVerifiedArchiveProofs(archiveDir);
+        return withFileLockSync(papersFile, () => execute(archiveScan), lockOptions);
+    }, lockOptions);
 }
 
 function formatBytes(bytes) {
@@ -1085,6 +1183,7 @@ function formatCompactionReportText(report) {
         `归档核验: 扫描 ${report.archiveVerification.scannedArchiveDirs} 个日期目录，有效 ${report.archiveVerification.validArchiveFiles} 个，确认已归档有效分析 ${report.archiveVerification.verifiedArchivedCount} 篇，当前活跃批次 ${report.archiveVerification.activeCurrentCount} 篇`,
         `变更统计: 修改 ${report.counts.touchedPapers} 篇，未改动 ${report.counts.untouchedPapers} 篇（归档正文瘦身 ${report.counts.blobCompactedPapers} 篇，台账历史瘦身 ${report.counts.ledgerCompactedPapers} 篇）`
     ];
+    if (report.recovered) lines.push('已恢复上次压缩回执，以上统计属于原压缩计划。');
     const fieldEntries = Object.entries(report.fieldBreakdown || {});
     if (fieldEntries.length > 0) {
         lines.push('按字段节省明细:');

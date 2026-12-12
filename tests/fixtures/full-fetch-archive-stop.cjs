@@ -27,6 +27,10 @@ config.PUBLISH_CONFIG.blogRepo = require('./local-published-blog.cjs').createLoc
 const digest = require(`${root}/scripts/digest-status.js`);
 digest.backupPapersJson = async () => ({ message: 'test isolated backup' });
 digest.loadPapersDatabase = () => ({ papers: {} });
+if (scenario === 'pending') {
+    fs.writeFileSync(digest.papersCompactionPendingPath(config.FILES.papers), 'unresolved');
+    config.PUBLISH_CONFIG.blogRepo = path.join(dir, 'must-not-reach-blog');
+}
 const hf = require(`${root}/scripts/fetch-huggingface-papers.js`);
 hf.fetchHuggingFacePapers = async () => { fetchCalls++; return []; };
 const copyFile = fs.copyFileSync;
@@ -48,6 +52,12 @@ fs.unlinkSync = filename => {
 (async () => {
     try {
         await assert.rejects(require(`${root}/scripts/full-fetch.js`).runFullFetch(), error => {
+            if (scenario === 'pending') {
+                assert.match(error.message, /压缩待办/);
+                assert.equal(fs.existsSync(archivedFile), false);
+                assert.equal(fs.readFileSync(digest.papersCompactionPendingPath(config.FILES.papers), 'utf8'), 'unresolved');
+                return true;
+            }
             assert.ok(error.cause);
             assert.match(error.message, /归档/);
             if (scenario !== 'conflict') assert.equal(error.cause.code, scenario === 'copy' ? 'EIO' : 'EACCES');

@@ -176,3 +176,19 @@ test('正常deep非零工作收尾同步跳过的旧成功，保留本次失败'
     assert.equal(saved.papers['2610.90002'].digestStatus.latestAttemptStatus, 'analysis_failed');
     assert.equal(apiCalls, 0);
 });
+
+test('补同步在等论文锁期间出现压缩待办，锁内拒绝推进账本代次', async t => {
+    const sample = await createSample(t);
+    const before = fs.readFileSync(Config.FILES.papers);
+    const pending = Config.FILES.papers + '.compaction-pending';
+    const acquire = engine.withPaperAnalysisLock;
+    t.mock.method(engine, 'withPaperAnalysisLock', (paper, callback, options) => acquire(paper, () => {
+        if (!fs.existsSync(pending)) fs.writeFileSync(pending, 'interrupted');
+        return callback();
+    }, options));
+    await assert.rejects(status.synchronizeCompletedAnalysisDigestStatuses(
+        Config.FILES.deepAnalysisResult, sample.plan), /压缩待办/);
+    assert.deepEqual(fs.readFileSync(Config.FILES.papers), before);
+    assert.equal(fs.readFileSync(pending, 'utf8'), 'interrupted');
+    assert.equal(fs.existsSync(Config.FILES.papers + '.lock'), false);
+});

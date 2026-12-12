@@ -411,3 +411,21 @@ test('fresh 基线不抢占仍存活写者的已知临时链接', t => {
     assert.equal(fs.statSync(target).nlink, 2);
     assert.equal(fs.statSync(temporary).ino, inode);
 });
+
+test('压缩待办期间不安装正式分析也不推进账本，解除后复用既有提升记录', t => {
+    const f = fixture(t);
+    const file = path.join(f.currentDir, 'papers.json');
+    const pending = file + '.compaction-pending';
+    const before = fs.readFileSync(file);
+    const canonical = fs.readFileSync(f.canonicalPath);
+    fs.writeFileSync(pending, 'interrupted');
+    assert.throws(f.promote, /压缩待办/);
+    assert.deepEqual(fs.readFileSync(f.canonicalPath), canonical);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(fs.readFileSync(pending, 'utf8'), 'interrupted');
+    fs.unlinkSync(pending);
+    assert.equal(f.promote().papersDatabase.generation, 5);
+    fs.writeFileSync(pending, 'interrupted again');
+    assert.throws(f.promote, /压缩待办/);
+    assert.equal(JSON.parse(fs.readFileSync(file)).generation, 5);
+});

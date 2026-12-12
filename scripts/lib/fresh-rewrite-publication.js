@@ -229,10 +229,11 @@ function withBatchPaperLocks(ctx, options, callback, index = 0) {
         { timeoutMs: options.paperLockTimeoutMs ?? 30000, staleMs: 6 * 60 * 60 * 1000 });
 }
 
-function synchronizePapersDatabase(ctx, run, analysis, options) {
+function synchronizePapersDatabase(ctx, run, analysis, options, installCanonical) {
     const databasePath = path.join(ctx.currentDir, 'papers.json');
-    const { normalizePapersDatabase, applyAnalysisDigestStatuses } = require('../digest-status.js');
-    return withFileLockSync(databasePath, () => {
+    const { normalizePapersDatabase, applyAnalysisDigestStatuses, withPapersDatabaseWriteLock } = require('../digest-status.js');
+    return withPapersDatabaseWriteLock(databasePath, () => {
+        installCanonical?.();
         const database = normalizePapersDatabase(readJson(databasePath));
         const current = analysis.papers.every(paper => {
             const saved = database.papers[idOf(paper)];
@@ -467,12 +468,13 @@ function promoteRun(options) {
                 canonicalSha256: hash(nextRaw), canonicalGeneration: next.generation };
             immutableWrite(intentPath, JSON.stringify(intent, null, 2));
         }
-        // 仍持有正式分析结果文件锁；原子替换前立即重读该文件。
-        if (hash(readBytes(ctx.canonicalPath)) !== baseline.canonical.sha256) throw new Error('原子替换前正式分析结果的字节又变了');
-        verifyBatchInputBaseline(ctx, baseline);
-        replacePrivate(ctx.canonicalPath, nextRaw);
-        if (hash(readBytes(ctx.canonicalPath)) !== intent.canonicalSha256) throw new Error('写回后校验失败：正式分析结果的字节与准备保存的替换记录不符');
-        const database = synchronizePapersDatabase(ctx, run, analysis, options);
+        const database = synchronizePapersDatabase(ctx, run, analysis, options, () => {
+            // 仍持有正式分析结果文件锁；原子替换前立即重读该文件。
+            if (hash(readBytes(ctx.canonicalPath)) !== baseline.canonical.sha256) throw new Error('原子替换前正式分析结果的字节又变了');
+            verifyBatchInputBaseline(ctx, baseline);
+            replacePrivate(ctx.canonicalPath, nextRaw);
+            if (hash(readBytes(ctx.canonicalPath)) !== intent.canonicalSha256) throw new Error('写回后校验失败：正式分析结果的字节与准备保存的替换记录不符');
+        });
         return { ...intent, status: 'promoted', papersDatabase: database, alreadyPromoted: false };
     }));
 }

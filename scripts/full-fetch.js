@@ -57,6 +57,7 @@ const {
 const {
     markPaperDigestStatus,
     savePapersDatabase,
+    assertNoPendingCompaction,
     loadPapersDatabase,
     updateAnalysisDigestStatuses,
     synchronizeCompletedAnalysisDigestStatuses,
@@ -1828,6 +1829,8 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
     let batchId = stableHash({ batchStartedAt, pid: process.pid, nonce: crypto.randomBytes(8).toString('hex') });
     console.log('=== 论文抓取 + 深度分析（arxiv + HuggingFace Papers）===');
     console.log('');
+    // 正式入口与压缩写入共用日更操作锁。发现待办时保留当前批次供恢复。
+    assertNoPendingCompaction(PAPERS_FILE);
     const blogRepo = Config.PUBLISH_CONFIG.blogRepo;
     const publishedIds = refreshCommittedPublishedPaperIds(blogRepo);
     // 库内见过或分析过不等于已发布；补更只排除正式提交的独立论文页。
