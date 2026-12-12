@@ -283,6 +283,15 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
 ### 回收会议页面暂存区的重复图片占用
 
+会议归档恢复先核本地清单与官方回执。在本机受控目录准备五列 JSON 数组，每行依次为原文件的仓库相对路径、长度、SHA-256、修改时间（纳秒）和权限。对扩展会议 PDF 回执使用：
+
+```bash
+npm run storage:verify-restores -- --provider eccv-2026 --inventory /absolute/path/inventory.json
+npm run storage:verify-restores -- --provider eccv-2026 --inventory /absolute/path/inventory.json --restored /absolute/path/restored
+```
+
+第一条只比对清单、回执和元数据，返回 `receipt-only`。按列出的文件名下载到隔离目录，再运行第二条核对真实字节。默认按大小取最小、中位、最大文件，并在有同摘要异名文件时选取第一对。需要核对清单内全部文件时加 `--all`。结果中的 `full` 仅针对传入的清单，不能把抽样或目录数量相等当作全量恢复成功。缺项、同名不同字节或链接会停止。命令不会覆盖原件或回收本地文件。
+
 同一篇论文多次生成页面时，暂存区可能保存多份内容相同的图片。先用 `npm run storage:staged-images` 只读预览。命令只处理已完成清单中至少 64 KiB 的会议图片，排除客户端引用和研究上下文。它核对路径、大小和 SHA-256，按内容与文件属性分组。输出的 `candidates` 是候选副本数，`bytes` 是这些副本的逻辑字节数。实际腾出的空间以文件系统为准。
 
 在 macOS 的 APFS 卷上，先与日更、会议和历史发布错峰。执行 `npm run storage:staged-images -- --apply --limit 12` 最多替换 12 份，复核后可用 `npm run storage:staged-images -- --apply` 处理剩余项。默认全量扫描，扫描阶段不占用共享博客锁。只有同时指定 `--apply --limit N` 时才可以加 `--bounded-scan` 提前结束扫描。遇有待恢复项时先定位全部待恢复项。`scanComplete=false` 时统计只覆盖已扫描部分。报告的 `scanMs` 与 `lockedMs` 分别表示扫描时间和持锁处理时间，均为毫秒。写入时持共享博客锁和对应页面锁，复核待恢复清单和两份文件的原始字节，再通过写时复制共享数据块。每条路径仍有独立文件节点，修改其中一份不会改写另一份。命令不修改暂存清单或正式页面。

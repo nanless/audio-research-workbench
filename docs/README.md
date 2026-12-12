@@ -23,12 +23,14 @@
 | 比较两端功能和窗口适配 | [Android 功能映射](android-feature-parity.md)、[界面设计](macos-interface-design-research.md) |
 | 理解个人研究与产品取舍 | [工作台规划](desktop-research-workbench-plan.md)，其中后续目标与当前实现分别说明 |
 
-Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（2026-11-27 23:05 北京时间公开发布，附注标签 `v1.5.2` 指向发行提交 `63fa298f`），汇总六端 58 键会议名齐平、客户端并发与传输加固及服务端第 1–4 轮架构收敛；下载见 [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2)，详见 [1.5.2 记录](workbench-1.5.2-review.md)与[客户端发行核验](client-release-verification.md)。
+Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（2026-11-27 23:05 北京时间公开发布，附注标签 `v1.5.2` 指向发行提交 `63fa298f`）。该版统一了六处实现的 58 个会议名称键，加固了客户端并发与传输处理，包含服务端第 1–4 轮架构改动。下载见 [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2)，详见 [1.5.2 记录](workbench-1.5.2-review.md)与[客户端发行核验](client-release-verification.md)。
+
+**按提交区分安装包与源码。** 1.5.2 的三份客户端映射各有 58 个键，对应 49 个不同显示名。到 `97042466` 已有 78 个键、67 个显示名，版本号和构建号仍相同。键包含别名。后续改动及[设备验收要求](mac-app-release.md)不能算入旧包的交付或实测范围。
 
 <details>
-<summary>查看 1.5.1–1.3.0 历史版本摘要（每次发版的真实测试与验证范围均以对应记录为准）</summary>
+<summary>查看 1.5.1–1.3.0 发行与草稿记录（每次发版的真实测试与验证范围均以对应记录为准）</summary>
 
-| 版本（构建号） | 发布日期 | 核心改动摘要 | 详细记录 |
+| 版本（构建号） | 公开日期或状态 | 核心改动摘要 | 详细记录 |
 |---|---|---|---|
 | 1.5.1 / 25 | 2026-11-27 | 双端 Studio Monograph 视觉升级与全量页面修复、账号池实时额度同步及官方会议与历史更新全面日更齐平 | [1.5.1 记录](workbench-1.5.1-review.md) |
 | 1.5.0 / 24 | 2026-11-26 | 双端原生每日音频播客播放器、音频参数速览与评分审计排版升级、离线多词检索与品牌及默认站点路径迁移 | [1.5.0 记录](workbench-1.5.0-review.md) |
@@ -37,9 +39,9 @@ Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（202
 | 1.4.5（21） | 2026-11-12 | 修复 Android 回前台重复全站同步、macOS 目录 JSON 损坏崩溃与 `test.sh` 提前退出 | [1.4.5 记录](workbench-1.4.5-review.md) |
 | 1.4.4（20） | 2026-11-05 | 恢复启动解码失败后的 `library.retryLoad`/`library.sync` 命令，入库 MiCLA 公开测试资产 | [1.4.4 记录](workbench-1.4.4-review.md) |
 | 1.4.3（19） | 2026-11-05 | 目录紧凑投影、启动后台解码、导读/汇总解析复用、轻量离线索引与桥接合并优化 | [1.4.3 记录](workbench-1.4.3-review.md) |
-| 1.4.2 | 2026-11-04 | 修复 11 月 3–4 日导读上下文声明 camelCase 重建，双端兼容已发布页唯一小写别名 | [1.4.2 记录](workbench-1.4.2-review.md) |
+| 1.4.2 | 未单独公开，只有 Mac 草稿，修复随 1.4.3 发行 | 修复 11 月 3–4 日导读上下文声明 camelCase 重建，双端兼容已发布页唯一小写别名 | [1.4.2 记录](workbench-1.4.2-review.md) |
 | 1.4.1 | 2026-11-03 | 修复坚果云收藏与笔记同步、网站论文判定，并完成小米实体机复验 | [1.4.1 记录](workbench-1.4.1-review.md) |
-| 1.4.0 | 2026-11-02 | 双端一键同步 WebDAV 全资料、坚果云实测与正式安装包验收 | [1.4.0 记录](workbench-1.4.0-review.md) |
+| 1.4.0 | 2026-11-03 已记录公开核验，平台时间待核 | 双端一键同步 WebDAV 全资料、坚果云实测与正式安装包验收 | [1.4.0 记录](workbench-1.4.0-review.md) |
 | 1.3.0 | 2026-11-02 | 全站九分面多级分类浏览、双端界面整理、正式包升级与公开下载完整验收 | [1.3.0 记录](workbench-1.3.0-review.md) |
 
 </details>
@@ -101,6 +103,7 @@ Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（202
 | 想核对什么 | 阅读位置 |
 |---|---|
 | 安排来源、内容、性能与三端改进，确定每轮验收条件 | [项目改进计划](improvement-roadmap.md) |
+| 离线实验输入、校准覆盖与采用限制 | [评分与推荐盲评](scoring-evaluation.md) |
 | 开发者定向测试、指纹闭包、冻结文件与存储维护速查 | [开发者一页速查](developer-quickstart.md) |
 | 当前命令、入口与公共模块 | [脚本索引](../scripts/README.md)、[三流程表](three-workflows.md) |
 | 修改、验证、中文提交与推送 | [维护指南](maintenance.md) |

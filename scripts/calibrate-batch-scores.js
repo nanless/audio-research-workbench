@@ -79,6 +79,7 @@ function formatUsage() {
         '  --mapping <method>           Score mapping: moment_anchored | quantile_anchored (default: moment_anchored)',
         '  --seed <string>              Deterministic pairing seed (default: swiss-bt[:date])',
         '  --unidirectional             Disable reverse position-swap evaluation (default: bidirectional)',
+        '  --leave-one-out              Replay only. Refit once per comparison to measure rank sensitivity.',
         '  --concurrency <1..16>        Max concurrent LLM requests in --live mode (default: 4)',
         `  --max-tokens <256..192000>   Max output tokens per --live LLM call (default: ${DEFAULT_LIVE_MAX_TOKENS})`,
         '  --json                       Print full sidecar JSON to stdout',
@@ -205,6 +206,8 @@ function parseCliArgs(argv = process.argv.slice(2)) {
             i += 1;
         } else if (arg.startsWith('--prior-weight=')) {
             options.priorWeight = requireEqualsValue(arg, '--prior-weight=');
+        } else if (arg === '--leave-one-out') {
+            options.leaveOneOut = true;
         } else if (arg === '--mapping') {
             options.mappingMethod = requireValue(arg, i);
             i += 1;
@@ -245,6 +248,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
             throw new Error('--conference-process cannot be combined with --input or --date');
         }
     }
+    if (options.leaveOneOut && !options.replay) throw new Error('--leave-one-out requires --replay');
     options.rounds = validateSwissRounds(options.rounds);
     options.maxDelta = validateMaxDelta(options.maxDelta);
     options.priorWeight = validatePriorWeight(options.priorWeight);
@@ -781,6 +785,11 @@ function formatHumanSummary(sidecar) {
         return lines.join('\n');
     }
 
+    if (sidecar.coverage) {
+        const c = sidecar.coverage;
+        lines.push('Compared ' + c.compared + '/' + c.total + ', order flips ' + c.reversed + '/' + c.paired +
+            ', eligible ' + c.papers.filter(p => p.eligible).length + ' (two consistent distinct opponents required)');
+    }
     const d = sidecar.diagnostics;
     const sc = d.scoreSummary;
     const tc = d.tieClusterStats;
@@ -903,6 +912,7 @@ async function runCalibrationCli(argv = process.argv.slice(2), deps = {}) {
             ? options.rounds
             : (replayMetadata?.rounds ?? options.rounds);
         const calibrated = calibrateBatchScores(rawBatch, comparisons, {
+            coverage: true, leaveOneOut: options.leaveOneOut,
             rounds: effectiveRounds,
             seed: options.seed || replayMetadata?.seed || seed,
             bidirectional: effectiveBidirectional,
@@ -946,6 +956,7 @@ async function runCalibrationCli(argv = process.argv.slice(2), deps = {}) {
     });
     const llmRequestsSent = liveRun.roundSummaries.reduce((sum, r) => sum + (r.evaluationsExecuted || 0), 0);
     const calibrated = calibrateBatchScores(rawBatch, liveRun.resolvedComparisons, {
+        coverage: true,
         rounds: options.rounds,
         seed,
         bidirectional: options.bidirectional,

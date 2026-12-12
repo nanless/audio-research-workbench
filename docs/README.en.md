@@ -25,12 +25,14 @@ See the [terminology guide](writing-guide.md#术语先解释再统一称呼) for
 | Compare platform features and window adaptation | [Android feature mapping](android-feature-parity.md), [interface design](macos-interface-design-research.md) |
 | Understand personal study and product decisions | [Workbench design](desktop-research-workbench-plan.md), which separates current capabilities from future goals |
 
-The current published release for both Mac and Android is **1.5.2 (build 26)** (published 27 November 2026, 23:05 Beijing time, annotated tag `v1.5.2`, commit `63fa298f`), covering 6-surface 58-key conference venue display parity, client concurrency/transport hardening, and server Rounds 1–4 architectural convergence; download from [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2), see the [1.5.2 record](workbench-1.5.2-review.md), and check signing and asset checksums in [client release verification](client-release-verification.md).
+The current published release for both Mac and Android is **1.5.2 (build 26)** (published 27 November 2026, 23:05 Beijing time, annotated tag `v1.5.2`, commit `63fa298f`), covering consistent labels for 58 venue keys across six surfaces, client concurrency/transport hardening, and four rounds of server architecture changes. Download from [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2), see the [1.5.2 record](workbench-1.5.2-review.md), and check signing and asset checksums in [client release verification](client-release-verification.md).
+
+**Check the source commit as well as the version.** Each of the three client mappings in 1.5.2 has 58 keys for 49 distinct labels, including aliases. At `97042466` each has 78 keys for 67 labels under the same version and build numbers. Later changes and [device acceptance requirements](mac-app-release.md) do not describe features shipped or tests run for the earlier release.
 
 <details>
-<summary>Previous releases 1.5.1–1.3.0 (each version retains its own date, environment, and tested scope)</summary>
+<summary>Release and draft records for 1.5.1–1.3.0 (each version retains its own date, environment, and tested scope)</summary>
 
-| Release (Build) | Date | Summary | Record |
+| Version (build) | Publication date or status | Summary | Record |
 |---|---|---|---|
 | 1.5.1 / 25 | 2026-11-27 | Studio Monograph visual upgrade and full-site page fixes on both apps, live account-pool quota sync, and full daily-parity upgrades for conference & historical pipelines | [1.5.1 record](workbench-1.5.1-review.md) |
 | 1.5.0 / 24 | 2026-11-26 | Native daily audio podcast player on both platforms, audio-spec & score-audit cards, offline multi-word search, and brand/portal path migration | [1.5.0 record](workbench-1.5.0-review.md) |
@@ -39,9 +41,9 @@ The current published release for both Mac and Android is **1.5.2 (build 26)** (
 | 1.4.5 (21) | 2026-11-12 | Fixed repeated Android foreground full sync, macOS corrupt-catalog startup crash, and early exit in `apps/macos/test.sh` | [1.4.5 record](workbench-1.4.5-review.md) |
 | 1.4.4 (20) | 2026-11-05 | Restored `library.retryLoad`/`library.sync` after startup decode failure; committed public MiCLA test assets | [1.4.4 record](workbench-1.4.4-review.md) |
 | 1.4.3 (19) | 2026-11-05 | Compact catalog projection, background startup decode, reused guide/overview parsing, lightweight offline index, merged bridge calls | [1.4.3 record](workbench-1.4.3-review.md) |
-| 1.4.2 | 2026-11-04 | Fixed Nov 3–4 context declaration camelCase rebuilding with single lowercase alias compatibility on both apps | [1.4.2 record](workbench-1.4.2-review.md) |
+| 1.4.2 | Mac draft only. Fix shipped in 1.4.3. | Fixed Nov 3–4 context declaration camelCase rebuilding with single lowercase alias compatibility on both apps | [1.4.2 record](workbench-1.4.2-review.md) |
 | 1.4.1 | 2026-11-03 | Fixed Nutstore favorites/notes sync, website paper detection, and re-verified on a Xiaomi physical device | [1.4.1 record](workbench-1.4.1-review.md) |
-| 1.4.0 | 2026-11-02 | Cross-platform one-click WebDAV full-data sync, Nutstore validation, and official installer acceptance | [1.4.0 record](workbench-1.4.0-review.md) |
+| 1.4.0 | Public release verified in repository records dated 2026-11-03. Platform timestamp unconfirmed. | Cross-platform one-click WebDAV full-data sync, Nutstore validation, and official installer acceptance | [1.4.0 record](workbench-1.4.0-review.md) |
 | 1.3.0 | 2026-11-02 | Site-wide 9-facet hierarchical classification, refreshed desktop/mobile UI, formal upgrades, and public downloads | [1.3.0 record](workbench-1.3.0-review.md) |
 
 </details>
@@ -103,6 +105,7 @@ Standing paid authorization permits necessary subsequent windows, with original 
 | Topic | Guide |
 |---|---|
 | Plan source, content, performance, and client improvements with acceptance criteria | [Improvement roadmap (Chinese)](improvement-roadmap.md) |
+| Offline evaluation inputs, calibration coverage and adoption limits | [Scoring and recommendation evaluation (Chinese)](scoring-evaluation.md) |
 | Fast targeted tests, fingerprint closures, frozen-SHA files, and storage maintenance | [Developer quickstart](developer-quickstart.md) |
 | Current commands, entry points, and shared modules | [Script index](../scripts/README.en.md), [workflow map](three-workflows.md) |
 | Changes, validation, Chinese commits, and pushing | [Maintenance](maintenance.md) |

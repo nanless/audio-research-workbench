@@ -5,6 +5,10 @@
   "main": "scripts/full-fetch.js",
   "scripts": {
     "audit:daily-source-versions": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh -B scripts/audit-daily-source-versions.py",
+    "audit:research-links": "node scripts/workspace-role.js exec daily -- node scripts/audit-research-links.js",
+    "audit:filter-scope": "node scripts/workspace-role.js exec daily -- node scripts/audit-filter-scope.js",
+    "digest:score-blind": "node scripts/workspace-role.js exec daily -- node scripts/evaluate-scoring-blind.js",
+    "digest:recommend-eval": "node scripts/workspace-role.js exec daily -- node scripts/evaluate-recommendations.js",
     "digest:resource-compare": "node scripts/workspace-role.js exec daily -- node scripts/compare-resource-attribution.js",
     "workspace:role": "node scripts/workspace-role.js",
     "digest:prepare": "PD_DAILY_API_MODE=1 node scripts/workspace-role.js exec daily -- bash run-daily-digest.sh",
@@ -102,6 +106,7 @@
     "storage:report": "node scripts/storage-report.js",
     "storage:pdf-duplicates": "node scripts/runtime-storage.js pdf-duplicates",
     "storage:pdf-dedupe": "node scripts/runtime-storage.js pdf-dedupe",
+    "storage:verify-restores": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh -B scripts/verify_conference_restores.py",
     "storage:staged-images": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh scripts/staged_image_dedupe.py",
     "storage:prune": "node scripts/runtime-storage.js prune",
     "locks": "node scripts/locks.js",

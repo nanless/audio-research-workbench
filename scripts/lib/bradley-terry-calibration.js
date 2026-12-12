@@ -2033,10 +2033,13 @@ function calibrateBatchScores(inputPapers, comparisons = [], options = {}) {
 
     const calibrationSha256 = stableJsonSha256(corePayload);
 
-    return {
-        ...corePayload,
-        calibrationSha256
-    };
+    const result = { ...corePayload, calibrationSha256 };
+    if (options.coverage === true) {
+        const refit = options.leaveOneOut === true ? log => calibrateBatchScores(
+            canonicalPapers, log, { ...options, coverage:false, leaveOneOut:false }) : null;
+        result.coverage = require('./calibration-coverage').coverage(result, refit, stableJsonSha256);
+    }
+    return result;
 }
 
 module.exports = {
