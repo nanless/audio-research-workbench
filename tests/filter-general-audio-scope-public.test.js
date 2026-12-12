@@ -1,44 +1,13 @@
 'use strict';
+process.env.VERIFY_PROJECT_DISABLE_FILE_LOGS = '1';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
-const Config = require('../scripts/config.js');
 const pipeline = require('../scripts/fetch-papers.js');
 const scope = require('../scripts/lib/filter-scope-evidence.js');
 const batchDate = '2026-10-11';
-function treeSnapshot(root) {
-    if (!fs.existsSync(root)) return null;
-    const rows = [];
-    const visit = directory => {
-        for (const name of fs.readdirSync(directory).sort()) {
-            const filename = path.join(directory, name);
-            const stat = fs.lstatSync(filename);
-            if (stat.isDirectory()) visit(filename);
-            else rows.push([path.relative(root, filename), stat.mode, stat.isSymbolicLink()
-                ? fs.readlinkSync(filename)
-                : crypto.createHash('sha256').update(fs.readFileSync(filename)).digest('hex')]);
-        }
-    };
-    visit(root);
-    return rows;
-}
-function fixture(t) {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'filter-scope-public-'));
-    const original = Config.FILES.freshArxivFetchedSourcesDir;
-    const before = treeSnapshot(original);
-    Config.FILES.freshArxivFetchedSourcesDir = path.join(root, 'sources');
-    t.after(() => {
-        Config.FILES.freshArxivFetchedSourcesDir = original;
-        try {
-            assert.deepEqual(treeSnapshot(original), before, '默认来源目录原字节必须保持');
-        } finally {
-            fs.rmSync(root, { recursive: true, force: true });
-        }
-    });
-}
+const { fixture } = require('./helpers/filter-scope-fixture');
 function paper(id = '2610.90011', title = 'A general multimodal model') {
     return { arxivId: id, title, abstract: 'We study multimodal representations and evaluate general capabilities.', categories: ['cs.AI'] };
 }
