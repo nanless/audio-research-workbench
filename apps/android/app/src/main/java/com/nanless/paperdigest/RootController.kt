@@ -425,7 +425,7 @@ class RootController private constructor(
         executeAggregateBrowser = { command, payload, viewGuard, claimGuard ->
             aggregateBrowser.execute(command, payload, viewGuard, claimGuard)
         },
-        runTask = { kind, body -> runTask(kind, body = body) },
+        runTask = { kind, gate, body -> runTask(kind, gate = gate, body = body) },
         onCatalogCheckedAt = { checkedAt -> _state.update { it.copy(catalogCheckedAt = checkedAt) } },
         onNotice = { message -> _state.update { it.copy(notice = message) } },
         onRefresh = ::refresh,
@@ -435,6 +435,7 @@ class RootController private constructor(
                 manager.cancelUniqueWork("paperdigest-published-catalog")
             } else {
                 val request = PeriodicWorkRequestBuilder<CatalogSyncWorker>(settings.hours, TimeUnit.HOURS)
+                    .setBackoffCriteria(BackoffPolicy.LINEAR, CatalogRefreshPolicy.FAILURE_COOLDOWN_MILLIS, TimeUnit.MILLISECONDS)
                     .setConstraints(
                         Constraints.Builder()
                             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -549,7 +550,7 @@ class RootController private constructor(
     fun foregroundStarted(owner: Any) = catalogCoordinator.foregroundStarted(owner)
     fun foregroundStopped(owner: Any) = catalogCoordinator.foregroundStopped(owner)
 
-    internal suspend fun catalogWorkerOutcome() = catalogCoordinator.catalogOutcome()
+    internal suspend fun catalogWorkerOutcome() = catalogCoordinator.catalogWorkerOutcome()
 
     internal suspend fun performAutomaticCatalogSync(initialDelayMillis: Long = 0, registeredOwner: Job? = null): Boolean =
         catalogCoordinator.performAutomaticCatalogSync(initialDelayMillis, registeredOwner)
@@ -928,7 +929,7 @@ class RootController private constructor(
                     _state.update { it.copy(zotero = zotero.projectCredentialState(z)) }
                     JSONObject().put("ready", true)
                 }
-                "library.sync" -> catalogCoordinator.executeManualLibrarySync(command)
+                "library.sync" -> catalogCoordinator.executeManualLibrarySync(command) { dispatch.requireCurrent(dispatchAtStart) }
                 "paper.open" -> openPaper(payload.getString("paperID"), payload.optBoolean("refresh"), expectedEpoch = dispatchAtStart)
                 "pdf.open" -> pdfCoordinator.openCurrentPaperPdf(command, access, dispatchAtStart)
                 "pdf.close" -> pdfAdmission.withLock {
@@ -1222,7 +1223,7 @@ class RootController private constructor(
         if (refresh && !personal.settings().optBoolean("offlineMode") && paper(requestedId).blogURL.isNotEmpty()) {
             val opening = generation.get()
             val sync = try {
-                catalogCoordinator.executeManualLibrarySync("library.sync")
+                catalogCoordinator.executeManualLibrarySync("library.sync") { dispatch.requireCurrent(expectedEpoch) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

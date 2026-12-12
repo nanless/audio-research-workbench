@@ -275,7 +275,7 @@ internal class CloudSyncCoordinator(
                             currentCoroutineContext().ensureActive()
                             requireCurrentEpoch(workspaceEpoch)
                             val current = personal.snapshot()
-                            require(PersonalWebDavSync.unchanged(before, current)) { "同步期间本机资料已编辑，请再同步一次" }
+                            if (!PersonalWebDavSync.unchanged(before, current)) throw CloudFailure("localEdit")
                         }
                     },
                     commit = { before, plan ->
@@ -289,7 +289,7 @@ internal class CloudSyncCoordinator(
                                         personal.replaceValidated(PersonalWebDavSync.acknowledgeUpload(current, plan))
                                     }
                                 }
-                                throw IllegalArgumentException("同步期间本机资料已编辑，请再同步一次")
+                                throw CloudFailure("localEdit", personalUploadVerified = plan.upload != null)
                             }
                             personal.replaceValidated(PersonalWebDavSync.apply(current, plan))
                             recordSyncedNoteConflicts(plan.noteConflicts)
@@ -341,6 +341,9 @@ internal class CloudSyncCoordinator(
                 }
                 if (personalError != null) {
                     result.put("personalError", personalError.message ?: "个人资料同步未完成")
+                    if (personalError.code == "localEdit") {
+                        result.put("personalUploadVerified", personalError.personalUploadVerified)
+                    }
                 }
                 if (failedMessage != null) {
                     result.put("error", failedMessage)

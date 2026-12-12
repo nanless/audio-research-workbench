@@ -11,7 +11,7 @@ internal data class CatalogRefreshSettings(val offline: Boolean, val hours: Long
     }
 }
 
-internal class CatalogRefreshPolicy(private val failureCooldownMillis: Long = 5 * 60_000L) {
+internal class CatalogRefreshPolicy(private val failureCooldownMillis: Long = FAILURE_COOLDOWN_MILLIS) {
     private data class Attempt(val token: Long, val atMillis: Long)
     private var lastAttempt: Attempt? = null
     private var sequence = 0L
@@ -19,8 +19,14 @@ internal class CatalogRefreshPolicy(private val failureCooldownMillis: Long = 5 
     @Synchronized
     fun eligible(settings: CatalogRefreshSettings, hasCatalog: Boolean, syncedAt: String?, nowMillis: Long, probeDue: Boolean = false): Boolean {
         if (settings.offline || (!probeDue && !due(hasCatalog, syncedAt, settings.hours, nowMillis))) return false
-        val previous = lastAttempt
-        return previous == null || nowMillis < previous.atMillis || nowMillis - previous.atMillis >= failureCooldownMillis
+        return remainingCooldownMillis(nowMillis) == 0L
+    }
+
+    @Synchronized
+    fun remainingCooldownMillis(nowMillis: Long): Long {
+        val previous = lastAttempt ?: return 0L
+        if (nowMillis < previous.atMillis) return 0L
+        return (failureCooldownMillis - (nowMillis - previous.atMillis)).coerceAtLeast(0L)
     }
 
     @Synchronized
@@ -35,6 +41,8 @@ internal class CatalogRefreshPolicy(private val failureCooldownMillis: Long = 5 
     @Synchronized fun completed() { lastAttempt = null }
 
     companion object {
+        const val FAILURE_COOLDOWN_MILLIS = 5 * 60_000L
+
         fun due(hasCatalog: Boolean, syncedAt: String?, hours: Long, nowMillis: Long): Boolean {
             if (!hasCatalog) return true
             val now = Instant.ofEpochMilli(nowMillis)

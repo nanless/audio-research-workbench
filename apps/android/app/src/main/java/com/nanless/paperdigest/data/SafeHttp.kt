@@ -149,6 +149,34 @@ class SafeHttp private constructor(
             } else proxy(Proxy.NO_PROXY)
         }.build()
 
+    internal fun readResponse(response: Response, limit: Int, active: () -> Boolean): HttpBytes {
+        val headers = response.headers.names().associateWith { response.header(it).orEmpty() }
+        // 官网的错误页不参与解析。先保留状态，关闭中断也不能把撤下改成网络超时。
+        if (publisherOnly && response.code != 200) {
+            try { response.body?.close() } catch (_: IOException) { /* 已取得响应头 */ }
+            return HttpBytes(response.code, headers, ByteArray(0))
+        }
+        return response.use {
+            val body = response.body ?: throw AppFailure(if (publisherOnly) "integrity" else "transport", "服务未返回内容")
+            val declared = body.contentLength()
+            require(declared <= limit) { "服务响应超过大小限制" }
+            val output = java.io.ByteArrayOutputStream()
+            body.byteStream().use { stream ->
+                val buffer = ByteArray(32 * 1024)
+                while (active()) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    require(output.size().toLong() + count <= limit) { "服务响应超过大小限制" }
+                    output.write(buffer, 0, count)
+                }
+            }
+            if (publisherOnly && active() && declared >= 0) {
+                require(output.size().toLong() == declared) { "网站正文长度与声明不符" }
+            }
+            HttpBytes(response.code, headers, output.toByteArray())
+        }
+    }
+
     suspend fun execute(request: Request, limit: Int): HttpBytes = suspendCancellableCoroutine { continuation ->
         val uri = request.url
         require(uri.scheme == "https" || (localModel && uri.scheme == "http" && uri.host in setOf("localhost", "127.0.0.1", "::1"))) { "服务必须使用 HTTPS" }
@@ -167,25 +195,12 @@ class SafeHttp private constructor(
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    response.use {
-                        val body = response.body ?: throw AppFailure("transport", "服务未返回内容")
-                        require(body.contentLength() <= limit) { "服务响应超过大小限制" }
-                        val output = java.io.ByteArrayOutputStream()
-                        body.byteStream().use { stream ->
-                            val buffer = ByteArray(32 * 1024)
-                            while (continuation.isActive) {
-                                val count = stream.read(buffer)
-                                if (count < 0) break
-                                require(output.size().toLong() + count <= limit) { "服务响应超过大小限制" }
-                                output.write(buffer, 0, count)
-                            }
-                        }
-                        if (continuation.isActive) continuation.resume(HttpBytes(response.code, response.headers.names().associateWith { response.header(it).orEmpty() }, output.toByteArray()))
-                    }
+                    val result = readResponse(response, limit) { continuation.isActive }
+                    if (continuation.isActive) continuation.resume(result)
                 } catch (e: Exception) {
                     if (continuation.isActive) continuation.resumeWithException(when {
                         e is IllegalArgumentException || e is AppFailure -> e
-                        publisherOnly && e is javax.net.ssl.SSLException -> AppFailure("integrity", "网站安全连接未通过核验")
+                        publisherOnly -> AppFailure("integrity", "网站响应未完整读取，无法核验")
                         else -> AppFailure("transport", "读取响应未完成，已保留已有资料")
                     })
                 }

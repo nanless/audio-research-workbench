@@ -29,7 +29,13 @@ import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.coroutines.coroutineContext
 
-class CloudFailure(val code: String, val untilMillis: Long? = null) : Exception(when (code) {
+class CloudFailure(
+    val code: String,
+    val untilMillis: Long? = null,
+    val personalUploadVerified: Boolean = false,
+) : Exception(when (code) {
+    "localEdit" -> if (personalUploadVerified) "上一版个人资料已上传并回读。同步期间本机资料已编辑，已保留最新本机稿，请重新同步。"
+        else "同步期间本机资料已编辑，本次未上传个人资料。已保留最新本机稿，请重新同步。"
     "credentialsUnavailable" -> "未能取得本机保存的坚果云应用密码，请处理本机安全设置后重试"
     "authentication" -> "坚果云认证失败，请检查账号和应用专用密码"
     "forbidden" -> "坚果云拒绝访问此目录"

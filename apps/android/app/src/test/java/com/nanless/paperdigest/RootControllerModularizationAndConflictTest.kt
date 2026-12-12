@@ -71,6 +71,7 @@ class RootControllerModularizationAndConflictTest {
     }
 
     private class InMemoryWebDav : CloudTransport {
+        var observe: (String, String, Boolean) -> Unit = { _, _, _ -> }
         val files = ConcurrentHashMap<String, ByteArray>()
         val directories: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
@@ -90,6 +91,7 @@ class RootControllerModularizationAndConflictTest {
 
         override suspend fun execute(request: Request, limit: Int): CloudHTTP {
             val path = request.url.encodedPath
+            observe(request.method, path, files.containsKey(path))
             return when (request.method) {
                 "MKCOL" -> CloudHTTP(if (directories.add(path)) 201 else 405, emptyMap(), ByteArray(0))
                 "PROPFIND" -> {
@@ -124,6 +126,7 @@ class RootControllerModularizationAndConflictTest {
         val deviceDir = File(peerRoot, "PaperDigestDevice")
         val personal = PersonalStore(research)
         val secrets = MemorySecretStore()
+        var beforeNextLock: (() -> Unit)? = null
         val maintenance = Mutex()
         val dispatch = WorkspaceDispatch(deviceDir)
         val restores = ConcurrentHashMap<String, RestorePreparation>()
@@ -159,7 +162,10 @@ class RootControllerModularizationAndConflictTest {
             cloud = cloud,
             restores = restores,
             active = active,
-            maintenance = { maintenance },
+            maintenance = {
+                beforeNextLock?.let { beforeNextLock = null; it() }
+                maintenance
+            },
             currentEpoch = { dispatch.epoch },
             requireCurrentEpoch = dispatch::requireCurrent,
             reloadLibrary = {},
@@ -203,6 +209,47 @@ class RootControllerModularizationAndConflictTest {
             val result = coordinator.executeCloudCommand(command, payload, dispatch.epoch, null)
             refreshState()
             return result
+        }
+    }
+
+    @Test
+    fun editDuringSyncPreservesLocalDraftAndDistinguishesVerifiedUpload() = runTest {
+        for (afterUpload in listOf(false, true)) withIsolatedTempDir { dir ->
+            val dav = InMemoryWebDav()
+            val peer = CloudPeerHarness(dir, "local", dav)
+            peer.configureAccount()
+            peer.personal.saveNote(paperA, "初稿", 0)
+            val marker = "private-edited-draft"
+            var injected = false
+            var writes = 0
+            var readbacks = 0
+            dav.observe = { method, path, exists ->
+                if (path.contains("/" + PersonalWebDavSync.REVISIONS_DIRECTORY + "/")) {
+                    if (method == "PUT") writes++
+                    if (method == "GET" && exists) readbacks++
+                    if (!injected && ((!afterUpload && method == "PROPFIND") ||
+                            (afterUpload && method == "GET" && exists))) {
+                        injected = true
+                        // 下一次取锁分别在读取目录之后和上传回读校验之后。
+                        peer.beforeNextLock = { peer.personal.saveNote(paperA, marker, 1) }
+                    }
+                }
+            }
+            val failure = runCatching { peer.exec("cloud.syncPersonal") }.exceptionOrNull()
+            assertTrue(failure is CloudFailure)
+            failure as CloudFailure
+            assertEquals("localEdit", failure.code)
+            assertEquals(afterUpload, failure.personalUploadVerified)
+            assertEquals(afterUpload, failure.message!!.contains("已上传并回读"))
+            assertFalse(failure.message!!.contains(marker))
+            assertEquals(if (afterUpload) 1 else 0, writes)
+            assertEquals(writes, readbacks)
+            assertEquals(marker, peer.personal.note(paperA).getString("text"))
+            assertTrue(peer.exec("cloud.syncPersonal").getBoolean("personalUploadVerified"))
+            val other = CloudPeerHarness(dir, "receiver", dav)
+            other.configureAccount()
+            other.exec("cloud.syncPersonal")
+            assertEquals(marker, other.personal.note(paperA).getString("text"))
         }
     }
 
@@ -479,7 +526,7 @@ class RootControllerModularizationAndConflictTest {
                     leaveAggregateBrowser = {},
                     retireAggregateBrowser = {},
                     executeAggregateBrowser = { _, _, _, _ -> JSONObject() },
-                    runTask = { _, body -> body() },
+                    runTask = { _, gate, body -> gate(); body() },
                     onCatalogCheckedAt = {},
                     onNotice = {},
                     onRefresh = {},
@@ -656,7 +703,7 @@ class RootControllerModularizationAndConflictTest {
                 executeAggregateBrowser = { command, _, _, _ ->
                     JSONObject().put("status", if (command == "aggregate.list") "index-ready" else "ok")
                 },
-                runTask = { _, body -> body() },
+                runTask = { _, gate, body -> gate(); body() },
                 onCatalogCheckedAt = {},
                 onNotice = {},
                 onRefresh = {},
@@ -870,7 +917,7 @@ class RootControllerModularizationAndConflictTest {
                 leaveAggregateBrowser = {},
                 retireAggregateBrowser = {},
                 executeAggregateBrowser = { _, _, _, _ -> JSONObject() },
-                runTask = { _, body -> body() },
+                runTask = { _, gate, body -> gate(); body() },
                 onCatalogCheckedAt = {},
                 onNotice = {},
                 onRefresh = {},

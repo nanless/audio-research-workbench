@@ -953,9 +953,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         if (safe == SITE + DesktopDetailsRepository.MANIFEST_PATH || safe == SITE + "client/index.json" || safe == SITE + "index.json") {
             request.header("Cache-Control", "no-cache")
         }
-        val response = publishedHttp.execute(request.build(), limit)
-        if (response.code != 200) throw PublishedHttpStatus(response.code)
-        return response.bytes
+        return publishedHttp.execute(request.build(), limit).requirePublishedBytes()
     }
     private suspend fun readExternal(initial: String, limit: Int): ByteArray {
         fetchOverride?.let { return it(initial, limit).also { bytes -> require(bytes.size <= limit) } }
@@ -1440,6 +1438,11 @@ internal object OfflineIndex {
 }
 
 /** Actual HTTP status only; parse, integrity and transport failures never trigger endpoint fallback. */
+internal fun HttpBytes.requirePublishedBytes(): ByteArray {
+    if (code != 200) throw PublishedHttpStatus(code)
+    return bytes
+}
+
 internal class PublishedHttpStatus(val status:Int):java.io.IOException("网站资料暂不可用，原资料保留（HTTP $status）")
 
 /** Pure-Kotlin streaming strict JSON reader (no whole-file String copy, no Android SDK stub dependency). */

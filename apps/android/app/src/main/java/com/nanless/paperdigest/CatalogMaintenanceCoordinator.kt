@@ -47,7 +47,7 @@ internal class CatalogMaintenanceCoordinator(
     private val leaveAggregateBrowser: () -> Unit,
     private val retireAggregateBrowser: () -> Unit,
     private val executeAggregateBrowser: suspend (String, JSONObject, () -> Boolean, () -> Boolean) -> JSONObject,
-    private val runTask: suspend (String, suspend () -> JSONObject) -> JSONObject,
+    private val runTask: suspend (String, () -> Unit, suspend () -> JSONObject) -> JSONObject,
     private val onCatalogCheckedAt: (String) -> Unit,
     private val onNotice: (String) -> Unit,
     private val onRefresh: () -> Unit,
@@ -224,6 +224,16 @@ internal class CatalogMaintenanceCoordinator(
     suspend fun performAutomaticCatalogSync(initialDelayMillis: Long = 0, registeredOwner: Job? = null): Boolean =
         catalogOutcome(initialDelayMillis, registeredOwner) in setOf(CatalogOutcome.CHECKED, CatalogOutcome.UPDATED)
 
+    // 旧调度或前台刚失败时，后台可能提前唤醒。等待期间不持有目录锁或任务名额。
+    suspend fun catalogWorkerOutcome(wait: suspend (Long) -> Unit = { delay(it) }): CatalogOutcome {
+        val outcome = catalogOutcome()
+        if (outcome != CatalogOutcome.COOLING_DOWN) return outcome
+        val remaining = automaticCatalogPolicy.remainingCooldownMillis(currentTimeMillis())
+        if (remaining > 0L) wait(remaining)
+        currentCoroutineContext().ensureActive()
+        return catalogOutcome()
+    }
+
     suspend fun catalogOutcome(initialDelayMillis: Long = 0, registeredOwner: Job? = null): CatalogOutcome =
         withContext(Dispatchers.IO) {
             val job = registeredOwner ?: currentCoroutineContext()[Job]!!
@@ -246,7 +256,9 @@ internal class CatalogMaintenanceCoordinator(
                 val nowMillis = currentTimeMillis()
                 val probe = initialDelayMillis > 0 && catalogProbeDue()
                 val fullSync = CatalogRefreshPolicy.due(input.second, input.third, input.first.hours, nowMillis)
-                attempt = automaticCatalogPolicy.begin(input.first, input.second, input.third, nowMillis, probe) ?: return@withContext CatalogOutcome.NOT_DUE
+                if (input.first.offline || (!fullSync && !probe)) return@withContext CatalogOutcome.NOT_DUE
+                attempt = automaticCatalogPolicy.begin(input.first, input.second, input.third, nowMillis, probe)
+                    ?: return@withContext CatalogOutcome.COOLING_DOWN
                 fun requireOnline() {
                     if (settings().optBoolean("offlineMode")) throw CatalogProbeOffline()
                 }
@@ -262,7 +274,7 @@ internal class CatalogMaintenanceCoordinator(
                 pauseAggregatePreviews()
                 previewsPaused = true
                 val before = library.summary().optString("snapshotID")
-                val synced = runTask("library.sync.automatic") {
+                val synced = runTask("library.sync.automatic", {}) {
                     maintenance().withLock {
                         withExclusiveArticleReadDrain {
                             currentCoroutineContext().ensureActive()
@@ -290,18 +302,23 @@ internal class CatalogMaintenanceCoordinator(
             }
         }
 
-    suspend fun executeManualLibrarySync(command: String): JSONObject {
+    suspend fun executeManualLibrarySync(command: String, requireCurrent: () -> Unit): JSONObject {
         if (!catalogSyncAdmission.tryLock()) return JSONObject().put("status", "sync-in-progress")
         return try {
-            runTask(command) {
+            // runTask 在登记任务的维护锁内执行 requireCurrent。归还任务后可能已换库。
+            runTask(command, requireCurrent) {
                 maintenance().withLock {
+                    requireCurrent()
                     withExclusiveArticleReadDrain {
                         library.sync { _, _, message -> onNotice(message) }
                     }
                 }
             }.also {
-                catalogCheckCompleted()
-                schedulePublishedPreload()
+                maintenance().withLock {
+                    requireCurrent()
+                    catalogCheckCompleted()
+                    schedulePublishedPreload()
+                }
             }
         } finally {
             catalogSyncAdmission.unlock()
@@ -440,7 +457,7 @@ internal class CatalogMaintenanceCoordinator(
     }
 }
 
-internal enum class CatalogOutcome { YIELDED, NOT_DUE, CHECKED, UPDATED, TRANSIENT, FAILED }
+internal enum class CatalogOutcome { YIELDED, NOT_DUE, COOLING_DOWN, CHECKED, UPDATED, TRANSIENT, FAILED }
 
 internal fun catalogFailure(error: Exception): CatalogOutcome {
     val transient = when (error) {
