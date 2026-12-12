@@ -158,7 +158,7 @@ function factFeedbackDirectory(plan) {
     return path.join(plan.runDir, 'fact-feedback');
 }
 
-function createDailyFreshSourcePlan({ batchDate, batchId, papers, rootDir = Config.FILES.dailyFreshSourceRunsDir } = {}) {
+function createDailyFreshSourcePlan({ batchDate, batchId, papers, bindCandidateVersions = false, rootDir = Config.FILES.dailyFreshSourceRunsDir } = {}) {
     if (!validDate(batchDate)) fail('batchDate 无效');
     if (typeof batchId !== 'string' || !batchId.trim() || batchId.length > 200) fail('batchId 无效');
     const paperIds = sourceIds(papers);
@@ -175,8 +175,15 @@ function createDailyFreshSourcePlan({ batchDate, batchId, papers, rootDir = Conf
     }
     if (existing && !dailyFormats.isDailySourceRun(existing)) fail('现有每日来源运行清单的格式无效');
     const header = existing ? dailyFormats.header(existing, CONTRACT) : dailyFormats.currentHeader(CONTRACT);
-    const sourceExpectations = Object.fromEntries(paperIds.map(id =>
-        [id, dailyFormats.bundleExpectation(SOURCE_GENERATION, Object.hasOwn(header, 'version'))]));
+    const byId = new Map(papers.map(p => [normalizedId(p), p]));
+    // Never rewrite a saved run to introduce a new hash domain.
+    const bind = existing ? Object.hasOwn(existing.sourceExpectations[paperIds[0]] || {}, 'candidateId') : bindCandidateVersions;
+    const sourceExpectations = Object.fromEntries(paperIds.map(id => {
+        const item = dailyFormats.bundleExpectation(SOURCE_GENERATION, Object.hasOwn(header, 'version'));
+        const paper = byId.get(id);
+        if (bind) item.candidateId = require('./daily-version-evidence').candidate(id, paper.arxivId || paper.paper_id || paper.id);
+        return [id, item];
+    }));
     const manifest = { ...header, runId, batchDate, batchId, paperIds, sourceSetSha256, sourceExpectations };
     writePrivateAtomic(filename, manifest);
     // 用深度分析将要使用的那个严格来源上下文检查器，重新读取已保存的字节。
@@ -473,7 +480,12 @@ async function captureDailyFreshSources(plan, options = {}) {
         let captured;
         try {
             const reuseEntry = scopeReuseMap ? scopeReuseMap.get(arxivId) : null;
-            if (reuseEntry && !arxivSource.generationExists(plan.sourcesDir, arxivId, SOURCE_GENERATION)) {
+            const candidateId = plan.sourceExpectations[arxivId].candidateId;
+            if (candidateId) {
+                if (reuseEntry) fail('锁版运行禁止复用筛选材料');
+                captured = await require('../analysis-engine').withPaperAnalysisLock({ arxivId }, () =>
+                    capture({ rootDir: plan.sourcesDir, arxivId, generation: SOURCE_GENERATION, candidateId }));
+            } else if (reuseEntry && !arxivSource.generationExists(plan.sourcesDir, arxivId, SOURCE_GENERATION)) {
                 captured = reuseSameRunFilterScopeSource(plan, arxivId, reuseEntry, options);
             } else {
                 captured = await capture({ rootDir: plan.sourcesDir, arxivId, generation: SOURCE_GENERATION });
@@ -517,6 +529,10 @@ function readDailyFreshSource(plan, paper) {
     if (paper && typeof paper === 'object' && Object.hasOwn(paper, 'directPaperId')) fail('日更论文不能夹带历史直改身份');
     const id = normalizedId(paper);
     if (!plan.paperIds.includes(id)) fail('论文不在该每日来源计划内');
+    const expected = plan.sourceExpectations[id].candidateId;
+    if (expected && typeof paper === 'object' && (paper.arxivId || paper.paper_id || paper.id) !== expected) {
+        fail('日更恢复候选版本与运行绑定不符');
+    }
     const details = fresh.readFreshSource(plan.runDir, { arxivId: id }, analysisIdentity(plan));
     if (!details) throw absentSource(`${id} 在分析前尚未保存并核验官方来源`);
     return details;
@@ -705,6 +721,8 @@ function prepareDailyPaper(paper, plan) {
 }
 
 async function ephemeralReaderFigures(arxivId, figures, plan, options = {}) {
+    // Figure descriptors still use base IDs. Pass the bound edition to the paper reader.
+    const candidate = { arxivId: plan?.sourceExpectations?.[arxivId]?.candidateId || arxivId };
     const materialized = [];
     for (const figure of figures) {
         try {
@@ -712,7 +730,7 @@ async function ephemeralReaderFigures(arxivId, figures, plan, options = {}) {
             if (String(figure.url || '').includes('#')) {
                 const pdfCrop = require('./reader-pdf-figure-crop.js');
                 if (pdfCrop.isPdfCropFigure(figure)) {
-                    const details = readDailyFreshSource(plan, { arxivId });
+                    const details = readDailyFreshSource(plan, candidate);
                     const matches = (details.structuredArtifacts?.figures || []).filter(item =>
                         item.ordinal === figure.ordinal && item.recoveryStatus === 'complete'
                         && item.images?.length === 1
@@ -738,7 +756,7 @@ async function ephemeralReaderFigures(arxivId, figures, plan, options = {}) {
                     continue;
                 }
                 const svg = require('./reader-inline-svg.js');
-                const details = readDailyFreshSource(plan, { arxivId });
+                const details = readDailyFreshSource(plan, candidate);
                 const matches = (details.structuredArtifacts?.figures || []).filter(item =>
                     item.ordinal === figure.ordinal && item.recoveryStatus === 'complete'
                     && item.images?.length === 1

@@ -198,7 +198,7 @@ function validateTextResponse(value, arxivId, capturedAt, extractorVersion) {
         extractor: codec.record('official-arxiv-fulltext-extraction', { implementation: extractorVersion }) };
 }
 
-function validatePdfResponse(value, arxivId, capturedAt) {
+function validatePdfResponse(value, arxivId, capturedAt, dailyCandidate) {
     const candidate = Buffer.isBuffer(value) || value instanceof Uint8Array ? { bytes: value } : value;
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) fail('官方 PDF 抓取结果必须是对象，不能是数组或空值');
     const bytes = Buffer.from(candidate.bytes || candidate.pdf || []);
@@ -213,6 +213,13 @@ function validatePdfResponse(value, arxivId, capturedAt) {
     }
     sourceId = normalizedSourceId(sourceId || arxivId, arxivId, '官方 PDF 来源 ID');
     const url = officialUrl(candidate.url, 'pdf', arxivId, sourceId);
+    if (dailyCandidate) {
+        if (sourceId !== dailyCandidate || candidate.currentPdfUnavailable || candidate.currentPdfStatus != null) {
+            fail('指定版本与实际 PDF 来源不符');
+        }
+        return { bytes, url, sourceId, responseSha256: sha256(bytes),
+            fetchedAt: candidate.fetchedAt === undefined ? capturedAt : asIso(candidate.fetchedAt, 'PDF fetchedAt') };
+    }
     const versioned = sourceId !== arxivId;
     if (versioned && (candidate.currentPdfUnavailable !== true || candidate.currentPdfStatus !== 404)) {
         fail('使用带版本号的 PDF 前，必须记录当前无版本 PDF 返回 HTTP 404 且不可用');
@@ -343,6 +350,7 @@ function validateRuntimeMetadata(metadata, text, arxivId) {
     const header = recordHeaderFor(metadata, 'fresh-arxiv-rewrite-runtime-metadata');
     const keys = [...Object.keys(header), 'htmlAttempts', 'htmlAvailability', 'imageInfos', 'paperId', 'readerAuthors',
         'structuredArtifacts', 'textSha256', 'title', 'warnings',
+        ...(Object.hasOwn(metadata || {}, 'versionEvidence') ? ['versionEvidence'] : []),
         ...(Object.hasOwn(metadata || {}, 'sourceVersion') ? ['sourceVersion'] : [])];
     if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)
         || Object.keys(metadata).sort().join('\0') !== keys.sort().join('\0')
@@ -368,6 +376,7 @@ function runtimeDetailsFromMetadata(metadata, text, arxivId) {
         text: text.bytes.toString('utf8'), imageInfos: clone(verified.imageInfos),
         structuredArtifacts: clone(verified.structuredArtifacts), readerAuthors: verified.readerAuthors === null ? null : clone(verified.readerAuthors),
         htmlAvailability: verified.htmlAvailability, htmlAttempts: verified.htmlAttempts, warnings: verified.warnings.map(String),
+        ...(verified.versionEvidence ? { versionEvidence: clone(verified.versionEvidence) } : {}),
         ...(verified.sourceVersion ? { sourceVersion: normalizeHistoricalVersionIdentity(verified.sourceVersion, arxivId) } : {}) };
 }
 
@@ -509,7 +518,11 @@ function readFreshArxivRewriteSource({ rootDir, arxivId, generation } = {}) {
     if (!runtimeMetadataBytes.equals(Buffer.from(canonicalJson(runtimeMetadata), 'utf8'))) fail('来源元数据必须按项目固定的键顺序、缩进和末尾换行保存 JSON');
     const pdfSourceId = decodeURIComponent(new URL(manifest.pdf.url).pathname)
         .match(/^\/pdf\/(\d{4}\.\d{4,5}(?:v[1-9]\d*)?)(?:\.pdf)?$/)?.[1] || '';
-    if (pdfSourceId !== id) {
+    if (Object.hasOwn(runtimeMetadata, 'versionEvidence')) {
+        if (Object.hasOwn(runtimeMetadata, 'sourceVersion')) fail('锁版来源不能混用历史回退');
+        const evidence = runtimeMetadata.versionEvidence;
+        require('./daily-version-evidence').verifyBundleVersion(id, evidence?.candidateId, evidence, manifest, pdf);
+    } else if (pdfSourceId !== id) {
         const identity = normalizeHistoricalVersionIdentity(runtimeMetadata.sourceVersion, id);
         if (identity.selectedSourceId !== pdfSourceId || manifest.text.source !== 'pdf'
             || manifest.text.sourceId !== pdfSourceId) fail('带版本号 PDF 的来源 ID 与历史版本记录或正文来源 ID 不同，或正文不是从 PDF 提取');
@@ -547,11 +560,11 @@ function generationExists(rootDir, arxivId, generation) {
     return fs.existsSync(sourceDirectory(rootDir, arxivId, generation));
 }
 
-function defaultFetchText(arxivId) {
+function defaultFetchText(arxivId, options) {
     // 别让正文适配器自己去下备用 PDF。
     // 抓取只发一次原始 PDF 请求，把拿到的字节原样存好；
     // HTML 不可用时，把这份字节交给提取器。
-    return require('../deep-analyzer.js').fetchArxivHtmlTextDetailedUncached(arxivId);
+    return require('../deep-analyzer.js').fetchArxivHtmlTextDetailedUncached(arxivId, options);
 }
 function defaultFetchPdf(arxivId, options) {
     return require('../deep-analyzer.js').fetchArxivPdfUncached(arxivId, options);
@@ -629,6 +642,7 @@ async function captureFreshArxivRewriteSource(options = {}, overrides = {}) {
     const target = sourceDirectory(root, id, generation);
     if (fs.existsSync(target)) {
         const stored = readFreshArxivRewriteSource({ rootDir: root, arxivId: id, generation });
+        if (options.candidateId && stored.runtimeDetails.versionEvidence?.candidateId !== options.candidateId) fail('恢复时的候选版本不符');
         return { ...stored, status: 'recovered', fetched: false };
     }
     const paperDirectory = path.join(root, id); safeDirectory(paperDirectory, true, '论文来源目录');
@@ -646,18 +660,28 @@ async function captureFreshArxivRewriteSource(options = {}, overrides = {}) {
         // 先解析 HTML，这样 PDF 回退时能优先用选定的官方版本。
         // 无版本当前稿 PDF 仍先探一次，
         // 这样改用历史版本时，才能保留当前 PDF 返回 HTTP 404 的记录。
-        const rawText = await fetchText(id);
+        const dailyCandidate = options.candidateId;
+        const verifier = require('./daily-version-evidence');
+        if (dailyCandidate) verifier.candidate(id, dailyCandidate);
+        const rawText = await fetchText(id, dailyCandidate ? { dailyCandidate } : undefined);
+        if (dailyCandidate && rawText?.htmlAvailability === 'transient_failure') fail('锁版 HTML 暂时不可用，拒绝替换来源');
         const preferredSourceId = rawText?.source === 'html' ? rawText.sourceId : null;
-        const rawPdf = await fetchPdf(id, { preferredSourceId });
-        const pdf = validatePdfResponse(rawPdf, id, capturedAt);
-        const sourceVersion = historicalVersionIdentity({ arxivId: id,
+        const rawPdf = await fetchPdf(id, { preferredSourceId, ...(dailyCandidate ? { dailyCandidate } : {}) });
+        const pdf = validatePdfResponse(rawPdf, id, capturedAt, dailyCandidate);
+        const versionEvidence = dailyCandidate ? verifier.buildVersionEvidence(id, dailyCandidate,
+            rawText?.source === 'html' ? rawText.htmlIdEvidence || null : null,
+            verifier.inspectPdf(pdf.bytes), {
+                html: 'https://arxiv.org/html/' + dailyCandidate, htmlFinal: rawText?.url || null,
+                pdf: 'https://arxiv.org/pdf/' + dailyCandidate + '.pdf', pdfFinal: pdf.url
+            }) : null;
+        const sourceVersion = dailyCandidate ? null : historicalVersionIdentity({ arxivId: id,
             textSourceId: pdf.sourceId, pdf });
         let text; let runtimeSource = rawText;
         const authorParser = require('./reader-author-parser.js');
         const pdfPage1Authors = pdf.bytes.length >= 256
             ? authorParser.extractPdfPage1AuthorsSync(pdf.bytes, { contract: authorParser.PDF_PAGE1_AUTHOR_CONTRACT_V3 })
             : null;
-        if (rawText?.source === 'html' && !sourceVersion) {
+        if (rawText?.source === 'html' && !sourceVersion && (!versionEvidence || versionEvidence.htmlId)) {
             text = validateTextResponse(rawText, id, capturedAt, extractorVersion);
             let enrichedArtifacts = rawText?.structuredArtifacts ? clone(rawText.structuredArtifacts) : null;
             const hasUnrecoveredFigures = Array.isArray(enrichedArtifacts?.figures)
@@ -904,8 +928,12 @@ async function captureFreshArxivRewriteSource(options = {}, overrides = {}) {
                 ...(sourceVersion ? { sourceVersion } : {}) };
         }
         const runtimeDetails = runtimeDetailsFromFreshCapture(runtimeSource, text, id);
-        const runtimeMetadataBytes = Buffer.from(canonicalJson(runtimeMetadataFromDetails(runtimeDetails, text, id)), 'utf8');
+        const metadata = runtimeMetadataFromDetails(runtimeDetails, text, id);
+        if (versionEvidence) metadata.versionEvidence = versionEvidence;
+        const runtimeMetadataBytes = Buffer.from(canonicalJson(metadata), 'utf8');
+        if (runtimeMetadataBytes.length > MAX_TEXT_BYTES) fail('版号证据与运行元数据合计超限');
         const manifest = manifestFor({ arxivId: id, generation, capturedAt, text, pdf, runtimeMetadataBytes });
+        if (versionEvidence) verifier.verifyBundleVersion(id, dailyCandidate, versionEvidence, manifest, pdf.bytes);
         temporary = temporaryGenerationDirectory(paperDirectory, generationName(generation));
         writePrivateFile(temporary, TEXT_NAME, text.bytes);
         writePrivateFile(temporary, PDF_NAME, pdf.bytes);

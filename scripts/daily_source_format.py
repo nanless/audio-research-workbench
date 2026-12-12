@@ -53,3 +53,24 @@ def bundle_expectation(generation, *, original):
 if __name__ == '__main__':
     from runtime_guard import require_external_runtime
     require_external_runtime(__file__)
+
+
+def expected_bundles(run, expected_ids, *, original):
+    """Derive all entries from the same layout, including exact candidate identities."""
+    import re
+    stored = run.get('sourceExpectations')
+    if not isinstance(stored, dict):
+        raise ValueError('来源预期缺失')
+    pinned = any(isinstance(v, dict) and 'candidateId' in v for v in stored.values())
+    output = {}
+    for base in expected_ids:
+        item = bundle_expectation(1, original=original)
+        if pinned:
+            entry = stored.get(base)
+            candidate = entry.get('candidateId') if isinstance(entry, dict) else None
+            if (original or not isinstance(candidate, str)
+                    or not re.fullmatch(re.escape(base) + r'(?:v[1-9][0-9]*)?', candidate)):
+                raise ValueError('来源预期与原候选编号不符')
+            item['candidateId'] = candidate
+        output[base] = item
+    return output

@@ -92,4 +92,6 @@ def verify_bundle_version(base, candidate_id, runtime, manifest, pdf):
 
 
 if __name__ == "__main__":
+    from runtime_guard import require_external_runtime
+    require_external_runtime(__file__)
     print(json.dumps(pdf_evidence(sys.stdin.buffer.read()), ensure_ascii=False))

@@ -118,6 +118,7 @@ function validateRun(runDir, identity) {
         }
     }
     return { runId, runDir: resolvedRunDir, runContract: matchedRoot.contract,
+        ...(matchedRoot.daily ? { usageBatchDate: run.batchDate } : {}),
         sourceProvenanceHeader: Object.freeze(matchedRoot.daily ? dailyFormats.provenanceHeaderForRun(run) : dailyFormats.originalProvenanceHeader),
         sourceExpectations: structuredClone(expectations),
         inputSetSha256: stable(ids.slice().sort()) };
@@ -150,7 +151,8 @@ function withFreshAnalysisContext(identity, callback) {
         savedAnalysisRecoveryPermissions: new Map(recoveryPermissions),
         pendingSources: new Map() });
     return scope.run(context,
-        () => withLlmUsageContext({ runId: checked.runId }, callback));
+        () => withLlmUsageContext({ runId: checked.runId,
+            ...(checked.usageBatchDate ? { batchDate: checked.usageBatchDate, workflow: 'daily' } : {}) }, callback));
 }
 
 function getFreshAnalysisContext() { return scope.getStore() || null; }
@@ -433,6 +435,9 @@ function readBundleFreshSource(checked, id, expectation) {
     if (sourceGenerationAbsent(sourceApi, root, id, expectation.sourceGeneration)) return null;
     const stored = sourceApi.readFreshArxivRewriteSource({ rootDir: root, arxivId: id,
         generation: expectation.sourceGeneration });
+    if (expectation.candidateId !== stored.runtimeDetails.versionEvidence?.candidateId) {
+        throw fail('封存版本与运行候选不匹配');
+    }
     const source = buildSourceDetailsFromBundle(stored, expectation.sourceMode === dailyFormats.originalBundleMode);
     source.freshSourceDescriptor.runId = checked.runId;
     if (source.freshSourceDescriptor.paperId !== id

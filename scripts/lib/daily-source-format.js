@@ -19,7 +19,15 @@ function exactFields(record, head, fields) {
     return !!head && Object.keys(record).sort().join('\0') === [...Object.keys(head), ...fields].sort().join('\0');
 }
 
-function isDailySourceRun(record) { return exactFields(record, header(record, RUN), runFields); }
+function isDailySourceRun(record) {
+    if (!exactFields(record, header(record, RUN), runFields)) return false;
+    const entries = Object.entries(record.sourceExpectations || {});
+    if (!entries.some(([, v]) => Object.hasOwn(v || {}, 'candidateId'))) return true;
+    return !Object.hasOwn(record, 'version') && Array.isArray(record.paperIds)
+        && entries.length === record.paperIds.length && entries.every(([id, v]) =>
+            record.paperIds.includes(id) && isBundleExpectation(v)
+            && typeof v.candidateId === 'string' && /^(\d{4}\.\d{4,5})(?:v[1-9]\d*)?$/.exec(v.candidateId)?.[1] === id);
+}
 function isDailySourceReference(record) { return exactFields(record, header(record, REFERENCE), referenceFields); }
 
 function isFreshSourceProvenance(record) { return !!header(record, PROVENANCE); }

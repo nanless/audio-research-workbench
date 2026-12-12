@@ -182,7 +182,7 @@ async function fetchArxivTextDetailedOriginal(arxivId, options = {}) {
         htmlAttempts = attempt;
         let shouldRetryHtml = false;
         const attemptStatuses = [];
-        for (const htmlId of getArxivHtmlIds(arxivId)) {
+        for (const htmlId of (options.dailyCandidate ? [options.dailyCandidate] : getArxivHtmlIds(arxivId))) {
             const url = `https://arxiv.org/html/${htmlId}`;
             try {
                 const response = await sharedArxivOriginGate.run(() => fetch(url, {
@@ -209,6 +209,7 @@ async function fetchArxivTextDetailedOriginal(arxivId, options = {}) {
                     const structuredArtifacts = parseArxivStructuredArtifactsFromHtml(html, htmlId, arxivId);
                     const $ = cheerio.load(html);
                     const readerAuthors = retainAuthorSourceHeaderHtml(parseArxivReaderAuthors($), html);
+                    const htmlIdEvidence = options.dailyCandidate ? require('./daily-version-evidence').htmlDeclaration($) : null;
                     prepareArxivHtmlBodyDom($);
                     const content = extractArxivHtmlContentFromPreparedDom($);
                     const boundStructuredArtifacts = bindStructuredArtifactsToText(structuredArtifacts, content);
@@ -234,6 +235,7 @@ async function fetchArxivTextDetailedOriginal(arxivId, options = {}) {
                             || $('.ltx_title').first().text() || '').replace(/\s+/g, ' ').trim(),
                         source: 'html',
                         sourceId: htmlId,
+                        ...(options.dailyCandidate ? { htmlIdEvidence, url: response.url || url } : {}),
                         imageInfos,
                         structuredArtifacts: boundStructuredArtifacts,
                         readerAuthors,
@@ -251,7 +253,7 @@ async function fetchArxivTextDetailedOriginal(arxivId, options = {}) {
                     shouldRetryHtml = true;
                 }
             } catch (e) {
-                if (/必须通过当前项目 .*代理|拒绝直连/.test(e.message)) throw e;
+                if (e.code === 'DAILY_VERSION_CONFLICT' || /必须通过当前项目 .*代理|拒绝直连/.test(e.message)) throw e;
                 shouldRetryHtml = true;
                 attemptStatuses.push(`${htmlId}:${e.name || 'error'}`);
                 console.log(`    [deep] fetchArxivText ${htmlId} error: ${e.message}`);
@@ -399,8 +401,9 @@ async function extractArxivPdfTextDetailedFromBytes(arxivId, rawBytes, options =
     };
 }
 
-async function fetchArxivHtmlTextDetailedUncached(arxivId) {
-    return fetchArxivTextDetailedOriginal(arxivId, { allowPdfFallback: false });
+async function fetchArxivHtmlTextDetailedUncached(arxivId, { dailyCandidate } = {}) {
+    if (dailyCandidate) require('./daily-version-evidence').candidate(arxivId, dailyCandidate);
+    return fetchArxivTextDetailedOriginal(arxivId, { allowPdfFallback: false, dailyCandidate });
 }
 
 async function fetchArxivText(arxivId) {
@@ -436,7 +439,9 @@ async function fetchArxivPdfUncached(arxivId, options = {}) {
         || preferred.replace(/v\d+$/i, '') !== normalized)) {
         throw new Error('arXiv PDF preferred source ID belongs to another paper or is malformed');
     }
-    const candidates = [...new Set([normalized, preferred, ...getArxivHtmlIds(normalized)].filter(Boolean))];
+    const pinned = options.dailyCandidate;
+    if (pinned) require('./daily-version-evidence').candidate(normalized, pinned);
+    const candidates = [...new Set([pinned, normalized, preferred, ...getArxivHtmlIds(normalized)].filter(Boolean))];
     const fetchImpl = options.fetchImpl || fetch;
     const pause = options.sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
     const { sharedArxivOriginGate } = require('./arxiv-origin-gate.js');
@@ -499,6 +504,10 @@ async function fetchArxivPdfUncached(arxivId, options = {}) {
                 throw new Error(`arXiv PDF ${candidate} returned an invalid PDF header`);
             }
             const actualUrl = String(response.url || requestedUrl);
+            if (pinned) {
+                if (candidate !== pinned) throw new Error('指定版 PDF 缺失，但其他地址可用，暂停核对版号');
+                return { bytes, url: actualUrl, sourceId: candidate, fetchedAt: new Date().toISOString() };
+            }
             return { bytes, url: actualUrl, sourceId: candidate, fetchedAt: new Date().toISOString(),
                 currentPdfUnavailable: candidate !== normalized, currentPdfStatus };
         }

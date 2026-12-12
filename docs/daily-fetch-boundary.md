@@ -19,11 +19,40 @@
 
 放行后生成阶段只产出一份当日汇总页，标题和日期照常，正文明确写“今日没有新论文”，不生成单篇页、论文图或封面；审查和推送照常执行。生成清单的 `files` 不是只有这一页：标签词表文件随批次一起安装，所以清单同时包含 `data/` 与 `static/data/` 下的 `tag-catalog-snapshot.json`、`tag-catalog-versions.json` 及各版本归档，但没有单篇页、论文图或 sidecar。生成侧会重读同批 `raw-candidates.json` 的 `stats.zeroCandidates`、批次号和来源状态：没有这份显式证据、批次号不符或来源有致命失败时，仍按原来的“没有论文可生成”拒绝，不会因为输入文件为空就自动放行。
 
+## 从来源记录查到候选
+
+当前日更查询九个 arXiv 类别。七个基础类是 eess.AS、cs.SD、eess.SP、cs.CL、cs.LG、cs.AI、cs.MM，另查 cs.CV 和 cs.HC。Hugging Face 是单独来源。旧检查点可按当时完整的七类集合核验；新增类别在上一批不存在时，见证记为 `not-applicable`，原因为 `category-newly-onboarded`。不能用旧七类证明新九类已查完，也不能用某一类见证的时间单独缩短该类窗口。
+
+要排查“为什么没进候选”，按下列顺序查同批文件。
+
+1. 在 `fetch-checkpoint.json` 核对批次、起止时间、类别集合、各来源状态及实际命中的见证。arXiv 用首次提交时间，Hugging Face 精选另看 `hfSelectedAt`。来源健康记录能证明程序按规则走完窗口，无法证明当时源站已展示全部论文。未跨列九类且未在另一源出现的论文可能根本没有进入检查点。
+2. 按基础编号查 `historicalDedupIds`。同号已发布独立页可能在来源返回时就被排除，最后一步博客去重为零也不代表窗口内没有旧稿。脚本保留新鲜抓取时观察到的版本提示，不会因版本增加自动再发一篇。
+3. 对照 `raw-candidates.json` 的 `stats.fetchDiagnostics`。跨类命中合并类别，同号双源以 arXiv 主记录为先，保留可补充的 Hugging Face 字段。摘要差异是复核线索，不能据此推断哪一源正确。已有检查点复用时不会重发网络请求来补观察记录，旧批可能没有诊断字段。
+4. 已在候选时，查看[筛选决定与分层计数](data-format.md#filter-decisionsjson)。已在入选集但没有分析结果时，再查正式封存的 404 跳过记录和失败状态，勿将两类缺失合并计算。
+
+在仓库根目录可以用[本地窗口复算工具](../scripts/lib/daily-fetch-diagnostics.js)比较连续批次。按时间从早到晚传目录，先核实各自的 `batchDate`。以下示例要求两批已归档，若某批仍在 `data/current`，仅在日期相符时替换对应目录。
+
+```bash
+node scripts/lib/daily-fetch-diagnostics.js data/archive/2026-12-01 data/archive/2026-12-02
+```
+
+工具只读检查点、候选和入选文件，保留另一来源的兜底。`cut` 列出取消回看后会失去当批来源的入选编号，`seenEarlier` 只指此前传入的批次，`localWitness` 用来对照改为各类别独立起点的结果。两者都是固定返回集合后的模拟结果，不表示永久漏选。该命令不授予恢复、重抓或发布权限。
+
 ## 脚本怎样处理筛选阶段的官方全文
+
+抓取与筛选有两道不同的等待条件。第一道要求全部必需来源先通过覆盖检查。第二道只针对需要补看全文的候选。默认情况下，程序一边取证，一边从已就绪的论文中先试一篇，再滑动并发判断。某篇依赖的原文还未核验时不能送该篇，但其他论文可能已经发出请求。关闭 `PD_FILTER_PIPELINE_SCOPE`（设为 `0`）才先等全部取证结束。取证失败时停止继续派发，保留已发请求与已有决定，不能把失败当成不相关。
+
+默认取证并发为 6，`PD_FILTER_SCOPE_CONCURRENCY` 可设 1–8。`PD_FILTER_BATCH_SIZE` 默认 5，控制进度保存批量，也是未单独配置时的模型并发依据。`PD_FILTER_CONCURRENCY` 可单独设置模型并发。首篇探测和末批可能提前保存。
 
 日更筛选材料只用于判断论文是否入选。筛选后、分析前，`full-fetch.js` 为每篇入选论文独立重拉官方 HTML 与 PDF，按[来源封存要求](../AGENTS.md#默认-api-数据链与来源封存)保存四份文件。即使筛选时已取得同篇官方全文，首次正式封存也不得用筛选文件替代下载。
 
 底层捕获函数保留同批筛选证据的兼容处理，日更生产入口不传入 `sameRunScopeEvidenceById`。同一运行的正式封存代次已存在时，捕获器直接读回并核验，禁止用筛选材料覆盖。分析与恢复只读已封存的四份文件，缺失或校验失败时停止，不从旧缓存补源。
+
+### 新运行怎样核实修订版
+
+当前日更首次创建来源运行时，将候选原编号写入每篇的 `candidateId`。基础编号仍用于论文锁和存放路径。候选有版号时先取该版官方 HTML 和 PDF；没有版号时从基础地址获取，要求 PDF 首页或 XMP 文档标识能唯一确定修订版。两处都有标识却不一致、与候选冲突、跨号返回或没有可用证明，均会在分析开始前阻断。指定版 PDF 返回 404 而其他地址有内容时也须核对，不能换成其他版本继续。
+
+HTML 采用文档头中的论文标识、引用 PDF 地址或规范地址核对版号。缺少 HTML 明示版号时，从已确认的同一份 PDF 字节提取正文；不会把图片地址、标题、修改时间当作整篇版号。HTML 暂时性请求失败仍停止。旧运行沿用原清单和原有回退证明，不能为了通过新检查重写旧来源。字段和只读复核见[日更来源的保存与核验](data-format.md#日更来源的保存与核验)。
 
 ## 取不到官方 PDF 的论文怎么跳过
 
@@ -37,7 +66,7 @@
 
 跳过记录使用 `daily-source-skip` 格式，绑定本次批次的日期、运行 ID、上限和篇数；每篇保存 `arxivId`、`errorCode: ARXIV_PDF_NOT_FOUND`、`status: 404`、`reason` 和原始 `message`。读取时逐项核验，只接受 `ARXIV_PDF_NOT_FOUND` 加 404 的证据。被跳过的论文不进入深度分析，不生成博客页面，也不计为分析成功；其余论文仍须完整通过来源、分析和审查。页面和汇总里不会出现这篇论文，`digest:status` 的 `analysis.skipped` 会单列已跳过篇数，而不是把缺失写成通过。
 
-两条 404 跳过通道的可见度不同，不能互相代替：封存阶段的跳过受上面 0–5 上限约束、写入 `daily-source-skips.json`，因此出现在 `digest:status`；筛选阶段的跳过没有篇数上限，只把 `parseSource: official_pdf_404_skipped` 逐篇记进 `filter-decisions.json`，不写 `daily-source-skips.json`，所以既不计入 `analysis.skipped`，也不会触发跳过报警。要判断某天筛选阶段跳过了多少篇，只能统计 `filter-decisions.json` 里带该 `parseSource` 的记录。
+两条 404 跳过通道的可见度不同，不能互相代替：封存阶段的跳过受上面 0–5 上限约束、写入 `daily-source-skips.json`，因此出现在 `digest:status`；筛选阶段的跳过没有篇数上限，只把 `parseSource: official_pdf_404_skipped` 逐篇记进 `filter-decisions.json`，不写 `daily-source-skips.json`，所以既不计入 `analysis.skipped`，也不会触发跳过报警。新记录可查 `stats.filterBreakdown.pdf404`，旧记录按上述 `parseSource` 逐条数。
 
 ## 先固定已发布基线和窗口
 
@@ -45,11 +74,11 @@
 
 旧批次没有完整抓取检查点或原始提交时间时，核验全部已发布 arXiv 编号、独立页和引用元数据的 SHA，以最早编号所属提交月份的月首作为保守下界。这个下界不是精确发布时间，也不证明旧批次抓取完整。2026-10-03 的16篇均为2610编号，因此从2026-10-01 UTC补抓；会重复抓取部分论文，但只排除真正已发布的论文；失败、仅入库或仅分析记录不能当作已发布。旧论文或其他来源缺少可验证编号时明确失败，不静默缩短窗口；首次运行须另行明确初始化起始时间，不自动默认七天。
 
-每页100条是分页大小，不是整个分类的总量上限。较旧的批次可能需要更多页；不得用更新日期或遇到一个历史编号就提前结束。当前实现只支持可核验 arXiv 编号的旧日更边界，不声称已解决任意 HuggingFace 混合旧批次的初始化。新 v7 批次归档完整后，核验七类 arXiv 与 HuggingFace 来源计数、内容 SHA、覆盖窗口、候选与入选集合，并把深度分析文件及生成清单关联到远端已提交页面，再使用上一窗口的精确结束时间。上一批次归档中的 v7 证明，或 current 中已关联上次正式页面的 v7 证明损坏时明确拒绝，不退回月首掩盖错误。
+每页100条是分页大小，不是整个分类的总量上限。较旧的批次可能需要更多页；不得用更新日期或遇到一个历史编号就提前结束。当前实现只支持可核验 arXiv 编号的旧日更边界，不声称已解决任意 HuggingFace 混合旧批次的初始化。新 v7 批次归档完整后，按原批次的类别集合核验 arXiv 与 HuggingFace 来源计数、内容 SHA、覆盖窗口、候选与入选集合，并把深度分析文件及生成清单关联到远端已提交页面，再使用上一窗口的精确结束时间。上一批次归档中的 v7 证明，或 current 中已关联上次正式页面的 v7 证明损坏时明确拒绝，不退回月首掩盖错误。
 
 HuggingFace 精选列表的入选日取自 `paper.submittedOnDailyAt`；顶层 `publishedAt` 不能替代它。抓取显式使用 `sort=publishedAt` 列表排序，并继续核对按真实入选日排列的页内及跨页顺序，不能遇到早日期后忽略后面较新的精选记录。新的覆盖记录还须带 `provider.dailySelectedAtField: paper.submittedOnDailyAt` 标志；缺少此标志的旧 `complete` 记录不能证明该范围已覆盖，也不能直接复用。
 
-本次未完成的HuggingFace来源可修复后重新抓取，已核验的七类arXiv记录仍可按原固定 `until` 恢复；这基于来源语义与候选计算规则保持不变，不是给旧证明补签。全部来源完整前，不启动筛选模型或分析。
+本次未完成的HuggingFace来源可修复后重新抓取，已核验且仍符合本批边界的 arXiv 分类记录仍可按原固定 `until` 恢复；这基于来源语义与候选计算规则保持不变，不是给旧证明补签。全部来源完整前，不启动筛选模型或分析。
 
 正常运行前应先同步远端引用；辅助函数只读取缓存的 origin/main，并确认本地HEAD包含它。缺远端引用明确失败，本地未推送提交不算发布。缓存引用本身不证明网页部署，仍须独立保留最后远端验证与上线检查。
 
@@ -91,9 +120,9 @@ npm run digest:prepare -- YYYY-MM-DD --fetch-witness-recovery-manifest ABSOLUTE_
 
 正式补抓必须带 `--require-previously-fetched`：`run-daily-digest.sh` 与 `npm run fetch` 都带这个旗标；直接运行 `node scripts/full-fetch.js` 而省略它时，边界不建立 `continuity`（`scripts/lib/daily-fetch-boundary.js` 在缺旗标时令 `continuity = null`），只能当复筛或调试入口，不能作为正式补抓。旧的根目录占位脚本 `run-full-fetch.sh` 已移除；正式入口是 `npm run digest:prepare`，只跑抓取阶段用 `npm run fetch`。
 
-执行者明确启用 `requirePreviouslyFetched: true` 时，边界仍先核验上一正式发布的五份文件证明，再从原抓取检查点为七类 arXiv 分别选取提交时间最新的已获取 ID，为 HuggingFace 精选选取真实 `hfSelectedAt` 最新的已获取 ID。同一时间的候选按规范化 ID 排序确定见证，避免续跑身份漂移。该模式没有上一批完整的抓取证明时直接失败，不能从页面编号、库内记录或月首猜测以前获取过哪些论文。
+执行者明确启用 `requirePreviouslyFetched: true` 时，边界仍先核验上一正式发布的五份文件证明，再从原抓取检查点为各个已接入的 arXiv 类别分别选取提交时间最新的已获取 ID，为 HuggingFace 精选选取真实 `hfSelectedAt` 最新的已获取 ID。同一时间的候选按规范化 ID 排序确定见证，避免续跑身份漂移。该模式没有上一批完整的抓取证明时直接失败，不能从页面编号、库内记录或月首猜测以前获取过哪些论文。
 
-新增 `boundary.continuity` 使用 `daily-fetch-continuity` 及其结构指纹，记录 `required: true`、原精确起点 `originalSince`、旧检查点整个文件的 `archiveCheckpointSha256`、各来源的期望见证及 `overlapCutoffDate`，共同纳入原有边界身份 SHA。旧的 `daily-fetch-continuity-v1` 头只用于读取原记录。实际 `since` 取原起点、七类见证提交时间所在分钟、旧精选入选日北京时间零点中的最早时刻；HuggingFace 以单独的重叠截止日补抓。`lastDigestDate` 继续表示原正式发布日期，不能为了扩展范围改写它。普通模式的原有边界和身份计算保持兼容。
+新增 `boundary.continuity` 使用 `daily-fetch-continuity` 及其结构指纹，记录 `required: true`、原精确起点 `originalSince`、旧检查点整个文件的 `archiveCheckpointSha256`、各来源的期望见证及 `overlapCutoffDate`，共同纳入原有边界身份 SHA。旧的 `daily-fetch-continuity-v1` 头只用于读取原记录。实际 `since` 取原起点、各有效 arXiv 见证提交时间所在分钟、旧精选入选日北京时间零点中的最早时刻；HuggingFace 以单独的重叠截止日补抓。`lastDigestDate` 继续表示原正式发布日期，不能为了扩展范围改写它。普通模式的原有边界和身份计算保持兼容。
 
 旧获取 ID 只证明分页到达旧范围，不能替代正式已发布页面的去重基线。每页仍处理完整内容、继续核验整个时间窗，不在某个重复 ID 处立即终止。来源健康记录必须同时保存期望 ID、实际命中的规范 ID 及官方原始提交时间或精选入选时间；共享校验器检查二者属于同一时刻，没有实际观察记录时不能声明 `encounterVerified`。来源记录和正式候选集合仍须通过各自的数量、内容 SHA 与完整范围检查。
 
