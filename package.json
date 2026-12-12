@@ -100,6 +100,7 @@
     "storage:report": "node scripts/storage-report.js",
     "storage:pdf-duplicates": "node scripts/runtime-storage.js pdf-duplicates",
     "storage:pdf-dedupe": "node scripts/runtime-storage.js pdf-dedupe",
+    "storage:staged-images": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh scripts/staged_image_dedupe.py",
     "storage:prune": "node scripts/runtime-storage.js prune",
     "locks": "node scripts/locks.js",
     "llm:accounts": "node scripts/llm-accounts-report.js",

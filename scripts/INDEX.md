@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**511** 个运行时文件（顶层 Node 100 · 顶层 Python 111 · `lib/` 内部库 300）。
+总计：**512** 个运行时文件（顶层 Node 100 · 顶层 Python 112 · `lib/` 内部库 300）。
 
 ## 顶层 Node 入口与共享模块（100）
 
@@ -110,7 +110,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（111）
+## 顶层 Python 入口与共享模块（112）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -218,6 +218,7 @@
 | `scoring_record_format.py` | 读取评分记录原有或现用的完整格式头；不代替来源、正文和费用核验。 |
 | `scoring_rubric.py` | Shared Python engine for the unified type-aware scoring rubric. |
 | `scoring_stability.py` | Strict read-only scoring proof predicate, mirrored by lib/scoring-stability.js. |
+| `staged_image_dedupe.py` | 核对会议页面暂存清单，用 APFS 写时复制合并相同图片的数据块。 |
 | `tag_catalog_publication.py` | 只读核验发布页面所绑定的标签词表已完整安装在博客中。 |
 | `tag_catalog.py` | 读取并核验标签词表，按指定规则查找标签对应的概念。 |
 | `tag_paths.py` | 集中定义标签词表和私有预览的路径。 |
