@@ -100,6 +100,7 @@ Mac 与 Android 当前公开发行版本均为 **1.5.2（构建号 26）**（202
 
 | 想核对什么 | 阅读位置 |
 |---|---|
+| 安排来源、内容、性能与三端改进，确定每轮验收条件 | [项目改进计划](improvement-roadmap.md) |
 | 开发者定向测试、指纹闭包、冻结文件与存储维护速查 | [开发者一页速查](developer-quickstart.md) |
 | 当前命令、入口与公共模块 | [脚本索引](../scripts/README.md)、[三流程表](three-workflows.md) |
 | 修改、验证、中文提交与推送 | [维护指南](maintenance.md) |

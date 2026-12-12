@@ -102,6 +102,7 @@ Standing paid authorization permits necessary subsequent windows, with original 
 
 | Topic | Guide |
 |---|---|
+| Plan source, content, performance, and client improvements with acceptance criteria | [Improvement roadmap (Chinese)](improvement-roadmap.md) |
 | Fast targeted tests, fingerprint closures, frozen-SHA files, and storage maintenance | [Developer quickstart](developer-quickstart.md) |
 | Current commands, entry points, and shared modules | [Script index](../scripts/README.en.md), [workflow map](three-workflows.md) |
 | Changes, validation, Chinese commits, and pushing | [Maintenance](maintenance.md) |
