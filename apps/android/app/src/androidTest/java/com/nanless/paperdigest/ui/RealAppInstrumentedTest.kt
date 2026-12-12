@@ -20,6 +20,57 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
+// 首页是日更。先走真实导航，再在论文库的延迟列表中定位输入框。
+internal fun androidx.compose.ui.test.junit4.ComposeTestRule.openPublishedLibrary() {
+ val tab=hasText("论文库") and hasClickAction()
+ waitUntil(30_000){onAllNodes(tab).fetchSemanticsNodes().isNotEmpty()}
+ onNode(tab).assertIsDisplayed().performClick()
+ onNode(tab).assertIsSelected()
+ val list=onNodeWithTag("library-results")
+ list.assertIsDisplayed().performScrollToNode(hasSetTextAction())
+ onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("library-results"))).assertIsDisplayed()
+}
+
+internal fun androidx.compose.ui.test.junit4.ComposeTestRule.openPublishedResult(title:String) {
+ val list=onNodeWithTag("library-results")
+ val inLibrary=hasAnyAncestor(hasTestTag("library-results"))
+ val card=inLibrary and hasText(title) and hasClickAction() and isEnabled()
+ // 首次目录命中时本机导读可能仍在补查。补查返回后还要等新一轮结果计算完成。
+ val count=hasText(" 篇匹配",substring=true)
+ val updating=hasText("正在更新结果…")
+ val checked=hasText("份本机导读，正文命中",substring=true) or
+  hasText("尚无可检索的已保存导读；当前只匹配论文信息与笔记。")
+ waitUntil(30_000) {
+  list.performScrollToNode(count or updating)
+  onAllNodes(inLibrary and checked).fetchSemanticsNodes().isNotEmpty() &&
+   onAllNodes(inLibrary and count).fetchSemanticsNodes().isNotEmpty() &&
+   onAllNodes(inLibrary and (updating or hasText("正在补查本机导读…"))).fetchSemanticsNodes().isEmpty()
+ }
+ list.performScrollToNode(hasText(title))
+ waitUntil(30_000){onNode(card).isDisplayed()}
+ onNode(card).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+ waitForIdle()
+}
+
+internal fun androidx.compose.ui.test.junit4.ComposeTestRule.selectSettingsGroup(group:String) {
+ val label=when(group){"坚果云"->"WebDAV 备份";"Zotero"->"Zotero 归档";else->group}
+ val selector=hasContentDescription("选择设置分组：",substring=true)
+ val selected=hasContentDescription("选择设置分组：$group")
+ val item=hasText(label) and hasClickAction()
+ waitForIdle()
+ if(onAllNodes(selector).fetchSemanticsNodes().isNotEmpty()){
+  if(onAllNodes(selected).fetchSemanticsNodes().isEmpty()){
+   onNode(selector).assertIsDisplayed().performClick()
+   onNode(item).assertIsDisplayed().performClick()
+  }
+  onNode(selected).assertIsDisplayed().assert(hasText(label))
+ }else{
+  onNode(item).performScrollTo().assertIsDisplayed().performClick()
+  onNode(item).assertIsSelected()
+ }
+ waitForIdle()
+}
+
 /** Uses the actual launcher, singleton RootController and sealed public sample. No model or remote archive dispatch. */
 class RealAppInstrumentedTest {
  @get:Rule val compose=createAndroidComposeRule<MainActivity>()
@@ -120,19 +171,19 @@ class RealAppInstrumentedTest {
   val device=androidx.test.uiautomator.UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
   val avd=device.executeShellCommand("getprop ro.boot.qemu.avd_name").trim().ifEmpty{device.executeShellCommand("getprop ro.kernel.qemu.avd_name").trim()}
   require(avd in setOf("PaperDigest_QA_API35","PaperDigest_QA_API28")){"Mutating public-sample UI acceptance must use the dedicated QA AVDs"}
-  waitText("文献资料库")
+  compose.openPublishedLibrary()
   val arguments=InstrumentationRegistry.getArguments()
   val forcePublishedRefresh=arguments.getString("refreshPublicArticle")=="true"
   arguments.getString("qaHttpProxy")?.let{proxy->
    // Supplied only at runtime from the private QA network file, never shipped in an APK or logged.
    runBlocking{controller.execute("settings.save",JSONObject().put("httpProxy",proxy))}
   }
-  assertTrue(controller.state.value.papers.size>=15)
+  assertTrue("公开样稿目录至少需要 15 篇论文",controller.state.value.papers.size>=15)
   val originalSessions=controller.state.value.sessions.size
   capture("library")
   compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("MiCLA");androidx.test.espresso.Espresso.closeSoftKeyboard();compose.waitForIdle()
-  val paper=controller.state.value.papers.first{it.title.contains("MiCLA")}
-  waitText(paper.titleZh);compose.onNodeWithText(paper.titleZh).performScrollTo().assertIsDisplayed().performClick();compose.waitForIdle()
+  val paper=requireNotNull(controller.state.value.papers.singleOrNull{it.id=="arxiv:2610.27491"&&it.title.contains("MiCLA")}){"缺少唯一的 MiCLA 公开样稿，不能用其他论文替代"}
+  compose.openPublishedResult(paper.titleZh)
   try{compose.waitUntil(40000){controller.state.value.selectedPaperId==paper.id&&controller.state.value.article!=null}}catch(failure:Throwable){
    capture("paper-open-missing");val directory=compose.activity.getExternalFilesDir("qa")!!;val state=controller.state.value
    File(directory,"paper-open-missing-${android.os.Build.VERSION.SDK_INT}.state.json").writeText(JSONObject().put("selectedPaperID",state.selectedPaperId).put("expectedPaperID",paper.id).put("articlePresent",state.article!=null).put("loading",state.loading).put("error",state.error).put("papers",state.papers.size).put("busy",state.busy).toString(2))
@@ -218,13 +269,14 @@ class RealAppInstrumentedTest {
   compose.onNodeWithContentDescription("论文操作与导出").performClick();waitText("存档到 Zotero…");capture("export-menu")
   PhysicalUiTestActions.popupItem(device,"存档到 Zotero…",compose.activity.resources.displayMetrics.density);compose.waitForIdle();waitText("存档到 Zotero");compose.onNodeWithText("核验并准备材料").assertIsNotEnabled();capture("zotero-archive-dialog");click("关闭")
   compose.onNodeWithContentDescription("关闭 PDF").performClick();compose.waitUntil(10000){!controller.state.value.pdfMode}
-  click("设置");waitText("按你的节奏阅读");capture("settings-reading")
-  click("模型");waitText("本机模型连接");capture("settings-model")
+  click("设置");compose.selectSettingsGroup("阅读");waitText("按你的节奏阅读");capture("settings-reading")
+  compose.selectSettingsGroup("模型");waitText("本机模型连接");capture("settings-model")
   systemTapScrollableText("为已保存连接设置模型密钥…");try{waitText("模型 API 密钥")}catch(failure:Throwable){capture("model-secret-missing");val directory=compose.activity.getExternalFilesDir("qa")!!;File(directory,"model-secret-missing-${android.os.Build.VERSION.SDK_INT}.semantics.txt").writeText(compose.onRoot(useUnmergedTree=true).printToString());File(directory,"model-secret-missing-${android.os.Build.VERSION.SDK_INT}.state.json").writeText(JSONObject().put("busy",controller.state.value.busy).put("sessions",controller.state.value.sessions.size).toString());throw failure};compose.onNodeWithText("安全保存").assertIsNotEnabled();capture("model-secret-dialog");click("取消")
-  click("资料");waitText("完整研究资料");capture("settings-storage")
-  click("坚果云");waitText("坚果云资料");capture("settings-cloud")
-  systemTapScrollableText("设置第三方应用密码…");waitText("坚果云第三方应用密码");capture("cloud-secret-dialog");click("取消")
-  click("Zotero");waitText("Zotero 完整存档");capture("settings-zotero")
+  compose.selectSettingsGroup("资料");waitText("完整研究资料");capture("settings-storage")
+  compose.selectSettingsGroup("坚果云");waitText("WebDAV 备份（坚果云）");capture("settings-cloud")
+  assertTrue("验收设备须预先配置专用测试账号，未配置时不得代填或绕过密码入口",controller.state.value.cloud.optString("account").isNotBlank())
+  systemTapScrollableText("填写或更换应用密码并检查…");waitText("坚果云第三方应用密码");capture("cloud-secret-dialog");click("取消")
+  compose.selectSettingsGroup("Zotero");waitText("为已保存目标设置专用 API key…");capture("settings-zotero")
   systemTapScrollableText("为已保存目标设置专用 API key…");waitText("Zotero 专用 API key");capture("zotero-secret-dialog");click("取消")
   assertEquals("passive UI must not create model sessions",originalSessions,controller.state.value.sessions.size)
   assertFalse(controller.state.value.busy)

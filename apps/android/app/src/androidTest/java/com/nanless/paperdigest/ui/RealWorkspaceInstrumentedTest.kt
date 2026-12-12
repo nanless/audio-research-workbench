@@ -16,6 +16,8 @@ import com.nanless.paperdigest.PaperDigestApplication
 import com.nanless.paperdigest.cloud.BackupCodec
 import com.nanless.paperdigest.data.CatalogRepository
 import com.nanless.paperdigest.data.SafeHttp
+import com.nanless.paperdigest.data.DesktopDetailsRepository
+import com.nanless.paperdigest.data.requirePublishedBytes
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Request
@@ -59,10 +61,10 @@ class RealWorkspaceInstrumentedTest {
  }
  private fun capture(name:String){compose.waitForIdle();Thread.sleep(400);val bitmap=requireNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot());val file=File(compose.activity.getExternalFilesDir("qa"),"api${Build.VERSION.SDK_INT}-$phase-$name.png");file.outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}
  @Test fun wholeWorkspaceUsesRealSystemSaveAndOpenThenCancelKeepsResearch(){
-  requireQA();waitText("文献资料库")
+  requireQA();compose.openPublishedLibrary()
   val sessions=controller.state.value.sessions.size
-  val paper=controller.state.value.papers.first{it.title.contains("MiCLA")}
-  compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("MiCLA");androidx.test.espresso.Espresso.closeSoftKeyboard();compose.waitForIdle();waitText(paper.titleZh);compose.onNodeWithText(paper.titleZh).performScrollTo().assertIsDisplayed().performClick();compose.waitForIdle()
+  val paper=requireNotNull(controller.state.value.papers.singleOrNull{it.id=="arxiv:2610.27491"&&it.title.contains("MiCLA")}){"需要 MiCLA 原文与导读，不能用其他记录替代"}
+  compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("MiCLA");androidx.test.espresso.Espresso.closeSoftKeyboard();compose.waitForIdle();compose.openPublishedResult(paper.titleZh)
   waitReadingControls()
   compose.waitUntil(30000){controller.state.value.article?.paperID==paper.id}
   selectReadingMode("笔记");waitText("阅读笔记")
@@ -92,18 +94,25 @@ class RealWorkspaceInstrumentedTest {
   val before=controller.state.value.personal.getJSONObject("annotations").optJSONArray(paper.id)?.length()?:0
   pdfTool("保存标注");waitText("保存原文标注");compose.onNodeWithText("我的批注（可留空）").performTextInput("公开 QA whole-space 中央标注");click("保存在本机")
   compose.waitUntil(10000){(controller.state.value.personal.getJSONObject("annotations").optJSONArray(paper.id)?.length()?:0)>before}
-  compose.onNodeWithContentDescription("关闭 PDF").performClick();click("设置");click("资料");waitText("完整研究资料")
+  compose.onNodeWithContentDescription("关闭 PDF").performClick();click("设置");compose.selectSettingsGroup("资料");waitText("完整研究资料")
   val expected=controller.state.value.personal
   val notes=expected.getJSONObject("notes").toString();val annotations=expected.getJSONObject("annotations").toString();val settings=controller.state.value.settings.toString()
   val fileName="paperdigest-whole-api${Build.VERSION.SDK_INT}-${System.currentTimeMillis()}.paperdigest"
   val existingPending=controller.state.value.pendingExports.map{it.getString("operationID")}.toSet()
   compose.onNodeWithText("保存完整备份…").performScrollTo().assertIsDisplayed().assertIsEnabled()
   PhysicalUiTestActions.clickVisible(device,"保存完整备份…",compose.activity.resources.displayMetrics.density)
+  waitText("核对资料范围")
+  compose.onNodeWithText("下一步在系统文件选择器指定位置").performScrollTo().assertIsDisplayed()
+  compose.onNodeWithText(com.nanless.paperdigest.cloud.TransferPrivacy.backup).performScrollTo().assertIsDisplayed()
+  compose.onNodeWithText(com.nanless.paperdigest.cloud.TransferPrivacy.warning).performScrollTo().assertIsDisplayed()
+  compose.onNodeWithText("确认继续").assertIsEnabled().performClick()
   compose.waitUntil(60000){controller.state.value.pendingExports.any{it.optString("operationID") !in existingPending && it.optString("preparation")=="ready" && it.optBoolean("ready")}}
   val prepared=controller.state.value.pendingExports.single{it.optString("operationID") !in existingPending && it.optString("preparation")=="ready" && it.optBoolean("ready")}
   val operationID=prepared.getString("operationID");val documentID=prepared.getString("documentID");val readySHA=prepared.getString("sha256")
   // Preparing is deliberately not saving: the user resumes this exact ready original.
   click("任务");waitText("待保存原件")
+  compose.onNodeWithText("查看").performScrollTo().assertIsDisplayed().performClick()
+  compose.onNodeWithText("重新核验待保存清单").assertExists()
   val pendingTag="pending-export-$operationID"
   compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(pendingTag))
   compose.onNode(hasText("继续保存原件") and hasAnyAncestor(hasTestTag(pendingTag))).assertIsEnabled().performClick()
@@ -135,7 +144,7 @@ class RealWorkspaceInstrumentedTest {
    File(qa,"whole-backup-api${Build.VERSION.SDK_INT}-$phase.json").writeText(JSONObject().put("fileName",fileName).put("sha256",staged.encodedSHA256).put("fileCount",staged.entries.size).put("encodedBytes",backup.length()).put("paperID",paper.id).put("notes",saved.getJSONObject("notes").length()).put("annotations",saved.getJSONObject("annotations").getJSONArray(paper.id).length()).put("modelSessionsBefore",sessions).put("qualification","Real dedicated-AVD SAF save; public MiCLA and QA note/annotation; no paid model results fabricated").toString(2))
   }finally{verifyParent.deleteRecursively()}
   capture("whole-saf-saved")
-  click("设置");click("资料");waitText("完整研究资料")
+  click("设置");compose.selectSettingsGroup("资料");waitText("完整研究资料")
   compose.onNodeWithText("从完整备份恢复…").performScrollTo().performClick()
   requireNotNull(device.wait(Until.findObject(By.text(fileName)),30000)){"Saved original not exposed by actual system picker"}.click()
   waitText("恢复完整研究资料？");capture("whole-restore-confirm")
@@ -147,12 +156,31 @@ class RealWorkspaceInstrumentedTest {
   capture("whole-restore-cancelled")
  }
  @Test fun realPublishedCatalogSyncRecordsActualCountAndManifestWithoutModels()=runBlocking {
-  requireQA();waitText("文献资料库");val sessions=controller.state.value.sessions.size
+  requireQA();compose.openPublishedLibrary();val sessions=controller.state.value.sessions.size
   assertFalse(controller.state.value.settings.optBoolean("offlineMode"))
   val summary=withTimeout(240000){controller.execute("library.sync")}
   assertTrue(summary.getInt("paperCount")>0);assertTrue(summary.getInt("recordCount")>=summary.getInt("paperCount"));assertTrue(summary.getString("snapshotID").matches(Regex("[a-f0-9]{64}")))
-  val raw=withTimeout(45000){SafeHttp(timeoutMs=40000).execute(Request.Builder().url(CatalogRepository.SITE+"index.json").build(),CatalogRepository.MAX_TOTAL)}
-  assertEquals(200,raw.code);assertEquals("the independently fetched published manifest must match this stable sync",summary.getString("snapshotID"),BackupCodec.hash(raw.bytes))
+  // 重取当前协议绑定的原始字节。桌面目录的 snapshotID 是快照摘要，不是入口清单摘要。
+  val http=SafeHttp.publishedSite()
+  suspend fun fetch(url:String,limit:Int)=http.execute(Request.Builder().url(url).header("Cache-Control","no-cache").build(),limit)
+  val raw=withTimeout(45000){
+   val entry=fetch(CatalogRepository.SITE+DesktopDetailsRepository.MANIFEST_PATH,DesktopDetailsRepository.MAX_MANIFEST_BYTES)
+   if(entry.code==404||entry.code==410){
+    assertFalse(summary.has("syncProtocol"))
+    CatalogRepository.catalogIndexEntry { url -> fetch(url,CatalogRepository.MAX_TOTAL).requirePublishedBytes() }.second
+   }else{
+    assertEquals(DesktopDetailsRepository.MANIFEST_CONTRACT,summary.getString("syncProtocol"))
+    val manifest=DesktopDetailsRepository.parseManifest(entry.requirePublishedBytes(),CatalogRepository.SITE)
+    assertEquals(summary.getString("snapshotID"),manifest.snapshotId)
+    assertEquals(summary.getString("sourceCommit"),manifest.sourceCommit)
+    val bytes=fetch(CatalogRepository.SITE+manifest.snapshot.url,manifest.snapshot.bytes).requirePublishedBytes()
+    assertEquals(manifest.snapshot.bytes,bytes.size)
+    assertEquals(manifest.snapshot.sha256,BackupCodec.hash(bytes))
+    assertEquals(summary.getInt("recordCount"),JSONObject(bytes.decodeToString()).getInt("recordCount"))
+    bytes
+   }
+  }
+  assertEquals("the independently fetched published manifest must match this stable sync",summary.getString("snapshotID"),BackupCodec.hash(raw))
   assertEquals(summary.getInt("recordCount"),controller.state.value.catalogSummary.getInt("recordCount"));assertEquals(sessions,controller.state.value.sessions.size)
   val papers=controller.state.value.papers
   assertEquals("The displayed corpus must not hide duplicate or dropped identities",papers.size,papers.map{it.id}.distinct().size)
@@ -160,7 +188,7 @@ class RealWorkspaceInstrumentedTest {
   val largeHeap=compose.activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_LARGE_HEAP != 0
   assertFalse("A corpus-memory regression must not be hidden by increasing the application heap",largeHeap)
   val runtime=Runtime.getRuntime()
-  File(compose.activity.getExternalFilesDir("qa"),"real-catalog-sync-api${Build.VERSION.SDK_INT}-$phase.json").writeText(JSONObject(summary.toString()).put("independentManifestSHA256",BackupCodec.hash(raw.bytes)).put("modelSessionsBefore",sessions).put("modelSessionsAfter",controller.state.value.sessions.size).put("displayedPaperCount",papers.size).put("largeHeap",largeHeap).put("maxHeapBytes",runtime.maxMemory()).put("usedHeapBytesAfterSync",runtime.totalMemory()-runtime.freeMemory()).toString(2))
+  File(compose.activity.getExternalFilesDir("qa"),"real-catalog-sync-api${Build.VERSION.SDK_INT}-$phase.json").writeText(JSONObject(summary.toString()).put("independentManifestSHA256",BackupCodec.hash(raw)).put("modelSessionsBefore",sessions).put("modelSessionsAfter",controller.state.value.sessions.size).put("displayedPaperCount",papers.size).put("largeHeap",largeHeap).put("maxHeapBytes",runtime.maxMemory()).put("usedHeapBytesAfterSync",runtime.totalMemory()-runtime.freeMemory()).toString(2))
   capture("real-catalog-synced")
  }
 }
