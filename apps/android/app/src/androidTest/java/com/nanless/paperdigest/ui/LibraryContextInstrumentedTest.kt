@@ -1,8 +1,10 @@
 package com.nanless.paperdigest.ui
 
+import android.os.Bundle
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
 import com.nanless.paperdigest.data.*
 import com.nanless.paperdigest.pdf.PdfSelection
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,20 +38,53 @@ class LibraryContextInstrumentedTest {
         override suspend fun updatePdfSelection(selection:PdfSelection){}
     }
     private fun open():Controller {val controller=Controller();compose.setContent{PaperDigestApp(controller)};compose.onNodeWithText("论文库").performClick();return controller}
-    private fun libraryList()=compose.onNode(hasScrollToIndexAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+    private fun libraryList()=compose.onNodeWithTag("library-results")
     private fun scroll(label:String)=libraryList().performScrollToNode(hasText(label))
-    private fun position()=libraryList().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+    private fun relativeTopPx(anchor:SemanticsMatcher):Float{
+        val viewport=libraryList().assertIsDisplayed().fetchSemanticsNode()
+        val card=compose.onNode(anchor).assertIsDisplayed().fetchSemanticsNode()
+        assertTrue("锚点必须在列表可见区域内",viewport.boundsInRoot.overlaps(card.boundsInRoot))
+        // positionInRoot 保留部分可见卡片的负偏移；裁剪后的 bounds 顶边不能区分这些位置。
+        return card.positionInRoot.y-viewport.positionInRoot.y
+    }
+    private val inLibrary=hasAnyAncestor(hasTestTag("library-results"))
+    private val readyCard=inLibrary and hasText("上下文论文 ",substring=true) and hasClickAction() and isEnabled()
+    private fun awaitLibraryResults(){
+        // 顶部可能只有匹配数，列表中段则只有卡片。加载时的占位卡片不可点击。
+        val ready=readyCard or (inLibrary and hasText("120 篇匹配"))
+        compose.waitUntil(5000){compose.onAllNodes(ready).fetchSemanticsNodes().isNotEmpty()}
+        compose.waitForIdle()
+    }
     @Test fun readingAndReturningKeepsTheExactLibraryListAnchor(){
-        open();scroll("上下文论文 060");val before=position()
-        compose.onNodeWithText("上下文论文 060").performClick();compose.onNodeWithContentDescription("论文操作与导出").assertIsDisplayed()
+        val controller=open()
+        awaitLibraryResults()
+        val anchor=readyCard and hasText("上下文论文 060")
+        libraryList().performScrollToNode(anchor)
+        val before=relativeTopPx(anchor)
+        compose.onNode(anchor).performClick();compose.onNodeWithContentDescription("论文操作与导出").assertIsDisplayed()
+        assertEquals("context:60",controller.state.value.selectedPaperId)
         compose.onNodeWithText("论文库").performClick()
-        compose.onNodeWithText("上下文论文 060").assertIsDisplayed();assertEquals(before,position(),0.05f)
+        // 返回后不滚动。等待列表可用与核对锚点分开，避免位置错误被报成加载超时。
+        awaitLibraryResults()
+        val titles=compose.onAllNodes(readyCard).fetchSemanticsNodes().flatMap { node ->
+            node.config[SemanticsProperties.Text].map { it.text }.filter { it.startsWith("上下文论文 ") }
+        }
+        assertTrue("返回后丢失论文 060，原偏移 ${before}px，已加载卡片 $titles","上下文论文 060" in titles)
+        val after=relativeTopPx(anchor)
+        InstrumentationRegistry.getInstrumentation().addResults(Bundle().apply {
+            putString("libraryAnchor060", "beforePx=$before afterPx=$after deltaPx=${after-before}")
+        })
+        assertEquals("论文 060 相对列表顶部的偏移变化（px），已加载卡片 $titles",before,after,0.05f)
     }
     @Test fun explicitSortChangeStartsAtTheTopRatherThanKeepingAnOldResultIndex(){
-        open();scroll("上下文论文 030");scroll("筛选与排序 · 最新")
+        open();awaitLibraryResults()
+        val heading=inLibrary and hasText("论文库")
+        val top=relativeTopPx(heading)
+        scroll("上下文论文 030");scroll("筛选与排序 · 最新")
         compose.onNodeWithText("筛选与排序 · 最新").performClick();compose.onNodeWithText("评分").performClick()
         compose.onNodeWithText("查看 120 篇结果").performScrollTo().performClick()
-        compose.onAllNodesWithText("论文库").onFirst().assertIsDisplayed();assertEquals(0f,position(),0.05f)
+        awaitLibraryResults()
+        assertEquals("改排序后应回到列表初始顶部（px）",top,relativeTopPx(heading),0.05f)
     }
     @Test fun hiddenSelectionIsExplicitAndCanBeLimitedToTheCurrentResultBeforeBatchAdd(){
         val controller=open();compose.onNodeWithText("多选").performClick();scroll("加选匹配 120 篇");compose.onNodeWithText("加选匹配 120 篇").performClick()
@@ -61,7 +96,11 @@ class LibraryContextInstrumentedTest {
     }
     @Test fun emptyFavoritesExplainCollectionAndAnEmptySearchHasADirectRecovery(){
         val controller=open();compose.onNodeWithText("收藏").performScrollTo().performClick();scroll("还没有收藏");compose.onNodeWithText("还没有收藏").assertIsDisplayed()
-        scroll("全部");compose.onNodeWithText("全部").performClick()
+        val scopeRow=SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and hasAnyDescendant(hasText("收藏"))
+        val allPapers=hasText("全部") and hasClickAction() and hasAnyAncestor(scopeRow)
+        libraryList().performScrollToNode(allPapers)
+        compose.onNode(allPapers).assertIsDisplayed().assertIsNotSelected().performClick()
+        compose.onNode(allPapers).assertIsSelected()
         compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("no-synthetic-match")
         compose.waitUntil(5000){controller.calls.contains("library.search")};compose.waitForIdle()
         scroll("清除搜索和筛选");compose.onNodeWithText("当前搜索或筛选没有匹配").assertExists();compose.onNodeWithText("清除搜索和筛选").performClick()
