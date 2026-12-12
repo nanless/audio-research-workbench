@@ -1,0 +1,15 @@
+{
+  "protocols": [
+    {
+      "name": "daily-version-evidence",
+      "currentVariant": "official-document-identifiers",
+      "currentSchema": {
+        "fields": ["candidateId", "resolvedId", "htmlId", "pdf", "requests"],
+        "pdfEvidence": ["firstPage", "xmp"],
+        "requests": ["html", "htmlFinal", "pdf", "pdfFinal"],
+        "identity": "daily candidate and explicit document identifiers must agree"
+      },
+      "historical": []
+    }
+  ]
+}

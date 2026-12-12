@@ -2660,7 +2660,54 @@ function inferContextFacetsForRetraction(source, start, fallbackFacet, end = sta
     return inferred.length ? inferred : (fallbackFacet ? [fallbackFacet] : []);
 }
 
+// Offline comparison only. Neither a title match nor a probe grants authorship.
+// Keep every mention: the same address can describe a dependency and a release.
+function compareResourceAttribution({ paperId, sourceText, sourceSha256, resource, probe }) {
+    if (!paperId || !sourceText || sha256(sourceText) !== sourceSha256) throw new Error('资源复核缺少同版来源');
+    const url = resource.originalUrl;
+    const token = resource.sourceUrlToken || url;
+    if (!url || !token || typeof token !== 'string' ||
+        (token !== url && normalizePaperSourceRepositoryToken(token) !== url)) throw new Error('候选地址与原文标记不符');
+    const matching = probe?.url === url || probe?.canonicalUrl === url;
+    const observed = matching && probe.ok === true ? ['Code','Dataset','Weight']
+        .filter(k => probe['has' + k + 'Files'] === true)
+        .map(k => ({ Code:'code', Dataset:'dataset', Weight:'model' })[k]) : [];
+    const mentions = [];
+    for (let pos = 0; pos < sourceText.length;) {
+        const start = findTokenWithUrlBoundary(sourceText, token, pos);
+        if (start < 0) break;
+        pos = start + token.length;
+        const line = sourceText.slice(0, start).split('\n').length;
+        const lead = sourceText.slice(Math.max(0, start - 400), start);
+        const clause = lead.split(/(?:[.!?。；;]\s+|\n\n|https?:\/\/\S+\s+)/u).at(-1).trim();
+        const footnote = clause.match(/(?:^|\n)\s*(\d{1,3})\s*(?:\n|$)/u)?.[1] || null;
+        const tail = sourceText.slice(pos, pos + 180).split(/[。；;]|\.\s|\n/)[0];
+        const context = clause + ' ' + tail;
+        const deferred = hasNotReleasedContext(context) || hasFollowingResourceRetraction(sourceText, pos);
+        const third = /\b(?:third[- ]party|baselines?|we (?:use|adopt|evaluate)|provided by|prior work|their (?:code|model)|unchanged .{0,40}weights)\b|第三方|基线/i.test(context);
+        const legacyWarning = hasExplicitThirdPartySourceAttribution(sourceText, start, pos);
+        const roles = RESOURCE_FACET_SPECS.filter(([, re]) => re.test(clause)).map(([role]) => role);
+        const explicit = /\b(?:our|we (?:introduce|publish|release|provide)|for (?:the|this) study|submitted code)\b|本文|我们/i.test(clause)
+            && (RESOURCE_AFFIRMATIVE.test(clause) || /\bsubmitted code\s*[:：]?\s*$/i.test(clause));
+        const badge = line <= 30 && /(?:^|\n)\s*(?:code|dataset|weights|models?|代码|数据集)\s*[:：—-]\s*$/i.test(clause);
+        const owner = third && !explicit && !badge ? 'third_party'
+            : !third && !deferred && roles.length && (explicit || badge) ? 'author' : 'unresolved';
+        mentions.push({ line, start, footnote, quote: sourceText.slice(start - clause.length - (lead.length - lead.trimEnd().length), pos + tail.length),
+            roles, owner, deferred, third, explicit, badge, legacyWarning });
+    }
+    const owners = new Set(mentions.map(m => m.owner));
+    const owner = owners.size === 1 ? mentions[0].owner : 'unresolved';
+    const roles = [...new Set(mentions.flatMap(m => m.roles))].sort();
+    return { paperId, sourceSha256, url, token, pdfPage: resource.authenticatedPdfFootnoteEvidence?.pageNumber ?? null, prior: resource.type, owner, roles, observed, mentions,
+        review: !mentions.length ? 'missing-source-token' : owner === 'unresolved' ? 'ambiguous'
+            : owner === 'author' && resource.type === 'third_party' ? 'attribution-change'
+            : owner === 'third_party' && resource.type !== 'third_party' ? 'attribution-change' : 'check-facets',
+        // Even unchanged ownership is not sufficient authorization for replay.
+        rejectThirdPartyReplay: owner !== 'third_party' || resource.type !== 'third_party' };
+}
+
 module.exports = {
+    compareResourceAttribution,
     SOURCE_URL_NORMALIZATION_CONTRACT,
     RESOURCE_NOT_RELEASED,
     THIRD_PARTY_RESOURCE,

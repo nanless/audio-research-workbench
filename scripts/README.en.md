@@ -8,6 +8,11 @@ This repository maintains three default LLM/API content workflows: daily digests
 
 Without `--execute`, `npm run recover -- --date YYYY-MM-DD` summarizes saved records. Running `npm run batch -- --refresh-reader-diagnostics` resumes unfinished work and may send paid requests and write results. Preview the same set of papers before creating a new round, keeping earlier drafts and usage records. See the [retry guide](../docs/reader-explicit-retry.md). Sample web checks can replace the saved verification for that date. Check the existing status first.
 
+### Offline checks for source versions and resources
+
+- `npm run audit:daily-source-versions -- --data data --portal ../audio-research-portal --date YYYY-MM-DD` checks local sealed sources against the published commit. Repeat the date option to check more batches. Each line reports one paper in JSON. Exit codes are 0 for matching declarations, 1 for conflicts or unknown versions, and 2 for integrity failures. Image URLs cannot establish a missing version. This does not check the live website.
+- `npm run --silent digest:resource-compare` reads a JSON array on standard input. Each item contains `paperId`, `sourceText`, `sourceSha256`, `resource`, and `probe`. It checks the source digest and compares prior attribution with the source context. It makes no network requests, changes no scores and grants no reuse rights. Keep output local because it can contain source excerpts.
+
 ## Architecture Layers
 
 | Layer | Entry Points & Adapters | Shared Core |

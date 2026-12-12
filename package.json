@@ -4,6 +4,8 @@
   "description": "日更、官方会议与历史博客更新，共享全文分析、Reader、审查与发布流程",
   "main": "scripts/full-fetch.js",
   "scripts": {
+    "audit:daily-source-versions": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh -B scripts/audit-daily-source-versions.py",
+    "digest:resource-compare": "node scripts/workspace-role.js exec daily -- node scripts/compare-resource-attribution.js",
     "workspace:role": "node scripts/workspace-role.js",
     "digest:prepare": "PD_DAILY_API_MODE=1 node scripts/workspace-role.js exec daily -- bash run-daily-digest.sh",
     "digest:api": "PD_DAILY_API_MODE=1 node scripts/workspace-role.js exec daily -- bash run-daily-digest.sh",

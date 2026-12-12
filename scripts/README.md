@@ -8,6 +8,11 @@
 
 `npm run recover -- --date YYYY-MM-DD` 不加 `--execute` 时只汇总已有记录。`npm run batch -- --refresh-reader-diagnostics` 会续跑未完成项，可能发起付费请求并写入结果。准备新轮前按[重试说明](../docs/reader-explicit-retry.md)预览相同目标，保留旧稿和原账。网页抽样验收会写当天记录，应先查看已保存的状态。
 
+### 离线复核版本和资源
+
+- `npm run audit:daily-source-versions -- --data data --portal ../audio-research-portal --date YYYY-MM-DD` 读取本地正式封存与门户发布提交，可重复指定日期。输出逐篇 JSON。退出码 0 表示可读的三方声明一致，1 表示有版号冲突或未知，2 表示完整性故障。缺号不能用图片地址补猜。核对历史声明不证明今天在线的正文未变。
+- `npm run --silent digest:resource-compare` 从标准输入读取 JSON 数组，每项包含 `paperId`、`sourceText`、`sourceSha256`、`resource` 和 `probe`。先核封存文本摘要，再比较旧身份与原文上下文。仅输出逐项复核依据，不联网、不改分、不授予旧稿复用资格。输出可能包含原文节选，保留在受控目录。
+
 ## 三流程入口与共享核心
 
 | 职责分层 | 流程入口与适配 | 共享核心 |
