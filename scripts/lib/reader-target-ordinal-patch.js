@@ -578,7 +578,7 @@ function sealCompletion(paper,result){
     const value={...format.compilationHeader(),ordinalProtocol:format.wireHeader(),kind:'normal-final-completion',paperId:canonical(paper),sequence,
         // 冷重放的数字纪元锚：与封印正文实际编译出的计划头纪元一致（当前头为宽豁免集，
         // 历史头为窄豁免集），冷核据此复现同一规则（replayNormalCompletion）。
-        numeralReplayEra:require('./protocol-codec').isCurrentHeader(result.plan,'beginner-researcher')?'current':'legacy',
+        numeralReplayEra:require('./reader-record-format').currentNumeralEra(result.plan)?'current':'legacy',
         freshRewriteProvenance:structuredClone(paper.freshRewriteProvenance),identity:state.identity,
         articleSha256:sha(result.article),planSha256:stableSha(result.plan),stage:stageCore(stage),records:origin.records,normalization:origin.normalization};
     const ref=store(dir,`${canonical(paper)}-${String(sequence).padStart(8,'0')}.json`,value);

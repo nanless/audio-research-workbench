@@ -3587,7 +3587,7 @@ function recoverableStaleReaderRevisionStage(paper, sourceText) {
         if (snapshot?.contract !== 'stale-analysis-snapshot-v1'
             || snapshot?.invalidatedStage !== 'apiReaderArticle'
             || stage?.status !== 'complete'
-            || !readerProtocol.validateBindings(contracts, stage, plan)
+            || !readerProtocol.validateBindings(contracts, stage, plan, article)
             || stage.articleSha256 !== paper.apiReaderArticleSha256
             || stage.planSha256 !== paper.apiReaderPlanSha256
             || stage.figuresSha256 !== stableFingerprint(figures)
@@ -3839,12 +3839,15 @@ function buildApiReaderGenerationStart(paper, options = {}) {
     const signedRecoveryDraft = seed && (options.resourceLocalRevision === true || options.readerFactLocalRevision === true
         || rejectedMaintenanceClaims.length > 0)
         ? require('./lib/signed-reader-recovery-draft').convert(seed) : null;
+    const signedPlan = signedRecoveryDraft ? JSON.parse(seed.initialDraft).plan : null;
     const readerFactLocalPaths = options.readerFactLocalRevision === true
         ? [...new Set(require('./lib/reader-repair').assertReaderFactLocalCoverage(signedRecoveryDraft,
             activeReaderFactLocalFeedback(require('./lib/daily-fact-review').current(getPaperArxivId(paper))).rejectedReaderClaims)
             .map(issue => issue.path))] : undefined;
     return {
         signedRecoveryDraft, readerFactLocalPaths,
+        signedLengthPolicy: signedPlan?.schemaFingerprint
+            ? require('./lib/reader-record-format').planLengthPolicy(signedPlan) : null,
         ...(rejectedMaintenanceClaims.length ? { rejectedMaintenanceClaims } : {}),
         previousDraft: display?.text || seed?.initialDraft || '无',
         legacyPreviousDraft: display ? seed.initialDraft : null,
@@ -4088,6 +4091,7 @@ function resolveApiReaderTargetEditorialProfile({ paidPromptReplay = null, signe
 function buildApiReaderMechanicalContract({
     paidPromptReplay = null,
     signedRecoveryDraft = null,
+    signedLengthPolicy = null,
     candidateDraft = null,
     readerCapabilityPolicy = null,
     availableTableCount = 0,
@@ -4113,7 +4117,7 @@ function buildApiReaderMechanicalContract({
         }).minimumTables;
     const mechanicalContract = [
         buildReaderContractNotice({
-            newWriting: !paidPromptReplay && !signedRecoveryDraft,
+            newWriting: !paidPromptReplay && (!signedRecoveryDraft || !!signedLengthPolicy),
             profile: readerFormat.INTEGRATED,
             editorialProfile,
             minimumIntegratedTables,
@@ -4328,7 +4332,8 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
     const withReaderSourceTableEvidence = callback => require('./lib/reader-table-pdf-evidence')
         .withArtifacts(options.structuredArtifacts, getPaperArxivId(paper), () =>
             withReaderSourceQuoteEvidence(options.structuredArtifacts, getPaperArxivId(paper), callback));
-    const newWriting = !paidPromptReplay && !start.signedRecoveryDraft && !options.readerReplayPreparationOnly;
+    const newWriting = !paidPromptReplay && (!start.signedRecoveryDraft || !!start.signedLengthPolicy)
+        && !options.readerReplayPreparationOnly;
     const collectReaderDraftIssues = (draft, error, extra = {}) => {
         if (require('./lib/reader-authenticated-pdf-table-evidence').isSourceFailure(error)) throw error;
         return withReaderSourceTableEvidence(() => repair.collectDraftIssues(draft, error, { newWriting, sourceText: options.sourceText,
@@ -4511,6 +4516,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
     const mechanicalContractOptions = {
         paidPromptReplay,
         signedRecoveryDraft: start.signedRecoveryDraft,
+        signedLengthPolicy: start.signedLengthPolicy,
         readerCapabilityPolicy,
         availableTableCount,
         structuredArtifacts: options.structuredArtifacts,
@@ -4815,10 +4821,8 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             }
             throw error;
         }
-        if (newWriting && !recovered?.resolvedReaderCandidateReplayProof &&
-            editorialProfile === require('./lib/reader-record-format').STRUCTURED_EDITORIAL) {
-            parsed.lengthPolicy = require('./lib/reader-record-format').NEW_LENGTH_POLICY;
-        }
+        // The compiled plan, not the requested editorial profile, selects the
+        // final length rule. Historical recovery drafts retain their own header.
         return parsed;
     };
     let versionMetadataRecoveryProof = recovered?.metadataRecoveryProof || null;
@@ -6616,7 +6620,7 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
         structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
         qualityMetrics: readerResult.qualityMetrics,
         ...require('./lib/reader-candidate-chain').stageFields(readerResult, articleSha256, planSha256),
-        ...(readerResult.lengthPolicy ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
+        ...(require('./lib/reader-record-format').planLengthPolicy(readerResult.plan) ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
             readerResult.article, readerResult.plan.sections.length, sourceText) } : {}),
         ...readerIdentityFormat.stageFields(readerAuthors, readerResources),
         ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),
@@ -12113,7 +12117,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
                 qualityMetrics: readerResult.qualityMetrics,
                 ...require('./lib/reader-candidate-chain').stageFields(readerResult, targetPaper.apiReaderArticleSha256, targetPaper.apiReaderPlanSha256),
-                ...(readerResult.lengthPolicy ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
+                ...(require('./lib/reader-record-format').planLengthPolicy(readerResult.plan) ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
                     readerResult.article, readerResult.plan.sections.length, rawTextForAnalysis) } : {}),
                 ...readerIdentityFormat.stageFields(targetPaper.apiReaderAuthors, targetPaper.apiReaderResources),
                 ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),

@@ -129,7 +129,7 @@ function isAllowedReaderNarrativeNumeralIssue(issue, article = '', evidence = nu
         evidence && typeof evidence === 'object'
         && evidence.compiledPlanHeader
         && evidence.legacyNarrativeNumeralReplay !== false
-        && !require('./protocol-codec').isCurrentHeader(evidence.compiledPlanHeader, 'beginner-researcher')
+        && !require('./reader-record-format').currentNumeralEra(evidence.compiledPlanHeader)
     );
     const isSealedOrLegacyReplay = Boolean(
         evidence && typeof evidence === 'object' && (

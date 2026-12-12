@@ -101,6 +101,8 @@ test('current compiled Reader passes normal engine qualification and cannot borr
     paper.analysisManifest.contracts.apiReaderSourceBindings = rendered.plan.sourceBindingsContract;
     for (const key of protocols.flatFields) delete stage[key];
     stage.qualityMetrics = parsed.qualityMetrics;
+    stage.lengthEvidence = require('../scripts/lib/reader-contract').validateNewReaderLength(
+        rendered.article, rendered.plan.sections.length, value.sourceDetails.text);
     Object.assign(stage, protocols.stageFields(rendered.plan, parsed.qualityMetrics),
         require('../scripts/lib/reader-content-mode').fields('source-only'));
     const { contract: oldAuthor, ...authorBody } = paper.apiReaderAuthors.identity;
@@ -123,7 +125,30 @@ test('current compiled Reader passes normal engine qualification and cannot borr
     require('./reader-signed-draft-fixture').sign(paper);
     const engine = require('../scripts/analysis-engine');
     assert.equal(engine.hasValidIntegratedApiReaderRecords(paper), true);
+    const old = structuredClone(paper);
+    const oldStage = old.analysisManifest.stages.apiReaderArticle;
+    old.apiReaderPlan.schemaFingerprint = format.PRE_LENGTH_PLAN_FP;
+    oldStage.readerProtocols.article.schemaFingerprint = format.PRE_LENGTH_PLAN_FP;
+    delete oldStage.lengthEvidence;
+    require('./reader-signed-draft-fixture').sign(old);
+    assert.equal(engine.hasValidIntegratedApiReaderRecords(old), true);
+    assert.equal(format.planLengthPolicy(old.apiReaderPlan), null);
+    const cold = deep.parseApiReaderArticleResult(JSON.stringify(modern(value.draft)),
+        { ...value.options, ...format.compilationOptionsForSavedPlan(old.apiReaderPlan) });
+    assert.deepEqual(cold.plan, old.apiReaderPlan);
+    assert.equal(cold.article, old.apiReaderArticle);
     for (const mutate of [
+        p => { delete p.analysisManifest.stages.apiReaderArticle.lengthEvidence; },
+        p => {
+            const s = p.analysisManifest.stages.apiReaderArticle;
+            delete s.lengthEvidence;
+            delete s.evidenceSelectionVersion;
+            delete s.candidateTrace;
+            delete s.readerProtocols;
+        },
+        p => { p.analysisManifest.stages.apiReaderArticle.lengthEvidence.prose--; },
+        p => { p.analysisManifest.stages.apiReaderArticle.lengthEvidence.total++; },
+        p => { p.analysisManifest.stages.apiReaderArticle.lengthEvidence.policy = 'unknown'; },
         p => { p.analysisManifest.stages.apiReaderArticle.parserVersion = 'api-reader-parser-v3'; },
         p => { delete p.analysisManifest.stages.apiReaderArticle.readerProtocols; },
         p => { p.apiReaderPlan.schemaFingerprint = 'f'.repeat(64); },

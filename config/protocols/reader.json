@@ -167,7 +167,8 @@
         "figureOptionalFields": [
           "chineseCaption"
         ],
-        "sourceAuthority": "normal-authenticated-source-required"
+        "sourceAuthority": "normal-authenticated-source-required",
+        "lengthPolicy": "structured-prose-floor-v1"
       },
       "historical": [
         {
@@ -249,6 +250,37 @@
           },
           "schema": {
             "editorialProfile": "structured-pipeline-v5",
+            "header": [
+              "contract",
+              "schemaFingerprint"
+            ],
+            "fields": [
+              "readerTitle",
+              "oneSentenceThesis",
+              "conceptBridges",
+              "figurePlacements",
+              "sections",
+              "tableBindings",
+              "formulaBindings"
+            ],
+            "optionalFields": [
+              "implementationSpecs"
+            ],
+            "figureOptionalFields": [
+              "chineseCaption"
+            ],
+            "sourceAuthority": "normal-authenticated-source-required"
+          }
+        },
+        {
+          "tag": "beginner-researcher",
+          "variant": "integrated-article",
+          "header": {
+            "contract": "beginner-researcher",
+            "schemaFingerprint": "eb3176aaa90a697784216d4964678ef67f0176789578c0a653da29d7793aecef"
+          },
+          "schema": {
+            "editorialProfile": "structured-pipeline",
             "header": [
               "contract",
               "schemaFingerprint"

@@ -71,11 +71,27 @@ function stageMatches(stage, role) {
         return Boolean(field && stage?.[field] === legacy.originalHeaders[role].contract);
     } catch { return false; }
 }
-function validateBindings(contracts, stage, plan) {
+function validateLengthBinding(stage, plan, article) {
+    const policy = formats.planLengthPolicy(plan);
+    if (policy === null && !Object.hasOwn(stage, 'lengthEvidence')) return true;
+    const record = stage.lengthEvidence;
+    if ((policy !== null && policy !== formats.NEW_LENGTH_POLICY)
+        || record?.policy !== formats.NEW_LENGTH_POLICY
+        || !Number.isSafeInteger(record.sourceChars) || record.sourceChars < 0
+        || !Number.isSafeInteger(record.total) || !Number.isSafeInteger(record.prose)
+        || !Array.isArray(plan.sections) || record.sections !== plan.sections.length) return false;
+    if (article !== undefined) {
+        const measured = require('./reader-contract').validateNewReaderLength(article, plan.sections.length);
+        if (measured.total !== record.total || measured.prose !== record.prose) return false;
+    }
+    return true;
+}
+function validateBindings(contracts, stage, plan, article) {
     if (!formats.isIntegratedPlan(plan)) return false;
     try {
         const current = pipeline(stage), planHeader = formats.storedPlanHeader(plan), bound = sourceHeader(plan);
-        if (contracts?.apiReaderArticle !== planHeader.contract
+        if (!validateLengthBinding(stage, plan, article)
+            || contracts?.apiReaderArticle !== planHeader.contract
             || contracts?.apiReaderSourceBindings !== bound.contract) return false;
         return current ? equal(current.article, planHeader) && equal(current.sourceBindings, bound)
             : equal(planHeader, legacy.originalHeaders.article)

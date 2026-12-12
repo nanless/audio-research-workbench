@@ -141,6 +141,14 @@ def stored_plan_header(value):
     return codec.record_header(value['contract'], 'beginner-researcher', value.get('schemaFingerprint'))
 
 
+def plan_length_policy(plan):
+    header = stored_plan_header(plan)
+    if 'schemaFingerprint' not in header:
+        return None
+    schema = codec.declared_schema(header['contract'], 'beginner-researcher', header['schemaFingerprint'])
+    return schema.get('lengthPolicy')
+
+
 def stored_plan_format(value):
     stored_plan_header(value)
     return codec.format(value['contract'], 'beginner-researcher', value.get('schemaFingerprint'))
@@ -210,6 +218,11 @@ def validate_bindings(contracts, stage, plan):
         return False
     try:
         current, article, bound = pipeline(stage), stored_plan_header(plan), source_header(plan)
+        policy = plan_length_policy(plan)
+        if policy is not None and (policy != 'structured-prose-floor-v1'
+                                   or not isinstance(stage.get('lengthEvidence'), dict)
+                                   or stage['lengthEvidence'].get('policy') != policy):
+            return False
         if contracts.get('apiReaderArticle') != article['contract'] or contracts.get('apiReaderSourceBindings') != bound['contract']:
             return False
         return current['article'] == article and current['sourceBindings'] == bound if current is not None \

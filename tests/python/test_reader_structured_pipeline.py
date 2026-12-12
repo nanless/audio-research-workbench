@@ -46,7 +46,8 @@ def build_structured_v5_publication_paper():
     stage['readerProtocols']['article'] = codec.record_header(
         codec.contract('beginner-researcher'), 'beginner-researcher'
     )
-    return reseal_v5(paper)
+    from test_reader_record_format import bind_current_length
+    return reseal_v5(bind_current_length(paper))
 
 
 class ReaderStructuredV5PythonTests(unittest.TestCase):

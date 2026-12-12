@@ -1225,7 +1225,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
     const resourceBinding = require('./lib/reader-resource-binding');
     const legacyResourceBinding = options.legacyConferenceResourceBindings === true
         && resourceBinding.legacyConferenceResourceIdentity(paper);
-    if (!readerProtocols.validateBindings(manifest?.contracts, stage, plan)
+    if (!readerProtocols.validateBindings(manifest?.contracts, stage, plan, article)
         || stage?.status !== 'complete'
         || !require('./lib/reader-content-mode').validForSavedPlan(stage, plan)
         || typeof article !== 'string' || !article.trim()
@@ -1542,7 +1542,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         quality: readerProtocols.stageMatches(stage, 'qualityMetrics')
             && readerProtocols.isHeader(stage.qualityMetrics, 'qualityMetrics')
             && stage.qualityMetrics?.blockingIssueCount === 0,
-        source_bindings: readerProtocols.validateBindings(manifest?.contracts, stage, plan)
+        source_bindings: readerProtocols.validateBindings(manifest?.contracts, stage, plan, article)
             && plan.sourceBindingsSha256 === sourceBindingsSha256
             && stage.sourceBindingsSha256 === sourceBindingsSha256
             && stage.sourceBindingsSourceTextSha256 === paper.sourceSha256
@@ -1598,7 +1598,7 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         && readerProtocols.stageMatches(stage, 'qualityMetrics')
         && readerProtocols.isHeader(stage.qualityMetrics, 'qualityMetrics')
         && stage.qualityMetrics?.blockingIssueCount === 0
-        && readerProtocols.validateBindings(manifest?.contracts, stage, plan)
+        && readerProtocols.validateBindings(manifest?.contracts, stage, plan, article)
         && plan.sourceBindingsSha256 === sourceBindingsSha256
         && figurePersistenceValid
         && ephemeralFiguresValid

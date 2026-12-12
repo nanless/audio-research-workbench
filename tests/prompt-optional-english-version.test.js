@@ -128,7 +128,14 @@ test('new revision and structure versions retain their actual full-output reques
  const requests=[],paper={arxivId:'2610.34220',title:'Isolated output-budget boundary'};
  const callModelFn=async(_messages,maxTokens,options)=>{requests.push({stage:options.usageContext.stage,maxTokens});return analysis;};
  await checked.reviseAnalysis(paper,analysis,'evidence','evidence',{callModelFn});
- await checked.repairMissingAnalysisSections(paper,'## 评分\n5.0/10\n','evidence','evidence',{callModelFn});
+ // This request may fill missing sections, but it cannot change the existing score.
+ const scoreOnly = '## 评分\n5.0/10\n';
+ await assert.rejects(checked.repairMissingAnalysisSections(paper,scoreOnly,'evidence','evidence',{callModelFn}),
+  error=>error.code==='CONTRACT_REJECTED');
+ const matchingScore = require('../scripts/lib/analysis-section-titles').sectionRange(analysis,'评分');
+ const sparse = analysis.slice(matchingScore.start,matchingScore.end);
+ const repaired = await checked.repairMissingAnalysisSections(paper,sparse,'evidence','evidence',{callModelFn});
+ assert.equal(require('../scripts/lib/analysis-section-titles').extractAnalysisSection(repaired,'评分'),matchingScore.content);
  assert.ok(requests.some(row=>row.stage==='revision'));assert.ok(requests.some(row=>row.stage==='structureRepair'));
  assert.ok(requests.every(row=>row.maxTokens===192000));
 });

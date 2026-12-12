@@ -2516,6 +2516,9 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
             raise _H.PublishDataValidationError('读者文章的编辑计划、阶段记录、来源记录或正文缺失，或格式无效。')
         if re.search(r'\[\[FORMULA_\d+\]\]', article):
             raise _H.PublishDataValidationError('读者文章中仍有未对应原文公式的占位符。')
+        if ('lengthEvidence' not in stage and reader_formats.is_integrated_plan(plan)
+                and reader_formats.plan_length_policy(plan) is not None):
+            raise _H.PublishDataValidationError('读者计划版本要求篇幅证明，阶段记录缺少 lengthEvidence。')
         if not reader_formats.validate_bindings(contracts, stage, plan):
             raise _H.PublishDataValidationError('读者文章的表格与公式来源记录未采用 v4 规则。')
 

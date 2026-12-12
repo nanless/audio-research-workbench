@@ -3,6 +3,7 @@
 // stored plan is compiled only after all integrated-article/source checks pass;
 // a compact historical response can never be promoted by changing its header.
 const codec = require('./protocol-codec');
+const PRE_LENGTH_PLAN_FP = 'eb3176aaa90a697784216d4964678ef67f0176789578c0a653da29d7793aecef';
 const NEW_LENGTH_POLICY = 'structured-prose-floor-v1';
 const INTEGRATED = 'integrated-article';
 const COMPACT = 'compact-article';
@@ -185,13 +186,15 @@ function assertRequiredProfile(format, options = {}) {
     if (required !== undefined && format.profile !== required) throw new Error('读者文章必须符合本次完整文章要求，禁止降低格式要求');
     if (options.compileCurrent === true && format.profile !== INTEGRATED) throw new Error('旧简版文章不能转换为当前完整文章');
 }
-function compiledPlanHeader(format, { compileCurrent = false, compiledPlanHeader: targetHeader = null } = {}) {
+function compiledPlanHeader(format, { compileCurrent = false, compiledPlanHeader: targetHeader = null,
+    newWriting } = {}) {
     if (targetHeader) {
         if (format.profile !== INTEGRATED) throw new Error('旧简版文章不能转换为当前完整文章');
         return storedPlanHeader(targetHeader);
     }
     if (format.current) {
         if (format.profile !== INTEGRATED) throw new Error('旧简版文章不能转换为当前完整文章');
+        if (newWriting === false) return codec.historicalHeader('beginner-researcher', INTEGRATED, PRE_LENGTH_PLAN_FP);
         return codec.recordHeader(codec.contract('beginner-researcher'), 'beginner-researcher');
     }
     if (format.header?.contract === 'reader-draft' && format.header?.schemaFingerprint === V5_DRAFT_FP) {
@@ -221,6 +224,17 @@ function storedPlanHeader(value) {
     }
     if (!codec.hasValidHeader(value, 'beginner-researcher')) throw new Error('读者计划格式头未登记或字段混用');
     return codec.recordHeader(value.contract, 'beginner-researcher', value.schemaFingerprint);
+}
+// The signed plan and the pipeline fingerprint both identify this schema.
+function planLengthPolicy(plan) {
+    const header = storedPlanHeader(plan);
+    if (!header.schemaFingerprint) return null;
+    const schema = codec.declaredSchema(header.contract, 'beginner-researcher', header.schemaFingerprint);
+    return schema.lengthPolicy ?? null;
+}
+function currentNumeralEra(header) {
+    return codec.isCurrentHeader(header, 'beginner-researcher')
+        || (header?.contract === 'beginner-researcher' && header.schemaFingerprint === PRE_LENGTH_PLAN_FP);
 }
 function storedPlanFormat(value) { storedPlanHeader(value); return codec.format(value.contract, 'beginner-researcher', value.schemaFingerprint); }
 function planEditorialProfile(value) {
@@ -255,7 +269,7 @@ function compilationOptionsForSavedPlan(plan) {
     if (Object.hasOwn(header, 'version')) {
         return { requiredProfile: INTEGRATED, compileCurrent: false, editorialProfile: LEGACY_INTEGRATED, legacyNarrativeNumeralReplay: true };
     }
-    if (codec.isCurrentHeader(header, 'beginner-researcher')) {
+    if (currentNumeralEra(header)) {
         return { requiredProfile: INTEGRATED, compileCurrent: true, editorialProfile: STRUCTURED_EDITORIAL, compiledPlanHeader: header };
     }
     if (header.contract === 'beginner-researcher' && header.schemaFingerprint === V5_PLAN_FP) {
@@ -273,7 +287,7 @@ function draftHeaderForSavedPlan(plan) {
     compilationOptionsForSavedPlan(plan);
     const header = storedPlanHeader(plan);
     if (Object.hasOwn(header, 'version')) return codec.historicalHeader('reader-draft', INTEGRATED, null);
-    if (codec.isCurrentHeader(header, 'beginner-researcher')) {
+    if (currentNumeralEra(header)) {
         return codec.recordHeader(codec.contract('reader-draft'), 'reader-draft');
     }
     if (header.contract === 'beginner-researcher' && header.schemaFingerprint === V5_PLAN_FP) {
@@ -287,7 +301,7 @@ function draftHeaderForSavedPlan(plan) {
     }
     throw new Error('原稳定格式尚无对应冷重放编译器');
 }
-module.exports = { NEW_LENGTH_POLICY, INTEGRATED, COMPACT, STRUCTURED_EDITORIAL, STRUCTURED_V5_EDITORIAL, HISTORICAL_STRUCTURED_EDITORIALS, COHESIVE_EDITORIAL, LEGACY_INTEGRATED,
+module.exports = { NEW_LENGTH_POLICY, PRE_LENGTH_PLAN_FP, planLengthPolicy, currentNumeralEra, INTEGRATED, COMPACT, STRUCTURED_EDITORIAL, STRUCTURED_V5_EDITORIAL, HISTORICAL_STRUCTURED_EDITORIALS, COHESIVE_EDITORIAL, LEGACY_INTEGRATED,
     OLD_DRAFT_FP, OLD_PLAN_FP, V4_DRAFT_FP, V4_PLAN_FP, V5_DRAFT_FP, V5_PLAN_FP, DRAFT_FIELDS, STRUCTURED_OPTIONAL_DRAFT_FIELDS,
     IMPLEMENTATION_SPEC_KEYS, OPTIONAL_IMPLEMENTATION_SPEC_KEYS, isStructuredEditorial, isCohesiveEditorial, isModernEditorialProfile,
     draftFormat, hexEditDistanceIsOne, normalizeCurrentDraftFingerprintTypo, isIntegratedDraft, draftFields, profileForOptions, assertRequiredProfile, compiledPlanHeader,

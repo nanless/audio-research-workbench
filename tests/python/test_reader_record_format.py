@@ -65,13 +65,36 @@ def historical_fp_paper(original):
     )
 
 
+def bind_current_length(paper):
+    from reader_display_rules import count_length
+    # Exercise publication against a full-size source article. Keep the
+    # short legacy fixture unchanged for the pre-policy replay checks.
+    sections = paper['apiReaderPlan']['sections']
+    article = paper['apiReaderArticle']
+    for section in sections:
+        heading = '### ' + section['heading']
+        paragraphs = [
+            f'针对{section["heading"]}，固定{condition}，沿声学输入、特征处理、输出比较与误差来源，'
+            f'分别记录{measurement}。只有输入和评测条件一致，才可将两条曲线的差异归因于方法本身。'
+            for condition in ('训练样本', '说话人划分', '评测环境')
+            for measurement in ('信号强度', '背景噪声', '采样窗口', '相邻帧的变化')
+        ]
+        article = article.replace(heading + '\n', heading + '\n\n' + '\n\n'.join(paragraphs) + '\n', 1)
+    total, prose = count_length(article)
+    paper['apiReaderArticle'] = article
+    paper['analysisManifest']['stages']['apiReaderArticle']['lengthEvidence'] = {
+        'policy': 'structured-prose-floor-v1', 'total': total, 'prose': prose,
+        'sections': len(sections), 'sourceChars': 16450,
+    }
+    return reseal_llm_api_reader_fixture(paper)
+
+
 def current_paper(original):
-    return _upgrade_paper_protocols(
+    return bind_current_length(_upgrade_paper_protocols(
         original,
         plan_header=codec.record_header(codec.contract('beginner-researcher'), 'beginner-researcher'),
         cohesive_sections=True,
-    )
-
+    ))
 
 class ReaderRecordFormatTest(unittest.TestCase):
     def test_original_and_current_full_publication_reader_keep_same_content_and_actual_headers(self):
@@ -95,6 +118,29 @@ class ReaderRecordFormatTest(unittest.TestCase):
         self.assertNotIn('schemaFingerprint', original['resourceIdentityProof'])
         self.assertEqual(current['authorIdentityProof']['schemaFingerprint'], codec.schema_fingerprint('api-reader-author-identity'))
         self.assertEqual(current['resourceIdentityProof']['schemaFingerprint'], codec.schema_fingerprint('api-reader-resource-identity'))
+
+    def test_signed_plan_requires_length_without_optional_markers(self):
+        old_header = codec.historical_header('beginner-researcher', formats.INTEGRATED,
+            'eb3176aaa90a697784216d4964678ef67f0176789578c0a653da29d7793aecef')
+        old = _upgrade_paper_protocols(llm_api_publication_fixture(),
+                                       plan_header=old_header, cohesive_sections=True)
+        self.assertIsNone(formats.plan_length_policy(old['apiReaderPlan']))
+        self.assertNotIn('lengthEvidence', old['analysisManifest']['stages']['apiReaderArticle'])
+        self.assertEqual(pub._api_reader_payload(old)['schemaFingerprint'], old_header['schemaFingerprint'])
+        paper = current_paper(llm_api_publication_fixture())
+        stage = paper['analysisManifest']['stages']['apiReaderArticle']
+        self.assertEqual(formats.plan_length_policy(paper['apiReaderPlan']), 'structured-prose-floor-v1')
+        pub._api_reader_payload(paper)
+        for field in ('lengthEvidence', 'candidateTrace', 'evidenceSelectionVersion'):
+            stage.pop(field, None)
+        with self.assertRaisesRegex(pub.PublishDataValidationError, 'lengthEvidence'):
+            pub._validate_api_reader_source_bindings(paper)
+        with self.assertRaises(pub.PublishDataValidationError):
+            pub._api_reader_payload(paper)
+        paper['apiReaderPlan'].update(old_header)
+        reseal_llm_api_reader_fixture(paper)
+        with self.assertRaises(pub.PublishDataValidationError):
+            pub._api_reader_payload_uncached(paper)
 
     def test_current_unknown_or_mixed_header_and_changed_source_cannot_fall_back_to_original(self):
         paper = current_paper(llm_api_publication_fixture())
