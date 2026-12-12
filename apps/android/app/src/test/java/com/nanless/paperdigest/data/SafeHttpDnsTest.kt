@@ -29,6 +29,28 @@ class SafeHttpDnsTest {
         }
         assertEquals(listOf(public), SafeHttp.PublicDns(false, answers(public)).lookup("published.example.invalid"))
     }
+    @Test fun pairedPublisherVpnReturnsOnlyTheExistingIpv4Route() {
+        val host = "nanless.github.io"
+        val v4 = ip(198, 18, 0, 131)
+        val v6 = InetAddress.getByName("2001:2::83")
+        val mismatch = InetAddress.getByName("2001:2::84")
+        fun lookup(vararg ips: InetAddress) =
+            SafeHttp.PublicDns(false, answers(*ips), publisherOnly = true).lookup(host)
+        assertEquals(listOf(v4), lookup(v4, v6))
+        assertEquals(listOf(v4), lookup(v6, v4))
+        val high = ip(198, 19, 255, 254)
+        assertEquals(listOf(high), lookup(high, InetAddress.getByName("2001:2::1:fffe")))
+        for (other in listOf(mismatch, ip(127,0,0,1), ip(10,0,0,1), InetAddress.getByName("::1"))) {
+            assertThrows(UnknownHostException::class.java) { lookup(v4, other) }
+            assertThrows(UnknownHostException::class.java) { lookup(v4, v6, other) }
+        }
+        assertThrows(UnknownHostException::class.java) { lookup(v6) }
+        assertThrows(UnknownHostException::class.java) { lookup(ip(1,1,1,1), v6) }
+        assertThrows(UnknownHostException::class.java) { SafeHttp.PublicDns(false, answers(v4,v6)).lookup(host) }
+        assertThrows(UnknownHostException::class.java) {
+            SafeHttp.PublicDns(false, answers(v4,v6), publisherOnly=true).lookup("other.example.invalid")
+        }
+    }
     @Test fun onlyTheDedicatedPublisherClientAcceptsSyntheticRoutesForItsFixedHost() {
         val fakeIp = ip(198, 18, 0, 15)
         val publisher = "nanless.github.io"

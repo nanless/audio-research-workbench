@@ -64,6 +64,24 @@ class SafeHttp private constructor(
                 }
                 return addresses
             }
+            // Some dual-stack VPNs also return a benchmark IPv6 address with
+            // exactly the same allocation offset as the publisher's synthetic IPv4.
+            // Never connect to that IPv6 address. Any other mixed answer still fails.
+            if (publisherOnly && normalized == "nanless.github.io" && addresses.size == 2) {
+                val route = addresses.singleOrNull { allowsSyntheticFakeIp(normalized, it) }
+                val companion = addresses.singleOrNull { it.address.size == 16 }
+                if (route != null && companion != null) {
+                    val v4 = route.address
+                    val paired = ByteArray(16)
+                    paired[0] = 0x20
+                    paired[1] = 0x01
+                    paired[3] = 0x02
+                    paired[13] = (v4[1].toInt() and 1).toByte()
+                    paired[14] = v4[2]
+                    paired[15] = v4[3]
+                    if (paired.contentEquals(companion.address)) return listOf(route)
+                }
+            }
             if (!(localModel && normalized in LOOPBACK_HOSTS) &&
                 (addresses.isEmpty() || !addresses.all { isPublic(it) || allowsSyntheticFakeIp(normalized, it) })) {
                 // OkHttp treats unchecked DNS exceptions as programming errors and rethrows them
