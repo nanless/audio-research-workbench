@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'full-fetch-final-sync-')));
 const config = require('../../scripts/config');
 const crypto = require('node:crypto');
+const { buildPdf } = require('../helpers/conference-extraction-fixture');
 // 两类来源目录也使用临时路径，测试不读取或写入正式来源。
 config.FILES.dailyFreshSourceRunsDir = path.join(folder, 'runtime/daily-fresh-source-runs');
 config.FILES.freshArxivFetchedSourcesDir = path.join(folder, 'runtime/fresh-arxiv-fetched-sources');
@@ -26,7 +27,7 @@ config.FILTER_CONFIG.batchSize = 1;
 config.ANALYSIS_CONFIG.concurrency = 10;
 config.FILTER_CONFIG.delayBetweenBatchesMs = 0;
 Math.random = () => 0;
-const ids = ['2610.90011', '2610.90012', '2610.90013'];
+const ids = ['2610.90011v1', '2610.90012v1', '2610.90013v1'];
 const utils = require('../../scripts/utils');
 const requests = [];
 utils.requestLlmJson = async (url, endpoint, model, body) => {
@@ -67,7 +68,8 @@ daily.captureDailyFreshSources = async (plan, options = {}) => {
         ...options,
         capture: sourceOptions => require('../../scripts/lib/fresh-arxiv-rewrite-source')
             .captureFreshArxivRewriteSource(sourceOptions, {
-                fetchText: async id => {
+                fetchText: async (id, { dailyCandidate }) => {
+                    assert.equal(dailyCandidate, `${id}v1`);
                     const text = (`Official local method and result for ${id}. `).repeat(160);
                     const artifacts = {
                         version: 1, source: 'html', flattenedTextSha256: sha(text),
@@ -75,16 +77,20 @@ daily.captureDailyFreshSources = async (plan, options = {}) => {
                     };
                     artifacts.payloadSha256 = sha(JSON.stringify(artifacts));
                     return {
-                        text, source: 'html', sourceId: `${id}v1`,
+                        text, source: 'html', sourceId: `${id}v1`, htmlIdEvidence: `${id}v1`,
                         url: `https://arxiv.org/html/${id}v1`, fetchedAt: new Date().toISOString(),
                         imageInfos: [], structuredArtifacts: artifacts, readerAuthors: { authors: [] },
                         htmlAvailability: 'available', htmlAttempts: 1, warnings: []
                     };
                 },
-                fetchPdf: async id => ({
-                    bytes: Buffer.from(`%PDF-1.7\n${id}\n%%EOF\n`),
-                    url: `https://arxiv.org/pdf/${id}.pdf`, fetchedAt: new Date().toISOString()
-                })
+                fetchPdf: async (id, { dailyCandidate, preferredSourceId }) => {
+                    assert.equal(dailyCandidate, `${id}v1`);
+                    assert.equal(preferredSourceId, dailyCandidate);
+                    return {
+                        bytes: buildPdf(`arXiv:${id}v1 [cs.SD]`, 1),
+                        url: `https://arxiv.org/pdf/${id}v1.pdf`, fetchedAt: new Date().toISOString()
+                    };
+                }
             })
     });
 };

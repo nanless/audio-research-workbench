@@ -48,7 +48,9 @@ for (const key of ['rawCandidates', 'filteredPapers', 'filterDecisions', 'fetchC
 config.FILES.dailyFreshSourceRunsDir = path.join(folder, 'runtime/daily-fresh-source-runs');
 config.FILES.freshArxivFetchedSourcesDir = path.join(folder, 'runtime/fresh-arxiv-fetched-sources');
 config.FILTER_CONFIG.keywordPrefilterEnabled = true;
-config.FILTER_CONFIG.batchSize = 5;
+// 保持五路本地请求。每 50 条保存一次完整快照，避免反复写入 3746 条关键词决定。
+config.FILTER_CONFIG.concurrency = 5;
+config.FILTER_CONFIG.batchSize = 50;
 config.FILTER_CONFIG.delayBetweenBatchesMs = 0;
 Math.random = () => 0;
 // 来源已被本地回调替代，跳过类别间的真实网络等待；不改变操作锁的超时。
@@ -58,6 +60,12 @@ global.setTimeout = (callback, milliseconds, ...args) => originalSetTimeout(call
 const versions = require('../../scripts/lib/prompt-contracts');
 const newPromptPath = versions.LLM_FILTER_PROMPT_PATH;
 const oldPromptPath = 'prompts/filter-v3.md';
+// 本夹具固定一个已退役的 Git 对象。每轮前后由正式读取器核验，逐篇仍走真实渲染与比对。
+const evidence = require('../../scripts/lib/prompt-evidence');
+const readEvidence = evidence.readPromptEvidenceBytes;
+const oldBytes = readEvidence(oldPromptPath);
+evidence.readPromptEvidenceBytes = (name, options) =>
+    name === oldPromptPath && options === undefined ? Buffer.from(oldBytes) : readEvidence(name, options);
 versions.LLM_FILTER_PROMPT_PATH = oldPromptPath;
 const utils = require('../../scripts/utils');
 const papers = Array.from({ length: 4171 }, (_, index) => ({ arxivId: `2610.${10000 + index}`,
@@ -111,6 +119,7 @@ const options = { date: utils.getBeijingDateString(), lockTarget: path.join(fold
 async function main() {
     try {
         await assert.rejects(pipeline.fullFetch(options), error => error === stop);
+        assert.deepEqual(readEvidence(oldPromptPath), oldBytes);
         assert.equal(requests.length, 425);
         assert.equal(arxivCalls, config.ARXIV_CATEGORIES.length);
         assert.equal(hfCalls, 1);
@@ -140,9 +149,10 @@ async function main() {
             pipeline = require('../../scripts/full-fetch');
         }
         await assert.rejects(pipeline.fullFetch(options), error => error === stop);
+        assert.deepEqual(readEvidence(oldPromptPath), oldBytes);
         const final = JSON.parse(fs.readFileSync(decisionFile));
         assert.deepEqual([...requests].sort(), (scenario === 'changed' ? papers.slice(0, 425).map(paper => paper.arxivId) : missing).sort());
-        assert.equal(arxivCalls, 0, '正常续筛选不得重新抓取七个分类');
+        assert.equal(arxivCalls, 0, '正常续筛选不得重新抓取任何分类');
         assert.equal(hfCalls, 0, '正常续筛选不得重新抓取精选来源');
         for (const [key, bytes] of originalSources) assert.deepEqual(fs.readFileSync(config.FILES[key]), bytes);
         assert.equal(Object.keys(final.decisions).length, 4171);
