@@ -1123,12 +1123,14 @@ test('会议 Reader 的资源检查能区分明确的拒绝、数据集仓库和
 });
 
 test('第二轮审查有噪声时，多轮评分的共识仍然可以复核', () => {
+    const { scoringResolutionHeader } = require('../scripts/lib/scoring-stability');
     const hash = 'a'.repeat(64);
     const stage = {
         stabilityWarning: true,
         finalScore: 7.2, auditSha256: hash,
         stabilityResolution: {
-            ...require('../scripts/lib/protocol-codec').recordHeader(deep.SCORING_STABILITY_RESOLUTION_CONTRACT, deep.SCORING_STABILITY_RESOLUTION_CONTRACT),
+            // 旧版只保存最接近的一对分数与第三审结果，没有逐轮记录。
+            ...scoringResolutionHeader(false),
             status: 'resolved',
             method: 'multi_pass_consensus',
             firstAuditScore: 7, secondAuditScore: 7.2, thirdAuditScore: 7.2,
@@ -1138,6 +1140,9 @@ test('第二轮审查有噪声时，多轮评分的共识仍然可以复核', ()
         }
     };
     assert.equal(deep.scoringStabilityResolutionIsValid(stage), true);
+    const missingHistory = structuredClone(stage);
+    Object.assign(missingHistory.stabilityResolution, scoringResolutionHeader(true));
+    assert.equal(deep.scoringStabilityResolutionIsValid(missingHistory), false);
     const incomplete = structuredClone(stage);
     delete incomplete.stabilityResolution.thirdAuditSha256;
     assert.equal(deep.scoringStabilityResolutionIsValid(incomplete), false);

@@ -36,6 +36,15 @@ function prepareReplay(paper, previousIdentity, latestIdentity, structuralAnalys
         return null;
     }
     if (!equal(sourceAndAuthorResources(original), sourceAndAuthorResources(latestIdentity))) return null;
+    if (stage.stabilityResolution?.history) {
+        const { publicationFacts } = require('./resource-publication');
+        for (const item of latestIdentity.resources.filter(r => r.type === 'third_party')) {
+            if (item.origin !== 'paper_source') return null;
+            const facts = publicationFacts(item, [], { sourceText, sourceSha256: sha(sourceText),
+                paperId: paper.arxivId || paper.id });
+            if (facts.attribution?.rejectThirdPartyReplay !== false) return null;
+        }
+    }
     const analysis = helpers.apply(structuralAnalysis, original);
     if (sha(analysis) !== stage.scoringInputSha256
         || sha(helpers.evidence(analysis, sourceText)) !== stage.evidenceSha256) return null;

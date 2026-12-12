@@ -1,8 +1,33 @@
 {
   "protocols": [
     {
+      "name": "scoring-pass-history",
+      "currentVariant": "chronological-audits",
+      "currentSchema": {
+        "bindings": [
+          "eventId",
+          "inputSha256",
+          "outputTextSha256",
+          "evidenceSha256",
+          "before",
+          "audit",
+          "auditSha256"
+        ],
+        "selection": "zero-based-closest-pair-later-pass",
+        "thresholdTenths": [
+          60,
+          70,
+          75,
+          80,
+          85
+        ],
+        "authority": "proof-only-no-budget-or-source-grant"
+      },
+      "historical": []
+    },
+    {
       "name": "api-scoring-stability-resolution",
-      "currentVariant": "bounded-audit-consensus",
+      "currentVariant": "chronological-audit-consensus",
       "currentSchema": {
         "methods": [
           "second_pass_consensus",
@@ -16,12 +41,37 @@
           "selected-score",
           "actual-attempts"
         ],
-        "authority": "proof-only-no-budget-or-source-grant"
+        "authority": "proof-only-no-budget-or-source-grant",
+        "history": "scoring-pass-history",
+        "selection": "ordered-pair-with-full-audit"
       },
       "historical": [
         {
           "tag": "api-scoring-stability-resolution-v1",
           "variant": "bounded-audit-consensus"
+        },
+        {
+          "tag": "api-scoring-stability-resolution",
+          "variant": "bounded-audit-consensus",
+          "header": {
+            "contract": "api-scoring-stability-resolution",
+            "schemaFingerprint": "a614bf127e48a1de2364b1fbf62a71d471b23a4b4d32d93f610e51c2a0759e18"
+          },
+          "schema": {
+            "methods": [
+              "second_pass_consensus",
+              "multi_pass_consensus"
+            ],
+            "consensusTolerance": "0.3",
+            "stabilityThreshold": "0.5",
+            "maxAuditPasses": 3,
+            "bindings": [
+              "original-audit-sha256",
+              "selected-score",
+              "actual-attempts"
+            ],
+            "authority": "proof-only-no-budget-or-source-grant"
+          }
         }
       ]
     },

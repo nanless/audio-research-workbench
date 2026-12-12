@@ -62,6 +62,19 @@
     "anchors": [0.0, 1.5, 3.0, 6.0, 8.0, 10.0],
     "releasedThreshold": 6.0
   },
+  "publicationPolicy": {
+    "anchors": {"none": 0, "demo": 1.5, "promise": 3, "partial": 6, "missingDocs": 8, "complete": 10},
+    "requiredAlternatives": {
+      "方法研究": [["code", "model"]],
+      "系统技术报告": [["code", "model"]],
+      "模型报告": [["code", "model"]],
+      "数据集与基准": [["dataset", "code"]],
+      "综述": [["code"], ["dataset"]],
+      "理论研究": [["code"], ["dataset"]],
+      "应用研究": [["code", "model"]]
+    },
+    "documentation": ["installation", "inference", "fineTuning"]
+  },
   "dimensionDisplayOrder": [
     "innovation",
     "technicalRigor",

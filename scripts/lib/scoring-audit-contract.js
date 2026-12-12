@@ -317,7 +317,9 @@ function validateEvidenceClaimList(items, fieldName, minLen, maxLen, allowedEvid
 function parseScoringAuditResult(raw, allowedEvidenceIds = null, options = {}) {
     let parsed;
     try {
-        parsed = JSON.parse(extractJsonObjectText(raw));
+        parsed = options.strictResponse
+            ? require('./strict-json').strictJson(Buffer.from(String(raw)), '评分审计')
+            : JSON.parse(extractJsonObjectText(raw));
     } catch (error) {
         throw new Error(`评分审计 JSON 无法解析: ${error.message}`);
     }
@@ -439,6 +441,8 @@ function parseScoringAuditResult(raw, allowedEvidenceIds = null, options = {}) {
         if (typeof item.score !== 'number' || !Number.isFinite(item.score)) {
             throw new Error(`评分审计维度 ${spec.key} score 必须是有限数字`);
         }
+        if (options.strictResponse && (item.score < 0 || item.score > spec.max ||
+            !Number.isInteger(item.score * 10))) throw new Error('评分审计原始分数越界或超过一位小数');
         if (!Number.isInteger(Math.round(item.score * 1000) / 100)) {
             throw new Error(`评分审计维度 ${spec.key} score 最多一位小数`);
         }
@@ -928,6 +932,14 @@ function validateScoringAuditAgainstAnalysis(analysis, audit, verifiedResourceId
         verifiedAvailableTypes = new Set(verifiedResourceIdentity.resources
             .filter(item => item?.availability === 'available')
             .map(item => item.type));
+    }
+    if (isUnified && options?.publicationPolicy === 'verified-files') {
+        const openSource = require('./publication-score').publicationScore(
+            audit.documentType, verifiedResourceIdentity, sourceEvidence, artifactProbes,
+            sourceReleasePromise(sourceEvidence, verifiedResourceIdentity), validRepositoryDocumentationEvidence);
+        return applyScoringEvidenceCaps(recalculateScoringAudit({
+            ...audit, dimensions: { ...audit.dimensions, openSource }
+        }));
     }
     const hasReleasedArtifact = verifiedAvailableTypes
         ? ['code', 'model', 'dataset'].some(type => verifiedAvailableTypes.has(type))

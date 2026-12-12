@@ -114,8 +114,7 @@ module.exports.createScoringReplaySampleStage = function(sample) {
  evidenceSha256:crypto.createHash('sha256').update(evidence).digest('hex'),
  ...scoringFormat.currentStageFields(),
  ...(resolveAuxiliaryRequestPolicy('scoringAudit')?{auxiliaryRequestPolicy:resolveAuxiliaryRequestPolicy('scoringAudit')} : {}),
- stabilityResolution:{...require('./lib/protocol-codec').recordHeader('api-scoring-stability-resolution',
- 'api-scoring-stability-resolution'),status:'not_required',threshold:SCORING_STABILITY_THRESHOLD},
+ stabilityResolution:{...require('./lib/scoring-stability').scoringResolutionHeader(false),status:'not_required',threshold:SCORING_STABILITY_THRESHOLD},
  audit,auditSha256:stableFingerprint(audit),outputAnalysisSha256:crypto.createHash('sha256').update(sample.output).digest('hex')};
 };
 module.exports.executeScoringReplaySample = async function(paper, rawTextForAnalysis, latestIdentity) {

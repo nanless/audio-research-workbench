@@ -141,7 +141,10 @@ function verifyScoring(paper, receipt, source) {
         reject('当前模型、提示词、预算、反馈或完整评分指纹改变');
     const allowed = new Set([...evidence.matchAll(/^\[([A-Z][A-Z0-9_/-]*)\]/gm)].map(match => match[1]));
     const normalized = deep.validateScoringAuditAgainstAnalysis(receipt.inputAnalysis,
-        stage.audit, paper.apiReaderResources, source.text, scoringEvidenceOpts);
+        stage.stabilityResolution?.history
+            ? stage.stabilityResolution.history.rows[stage.stabilityResolution.history.selected].before : stage.audit,
+        paper.apiReaderResources, source.text, { ...scoringEvidenceOpts,
+            publicationPolicy: stage.stabilityResolution?.history?.rows[stage.stabilityResolution.history.selected]?.publicationPolicy });
     const audit = { ...deep.revalidateScoringAudit(normalized, allowed),
         ...(Array.isArray(normalized.capsApplied) ? { capsApplied: normalized.capsApplied } : {}) };
     if (stable(audit) !== stage.auditSha256 || deep.applyScoringAuditResult(receipt.inputAnalysis, audit) !== paper.analysis)

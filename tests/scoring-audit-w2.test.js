@@ -231,3 +231,15 @@ describe('PC-P1-6 + NEW-P1-5: scoring-audit-contract precision & guardrails', ()
         );
     });
 });
+
+it('新评分拒绝重复键和越界原值，旧回读使用原数值协议', () => {
+    const raw = JSON.stringify(makePayload());
+    const parse = text => scoring.parseScoringAuditResult(text, ALLOWED, {strictResponse:true});
+    assert.equal(parse(raw).documentType,'方法研究');
+    assert.throws(()=>parse(raw.replace('"score":7.5','"score":1,"score":7.5')),/重复/);
+    for (const value of ['7.0004','-0.0004','10.0004']) {
+        const changed = raw.replace('"score":7.5','"score":'+value);
+        assert.throws(()=>parse(changed), /越界|一位小数/);
+    }
+    assert.equal(parse(raw.replace('"score":7.5','"score":10')).dimensions.innovation.score,10);
+});

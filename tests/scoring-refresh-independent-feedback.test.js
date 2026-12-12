@@ -222,7 +222,10 @@ test('独立评分刷新保留真实原输入快照且无反馈恢复零请求',
         const child = cp.spawn(process.execPath, [
             'tests/refresh-fact-child.cjs'
         ], {
-            cwd: testWorkspace
+            cwd: testWorkspace,
+            // The child has its own copied workspace and a loopback-only test
+            // endpoint. Let the ordinary usage writer record actual responses there.
+            env: { ...process.env, NODE_TEST_CONTEXT: '' }
         });
         let stdout = '';
         let stderr = '';

@@ -18,7 +18,17 @@ function compile(source, filename) {
 }
 const source = fs.readFileSync(path.join(ROOT, 'scripts/deep-analyzer.js'), 'utf8');
 const offlineDeep = compile(source + `\nmodule.exports.offlineLeaves = (model, reader) => {
-    callModel = model; refreshApiReaderArticleFromSource = reader;
+    callModel = async (messages, maxTokens, options) => {
+        const outputText = await model(messages, maxTokens, options);
+        // The synthetic transport bypasses requestLlmJson. Persist its real returned
+        // bytes in a private fixture ledger so audit capture and replay run normally.
+        require('./lib/llm-usage').recordLlmUsage({
+            protocol:'openai_responses', model:'offline-fixture', request:{messages,maxTokens},
+            response:{status:'completed'}, outputText, statusCode:200, context:options.usageContext
+        }, {directory:module.exports.fixtureLedger,shardByDate:false});
+        return outputText;
+    };
+    refreshApiReaderArticleFromSource = reader;
 };`, path.join(ROOT, 'scripts/deep-analyzer.js'));
 const entry = baselineEntry
     ? compile(cp.execFileSync('git', ['show', 'aa361ec4:scripts/refresh-api-reader.js'], { cwd: ROOT, encoding: 'utf8' }),
@@ -83,6 +93,9 @@ function installSyntheticReader(paper, source) {
 }
 async function setup(t) {
     const f = await fixtures.fixture(t), before = f.read(), id = before.papers[0].arxivId;
+    const ledger = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'scoring-fixture-'));
+    offlineDeep.fixtureLedger = ledger;
+    t.after(()=>fs.rmSync(ledger,{recursive:true,force:true}));
     const oldRecovery = Config.FILES.dailyScoringRefreshRecoveryDir;
     Config.FILES.dailyScoringRefreshRecoveryDir = path.join(path.dirname(Config.FILES.deepAnalysisResult), 'score-recovery');
     t.after(() => { Config.FILES.dailyScoringRefreshRecoveryDir = oldRecovery; });

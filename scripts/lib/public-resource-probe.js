@@ -11,6 +11,7 @@ const {
     normalizeAnalysisSectionTitle,
     analysisSectionTitlePattern,
     analysisSectionHeadings,
+    sectionRange,
     extractAnalysisSection,
     getPaperEvaluationHeadingIssue
 } = require('./analysis-section-titles.js');
@@ -78,6 +79,12 @@ function contractRejectedError(message) {
 }
 
 function findSectionBounds(analysis, title) {
+    const range = sectionRange(analysis, title);
+    if (range) {
+        // Preserve the separator before the next heading in the exterior proof.
+        const end = range.end < analysis.length && range.raw.endsWith('\n') ? range.end - 1 : range.end;
+        return { start: range.start, contentStart: range.contentStart, end };
+    }
     if (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE) {
         if (getPaperEvaluationHeadingIssue(analysis)) return null;
         const headings = analysisSectionHeadings(analysis);
@@ -103,6 +110,8 @@ function findSectionBounds(analysis, title) {
 
 function extractSectionByTitle(analysis, title, followingTitles = []) {
     if (!analysis) return '';
+    const range = sectionRange(analysis, title);
+    if (range) return range.content;
     if (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE) {
         return extractAnalysisSection(analysis, title);
     }
@@ -145,6 +154,13 @@ function mergeSectionByTitle(analysis, title, newContent) {
         if (issue) throw contractRejectedError(issue);
     }
     const cleanContent = normalizeSectionContent(title, newContent);
+    const range = sectionRange(analysis, title);
+    if (range) {
+        const eol = analysis.slice(range.start, range.contentStart).endsWith('\r\n') ? '\r\n' : '\n';
+        const leader = analysis[range.contentStart - 1] === '\n' ? '' : eol;
+        const separator = range.raw.match(/(?:\r?\n[ \t]*)+$/)?.[0] || (range.end < analysis.length ? eol + eol : '');
+        return analysis.slice(0, range.contentStart) + leader + cleanContent + separator + analysis.slice(range.end);
+    }
     if (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE) {
         const bounds = findSectionBounds(analysis, title);
         if (bounds) {
@@ -4122,6 +4138,7 @@ function syncResourceFieldsFromOpenSource(analysis, openSourceText) {
 }
 
 module.exports = {
+    publicationFacts: require('./resource-publication').publicationFacts,
     API_READER_RESOURCE_IDENTITY_CONTRACT,
     REPOSITORY_DOCUMENTATION_EVIDENCE_CONTRACT,
     recoverySha256,

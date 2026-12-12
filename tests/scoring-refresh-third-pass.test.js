@@ -190,7 +190,10 @@ test(`评分维护按真实输入触发三次共识并保留来源反馈（缓�
         const child = cp.spawn(process.execPath, [
             'tests/refresh-fact-child.cjs'
         ], {
-            cwd: testWorkspace
+            cwd: testWorkspace,
+            // The child has its own copied workspace and a loopback-only test
+            // endpoint. Let the ordinary usage writer record actual responses there.
+            env: { ...process.env, NODE_TEST_CONTEXT: '' }
         });
         let stdout = '';
         let stderr = '';
