@@ -411,6 +411,8 @@ function importConferenceSourcesFromStaging({ stagingHandle, sourceRoot, cacheRo
         staged = stagingApi.stagingHandleSnapshot(stagingHandle, { replay });
     }
     catch (error) { throw fail(`requires an authenticated staging handle: ${error.message}`); }
+    if (staged.activityPlan) require('./conference-activities').assertSelected(staged.activityPlan,
+        staged.importManifest.members.map(m=>m.identity.value));
     const result = importConferenceSources({ manifest: staged.importManifest, sourceRoot, cacheRoot, updatedAt, apply });
     return { ...result, stagingBinding: {
         filterPolicySha256: staged.receipt.selection.filterPolicySha256,

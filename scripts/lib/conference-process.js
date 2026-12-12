@@ -1,4 +1,5 @@
 'use strict';
+const timing = require('./conference-timing');
 
 // 统一管理新获取的官方会议论文。论文只有完成分析凭证核验、生成页面清单，
 // 并将两份记录写入进程检查点后，才算完成；不再分别运行彼此独立的分析入口。
@@ -917,53 +918,65 @@ function formatSealedSourceResult(member, names, upgradedFrom, snapshot) {
             artifactsSha256: snapshot.artifacts.sha256, pdfSha256: snapshot.pdf.sha256 } };
 }
 function sealOneSource(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
-    const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
-        context, member, deps, createdAt, { replay: suppliedReplay }
-    );
-    if (!hadReceipt) {
-        deps.execFileSync('bash', [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
-            '--apply', '--manifest', names.request], { cwd: path.join(__dirname, '..', '..'), stdio: 'pipe', timeout: 300_000 });
-    }
-    const snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
-        { replay: !hadReceipt || replayExisting }));
-    return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+    const data = { paperId: member.paperId, sink: deps.onConferenceTiming };
+    return timing.measureSync('source_extract', () => {
+        const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
+            context, member, deps, createdAt, { replay: suppliedReplay }
+        );
+        data.cache = hadReceipt ? 'warm' : 'cold';
+        if (!hadReceipt) {
+            deps.execFileSync('bash', [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
+                '--apply', '--manifest', names.request], { cwd: path.join(__dirname, '..', '..'), stdio: 'pipe', timeout: 300_000 });
+        }
+        const snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
+            { replay: !hadReceipt || replayExisting }));
+        data.pages = snapshot.pageCount;
+        data.pdfSha256 = snapshot.pdf.sha256;
+        return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+    }, data);
 }
 async function sealOneSourceAsync(context, member, deps, createdAt, { replayExisting = true, replay: suppliedReplay = null } = {}) {
-    const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
-        context, member, deps, createdAt, { replay: suppliedReplay }
-    );
-    const defaultExtractionModule = require('./conference-extraction-receipt.js');
-    const customExecFile = typeof deps.execFile === 'function' ? deps.execFile : null;
-    const useAsyncSubprocess = Boolean(customExecFile || !deps.execFileSync || deps.execFileSync === execFileSync);
-    const execFileFn = customExecFile || execFile;
-    if (!hadReceipt) {
-        const applyArgs = [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
-            '--apply', '--manifest', names.request];
-        const applyOpts = { cwd: path.join(__dirname, '..', '..'), maxBuffer: 8 * 1024 * 1024, timeout: 300_000 };
-        if (useAsyncSubprocess) {
-            await execFilePromise(execFileFn, 'bash', applyArgs, applyOpts);
-        } else {
-            deps.execFileSync('bash', applyArgs, { cwd: applyOpts.cwd, stdio: 'pipe', timeout: applyOpts.timeout });
-        }
-    }
-    const needReplay = !hadReceipt || replayExisting;
-    let snapshot;
-    if (needReplay && useAsyncSubprocess && extraction === defaultExtractionModule) {
-        const verified = await verifyWithPinnedPythonAsync(root, names.request, execFileFn);
-        const boundSnapshot = extraction.extractionHandleSnapshot(
-            extraction.loadExtractionHandle(root, names.receipt, { replay: false })
+    const data = { paperId: member.paperId, sink: deps.onConferenceTiming };
+    return timing.measure('source_extract', async () => {
+        const { extraction, names, root, hadReceipt, upgradedFrom } = prepareOneSourceExtraction(
+            context, member, deps, createdAt, { replay: suppliedReplay }
         );
-        if (stableHash(verified) !== stableHash(boundSnapshot.verification)) {
-            throw new extraction.ConferenceExtractionReceiptError(
-                '会议抽取凭证拒绝使用：异步 Python 重放核验结果与本地凭证绑定不一致'
-            );
+        const defaultExtractionModule = require('./conference-extraction-receipt.js');
+        const customExecFile = typeof deps.execFile === 'function' ? deps.execFile : null;
+        const useAsyncSubprocess = Boolean(customExecFile || !deps.execFileSync || deps.execFileSync === execFileSync);
+        const execFileFn = customExecFile || execFile;
+        data.cache = hadReceipt ? 'warm' : 'cold';
+        if (!hadReceipt) {
+            const applyArgs = [path.join(__dirname, '..', 'python-runtime.sh'), path.join(__dirname, '..', 'conference-extract.py'),
+                '--apply', '--manifest', names.request];
+            const applyOpts = { cwd: path.join(__dirname, '..', '..'), maxBuffer: 8 * 1024 * 1024, timeout: 300_000 };
+            if (useAsyncSubprocess) {
+                await execFilePromise(execFileFn, 'bash', applyArgs, applyOpts);
+            } else {
+                deps.execFileSync('bash', applyArgs, { cwd: applyOpts.cwd, stdio: 'pipe', timeout: applyOpts.timeout });
+            }
         }
-        snapshot = boundSnapshot;
-    } else {
-        snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
-            { replay: needReplay }));
-    }
-    return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+        const needReplay = !hadReceipt || replayExisting;
+        let snapshot;
+        if (needReplay && useAsyncSubprocess && extraction === defaultExtractionModule) {
+            const verified = await verifyWithPinnedPythonAsync(root, names.request, execFileFn);
+            const boundSnapshot = extraction.extractionHandleSnapshot(
+                extraction.loadExtractionHandle(root, names.receipt, { replay: false })
+            );
+            if (stableHash(verified) !== stableHash(boundSnapshot.verification)) {
+                throw new extraction.ConferenceExtractionReceiptError(
+                    '会议抽取凭证拒绝使用：异步 Python 重放核验结果与本地凭证绑定不一致'
+                );
+            }
+            snapshot = boundSnapshot;
+        } else {
+            snapshot = extraction.extractionHandleSnapshot(extraction.loadExtractionHandle(root, names.receipt,
+                { replay: needReplay }));
+        }
+        data.pages = snapshot.pageCount;
+        data.pdfSha256 = snapshot.pdf.sha256;
+        return formatSealedSourceResult(member, names, upgradedFrom, snapshot);
+    }, data);
 }
 async function sealSourcesParallel(context, deps, createdAt, {
     concurrency,
@@ -975,6 +988,7 @@ async function sealSourcesParallel(context, deps, createdAt, {
     const maxWorkers = Math.min(members.length, resolveExtractConcurrency(concurrency, deps?.env || process.env));
     const sealFn = typeof deps?.sealOneSource === 'function' ? deps.sealOneSource : sealOneSourceAsync;
     const results = new Array(members.length);
+    const queuedAt = timing.clock();
     const errors = new Array(members.length);
     let nextIndex = 0;
     let hasError = false;
@@ -986,6 +1000,7 @@ async function sealSourcesParallel(context, deps, createdAt, {
             nextIndex += 1;
             const member = members[index];
             try {
+                timing.start('source_queue', { paperId: member.paperId, sink: deps?.onConferenceTiming }, queuedAt)();
                 results[index] = await sealFn(context, member, deps, createdAt, {
                     replayExisting,
                     replay: replayedByIdentity?.get(member.sourceIdentity) || null
@@ -1122,14 +1137,14 @@ async function processOne(context, shared, item, deps, readerRetryGuidance) {
                 { code: 'CONFERENCE_SOURCE_UPGRADE_REBIND_REQUIRED', retryable: false });
         }
     }
-    deps.adapter.prepareConferenceAnalysis({ planHandle: shared.planHandle,
+    timing.measureSync('prepare', () => deps.adapter.prepareConferenceAnalysis({ planHandle: shared.planHandle,
         paperId: item.paperId, sourceRoot: shared.sourceCacheRoot,
-        analysisRoot: files.conferenceAnalysisDir, executionId: item.analysisRunId });
-    const analyzed = await deps.adapter.analyzeConference({ analysisRoot: files.conferenceAnalysisDir,
+        analysisRoot: files.conferenceAnalysisDir, executionId: item.analysisRunId }));
+    const analyzed = await timing.measure('analysis', () => deps.adapter.analyzeConference({ analysisRoot: files.conferenceAnalysisDir,
         executionId: item.analysisRunId, concurrency: 1, planHandle: shared.planHandle,
         sourceRoot: shared.sourceCacheRoot },
     { maxRetries: 0, ...(readerRetryRound !== undefined ? { readerRetryEpoch: readerRetryRound } : {}),
-        ...(readerRetryGuidance ? { readerRetryGuidance } : {}) });
+        ...(readerRetryGuidance ? { readerRetryGuidance } : {}) }));
     if (analyzed.status !== 'complete') {
         const loaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: files.conferenceAnalysisDir,
             executionId: item.analysisRunId });
@@ -1143,10 +1158,10 @@ async function processOne(context, shared, item, deps, readerRetryGuidance) {
         error.progressKey = require('./analysis-failure-rounds.js').semanticAnalysisProgress(paper);
         throw error;
     }
-    const staged = deps.postprocess.stagePaper({ analysisRoot: files.conferenceAnalysisDir,
+    const staged = timing.measureSync('stage', () => deps.postprocess.stagePaper({ analysisRoot: files.conferenceAnalysisDir,
         executionId: item.analysisRunId, tagCatalogPath: files.tagCatalogFile,
         stagingRoot: files.conferencePageStagingDir, planHandle: shared.planHandle,
-        sourceRoot: shared.sourceCacheRoot, apply: true });
+        sourceRoot: shared.sourceCacheRoot, apply: true }));
     if (staged.status === 'blocked') {
         // 标签分配尚未确定时，后处理只保存 assignment.json，不生成页面或页面清单。
         // 这篇论文进入标签审查队列，其他论文仍可继续处理；它不属于模型或系统故障。
@@ -1383,6 +1398,7 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
         return [item.paperId, roundApi.semanticAnalysisProgress(paper || {})];
     }));
     let batchRounds;
+    const failedAt = new Map();
     try {
         batchRounds = await roundApi.runFailureRounds(pending, {
             concurrency: options.concurrency,
@@ -1406,21 +1422,32 @@ async function runConferenceProcessLocked(options, deps, context, processId, dir
                 exactFile(path.join(directory, `round-${latest.generation}-${round.round}.json`),
                     canonicalBytes({ ...body, roundSha256: stableHash(body) }));
             },
-            runItem: async originalItem => {
+            onTiming: sample => {
+                if (sample.phase === 'queue') timing.emit('analysis_queue', sample.durationMs, 'ok', {
+                    paperId: pending[sample.index].paperId, analysisRunId: pending[sample.index].analysisRunId,
+                    processId, round: sample.round, sink: deps.onConferenceTiming });
+            },
+            runItem: async (originalItem, { round }) => {
                 const item = assertState(JSON.parse(fs.readFileSync(stateFile)), expected).items[originalItem.paperId];
                 const claimed = updateItem(item.paperId, [item.status], current => ({ ...current,
                     status: 'analyzing', attempts: current.attempts + 1,
                     updatedAt: deps.now() }));
                 if (claimed.items[item.paperId].status === 'complete') return { success: true, skipped: true };
                 try {
-                    const proof = await (deps.processPaper || processOne)(context, shared, item, deps,
-                        guidanceProof?.forPaper(item.paperId));
+                    const identity = { paperId: item.paperId, analysisRunId: item.analysisRunId, processId,
+                        round, attempt: claimed.items[item.paperId].attempts, sink: deps.onConferenceTiming };
+                    if (failedAt.has(item.paperId)) {
+                        timing.start('analysis_retry_wait', identity, failedAt.get(item.paperId))();
+                    }
+                    const proof = await timing.withPaper(identity, () => timing.measure('paper', () =>
+                        (deps.processPaper || processOne)(context, shared, item, deps, guidanceProof?.forPaper(item.paperId))));
                     updateItem(item.paperId, ['analyzing'], current => ({ ...current, ...proof,
                         status: 'complete', lastError: null, lastFailure: null, reviewRequired: null,
                         retryNotBefore: null, updatedAt: deps.now() }));
                     return { success: true };
                 } catch (error) {
                     if (stateWriteErrors.has(error)) throw error;
+                    failedAt.set(item.paperId, timing.clock());
                     const failure = recovery.classifyFailure(error, deps.now());
                     if (failure.systemic) { stopped = true; systemicErrors.push(error); }
                     updateItem(item.paperId, ['analyzing'], current => ({ ...current,

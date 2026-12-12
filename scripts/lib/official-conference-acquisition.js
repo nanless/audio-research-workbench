@@ -1,4 +1,5 @@
 'use strict';
+const timing = require('./conference-timing');
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -1541,15 +1542,17 @@ async function downloadPapers({ providerId, outputRoot, apply = false, limit = n
         attempted += 1;
         let fetched;
         for (let retry = 0; ; retry += 1) {
+            const sample = timing.downloadIdentity(catalog.provider.conference, paper, dependencies);
+            if (sample) sample.attempt = retry + 1;
             try {
-                fetched = await fetchOfficial({ provider: catalog.provider, url: paper.pdfUrl,
-                    kind: 'pdf', maxBytes: MAX_PDF_BYTES }, dependencies);
+                fetched = await timing.measure('download', () => fetchOfficial({ provider: catalog.provider, url: paper.pdfUrl,
+                    kind: 'pdf', maxBytes: MAX_PDF_BYTES }, dependencies), sample);
                 break;
             } catch (error) {
                 const transient = /request failed|request timed out|HTTP (?:429|5\d\d)/u.test(String(error?.message || ''));
                 if (!transient || retry >= retries) throw error;
                 const delay = Math.min(8000, 500 * (2 ** retry));
-                await (dependencies.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms))))(delay);
+                await timing.measure('download_backoff', () => (dependencies.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms))))(delay), sample);
             }
         }
         const pdfStatus = writeExclusiveOrCompare(target, fetched.bytes, `${paper.id} PDF`, MAX_PDF_BYTES);

@@ -366,9 +366,43 @@ function markSharedIcasspCandidatesAmbiguous(members) {
     }
 }
 
+function activityPlanFor(manifest, records, reviews) {
+    if (manifest.adapter !== 'official-proceedings' || !codec.isCurrentHeader(manifest, 'conference-discovery')) {
+        throw fail('活动复核只接受现行官方论文集');
+    }
+    const byPath = descriptorMap(manifest.pdfCatalog);
+    const rows = records.map((record,index) => {
+        const member = normalizeMetadataMember(manifest.adapter, record, index);
+        return {record, sha256:byPath.get(member.pdfFile)?.sha256 ?? null};
+    });
+    return require('./conference-activities').planActivities(manifest.conference, rows, reviews);
+}
+
+function validateActivityPlan(manifest) {
+    const {activityPlan:plan} = manifest;
+    const api = require('./conference-activities');
+    api.assertProjection(plan,manifest.members);
+    const metadata = readMetadataSnapshot(manifest.metadataSnapshot.file);
+    if (metadata.descriptor.sha256 !== manifest.metadataSnapshot.sha256) throw fail('活动原始清单已变化');
+    const records = extractRecords(manifest.adapter,metadata.value,manifest.conference);
+    const replay = activityPlanFor(manifest,records,plan.reviews);
+    if (!require('node:util').isDeepStrictEqual(plan,replay)) throw fail('活动映射与原始清单重放不一致');
+    // Recheck both originals before suppressing a duplicate extraction.
+    for (const row of plan.activities) {
+        if (!plan.groups.some(group => group.primary && group.ids.includes(row.id))) continue;
+        const input = safeAbsoluteFile(path.join(manifest.pdfRoot,row.pdfFile),'展示原件',MAX_PDF_BYTES);
+        if (sha256(input.bytes) !== row.pdfSha256) throw fail('展示原件摘要变化');
+    }
+}
+
+function metadataCount(manifest) {
+    return manifest.activityPlan?.activities.length ?? manifest.members.length;
+}
+
 function buildReport(manifest) {
     const counts = Object.fromEntries(MATCH_KINDS.map(kind => [kind, manifest.members.filter(member => member.match.kind === kind).length]));
     const matchedPaths = new Set(manifest.members.flatMap(member => member.match.candidates.map(candidate => candidate.path)));
+    for (const row of manifest.activityPlan?.activities || []) if (row.pdfSha256) matchedPaths.add(row.pdfFile);
     const report = {
         ...codec.recordHeader(codec.isCurrentHeader(manifest, 'conference-discovery') ? REPORT_CONTRACT
             : codec.historicalContract('conference-discovery-report', 'replayed-matches'), 'conference-discovery-report'),
@@ -377,7 +411,7 @@ function buildReport(manifest) {
         candidateManifestSha256: sha256(canonicalBytes(manifest)),
         metadataSnapshotSha256: manifest.metadataSnapshot.sha256,
         pdfCatalogSha256: manifest.pdfCatalogSha256,
-        counts: { metadataRecords: manifest.members.length, pdfFiles: manifest.pdfCatalog.length, ...counts,
+        counts: { metadataRecords: metadataCount(manifest), pdfFiles: manifest.pdfCatalog.length, ...counts,
             orphanPdfFiles: manifest.pdfCatalog.filter(item => !matchedPaths.has(item.path)).length }
     };
     return report;
@@ -426,6 +460,7 @@ function validateDiscoveryBundle(candidateManifest, report, { catalogRawBytes, r
     const expectedManifestFields = [...Object.keys(header), 'adapter', 'conference', 'metadataSnapshot', 'pdfRoot',
         'pdfCatalogSha256', 'pdfCatalog', 'members', 'memberSetSha256'];
     if (Object.hasOwn(candidateManifest, 'acquisitionReceipt')) expectedManifestFields.push('acquisitionReceipt');
+    if (Object.hasOwn(candidateManifest, 'activityPlan')) expectedManifestFields.push('activityPlan');
     exact(candidateManifest, expectedManifestFields, 'candidate manifest');
     if (!ADAPTERS.has(candidateManifest.adapter)) {
         throw fail('候选 manifest 的协议名称、版本或适配器不受支持');
@@ -524,7 +559,9 @@ function validateDiscoveryBundle(candidateManifest, report, { catalogRawBytes, r
     if ([...singleCandidateOwners.values()].some(owners => owners.length > 1)) {
         throw fail('被多个 member 共用的单个 PDF 候选必须标记为有歧义');
     }
-    if (candidateManifest.members.some((_member, index) => !metadataIndexes.has(index))) {
+    if (Object.hasOwn(candidateManifest,'activityPlan')) {
+        validateActivityPlan(candidateManifest);
+    } else if (candidateManifest.members.some((_member, index) => !metadataIndexes.has(index))) {
         throw fail('候选 manifest 的 metadataIndex 必须从 0 开始连续覆盖全部成员，且每个索引只出现一次');
     }
     const replayMembers = candidateManifest.members.map(member => ({ identity: member.identity, title: member.title,
@@ -632,7 +669,7 @@ function loadDiscoveryHandle(input, reportFilename) {
         throw fail('discovery 之后 metadata 快照字节已变化');
     }
     const records = extractRecords(validated.candidateManifest.adapter, metadata.value, validated.candidateManifest.conference);
-    if (records.length !== validated.candidateManifest.members.length) throw fail('metadata 快照的记录集合已不再匹配 discovery');
+    if (records.length !== metadataCount(validated.candidateManifest)) throw fail('metadata 快照的记录集合已不再匹配 discovery');
     for (const member of validated.candidateManifest.members) {
         const normalized = normalizeMetadataMember(validated.candidateManifest.adapter, records[member.metadataIndex], member.metadataIndex);
         if (ledgerApi.identityKey(normalized.identity) !== ledgerApi.identityKey(member.identity)
@@ -679,7 +716,7 @@ function replayDiscoveryMembers(handle) {
         throw fail('discovery 之后 metadata 快照字节已变化');
     }
     const records = extractRecords(manifest.adapter, loaded.value, manifest.conference);
-    if (records.length !== manifest.members.length) {
+    if (records.length !== metadataCount(manifest)) {
         throw fail('metadata 快照的记录集合已不再匹配 discovery');
     }
     return manifest.members.map(member => {
@@ -719,7 +756,7 @@ function replayDiscoveryMember(handle, sourceIdentity) {
         throw fail('discovery 之后 metadata 快照字节已变化');
     }
     const records = extractRecords(manifest.adapter, loaded.value, manifest.conference);
-    if (records.length !== manifest.members.length || member.metadataIndex >= records.length) {
+    if (records.length !== metadataCount(manifest) || member.metadataIndex >= records.length) {
         throw fail('metadata 快照的记录集合已不再匹配 discovery');
     }
     const record = records[member.metadataIndex];
@@ -810,7 +847,7 @@ function officialAcquisitionBinding(conference, metadata, pdfs, acquisitionRoot)
     return officialAcquisitionBindingFromRoot(conference, metadata.descriptor, pdfs.root);
 }
 
-function discoverConference({ adapter, year, conferenceId = null, metadataFile, pdfRoot, acquisitionRoot = null } = {}) {
+function discoverConference({ adapter, year, conferenceId = null, metadataFile, pdfRoot, acquisitionRoot = null, activityReviews } = {}) {
     if (!ADAPTERS.has(adapter)) throw fail('adapter 必须是以下之一：icassp、iclr、icml、official-proceedings');
     if (!Number.isInteger(year) || year < 1900 || year > 2100) throw fail('year 必须是受支持的四位整数');
     const metadata = readMetadataSnapshot(metadataFile);
@@ -850,7 +887,19 @@ function discoverConference({ adapter, year, conferenceId = null, metadataFile, 
         if (adapter !== 'official-proceedings') throw fail('acquisitionRoot 仅对 official-proceedings 有效');
         manifest.acquisitionReceipt = officialAcquisitionBinding(conference, metadata, pdfs, acquisitionRoot);
     }
-    return { manifest, report: buildReport(manifest) };
+    let activityPreview;
+    if (activityReviews !== undefined || (adapter === 'official-proceedings' && conference.id === 'eccv-2026')) {
+        const plan = activityPlanFor(manifest, records, activityReviews);
+        activityPreview = plan.groups;
+        if (activityReviews !== undefined) {
+            const included = new Set(plan.analysisIds);
+            manifest.activityPlan = plan;
+            manifest.members = members.filter(m=>included.has(m.identity.value));
+            manifest.memberSetSha256 = ledgerApi.memberSetSha256(manifest.members);
+            validateActivityPlan(manifest);
+        }
+    }
+    return { manifest, report: buildReport(manifest), ...(activityPreview ? {activityPreview} : {}) };
 }
 
 module.exports = {

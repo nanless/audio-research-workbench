@@ -206,6 +206,8 @@ function bindInputs({ selectionHandle, discoveryHandle, extractionManifest, extr
         fail('deterministic source seal is not bound to this official-proceedings discovery/selection');
     }
     if (!selection.included.length) fail('a selection with no included papers cannot produce an import manifest');
+    const activityPlan = discovery.candidateManifest.activityPlan;
+    if (activityPlan) require('./conference-activities').assertSelected(activityPlan, extraction.members.map(m => m.sourceIdentity.split(':').at(-1)));
     const identities = discoveryIdentityMap(discovery);
     const catalogByPaperId = new Map(catalog.members.map(member => [member.paperId, member]));
     const selected = new Map();
@@ -505,6 +507,7 @@ function stagingHandleSnapshot(handle, { replay = true } = {}) {
     if (replay) replayStagingSources({ importManifest: data.importManifest, receipt: data.receipt,
         selection, discovery, discoveryHandle: data.discoveryHandle, extractionSourceRoot: data.extractionSourceRoot });
     return { importManifest: clone(data.importManifest), receipt: clone(data.receipt),
+        ...(discovery.candidateManifest.activityPlan ? {activityPlan:clone(discovery.candidateManifest.activityPlan)} : {}),
         importManifestFile: data.importManifestFile, receiptFile: data.receiptFile,
         importManifestFileSha256: data.importManifestFileSha256, receiptFileSha256: data.receiptFileSha256 };
 }

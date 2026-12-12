@@ -547,11 +547,17 @@ test('显式的重试预算只重试同一 URL 的暂时性失败', async t => {
         if (calls === 1) { const error = new Error('socket closed'); error.code = 'UND_ERR_SOCKET'; throw error; }
         return httpResponse('%PDF-retried', 'application/pdf');
     });
+    const samples = [];
+    deps.onConferenceTiming = row => samples.push(row);
     deps.sleep = async delay => { delays.push(delay); };
     const result = await acquisition.downloadPapers({ providerId: 'odyssey-2026', outputRoot,
         apply: true, retries: 1 }, deps);
     assert.equal(result.complete, true);
     assert.equal(result.retries, 1);
+    assert.deepEqual(samples.map(s => [s.phase,s.attempt,s.status]), [
+        ['download',1,'failed'],['download_backoff',1,'ok'],['download',2,'ok']
+    ]);
+    assert.ok(samples.every(s => s.paperId.startsWith('conference:odyssey:2026:conference-paper-id:')));
     assert.equal(calls, 2);
     assert.deepEqual(delays, [500]);
 });

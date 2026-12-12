@@ -1,0 +1,14 @@
+{
+  "protocols": [
+    {
+      "name": "conference-activity-plan",
+      "currentVariant": "confirmed-same-edition-events",
+      "currentSchema": {
+        "fields": ["conference", "activities", "groups", "reviews", "analysisIds", "activitySetSha256", "analysisSetSha256"],
+        "authority": "verified discovery catalog and reviewed exact PDF groups only",
+        "mapping": "every activity retained with original metadata index and a representative"
+      },
+      "historical": []
+    }
+  ]
+}

@@ -214,6 +214,12 @@ function exact(value, fields, label) {
 }
 function sha256(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
 const LLM_FILTER_POLICY_SHA256 = sha256(Buffer.from(LLM_FILTER_POLICY, 'utf8'));
+// Before conflict-aware parsing, the same policy bound the original parser bytes.
+// Only allow this full preimage for replay of a previously issued filter.
+const previousDecisionPolicy = JSON.parse(LLM_FILTER_POLICY);
+previousDecisionPolicy.decisionContractProfile.implementationSha256 =
+    '949b78e310b78ef48cf61f3e05e1ca52b05a83b4e0c381659869a5d12b9a59f6';
+const PRE_CONFLICT_POLICY_SHA = sha256(JSON.stringify(previousDecisionPolicy));
 const PRIOR_LLM_FILTER_POLICY_SHA256 = sha256(Buffer.from(PRIOR_LLM_FILTER_POLICY, 'utf8'));
 const PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256 = sha256(Buffer.from(PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY, 'utf8'));
 const LLM_FILTER_PROMPT_SHA256 = sha256(Buffer.from(LLM_FILTER_PROMPT, 'utf8'));
@@ -236,6 +242,7 @@ const LEGACY_KEYWORD_FILTER_POLICY_SHA256 = new Set([
 ]);
 const LEGACY_FILTER_POLICY_SHA256_LIST = Object.freeze([...new Set([
     ...historicalWorkflows.filterPolicyHashes(),
+    PRE_CONFLICT_POLICY_SHA,
     PRIOR_LLM_FILTER_POLICY_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
     ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS
@@ -325,6 +332,10 @@ function discoveryDocumentToFilterCatalog(value, { documentSha256 } = {}) {
     // 重新核对并校验过这个可选字段；筛选目录要保留文档哈希，同时不要拒绝这个
     // 已认证的扩展。
     if (Object.hasOwn(value, 'acquisitionReceipt')) discoveryFields.push('acquisitionReceipt');
+    if (Object.hasOwn(value,'activityPlan')) {
+        require('./conference-activities').assertProjection(value.activityPlan,value.members);
+        discoveryFields.push('activityPlan');
+    }
     exact(value, discoveryFields, 'discovery document');
     if (!discoveryApi.ADAPTERS.has(value.adapter)) fail('discovery 文档的契约或适配器不受支持');
     exact(value.conference, ['id', 'year'], 'discovery conference');
@@ -1565,6 +1576,7 @@ function parseLlmDecisionText(source) {
         if (String(error.message || error).startsWith('Invalid conference filter:')) throw error;
     }
     const parsed = decisionApi.parseFilterDecisionDetails(source);
+    if (parsed.parseSource === 'conflicting_decision_retryable') fail('筛选结论冲突，须复核，禁止按字段顺序决定');
     if (parsed.related === null || parsed.retryable) fail('LLM response is not strict JSON and has no structured daily-filter decision');
     const reason = nonempty(parsed.reason || `日更筛选解析：${parsed.parseSource}`, 'LLM response reason');
     if (reason.length > 4000) fail('LLM 响应的 reason 过长');

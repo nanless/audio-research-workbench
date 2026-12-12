@@ -1,4 +1,5 @@
 'use strict';
+const timing = require('./conference-timing');
 
 /**
  * 官方会议录获取扩展模块。
@@ -1205,19 +1206,13 @@ function parseEccvVirtualJson(jsonInput, provider = EXTENDED_PROVIDERS['eccv-202
         const pdfUrl = rawPdfUrl ? validateUrlForProvider(provider, rawPdfUrl, 'pdf') : null;
         const abstract = stripHtmlTags(row.abstract || '');
         const track = cleanText(row.decision || row.eventtype || 'ECCV 2026');
-        if (!byId.has(id)) {
-            byId.set(id, normalizePaperRecord({
-                id,
-                title,
-                authors,
-                abstract,
-                doi: null,
-                track,
-                recordUrl,
-                pdfUrl,
-                pdfFile: pdfUrl ? `pdfs/${id}.pdf` : null
-            }, byId.size));
+        // Preserve distinct official event IDs. Only identical repetitions of one event can collapse.
+        const event = normalizePaperRecord({id, title, authors, abstract, doi:null, track, recordUrl,
+            pdfUrl, pdfFile: pdfUrl ? `pdfs/${id}.pdf` : null}, byId.size);
+        if (byId.has(id) && !require('node:util').isDeepStrictEqual(byId.get(id),event)) {
+            fail('ECCV 同一活动编号出现冲突记录：' + id);
         }
+        byId.set(id,event);
     }
     const papers = [...byId.values()].sort((a, b) => compareCodePoints(a.id, b.id));
     if (papers.length === 0) fail(`${provider.conference.id} ECCV JSON 目录未解析出任何有效论文`);
@@ -2230,18 +2225,20 @@ async function downloadPapers(
 
         let fetched;
         for (let attempt = 0; ; attempt += 1) {
+            const sample = timing.downloadIdentity(replayed.provider.conference, paper, dependencies);
+            if (sample) sample.attempt = attempt + 1;
             try {
-                fetched = await fetchOfficialExtended({
+                fetched = await timing.measure('download', () => fetchOfficialExtended({
                     provider: replayed.provider,
                     url: paper.pdfUrl,
                     kind: 'pdf',
                     maxBytes: MAX_PDF_BYTES
-                }, dependencies);
+                }, dependencies), sample);
                 break;
             } catch (error) {
                 const transient = /request failed|request timed out|HTTP (?:429|5\d\d)/u.test(String(error?.message || ''));
                 if (!transient || attempt >= retries) throw error;
-                await sleep(Math.min(8000, 500 * (2 ** attempt)));
+                await timing.measure('download_backoff', () => sleep(Math.min(8000, 500 * (2 ** attempt))), sample);
             }
         }
         const pdfStatus = writeExclusiveOrCompare(pdfPath, fetched.bytes, `${paper.id} PDF`, MAX_PDF_BYTES);

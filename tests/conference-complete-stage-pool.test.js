@@ -254,3 +254,20 @@ test('真实页面renderer timeout按原packet桥固定argv识别，未知flag/�
     }
     assert.equal(pool.serializeError({message:error.message,code:error.code,syscall:error.syscall,path:error.path,spawnargs:error.spawnargs}).localTimeout,undefined,'plain JSON cannot claim a native Error');
 });
+
+test('I05 暂存队列在全部首轮结束后单列重试等待，永久失败只交接一次', async () => {
+    const h = timeoutHarness({ timeouts: [0], timeoutTimes: 9 }), samples = [], failed = [];
+    h.dependencies.onConferenceTiming = row => samples.push(row);
+    await pool.runStagePool(items(4), { concurrency: 2, init: h.init,
+        onResult: (item, _, error) => { if (error) failed.push(item.paperId); } }, h.dependencies);
+    assert.deepEqual(failed, ['p0']);
+    assert.deepEqual(samples.filter(r => r.paperId === 'p0').map(r => [r.phase,r.attempt,r.status]), [
+        ['postprocess_queue',1,'ok'], ['postprocess_worker',1,'failed'],
+        ['postprocess_retry_wait',2,'ok'], ['postprocess_worker',2,'failed'], ['postprocess_save',2,'ok']
+    ]);
+    assert.equal(samples.filter(r => r.phase === 'postprocess_save').length, 4);
+    assert.ok(samples.every(r => Number.isSafeInteger(r.durationMs) && r.durationMs >= 0));
+    assert.equal(samples.filter(r => r.phase === 'postprocess_worker' && r.attempt === 1).length, 4);
+    assert.ok(samples.findIndex(r => r.phase === 'postprocess_retry_wait') >
+        samples.findLastIndex(r => r.phase === 'postprocess_worker' && r.attempt === 1));
+});

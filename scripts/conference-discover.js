@@ -10,13 +10,13 @@ const { requireExternalRuntime } = require('./env-loader.js');
 const Config = require('./config.js');
 const discovery = require('./lib/conference-discovery.js');
 
-const USAGE = '用法：--dry-run|--apply --adapter icassp|iclr|icml|official-proceedings --year YYYY [--conference-id SLUG-YYYY] --metadata ABS.json --pdf-root ABS [--acquisition-root ABS] [--candidate-output NAME.json --report-output NAME.json]';
+const USAGE = '用法：--dry-run|--apply --adapter icassp|iclr|icml|official-proceedings --year YYYY [--conference-id SLUG-YYYY] --metadata ABS.json --pdf-root ABS [--acquisition-root ABS] [--activity-review ABS.json] [--candidate-output NAME.json --report-output NAME.json]';
 
 function parseArgs(args) {
     const options = {};
     for (let index = 0; index < args.length; index += 2) {
         const flag = args[index]; const value = args[index + 1];
-        if (!['--adapter', '--year', '--conference-id', '--metadata', '--pdf-root', '--acquisition-root', '--candidate-output', '--report-output'].includes(flag) || value === undefined) {
+        if (!['--adapter', '--year', '--conference-id', '--metadata', '--pdf-root', '--acquisition-root', '--activity-review', '--candidate-output', '--report-output'].includes(flag) || value === undefined) {
             throw new Error(USAGE);
         }
         if (Object.hasOwn(options, flag)) throw new Error(`参数重复：${flag}`);
@@ -85,6 +85,7 @@ function parseCommand(argv) {
     return { apply: mode === '--apply', adapter: options['--adapter'], year: Number(options['--year']),
         ...(options['--conference-id'] ? { conferenceId: options['--conference-id'] } : {}),
         metadataFile: options['--metadata'], pdfRoot: options['--pdf-root'],
+        ...(options['--activity-review'] ? {activityReviewFile:options['--activity-review']} : {}),
         ...(options['--acquisition-root'] ? { acquisitionRoot: options['--acquisition-root'] } : {}),
         candidateOutput: options['--candidate-output'],
         reportOutput: options['--report-output'] };
@@ -154,6 +155,10 @@ function main(argv = process.argv.slice(2), dependencies = {}) {
         throw new Error('新会议发现需要 --acquisition-root，并且要带上官方 catalog.receipt.json');
     }
     const files = requireFiles(dependencies.files || Config.FILES);
+    if (args.activityReviewFile) {
+        const file = discovery.safeAbsoluteFile(args.activityReviewFile,'活动复核表',4*1024*1024);
+        args.activityReviews = require('./lib/strict-json').strictJson(file.bytes, '活动复核表');
+    }
     const result = discovery.discoverConference(args);
     let outputs = { candidateOutput: null, reportOutput: null };
     if (args.apply) outputs = writeOutputsOnce({ catalogDir: files.conferenceDiscoveryCatalogDir,
@@ -163,7 +168,8 @@ function main(argv = process.argv.slice(2), dependencies = {}) {
     const summary = { status: args.apply ? 'written' : 'dry-run', adapter: result.manifest.adapter,
         conference: result.manifest.conference, candidateManifestSha256: result.report.candidateManifestSha256,
         metadataSnapshotSha256: result.report.metadataSnapshotSha256, pdfCatalogSha256: result.report.pdfCatalogSha256,
-        counts: result.report.counts, ...outputs };
+        counts: result.report.counts, ...outputs,
+        ...(result.activityPreview ? {activityGroups:result.activityPreview,analysisMembers:result.manifest.members.length} : {}) };
     console.log(JSON.stringify(summary));
     return summary;
 }

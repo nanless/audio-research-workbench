@@ -116,10 +116,11 @@ for (const providerFirst of [true, false]) test(`会议停止保留真实服务�
 });
 test('会议并发10先完成全部首轮成员再只续失败集，保留原预算', async t => {
     const f = fixture(t, 13), order = [], firstSettled = new Set(), attempts = new Map();
+    const samples = [];
     let active = 0, maximumActive = 0;
     const result = await processApi.runConferenceProcess({ apply: true, catalogName: 'catalog.json',
         reportName: 'report.json', filterId: f.authority.filterId, concurrency: 10 }, {
-        ...f.deps, maxRounds: 3, processPaper: async (_context, _shared, item) => {
+        ...f.deps, maxRounds: 3, onConferenceTiming: r => samples.push(r), processPaper: async (_context, _shared, item) => {
             const attempt = (attempts.get(item.paperId) || 0) + 1;
             attempts.set(item.paperId, attempt); order.push(item.paperId);
             if (attempt > 1) assert.equal(firstSettled.size, f.members.length);
@@ -131,6 +132,11 @@ test('会议并发10先完成全部首轮成员再只续失败集，保留原预
         }
     });
     assert.equal(result.status, 'complete'); assert.equal(maximumActive, 10);
+    assert.deepEqual(samples.filter(s => s.paperId === f.members[0].paperId).map(s => [s.phase,s.round,s.status]), [
+        ['analysis_queue',1,'ok'],['paper',1,'failed'],['analysis_queue',2,'ok'],
+        ['analysis_retry_wait',2,'ok'],['paper',2,'ok']
+    ]);
+    assert.ok(samples.every(s => s.processId === result.processId));
     assert.deepEqual(order, [...f.members.map(item => item.paperId), f.members[0].paperId]);
     const state = processApi.assertState(JSON.parse(fs.readFileSync(path.join(
         f.files.conferenceProcessDir, result.processId, 'state.json'))));

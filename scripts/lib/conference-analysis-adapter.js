@@ -645,6 +645,7 @@ async function analyzeConference({ analysisRoot, executionId, concurrency = 1, p
     const engine = overrides.engine || require('../analysis-engine.js');
     const loaded = loadConferenceAnalysis({ analysisRoot, executionId });
     const readerPdfSourceHandle = verifyPlanAuthority(loaded, planHandle, sourceRoot);
+    require('./conference-timing').dimensions(loaded.source.sourceDetails);
     const analysisFile = path.join(loaded.directory, 'analysis.json');
     if (loaded.analysis.status === 'complete') {
         if (!require('./model-text-sanitization.js').canReuseModelTextInputs(

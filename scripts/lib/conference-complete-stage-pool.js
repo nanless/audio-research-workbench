@@ -1,4 +1,5 @@
 'use strict';
+const timing = require('./conference-timing');
 
 // Pure completed-paper staging only. The caller keeps the process operation
 // lock and remains the sole state/receipt writer. Workers never dispatch LLMs.
@@ -365,6 +366,10 @@ async function runStagePool(items, { concurrency, init, shouldStop = () => {}, o
     if (!count) return;
     const spawn = dependencies.createWorker || (data => new Worker(path.join(__dirname, 'conference-complete-stage-worker.js'), { workerData: data }));
     let failure = null;
+    const queuedAt = timing.clock();
+    const identity = entry => ({ paperId: entry.item.paperId, analysisRunId: entry.item.analysisRunId,
+        processId: init?.options?.fromProcessId, attempt: entry.retryAt == null ? 1 : 2,
+        sink: dependencies.onConferenceTiming });
     const deferred = new Map(), delivered = new Set();
     const fail = error => { failure ||= error; };
     const event = (entry, outcome, error = null) => {
@@ -381,7 +386,7 @@ async function runStagePool(items, { concurrency, init, shouldStop = () => {}, o
     const deliver = async (entry, result, error) => {
         if (delivered.has(entry.index)) throw integrity('同一暂存任务被交接两次');
         delivered.add(entry.index);
-        await onResult(entry.item, result, error, entry.index);
+        await timing.measure('postprocess_save', () => onResult(entry.item, result, error, entry.index), identity(entry));
     };
     async function phase(entries, laneCount, retryPhase) {
         let cursor = 0;
@@ -416,14 +421,19 @@ async function runStagePool(items, { concurrency, init, shouldStop = () => {}, o
                     shouldStop();
                     const entry = entries[cursor++], { index, item } = entry;
                     let result, error;
+                    const data = identity(entry);
+                    timing.start(retryPhase ? 'postprocess_retry_wait' : 'postprocess_queue',
+                        data, entry.retryAt ?? queuedAt)();
                     if (retryPhase) event(entry, 'started');
+                    const finish = timing.start('postprocess_worker', data);
                     try { result = await ask({ type: 'stage', task: { paperId: item.paperId,
                         executionId: item.analysisRunId, itemSha256: require('./conference-process').stableHash(item) } }); }
                     catch (caught) { error = caught; }
+                    finish(error);
                     // onResult classifies ordinary paper failures; a systemic error
                     // throws, stops all new dispatch, and drains other active lanes.
                     if (!retryPhase && workerStageTimeouts.has(error)) {
-                        const pendingTimeout = { ...entry, error };
+                        const pendingTimeout = { ...entry, error, retryAt: timing.clock() };
                         deferred.set(index, pendingTimeout); event(pendingTimeout, 'queued');
                         continue;
                     }
