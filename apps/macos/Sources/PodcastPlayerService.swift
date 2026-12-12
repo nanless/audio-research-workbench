@@ -204,6 +204,21 @@ actor PodcastPlayerService {
     private let maxCachedEpisodesLimit: Int
 
     private var httpProxy: URL?
+    private var offline = false
+    private var feedTask: Task<(statusCode: Int, data: Data), Error>?
+    private var feedGeneration = 0
+    func setOffline(_ value: Bool) {
+        guard offline != value else { return }
+        offline = value
+        if value {
+            feedGeneration &+= 1
+            feedTask?.cancel()
+            feedTask = nil
+            activeDownloadTask?.cancel()
+            playbackGeneration &+= 1
+        }
+        notifyState()
+    }
     private var feed: Feed?
     private var feedAvailable: Bool = false
     private var lastError: String?
@@ -585,12 +600,24 @@ actor PodcastPlayerService {
     // MARK: - Feed Loading (404/410 silent-graceful, 200 fail-closed)
 
     func fetchFeed(forceRefresh: Bool = false) async throws -> [String: Any] {
+        guard !isShutDown else { throw CancellationError() }
+        if offline { return stateSnapshot() }
         if !forceRefresh, let existing = feed {
             return stateSnapshot(extra: ["available": feedAvailable, "episodes": serializedEpisodes(existing.episodes)])
         }
         let feedURL = try LibraryService.sameSiteURL("client/podcast/feed.json", siteBaseURL: siteBaseURL)
+        feedGeneration &+= 1
+        let generation = feedGeneration
+        feedTask?.cancel()
+        let request = Task {
+            try Task.checkCancellation()
+            return try await self.fetchFeedBytes(feedURL, limit: Self.maxFeedBytes)
+        }
+        feedTask = request
+        defer { if generation == feedGeneration { feedTask = nil } }
         do {
-            let (status, data) = try await fetchFeedBytes(feedURL, limit: Self.maxFeedBytes)
+            let (status, data) = try await withTaskCancellationHandler(operation: { try await request.value }, onCancel: { request.cancel() })
+            guard !offline, !isShutDown, generation == feedGeneration, !Task.isCancelled else { throw CancellationError() }
             if status == 404 || status == 410 {
                 self.feed = nil
                 self.feedAvailable = false
@@ -610,6 +637,7 @@ actor PodcastPlayerService {
             notifyState()
             return stateSnapshot(extra: ["available": feedAvailable, "episodes": serializedEpisodes(parsed.episodes)])
         } catch {
+            guard generation == feedGeneration, !(error is CancellationError) else { throw CancellationError() }
             self.lastError = error.localizedDescription
             notifyState()
             throw error
@@ -647,6 +675,8 @@ actor PodcastPlayerService {
             notifyState()
             return cached
         }
+        guard !isShutDown, !Task.isCancelled else { throw CancellationError() }
+        guard !offline else { throw PodcastError.unavailable("播客已设为仅使用本机缓存，这一期尚未下载或未通过校验。") }
         activeDownloadTask?.cancel()
         let downloadID = UUID()
         activeDownloadId = downloadID
@@ -986,6 +1016,8 @@ actor PodcastPlayerService {
 
     func shutdown() async {
         isShutDown = true
+        feedGeneration &+= 1
+        feedTask?.cancel()
         playbackGeneration &+= 1
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
@@ -1096,6 +1128,7 @@ actor PodcastPlayerService {
     func stateSnapshot(extra: [String: Any] = [:]) -> [String: Any] {
         let cachedIDs = cachedEpisodeIDs()
         var snapshot: [String: Any] = [
+            "offline": offline,
             "available": feedAvailable,
             "episodes": serializedEpisodes(feed?.episodes ?? []),
             "activeEpisodeId": activeEpisodeId ?? NSNull(),
@@ -1126,6 +1159,7 @@ actor PodcastPlayerService {
     // MARK: - Network Transport (Redirect-Blocked & Stream-Capped)
 
     private func fetchFeedBytes(_ url: URL, limit: Int) async throws -> (statusCode: Int, data: Data) {
+        guard !offline, !Task.isCancelled else { throw CancellationError() }
         if let override = feedTransportOverride {
             let result = try await override(url, limit)
             guard result.data.count <= limit else { throw PodcastError.invalid("播客清单超过大小上限。") }

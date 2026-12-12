@@ -96,6 +96,7 @@ private actor IntegrationDAV {
             app.library=try LibraryService(dataDirectory:d,seedDirectory:d.appendingPathComponent("NoSeed"));app.storage=DesktopStorage(directory:d,store:app.store)
             app.model=ModelService(directory:d,store:app.store,keyProvider:{throw DesktopError.message("Fixture forbids model credentials")})
             app.window=NSWindow(contentRect:NSRect(x:0,y:0,width:1100,height:750),styleMask:[.titled,.closable],backing:.buffered,defer:false);app.window.alphaValue=0;app.window.isReleasedWhenClosed=false;app.window.title="Isolated cloud integration fixture"
+            app.disclosurePrompt={ _ in .alertFirstButtonReturn }
             apps.append(app);return app
         }
         func wait(_ name:String,_ condition:()async throws->Bool)async throws{
@@ -122,6 +123,7 @@ private actor IntegrationDAV {
         func credentialApp(_ name:String)throws->PaperDigestApp {
             let d=try folder(name),app=PaperDigestApp();app.directory=d;app.store=try DesktopStore(directory:d)
             app.model=ModelService(directory:d,store:app.store,keyProvider:{throw DesktopError.message("Credential fixture forbids model keys")})
+            app.disclosurePrompt={ _ in .alertFirstButtonReturn }
             apps.append(app);return app
         }
         // Public synthetic fixtures only: restore keeps destination-local seals,
@@ -178,10 +180,21 @@ private actor IntegrationDAV {
                 let app=try credentialApp("schedule-"+name),dav=IntegrationDAV()
                 let transportService=try service(app,dav),local=try app.cloudLocalStore()
                 try local.save(account:local.profile.account,folder:local.profile.folder,automatic:true,intervalHours:24)
+                try local.approve(.scheduledBackup)
                 app.cloudArchive=transportService
                 app.cloudVaultLoadOverride={_ in throw DesktopError.message("Scheduled fixture forbids real credential access")}
                 return(app,local,dav)
             }
+            let unapproved=try makeApp("authorization")
+            let destination=try unapproved.cloudLocalStore()
+            try destination.save(account:"fixture@example.invalid",folder:"Scratch",automatic:true,intervalHours:24)
+            unapproved.disclosurePrompt={_ in .alertSecondButtonReturn}
+            try await rejected("refusal before upload"){_=try await unapproved.dispatchCloud("cloud.upload",payload:[:])}
+            try check(!destination.approved(.scheduledBackup),"no automatic permission on cancellation")
+            try destination.approve(.personal)
+            try check(!destination.approved(.workspace) && !destination.approved(.backup),"no scope expansion")
+            try destination.save(account:"fixture@example.invalid",folder:"Other",automatic:true,intervalHours:24)
+            try check(!destination.approved(.personal),"destination change invalidates prior permission")
             let (scheduled,scheduledLocal,scheduledDAV)=try scheduledApp("actual-timer")
             scheduled.currentPaperID="unrelated-current-paper"
             scheduled.configureCloudSchedule();let retiredTimer=scheduled.cloudSchedule!

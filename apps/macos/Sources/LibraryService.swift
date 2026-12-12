@@ -9,6 +9,7 @@ actor LibraryService {
         var errorDescription: String? {
             switch self {
             case .invalid(let s), .unavailable(let s), .network(let s), .responseTooLarge(let s): return s
+            case .httpStatus(404), .httpStatus(410): return "网站没有这份资料或已撤下，保留已保存的修订。"
             case .httpStatus: return "网站资料暂不可用，未覆盖已保存版本。"
             case .cancelled: return "操作已取消，上一份完整资料库仍然可用。"
             }
@@ -187,7 +188,7 @@ actor LibraryService {
     /// The complete published state decoded off the calling thread during startup.
     private struct LoadedLibrary: Sendable {
         let snapshot: StoredSnapshot
-        let fullTextIndex: [String: String]
+        let fullTextIndex: TextIndex
         let desktopDetails: DesktopDetailsState?
     }
     /// Startup reads only the small local catalog eagerly. The published catalog can be tens of
@@ -199,7 +200,8 @@ actor LibraryService {
     let siteBaseURL: URL
     let transport: Transport?
     let session: URLSession
-    var snapshot: StoredSnapshot
+    var snapshot: StoredSnapshot { didSet { defaultPageOrder=nil } }
+    var defaultPageOrder: [Paper]?
     var desktopDetails: DesktopDetailsState?
     private var loadPhase: LoadPhase = .loading
     private var loadTask: Task<LoadedLibrary, Error>?
@@ -210,7 +212,53 @@ actor LibraryService {
     var cachedResourceBadges: [String: [String: Any]]?
     var resourceBadgesLoaded: Bool = false
     var cachedDemoPaperIDs: [String]?
-    private var fullTextIndex: [String: String] = [:]
+    private struct TextBlock: Codable, Sendable {
+        let id, address, revision, text: String
+    }
+    private struct TextIndex: Sendable {
+        var blocks: [String:TextBlock] = [:]
+        var sizes: [String:Int] = [:]
+        var overflow: [String:URL] = [:]
+        var bytes = 0
+        var incomplete = Set<String>()
+        static let limit = 32 * 1024 * 1024
+        mutating func put(_ block: TextBlock, size: Int) {
+            bytes += size - (sizes[block.id] ?? 0)
+            blocks[block.id] = block
+            sizes[block.id] = size
+            incomplete.remove(block.id)
+        }
+        static func load(_ root:URL) -> Self {
+            var result=Self()
+            let folder=root.appendingPathComponent("text-blocks")
+            if FileManager.default.fileExists(atPath:folder.path) {
+                do {
+                    _ = try PrivateStoragePaths.checkedDirectory(folder)
+                    for url in try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil) where url.pathExtension=="json" {
+                        do {
+                            let file=try PrivateStoragePaths.checkedFile(relative:url.lastPathComponent,directory:folder)
+                            let bytes=try PrivateStoragePaths.boundedData(file,limit:limit-result.bytes)
+                            let block=try JSONDecoder().decode(TextBlock.self,from:bytes)
+                            guard url.deletingPathExtension().lastPathComponent==LibraryService.sha256(Data(block.id.utf8)) else {throw ServiceError.invalid("导读检索编号不符")}
+                            result.put(block,size:bytes.count)
+                        } catch { result.incomplete.insert(url.deletingPathExtension().lastPathComponent) }
+                    }
+                } catch { result.incomplete.insert("目录") }
+            }
+            // Older entries have no revision. Never attribute a stale hit to
+            // the current guide. Rebuild them when the article is verified.
+            if FileManager.default.fileExists(atPath:root.appendingPathComponent("fulltext.json").path) {
+                do {
+                    let legacy=try PrivateStoragePaths.checkedFile(relative:"fulltext.json",directory:root)
+                    let data=try PrivateStoragePaths.boundedData(legacy,limit:limit)
+                    let rows=try JSONDecoder().decode([String:String].self,from:data)
+                    result.incomplete.formUnion(rows.keys.filter{result.blocks[$0]==nil})
+                } catch {result.incomplete.insert("旧索引")}
+            }
+            return result
+        }
+    }
+    private var fullTextIndex = TextIndex()
     private let seedDirectory: URL?
     static let maxTotal = 64 * 1024 * 1024
     /// Small catalogs are decoded by the initializer exactly as before: a restart is immediate and
@@ -306,10 +354,22 @@ actor LibraryService {
         } else {
             details = try loadDesktopDetailsState(directory: directory, snapshot: effectiveSnapshot, siteBaseURL: siteBaseURL)
         }
-        var fullTextIndex: [String: String] = [:]
-        if let data = try? Data(contentsOf: directory.appendingPathComponent("fulltext.json")), data.count <= 32 * 1024 * 1024,
-           let values = try? JSONDecoder().decode([String: String].self, from: data) { fullTextIndex = values }
-        return LoadedLibrary(snapshot: effectiveSnapshot, fullTextIndex: fullTextIndex, desktopDetails: details)
+        let fullTextIndex = TextIndex.load(directory)
+        var index=fullTextIndex
+        let articles=directory.appendingPathComponent("articles")
+        // Old indexes carried no URL or revision. Recover only from the actual
+        // cached articles. Limit peak memory to a single article at a time.
+        if let files=try? FileManager.default.contentsOfDirectory(at:articles,includingPropertiesForKeys:nil), !files.isEmpty {
+            let names=Set(files.map(\.lastPathComponent))
+            for paper in effectiveSnapshot.papers + (effectiveSnapshot.retiredPapers ?? []) {
+                let name=sha256(Data(paper.blogURL.utf8))+".json"
+                if names.contains(name),index.blocks[paper.id]==nil {
+                    index.overflow[paper.id]=articles.appendingPathComponent(name)
+                    index.incomplete.insert(paper.id)
+                }
+            }
+        }
+        return LoadedLibrary(snapshot: effectiveSnapshot, fullTextIndex: index, desktopDetails: details)
     }
 
     /// Every command that reads the published snapshot awaits this gate first. A failed load is
@@ -469,13 +529,18 @@ actor LibraryService {
             for (i, shard) in manifest.shards.enumerated() {
                 try Task.checkCancellation()
                 let file = cacheURL("index", key: shard.sha256, extension: "json")
-                var data = try? Data(contentsOf: file)
-                if data?.count != shard.bytes || data.map(Self.sha256) != shard.sha256 {
+                var data = try Self.cachedShard(file, expected: shard.bytes)
+                let requiresRepair = data?.count != shard.bytes || data.map(Self.sha256) != shard.sha256
+                if requiresRepair {
                     data = try await read(try sameSite(URL(string: shard.url, relativeTo: indexURL)!.absoluteURL.absoluteString), limit: 1024 * 1024)
                     guard data!.count == shard.bytes, Self.sha256(data!) == shard.sha256 else { throw ServiceError.invalid("网站分片内容与清单不符，保留上一份资料库。") }
-                    try atomicWrite(data!, to: file)
                 }
                 guard let values = try JSONSerialization.jsonObject(with: data!) as? [[String: Any]], values.count == shard.recordCount else { throw ServiceError.invalid("网站分片记录数量不符。") }
+                if requiresRepair {
+                    // Recheck path after suspension, before replacing a disposable cache entry.
+                    try Self.validateShardPath(file)
+                    try atomicWrite(data!, to: file)
+                }
                 records.append(contentsOf: values)
                 preparedShards[shard.url] = PublishedAggregateReader.PreparedShard(bytes: data!, rows: values)
                 preparedBytes += data!.count
@@ -644,7 +709,7 @@ actor LibraryService {
                     && cached.catalogEpoch == snapshot.validationEpoch
                     && cached.isStale != true
                     && (!downloadImages || !missing)
-                if current { return mergeActiveTombstoneNotices(Self.presentSourceWarning(cached), paper: paper) }
+                if current { indexText(cached); return mergeActiveTombstoneNotices(Self.presentSourceWarning(cached), paper: paper) }
             }
             do {
                 let fresh = try await fetchDesktopDetailArticle(paper, detailEntry: detailEntry, cache: cache, previous: previous, downloadImages: downloadImages, progress: progress)
@@ -685,7 +750,7 @@ actor LibraryService {
             if missing { cached.completeOffline = false }
             let parserCurrent = cached.markdown != nil || ClientProtocols.isContract(cached.mathMLContract, "published-html-mathml")
             let current = parserCurrent && Self.sourceMatches(cached, paper: paper) && cached.catalogEpoch == snapshot.validationEpoch && Self.age(cached.fetchedAt) <= 6 * 3600
-            if current && (!downloadImages || !missing), cached.isStale != true { return mergeActiveTombstoneNotices(Self.presentSourceWarning(cached), paper: paper) }
+            if current && (!downloadImages || !missing), cached.isStale != true { indexText(cached); return mergeActiveTombstoneNotices(Self.presentSourceWarning(cached), paper: paper) }
             if cached.isStale == true, cached.catalogEpoch == snapshot.validationEpoch, cached.expectedSourceVersion == paper.sourceVersion, Self.age(cached.validationAttemptedAt) < 300 { return mergeActiveTombstoneNotices(Self.presentSourceWarning(cached), paper: paper) }
         }
         if !refresh, snapshot.summary.syncedAt == nil, var seeded = try seedArticle(paper) {
@@ -696,6 +761,13 @@ actor LibraryService {
             return mergeActiveTombstoneNotices(try await fetchArticle(paper, cache: cache, previous: previous, downloadImages: downloadImages, progress: progress), paper: paper)
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if refresh { throw error }
+            if let failure=error as? ServiceError {
+                switch failure {
+                case .invalid, .responseTooLarge, .cancelled, .httpStatus(404), .httpStatus(410): throw failure
+                default: break
+                }
+            }
             guard var old = previous ?? (try? seedArticle(paper)) else { throw error }
             old.isStale = true; old.cacheStatus = "stale"; old.validationAttemptedAt = Self.now(); old.expectedSourceVersion = paper.sourceVersion; old.catalogEpoch = snapshot.validationEpoch
             old.completeOffline = old.completeOffline && resourcesVerified(old)
@@ -803,18 +875,55 @@ actor LibraryService {
         return object
     }
     func searchCachedText(_ query: String) -> [String] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        guard !needle.isEmpty else { return [] }
-        return fullTextIndex.filter { $0.value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current).contains(needle) }.map(\.key).sorted()
+        let tokens=Self.searchTokens(query)
+        guard !tokens.isEmpty else { return [] }
+        let details=activeDesktopDetails()
+        var hits=[String]()
+        for paper in snapshot.papers + (snapshot.retiredPapers ?? []) {
+            let block:TextBlock
+            if let indexed=fullTextIndex.blocks[paper.id] {
+                block=indexed
+            } else if let file=fullTextIndex.overflow[paper.id],
+                      let safe=try? PrivateStoragePaths.checkedFile(relative:"articles/"+file.lastPathComponent,directory:directory),
+                      let data=try? PrivateStoragePaths.boundedData(safe,limit:Self.maxTotal),
+                      let entry=try? JSONDecoder().decode(Article.self,from:data),
+                      entry.paperID==paper.id, entry.isStale != true, entry.blogURL==paper.blogURL,
+                      Self.sourceMatches(entry,paper:paper) {
+                indexText(entry)
+                block=TextBlock(id:paper.id,address:paper.blogURL,revision:entry.revisionSHA256,text:Self.normalizedSearchText(entry.plainText))
+            } else {continue}
+            if block.address != paper.blogURL || (details?.paperDetails[paper.id].map{$0.primaryArticleRevisionId != block.revision} ?? false) {
+                fullTextIndex.incomplete.insert(paper.id)
+                continue
+            }
+            if tokens.allSatisfy({Self.containsSearchToken(block.text,$0)}) {hits.append(paper.id)}
+        }
+        return hits.sorted()
     }
     func indexText(_ article: Article) {
-        let text = String(article.plainText.prefix(1_000_000))
-        guard fullTextIndex[article.paperID] != text else { return }
-        var updated = fullTextIndex
-        updated[article.paperID] = text
-        guard let bytes = try? JSONEncoder().encode(updated), bytes.count <= 32 * 1024 * 1024,
-              (try? atomicWrite(bytes, to: directory.appendingPathComponent("fulltext.json"))) != nil else { return }
-        fullTextIndex = updated
+        let id=article.paperID
+        guard article.isStale != true else {fullTextIndex.incomplete.insert(id);return}
+        let address=article.blogURL ?? snapshot.papers.first(where:{$0.id==id})?.blogURL ?? ""
+        if let old=fullTextIndex.blocks[id],old.revision==article.revisionSHA256,old.address==address {
+            fullTextIndex.incomplete.remove(id);return
+        }
+        let block=TextBlock(id:id,address:address,revision:article.revisionSHA256,text:Self.normalizedSearchText(article.plainText))
+        let key=Self.sha256(Data(id.utf8)),file=cacheURL("text-blocks",key:key,extension:"json")
+        do {
+            let bytes=try JSONEncoder().encode(block)
+            guard bytes.count+fullTextIndex.bytes-(fullTextIndex.sizes[id] ?? 0)<=TextIndex.limit else {
+                throw ServiceError.invalid("正文索引空间不足")
+            }
+            try Self.validateShardPath(file)
+            try atomicWrite(bytes,to:file)
+            fullTextIndex.put(block,size:bytes.count)
+            fullTextIndex.overflow[id]=nil
+            fullTextIndex.incomplete.remove(key)
+        } catch {
+            fullTextIndex.incomplete.insert(id)
+            fullTextIndex.blocks[id]=nil
+            fullTextIndex.overflow[id]=cacheURL("articles",key:Self.sha256(Data(address.utf8)),extension:"json")
+        }
     }
 
     private func seedArticle(_ paper: Paper) throws -> Article? {
@@ -1139,7 +1248,7 @@ actor LibraryService {
         case "library.list": return listResponse(payload: payload)
         case "library.search":
             let hits = searchCachedText(payload["query"] as? String ?? "")
-            return ["ids": hits, "cachedTextIDs": hits, "scope": "仅本机已读取导读正文，不检索PDF原文"]
+            return ["ids": hits, "cachedTextIDs": hits, "unindexedCount":fullTextIndex.incomplete.count, "scope": "仅本机已读取导读正文，不检索PDF原文"]
         case "library.retryLoad":
             try await retryLoad()
             return try Self.dictionary(await status())
@@ -1155,7 +1264,12 @@ actor LibraryService {
             return try await resourceBadgesResponse(forceRefresh: payload["refresh"] as? Bool ?? false)
         case "library.article":
             guard let id = payload["paperID"] as? String ?? payload["id"] as? String else { throw ServiceError.invalid("未选择论文。") }
-            return try Self.dictionary(try await article(for: id, refresh: payload["refresh"] as? Bool ?? false, downloadImages: payload["downloadImages"] as? Bool ?? true, progress: notify))
+            let stamp=currentCatalogStamp(), checked=snapshot.summary.syncedAt
+            let article=try await article(for: id, refresh: payload["refresh"] as? Bool ?? false, downloadImages: payload["downloadImages"] as? Bool ?? true, progress: notify)
+            var response=try Self.dictionary(article)
+            response["localReadAt"]=Self.now()
+            if stamp==currentCatalogStamp() { response["catalogVerifiedAt"]=checked }
+            return response
         case "library.downloadPDF":
             guard let id = payload["paperID"] as? String ?? payload["id"] as? String else { throw ServiceError.invalid("未选择论文。") }
             return try Self.dictionary(try await downloadPDF(for: id, refresh: payload["refresh"] as? Bool ?? false, progress: notify))
@@ -1163,6 +1277,35 @@ actor LibraryService {
         case "library.network": try configureNetwork(httpProxy: payload["httpProxy"] as? String); return ["proxyConfigured": httpProxy != nil]
         default: throw ServiceError.invalid("不支持的资料命令。")
         }
+    }
+
+    private static func validateShardPath(_ file: URL) throws {
+        var info = stat()
+        for url in [file.deletingLastPathComponent().deletingLastPathComponent(), file.deletingLastPathComponent(), file] {
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { continue }
+                throw ServiceError.invalid("无法检查搜索缓存路径。")
+            }
+            let kind = info.st_mode & S_IFMT
+            guard kind == (url.path == file.path ? S_IFREG : S_IFDIR) else {
+                throw ServiceError.invalid("搜索缓存路径不能含链接或特殊文件。")
+            }
+        }
+    }
+
+    static func cachedShard(_ file: URL, expected: Int) throws -> Data? {
+        try validateShardPath(file)
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw ServiceError.invalid("无法安全读取搜索缓存。")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              expected > 0, expected <= 1024 * 1024, info.st_size == expected else { return nil }
+        return try handle.read(upToCount: expected + 1)
     }
 
     func cacheURL(_ name: String, key: String, extension ext: String) -> URL {

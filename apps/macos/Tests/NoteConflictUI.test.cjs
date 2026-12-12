@@ -58,6 +58,40 @@ async function openPaperInReader(page, id = primary.id) {
       executablePath: process.env.PD_MAC_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     });
 
+    await runCase('history exports the original CRLF, refuses tombstones and restores as a new revision', async page => {
+      await openPaperInReader(page);
+      await page.locator('#tab-note').click();
+      const raw = '甲\r\n乙';
+      await page.evaluate(text => {
+        const bridge = window.webkit.messageHandlers.desktop;
+        const send = bridge.postMessage;
+        bridge.postMessage = async message => {
+          if (message.command === 'personal.noteHistory') return {
+            count: 1, created: '2026-12-01', localNote: text,
+            heads: [{ device: 'A', revision: 2, deleted: true, text: '' }],
+          };
+          if (message.command === 'personal.exportOriginal') {
+            window.__exported = message.payload;
+            return {};
+          }
+          return send(message);
+        };
+      }, raw);
+      await page.locator('#history-notes').click();
+      const dialog = page.locator('.local-note-history');
+      await dialog.getByText('另存文本').click();
+      await page.waitForFunction(() => window.__exported);
+      assert.deepEqual(await page.evaluate(() => window.__exported), {paperID: primary.id, text: raw});
+      const restore = dialog.getByText('作为新修订恢复');
+      await dialog.locator('select').selectOption('1');
+      assert.equal(await restore.isDisabled(), true);
+      await dialog.locator('select').selectOption('0');
+      await restore.click();
+      await dialog.waitFor({state:'detached'});
+      const writes = await page.evaluate(() => window.__calls.filter(c => c.command === 'personal.note'));
+      assert.deepEqual(writes.map(c => c.payload), [{paperID:primary.id, text:raw, baseRevision:0}]);
+    });
+
     await runCase(
       'conflict card renders tab indicator on guide pane, multi-remote previews, empty-note placeholder, and strict zero-XSS DOM',
       async page => {
@@ -254,7 +288,7 @@ async function openPaperInReader(page, id = primary.id) {
           ]);
 
           assert.equal(await page.locator('#note-editor').inputValue(), expectedMergedText);
-          assert.equal(await page.locator('#note-status').innerText(), '已解决冲突并保存');
+          assert.equal(await page.locator('#note-status').innerText(), '已解决冲突并保存到本机，待同步上传');
           assert.equal(await page.locator('#tab-note-conflict-badge').isVisible(), false);
           assert.equal(await page.evaluate(id => window.__fixture.personal.notes[id].revision, primary.id), 8);
 
@@ -266,7 +300,7 @@ async function openPaperInReader(page, id = primary.id) {
           assert.equal(await page.locator('#note-conflict-card').isVisible(), false);
           assert.equal(await page.locator('#tab-note-conflict-badge').isVisible(), false);
           assert.equal(await page.locator('#note-editor').inputValue(), expectedMergedText);
-          assert.equal(await page.locator('#note-status').innerText(), '已解决冲突并保存');
+          assert.equal(await page.locator('#note-status').innerText(), '已解决冲突并保存到本机，待同步上传');
 
           // Verify #notes-view index reflects the resolved note text
           await page.locator('[data-view="notes"]').click();

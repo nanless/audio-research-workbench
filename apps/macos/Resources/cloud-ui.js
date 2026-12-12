@@ -126,7 +126,7 @@ export function mountCloud(app){
    if(after)after(result);
    if(command==='cloud.upload')message='传输操作已结束，完整备份状态以实际回读结果为准。';
    else if(command==='cloud.syncWorkspace')message='研究资料同步完成 · 新增 '+result.files+' 个文件'+(result.conflicts?' · '+result.conflicts+' 项须核对，云端原件可在 Finder 查看':'');
-   else if(command==='cloud.syncPersonal')message='WebDAV 同步完成 · 收藏 '+result.favorites+' 篇'+(result.conflicts?' · '+result.conflicts+' 项编辑冲突，两端版本已保留':'');
+   else if(command==='cloud.syncPersonal')message='WebDAV 同步完成 · 收藏 '+result.favorites+' 篇'+(result.uploadedAndVerified?' · 本机上传已回读':'')+(result.favoriteChanges!=null?' · 本机收藏变化 '+result.favoriteChanges+' 篇，待读变化 '+result.readingChanges+' 篇':'')+(result.conflicts?' · '+result.conflicts+' 项编辑冲突，两端版本已保留':'');
    else if(command==='cloud.restore')message='恢复操作已结束，请核对当前资料及原生窗口提示。';
    else if(command==='cloud.list')message='版本读取操作已结束，请查看当前月份的实际结果。';
    else if(command==='cloud.check'){checkedTarget=checkTarget;message='本次连接检查通过：已完成坚果云 WebDAV 认证并读取根目录；尚未验证上传权限或完整备份。';}

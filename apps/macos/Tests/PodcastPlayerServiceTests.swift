@@ -154,6 +154,11 @@ private actor PodcastFixtureTransport {
         let rv = try service.cacheDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey])
         try check(rv.isExcludedFromBackup == true, "podcast cache directory must be excluded from backup")
 
+        await service.setOffline(true)
+        let emptyFeed = try await service.fetchFeed(forceRefresh:true)
+        let coldPaths = await transport.paths()
+        try check(coldPaths.isEmpty && emptyFeed["offline"] as? Bool == true, "offline cold start makes no request")
+        await service.setOffline(false)
         // 4. Feed HTTP 404 & 410 silent-graceful
         await transport.setFeed(status: 404, data: Data("Not Found".utf8))
         let res404 = try await service.fetchFeed(forceRefresh: true)
@@ -241,6 +246,15 @@ private actor PodcastFixtureTransport {
         try check(FileManager.default.fileExists(atPath: cachedA.path), "4-hop valid MP3 cached locally")
         try check((try Data(contentsOf: cachedA)) == mp3A, "cached MP3 bytes match exact payload")
 
+        let beforeOffline = await transport.paths()
+        await service.setOffline(true)
+        _ = try await service.fetchFeed(forceRefresh:true)
+        _ = try await service.downloadEpisode(id:"ep-a")
+        var blocked = false
+        do { _ = try await service.downloadEpisode(id:"ep-badsha") } catch { blocked = true }
+        let afterOffline = await transport.paths()
+        try check(blocked && beforeOffline == afterOffline,"offline cached replay, uncached refusal and no forced requests")
+        await service.setOffline(false)
         // 5-hop chain must fail
         let h5_1 = "https://objects.githubusercontent.com/h5/1"
         let h5_2 = "https://objects.githubusercontent.com/h5/2"

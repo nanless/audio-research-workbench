@@ -30,6 +30,47 @@ private struct BackupTestError: Error, LocalizedError {
         func payload(_ entries:[BackupCodec.Entry],source:String=live.path)->BackupCodec.Payload{.init(sourceDirectory:source,files:[entry("personal.json",personal)]+entries)}
         func unchanged() throws {try require(try Data(contentsOf:live.appendingPathComponent("personal.json"))==personal,"live personal data unchanged");try require(try Data(contentsOf:live.appendingPathComponent("files/archive.json"))==journal,"live historical journal unchanged")}
         func stages()->[String]{(try? fm.contentsOfDirectory(atPath:root.path).filter{$0.hasPrefix(".paperdigest-restore-")}) ?? []}
+        for phase in 0...4 {
+            check("restart restore phase "+String(phase)) {
+                let base=root.appendingPathComponent("phase-"+String(phase))
+                let current=base.appendingPathComponent("live")
+                let old=base.appendingPathComponent("PaperDigest-before-restore-"+UUID().uuidString)
+                let stage=base.appendingPathComponent(".paperdigest-restore-"+UUID().uuidString)
+                for dir in [current,stage] {
+                    try fm.createDirectory(at:dir,withIntermediateDirectories:true)
+                    try Data(dir.lastPathComponent.utf8).write(to:dir.appendingPathComponent("personal.json"))
+                }
+                let swap=try RestoreSwap.prepare(live:current,backup:old,stage:stage)
+                if phase>=1 {try fm.moveItem(at:current,to:old)}
+                if phase>=2 {try fm.moveItem(at:stage,to:current)}
+                if phase==3 {try swap.commit(live:current)}
+                if phase==4 {
+                    try material.write(to:current.appendingPathComponent("unexpected"))
+                    try rejects {try RestoreSwap.recover(current)}
+                    try require(fm.fileExists(atPath:old.path),"retain previous")
+                    return
+                }
+                try RestoreSwap.recover(current)
+                try RestoreSwap.recover(current)
+                try require(try Data(contentsOf:current.appendingPathComponent("personal.json"))==Data((phase==3 ? stage.lastPathComponent : "live").utf8),"restart selects the complete directory")
+            }
+        }
+        check("portable Android P01 and local re-export preserve file hashes") {
+            let doc=try String(contentsOfFile:"docs/android-cloud-portable-fixtures.md",encoding:.utf8)
+            guard let line=doc.components(separatedBy:"\n").first(where:{$0.hasPrefix(#"{"contract":"paperdigest-backup-v2","#)}) else {throw BackupTestError(text:"missing P01")}
+            let input=Data(line.utf8)
+            try require(hash(input)=="950f67a2b59f41c8d664ac33a799081729f1f4f439258b9212549420cb782d62","P01 bytes")
+            let old=try BackupCodec.parse(input)
+            let stage=try BackupCodec.stage(old,parentDirectory:root)
+            let current=try BackupCodec.parse(BackupCodec.encode(BackupCodec.collect(sourceDirectory:stage.stageDirectory)))
+            for item in old.files {
+                try require(current.files.contains{$0.path==item.path && $0.sha256==item.sha256 && $0.data==item.data},"portable entry")
+                print("portable fixture",item.path,item.sha256)
+            }
+        }
+        check("temporary work files are not portable") {
+            try rejects { _=try BackupCodec.encode(payload([entry("Offline/.prepare-fixture/body")])) }
+        }
         let original=try BackupCodec.collect(sourceDirectory:live)
         check("collect includes hidden files and complete immutable journal bytes") {
             try require(original.contract==ClientProtocols.contract("paperdigest-backup") && original.schemaFingerprint==ClientProtocols.schemaFingerprint("paperdigest-backup") && original.files.count==4,"complete files contract with validated declared schema")

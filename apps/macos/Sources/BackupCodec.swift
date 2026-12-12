@@ -140,7 +140,15 @@ public enum BackupCodec {
     public static func isLocalOnlyKey(_ path: String) -> Bool {
         localOnlyKeyPaths.contains { PrivateStoragePaths.aliasKey($0) == PrivateStoragePaths.aliasKey(path) }
     }
+    static func transient(_ path:String) -> Bool {
+        path.split(separator:"/").contains { part in
+            part.hasPrefix(".prepare-") || part.hasPrefix(".personal-") || part.hasPrefix(".full-sync-stage-")
+        }
+    }
     public static func requirePortable(_ payload: Payload) throws {
+        guard !payload.files.contains(where:{transient($0.path)}) else {
+            throw PrivateStoragePaths.StorageError.invalid("临时文件不能随备份传输")
+        }
         guard !payload.files.contains(where: { isLocalOnlyKey($0.path) }) else {
             throw PrivateStoragePaths.StorageError.invalid("旧快照含本机专用校验密钥，禁止导出或续传；原快照与检查点已原样保留，请先本机保留后新建不含密钥的备份")
         }
@@ -180,7 +188,7 @@ public enum BackupCodec {
             guard actual.hasPrefix(prefix) else{throw PrivateStoragePaths.StorageError.invalid("备份枚举逃逸")}
             let relative=String(actual.dropFirst(prefix.count))
             _=try PrivateStoragePaths.checkedFile(relative:relative,directory:root)
-            if isLocalOnlyKey(relative) || !include(relative) { continue } // metadata checked, secret bytes never read
+            if isLocalOnlyKey(relative) || transient(relative) || !include(relative) { continue } // metadata checked, secret bytes never read
             let bytes=try PrivateStoragePaths.boundedData(file,limit:maxDecodedBytes-total)
             total+=bytes.count
             files.append(Entry(path:relative,sha256:PrivateStoragePaths.sha256(bytes),data:bytes))

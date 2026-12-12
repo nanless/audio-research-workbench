@@ -128,6 +128,9 @@ enum PersonalWebDavSync {
         try projection.mapValues { rows in try rows.mapValues { sha256(try encoded($0)) } }
     }
 
+    // Concurrent set removal wins only among unseen heads. Re-adding
+    // after seeing that removal creates a newer head. Earliest known UTC
+    // time wins, ties keep the lexicographically first original spelling.
     private static func favoriteTimeKey(_ value: Any?) -> String {
         guard let date = value as? String, date.last == "Z" else { return "~" }
         let fraction = date.dropFirst(19).dropLast().dropFirst()
@@ -266,15 +269,15 @@ enum PersonalWebDavSync {
                     if field == "notes" {
                         let localText = noteText(projection["notes"]?[id])
                         let differing = heads
-                            .filter { noteText($0.value) != localText }
+                            .filter { !noteText($0.value).utf8.elementsEqual(localText.utf8) }
                             .sorted {
                                 (($0.device != device ? 1 : 0), $0.revision, $0.device) >
                                 (($1.device != device ? 1 : 0), $1.revision, $1.device)
                             }
                         var distinctRemotes: [Edit] = []
-                        var seenTexts: Set<String> = [localText]
+                        var seenTexts: Set<Data> = [Data(localText.utf8)]
                         for edit in differing {
-                            if seenTexts.insert(noteText(edit.value)).inserted {
+                            if seenTexts.insert(Data(noteText(edit.value).utf8)).inserted {
                                 distinctRemotes.append(edit)
                             }
                         }
@@ -292,7 +295,11 @@ enum PersonalWebDavSync {
                                 remoteNote: noteText(primary.value),
                                 remoteDeviceID: primary.device,
                                 remoteRevision: primary.revision,
-                                additionalRemotes: extras
+                                additionalRemotes: extras,
+                                heads: heads.sorted { $0.device < $1.device }.map {
+                                    .init(device:$0.device, revision:$0.revision,
+                                          text:$0.value is NSNull ? nil : noteText($0.value))
+                                }
                             ))
                         }
                     }

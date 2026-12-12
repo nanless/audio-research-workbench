@@ -64,7 +64,7 @@ actor AggregateFixtureTransport {
             (base+"ci-conference",.aggregate("page:/audio-research-portal/ci-conference/")),
             (base+"ci-daily#dest",.anchor("dest")),
             (base+"papers/ci-paper/",.paper("arxiv:2510.00001")),
-            (base+"papers/ci-paper/?existing=1",.paper("arxiv:2510.00001")),
+            (base+"papers/ci-paper/?existing=1",.external(URL(string:base+"papers/ci-paper/?existing=1")!)),
         ]
         let negatives=[
             "https://example.invalid/audio-research-portal/papers/ci-paper",

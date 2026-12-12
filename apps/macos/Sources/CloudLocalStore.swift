@@ -62,6 +62,32 @@ import Foundation
             throw DesktopError.message("坚果云账号、独立目录或备份间隔无效")
         }
     }
+    enum Disclosure: String, Codable {
+        case personal, workspace, backup, scheduledBackup
+        var description: String {
+            switch self {
+            case .personal: return "个人同步会传输收藏、待读、笔记、标注和阅读位置。"
+            case .workspace: return "研究同步会传输论文索引、PDF、离线包、导出和归档、研究会话、模型输入与响应及用量记录。"
+            case .backup: return "完整备份会上传个人资料、设置、研究原件、请求与响应、使用记录和本机网站缓存。"
+            case .scheduledBackup: return "自动备份会按已设间隔持续上传完整备份，包括个人资料、设置、研究原件、请求与响应、使用记录和本机网站缓存。"
+            }
+        }
+    }
+    private func receipt(_ scope: Disclosure) -> String {
+        let description = [profile.destinationID.uuidString,profile.account,profile.folder,scope.rawValue,scope.description].joined(separator:"\n")
+        return PrivateStoragePaths.sha256(Data(description.utf8))
+    }
+    func approved(_ scope: Disclosure) -> Bool {
+        let key = receipt(scope)
+        guard let file=try? PrivateStoragePaths.checkedFile(relative:"approved-"+key+".json",directory:root),
+              let bytes=try? PrivateStoragePaths.boundedData(file,limit:256) else {return false}
+        return (try? JSONDecoder().decode(String.self,from:bytes)) == key
+    }
+    func approve(_ scope: Disclosure) throws {
+        let key = receipt(scope)
+        try write(key,relative:"approved-"+key+".json")
+    }
+
     func save(account: String, folder: String, automatic: Bool, intervalHours: Int) throws {
         var next = profile
         let account = account.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -189,7 +189,9 @@ import WebKit
                 localNote: "Mac 本机并发推导笔记",
                 remoteNote: "Android 远端并发实验记录",
                 remoteDeviceID: android,
-                remoteRevision: 1
+                remoteRevision: 1,
+                heads:[.init(device:mac,revision:2,text:"Mac 本机并发推导笔记"),
+                       .init(device:android,revision:1,text:"Android 远端并发实验记录")]
             )
         )
 
@@ -246,14 +248,21 @@ import WebKit
         let both = try NoteConflictMerger.merge(detected, strategy: .mergeBoth)
         check(
             "mergeBoth strategy losslessly preserves both notes and remote provenance",
-            both.hasPrefix("Mac 本机并发推导笔记\n\n--- 云端并发版本（设备 \(android) · 版本 1）---\n") &&
+            both.hasPrefix("--- 并发笔记（设备 \(mac) · 版本 2）---\nMac 本机并发推导笔记\n\n--- 并发笔记（设备 \(android) · 版本 1）---\n") &&
             both.hasSuffix("Android 远端并发实验记录")
         )
-        let repeatedBoth = try NoteConflictMerger.merge(
-            NoteConflictSnapshot(paperID: paperA, localNote: both, remoteNote: detected.remoteNote, remoteDeviceID: android, remoteRevision: 1),
-            strategy: .mergeBoth
-        )
-        check("mergeBoth is idempotent on already-merged conflict section", repeatedBoth == both)
+        let peer = try PersonalWebDavSync.plan(local:androidConcurrent.personal,device:android,remote:conflictHeads)
+        let repeatedBoth = try NoteConflictMerger.merge(peer.noteConflicts[0],strategy:.mergeBoth)
+        check("both origins agree byte for byte",Data(repeatedBoth.utf8)==Data(both.utf8))
+        let leftDecision = try PersonalWebDavSync.plan(local:withNote(conflictPlan.personal,text:both,revision:3),device:mac,remote:conflictHeads)
+        let rightDecision = try PersonalWebDavSync.plan(local:withNote(peer.personal,text:repeatedBoth,revision:3),device:android,remote:conflictHeads)
+        let decided = [mac:leftDecision.upload!, android:rightDecision.upload!]
+        var last=leftDecision.personal
+        for _ in 0..<10 {
+            let plan=try PersonalWebDavSync.plan(local:last,device:mac,remote:decided)
+            check("repeated pull is stable",plan.upload==nil && plan.noteConflicts.isEmpty)
+            last=plan.personal
+        }
         check("Strategy.parse accepts cross-platform aliases",
               NoteConflictMerger.Strategy.parse("keepLocal") == .keepLocal &&
               NoteConflictMerger.Strategy.parse("KEEP_LOCAL") == .keepLocal &&
@@ -319,6 +328,12 @@ import WebKit
         // Incremental recordNoteConflicts neither traps on duplicate paperID nor wipes unrelated paperB conflict.
         let conflictB = NoteConflictSnapshot(paperID: paperB, localNote: "B 本机", remoteNote: "B 远端", remoteDeviceID: android, remoteRevision: 1)
         store.recordNoteConflicts([conflictB])
+        expectsThrow("stale B snapshot must not be archived as a current draft") {
+            _ = try store.saveNote(id:paperB,text:"",baseRevision:0)
+        }
+        store.clearNoteConflict(paperID:paperB)
+        _ = try store.saveNote(id:paperB,text:"B 本机",baseRevision:0)
+        store.recordNoteConflicts([conflictB])
         store.recordNoteConflicts([detected, NoteConflictSnapshot(paperID: paperA, localNote: "Mac 本机并发推导笔记", remoteNote: "Android 更新异文", remoteDeviceID: android, remoteRevision: 2)])
         check("recordNoteConflicts handles duplicate paperID without trapping and keeps other paper conflicts",
               store.noteConflicts().count == 2 &&
@@ -333,7 +348,7 @@ import WebKit
         _ = try store.saveNote(id: paperA, text: "用户直接在编辑器重写保存的新笔记", baseRevision: currentRev)
         check("successful ordinary saveNote clears paperA conflict while keeping paperB",
               store.noteConflict(for: paperA) == nil && store.noteConflict(for: paperB) == conflictB)
-        _ = try store.saveNote(id: paperB, text: "", baseRevision: 0)
+        _ = try store.saveNote(id: paperB, text: "", baseRevision: 1)
         check("clearing note via ordinary saveNote also removes paperB conflict", store.noteConflicts().isEmpty)
 
         // restorePersonal prunes conflicts whose restored note text changed, while preserving unchanged ones (FullWebDavWorkspace compatibility).
@@ -443,7 +458,7 @@ import WebKit
         }
         let adoptReply = try await app.dispatch(
             "personal.resolveNoteConflict",
-            payload: ["paperID": paperA, "strategy": "adoptRemote", "baseRevision": 1]
+            payload: ["paperID": paperA, "strategy": "adoptRemote", "baseRevision": 1, "ticket": app.store.noteConflictDictionary(for:app.store.noteConflict(for:paperA)!)["ticket"]!]
         )
         check("bridge adoptRemote saves remote text", (adoptReply["note"] as? [String: Any])?["text"] as? String == "云端版本 A")
         check("bridge adoptRemote leaves remaining conflict intact", (adoptReply["conflicts"] as? [[String: Any]])?.count == 1)
@@ -452,7 +467,7 @@ import WebKit
 
         let keepReply = try await app.dispatch(
             "personal.resolveNoteConflict",
-            payload: ["paperID": paperB, "strategy": "keepLocal", "baseRevision": 1]
+            payload: ["paperID": paperB, "strategy": "keepLocal", "baseRevision": 1, "ticket": app.store.noteConflictDictionary(for:app.store.noteConflict(for:paperB)!)["ticket"]!]
         )
         check("bridge keepLocal saves local text and empties conflicts",
               (keepReply["note"] as? [String: Any])?["text"] as? String == "本机版本 B" &&
@@ -487,13 +502,18 @@ import WebKit
         check("mismatched expectedLocalNote preserves pending conflict", app.store.noteConflict(for: paperA) != nil)
         let dualCASReply = try await app.dispatch(
             "personal.resolveNoteConflict",
-            payload: ["paperID": paperA, "strategy": "merge_both", "expectedRevision": 2, "expectedLocalNote": "云端版本 A"]
+            payload: ["paperID": paperA, "strategy": "merge_both", "expectedRevision": 2, "expectedLocalNote": "云端版本 A", "ticket": app.store.noteConflictDictionary(for:app.store.noteConflict(for:paperA)!)["ticket"]!]
         )
         check("bridge dual-CAS merge_both saves merged note at revision 3 and clears conflict",
               (dualCASReply["note"] as? [String: Any])?["revision"] as? Int == 3 &&
               ((dualCASReply["note"] as? [String: Any])?["text"] as? String)?.contains("再次并发远端 A") == true &&
               (dualCASReply["conflicts"] as? [[String: Any]])?.isEmpty == true)
 
+        let historyStore=try DesktopStore(directory:bridgeDir)
+        let recent=try historyStore.history(id:paperA,offset:0)
+        check("two decisions survive restart",recent["count"] as? Int == 2)
+        check("both inputs recorded",recent["localNote"] != nil && recent["remoteNote"] != nil)
+        expectsThrow("stale conflict ticket blocked"){try historyStore.verifyConflictTicket(id:paperA,ticket:"expired")}
         // 7. 32 MiB personal.json total capacity guard (rolls back memory & preserves disk file).
         let capDir = tempRoot.appendingPathComponent("store-32mib", isDirectory: true)
         let capStore = try DesktopStore(directory: capDir)

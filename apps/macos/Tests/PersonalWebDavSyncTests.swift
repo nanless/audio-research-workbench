@@ -113,6 +113,23 @@ import Foundation
         let repeated = try PersonalWebDavSync.plan(local: currentSync.personal, device: mac, remote: [mac:currentSync.upload!])
         precondition(repeated.upload == nil && repeated.personal["favorites"] as? [String] == [a])
 
+        // Equal instants retain a stable spelling, unknown times sort last.
+        for other in [favorite("2026-11-02T00:00:00.000Z"),local([a])] {
+            let known = try PersonalWebDavSync.plan(local:favorite("2026-11-02T00:00:00.0Z"),device:mac,remote:[:])
+            let peer = try PersonalWebDavSync.plan(local:other,device:android,remote:[:])
+            let heads=[mac:known.upload!,android:peer.upload!]
+            let l=try PersonalWebDavSync.plan(local:known.personal,device:mac,remote:heads)
+            let r=try PersonalWebDavSync.plan(local:peer.personal,device:android,remote:heads)
+            func date(_ plan:PersonalWebDavSync.Plan)->String? {
+                let fc=plan.personal["favoriteCollections"] as? [String:Any]
+                return (fc?["items"] as? [String:[String:Any]])?[a]?["addedAt"] as? String
+            }
+            precondition(date(l)==date(r) && date(l) != nil)
+        }
+        var readded=after.personal
+        readded["favorites"]=[a,b]
+        let readd=try PersonalWebDavSync.plan(local:readded,device:android,remote:remote.merging([mac:removal.upload!]) { _, new in new })
+        precondition((readd.personal["favorites"] as? [String])?.contains(a)==true)
         // E-C2: Concurrent local edit during upload -> acknowledgeUpload prevents permanent N+1 deadlock
         var before = local([a]); before["notes"] = [a: ["revision": 1, "text": "v1"]]
         let firstPlan = try PersonalWebDavSync.plan(local: before, device: mac, remote: [:])

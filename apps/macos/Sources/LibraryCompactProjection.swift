@@ -241,8 +241,13 @@ extension LibraryService {
         }
         let filtered = catalog.filter { p in
             guard source == nil || source == "all" || source == "" || p.sourceKind == source else { return false }
-            if scoredOnly && p.score == nil { return false }
-            if let minimumScore, (p.score ?? -.infinity) < minimumScore { return false }
+            if scoredOnly || minimumScore != nil {
+                let scores = (p.websiteTagRecords ?? []).compactMap { record -> Double? in
+                    guard case .object(let row)=record, let raw=row["score"] else {return nil}
+                    return Self.publishedScore(Self.jsonObject(raw))
+                } + [p.score].compactMap{$0}
+                guard scores.contains(where:{$0 >= (minimumScore ?? 0)}) else {return false}
+            }
             if let venue = conferenceVenue, !venue.isEmpty, venue != "all" {
                 guard Self.parseConferenceVenue(p.id)?.key == venue else { return false }
             }
@@ -462,7 +467,12 @@ extension LibraryService {
         let scoredOnly = payload["scoredOnly"] as? Bool ?? false
         let resourceFilter = payload["resource"] as? String
         let demoIDs: Set<String> = (resourceFilter != nil && !resourceFilter!.isEmpty) ? Set(scanCachedAudioDemoPaperIDs()) : []
-        let matches = matchingPapers(
+        let common = query.isEmpty && source == nil && score == nil && sort == .date && venue == nil && !scoredOnly && resourceFilter == nil
+        let matches: [Paper]
+        if common, let cached = defaultPageOrder {
+            matches = cached
+        } else {
+            matches = matchingPapers(
             query: query,
             source: source,
             minimumScore: score,
@@ -473,7 +483,9 @@ extension LibraryService {
             resourceFilter: resourceFilter,
             resourceBadges: cachedResourceBadges ?? [:],
             cachedDemoIDs: demoIDs
-        )
+            )
+            if common { defaultPageOrder = matches }
+        }
         let currentIDs = Set(snapshot.papers.map(\.id))
         let papers = Array(matches.dropFirst(max(0, payload["offset"] as? Int ?? 0)).prefix(max(0, min(10000, payload["limit"] as? Int ?? 200))))
         // `compact` is the browsing projection: neither the per-guide records nor the full

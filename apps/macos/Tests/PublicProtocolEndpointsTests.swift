@@ -114,11 +114,18 @@ private actor EndpointFixture {
         let corruptDeclaration=String(data:try bytes(corruptDescriptors),encoding:.utf8)!
         let corruptHTML="<html><body><div id='article-body' class='post-content'><p>Synthetic published guide.</p></div><script type='application/json' class='paper-tools__client-sidecars'>"+corruptDeclaration+"</script></body></html>"
         await fixture.update("/blog/posts/paper/",Data(corruptHTML.utf8))
-        // 上一次成功读取会留下缓存；坏页复验失败时客户端退回旧导读并标为 stale，
-        // 首次打开则直接报“结构声明无效”。这里核对复验确实被拒。
-        let corruptArticle=try await library.article(for:"arxiv:2610.41381",refresh:true,downloadImages:false)
-        try check(corruptArticle.isStale==true && corruptArticle.notices.contains(where:{$0.contains("结构声明无效")}),
-                  "lowercase alias with a wrong fingerprint must be rejected by the fetch")
+        // 显式刷新必须拒绝错误声明。冷启动仍能读取原来已核验的内容。
+        func checkRejectedRefresh(_ reason:String) async throws {
+            var rejected=false
+            do { _=try await library.article(for:"arxiv:2610.41381",refresh:true,downloadImages:false) }
+            catch LibraryService.ServiceError.invalid(let message) { rejected=message.contains("结构声明无效") }
+            try check(rejected,reason)
+            let cached=try await service(root,fixture).article(for:"arxiv:2610.41381",downloadImages:false)
+            try check(cached.revisionSHA256==legacyArticle.revisionSHA256 &&
+                      cached.plainText==legacyArticle.plainText && cached.researchContext != nil,
+                      "rejected context preserves the previously validated guide")
+        }
+        try await checkRejectedRefresh("lowercase alias with a wrong fingerprint must be rejected by the fetch")
         var conflictDescriptors=descriptors
         if var context=conflictDescriptors["rethink-context.json"] as? [String:Any] {
             context["schemafingerprint"]=String(repeating:"0",count:64)
@@ -127,9 +134,7 @@ private actor EndpointFixture {
         let conflictDeclaration=String(data:try bytes(conflictDescriptors),encoding:.utf8)!
         let conflictHTML="<html><body><div id='article-body' class='post-content'><p>Synthetic published guide.</p></div><script type='application/json' class='paper-tools__client-sidecars'>"+conflictDeclaration+"</script></body></html>"
         await fixture.update("/blog/posts/paper/",Data(conflictHTML.utf8))
-        let conflictArticle=try await library.article(for:"arxiv:2610.41381",refresh:true,downloadImages:false)
-        try check(conflictArticle.isStale==true && conflictArticle.notices.contains(where:{$0.contains("结构声明无效")}),
-                  "conflicting camelCase and lowercase fingerprints must be rejected")
+        try await checkRejectedRefresh("conflicting camelCase and lowercase fingerprints must be rejected")
         var nonStringDescriptors=descriptors
         if var context=nonStringDescriptors["rethink-context.json"] as? [String:Any] {
             context["schemafingerprint"]=123
@@ -139,9 +144,7 @@ private actor EndpointFixture {
         let nonStringDeclaration=String(data:try bytes(nonStringDescriptors),encoding:.utf8)!
         let nonStringHTML="<html><body><div id='article-body' class='post-content'><p>Synthetic published guide.</p></div><script type='application/json' class='paper-tools__client-sidecars'>"+nonStringDeclaration+"</script></body></html>"
         await fixture.update("/blog/posts/paper/",Data(nonStringHTML.utf8))
-        let nonStringArticle=try await library.article(for:"arxiv:2610.41381",refresh:true,downloadImages:false)
-        try check(nonStringArticle.isStale==true && nonStringArticle.notices.contains(where:{$0.contains("结构声明无效")}),
-                  "non-string lowercase alias must be rejected")
+        try await checkRejectedRefresh("non-string lowercase alias must be rejected")
         await fixture.update("/blog/posts/paper/",Data(html.utf8))
 
         for status in [404,410] {

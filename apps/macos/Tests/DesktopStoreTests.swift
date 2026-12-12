@@ -16,6 +16,17 @@ import Foundation
             check(name+" actually fails",failed);check(name+" rolls back memory",encoded(store.snapshot())==before)
             try FileManager.default.removeItem(at:file);try disk.write(to:file,options:.atomic)
         }
+        let sandbox = directory.appendingPathComponent("other")
+        let writer = try DesktopStore(directory:sandbox)
+        let stale = try DesktopStore(directory:sandbox)
+        _ = try writer.saveNote(id:"a",text:"新笔记",baseRevision:0)
+        do { try stale.setList("reading",ids:["b"]); failures.append("stale disk write") } catch {}
+        let reloaded = try DesktopStore(directory:sandbox)
+        check("disk conflict preserves new note", (reloaded.snapshot()["notes"] as? [String:Any])?["a"] != nil)
+        let lease = try WorkspaceLease(directory:sandbox)
+        withExtendedLifetime(lease) {
+            do { _ = try WorkspaceLease(directory:sandbox); failures.append("duplicate writer") } catch {}
+        }
         try store.setList("favorites",ids:["arxiv:1","arxiv:1"])
         check("deduplicate favorites",store.snapshot()["favorites"] as? [String]==["arxiv:1"])
         let note=try store.saveNote(id:"arxiv:1",text:"真实中文笔记",baseRevision:0)

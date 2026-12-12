@@ -9,6 +9,14 @@ struct NoteConflictSnapshot: Equatable, Sendable {
     let remoteNote: String
     let remoteDeviceID: String
     let remoteRevision: Int
+    // Exact causal heads from personal-sync-v1, including tombstones and
+    // duplicate texts. Local revisions are not sync revisions.
+    struct Head: Codable, Equatable, Sendable {
+        let device: String
+        let revision: Int
+        let text: String?
+    }
+    let heads: [Head]
     let additionalRemotes: [NoteConflictMerger.RemoteNoteVersion]
 
     init(
@@ -17,8 +25,10 @@ struct NoteConflictSnapshot: Equatable, Sendable {
         remoteNote: String,
         remoteDeviceID: String,
         remoteRevision: Int,
-        additionalRemotes: [NoteConflictMerger.RemoteNoteVersion] = []
+        additionalRemotes: [NoteConflictMerger.RemoteNoteVersion] = [],
+        heads: [Head] = []
     ) {
+        self.heads = heads
         self.paperID = paperID
         self.localNote = localNote
         self.remoteNote = remoteNote
@@ -107,6 +117,26 @@ enum NoteConflictMerger {
         case .adoptRemote:
             merged = conflict.remoteNote
         case .mergeBoth:
+            if !conflict.heads.isEmpty {
+                let ordered = conflict.heads.sorted { ($0.device, $0.revision) < ($1.device, $1.revision) }
+                var sources = Set<String>(), bodies = Set<Data>()
+                var parts = [NoteConflictSnapshot.Head]()
+                for head in ordered {
+                    guard validDeviceID(head.device), head.revision > 0, sources.insert(head.device).inserted else {
+                        throw DesktopError.message("笔记来源重复或修订无效，请重新同步。")
+                    }
+                    guard let text = head.text, !text.isEmpty, bodies.insert(Data(text.utf8)).inserted else { continue }
+                    parts.append(head)
+                }
+                guard conflict.localNote.isEmpty || bodies.contains(Data(conflict.localNote.utf8)) else {
+                    throw DesktopError.message("云端版本不含当前本机稿，请先另存后核对。")
+                }
+                merged = parts.count < 2 ? (parts.first?.text ?? "") : parts.map {
+                    "--- 并发笔记（设备 \($0.device) · 版本 \($0.revision)）---\n" + ($0.text ?? "")
+                }.joined(separator:"\n\n")
+                break
+            }
+            // Only legacy in-memory callers lack sync heads.
             let primary = RemoteNoteVersion(
                 text: conflict.remoteNote,
                 deviceID: conflict.remoteDeviceID,
@@ -152,10 +182,10 @@ enum NoteConflictMerger {
         store: DesktopStore
     ) throws -> [String: Any] {
         let currentLocalText = ((store.value["notes"] as? [String: [String: Any]])?[conflict.paperID]?["text"] as? String) ?? ""
-        guard currentLocalText == conflict.localNote else {
+        guard currentLocalText.utf8.elementsEqual(conflict.localNote.utf8) else {
             throw DesktopError.message("本机笔记原稿已变化，拒绝用旧冲突快照覆盖当前内容；请重新同步或核对最新笔记")
         }
         let merged = try merge(conflict, strategy: strategy)
-        return try store.saveNote(id: conflict.paperID, text: merged, baseRevision: baseRevision)
+        return try store.saveNote(id: conflict.paperID, text: merged, baseRevision: baseRevision, decision:strategy.rawValue)
     }
 }

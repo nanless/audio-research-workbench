@@ -112,7 +112,7 @@ export function mountPodcast(app, {dockElement, onOpenPaper} = {}) {
       selectedEpisodeId || '',
       epSig,
       state.activeEpisodeId || '',
-      state.downloadingEpisodeId || '',
+      Boolean(state.offline),state.downloadingEpisodeId || '',
       isActive,
       Boolean(state.isPlaying),
       isDownloading,
@@ -206,7 +206,7 @@ export function mountPodcast(app, {dockElement, onOpenPaper} = {}) {
         <div class="podcast-controls">
           ${episodeOptions}
           <button type="button" class="podcast-chip-btn" id="podcast-rate-btn" aria-label="切换播放倍速">${esc(rateLabel)}</button>
-          <button type="button" class="podcast-chip-btn" id="podcast-download-btn" ${isCached || isDownloading || busy ? 'disabled' : ''}>${isDownloading ? '下载中…' : isCached ? '已缓存' : '缓存'}</button>
+          <button type="button" class="podcast-chip-btn" id="podcast-download-btn" ${state.offline || isCached || isDownloading || busy ? 'disabled' : ''}>${isDownloading ? '下载中…' : isCached ? '已缓存' : state.offline ? '离线未缓存' : '缓存'}</button>
           <button type="button" class="podcast-chip-btn ${drawerOpen ? 'is-active' : ''}" id="podcast-chapters-btn" aria-expanded="${drawerOpen}">${chapters.length ? `章节 (${chapters.length})` : '详情'}</button>
         </div>
       </div>

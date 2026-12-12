@@ -89,6 +89,7 @@ struct CloudRestoreSelection {
         state["sessionPasswordAvailable"] = available
         state["sessionPasswordVerified"] = cloudSessionCredentials.verified(for: target)
         state["credentialMode"] = available ? "memory" : "keychain"
+        if profile.automatic && !local.approved(.scheduledBackup) { state["lastError"]="自动备份等待确认范围，请先手动执行一次完整备份。" }
         if let cloudActiveJobID { state["activeJobID"] = cloudActiveJobID }
         if let cloudLastError { state["lastError"] = cloudLastError }
         else if let until = profile.retryAfter, until > Date() { state["lastError"] = CloudArchiveService.CloudError.throttled(until).localizedDescription }
@@ -178,6 +179,17 @@ struct CloudRestoreSelection {
         cloudActiveJobID = identifier; emit("cloud.changed")
         defer { cloudActiveJobID = nil; emit("cloud.changed") }
         return try await runJob(command, payload: [:], identifier: identifier, material: material) { _ in try await operation() }
+    }
+    func confirmDisclosure(_ scope: CloudLocalStore.Disclosure, local: CloudLocalStore) throws {
+        guard !local.approved(scope) else {return}
+        let before=local.profile.destinationID
+        let alert=NSAlert()
+        alert.messageText="确认向此网盘传输资料？"
+        alert.informativeText="坚果云账户 \(local.profile.account) · 目录 \(local.profile.folder)\n\(scope.description)\n通过 HTTPS 传输，未额外端到端加密。钥匙串、本机校验密钥和本机冲突原稿不上传。"
+        alert.addButton(withTitle:"允许此范围");alert.addButton(withTitle:"取消")
+        guard (disclosurePrompt?(alert) ?? alert.runModal()) == .alertFirstButtonReturn else {throw DesktopOperationCancelled("已取消传输")}
+        guard before==local.profile.destinationID,!terminationPending,!maintenanceBusy else {throw DesktopError.message("连接或工作区已变化，未授权传输。")}
+        try local.approve(scope)
     }
     func dispatchCloud(_ command: String, payload: [String: Any]) async throws -> [String: Any] {
         try await dispatchCloudInternal(command, payload: payload, holdingBusy: false)
@@ -290,9 +302,14 @@ struct CloudRestoreSelection {
         let credentialTarget = CloudSessionCredentials.Target(destination: local.profile.destinationID, account: local.profile.account)
         let credentialGeneration = cloudSessionCredentials.generation
         do {
-            if command == "cloud.upload" { return try await uploadCloudSnapshot() }
+            if command == "cloud.upload" {
+                if local.profile.automatic {try confirmDisclosure(.scheduledBackup,local:local)}
+                else {try confirmDisclosure(.backup,local:local)}
+                return try await uploadCloudSnapshot()
+            }
             if command == "cloud.syncWorkspace" {
                 guard payload.isEmpty else { throw DesktopError.message("同步入口只使用已保存的 WebDAV 连接") }
+                try confirmDisclosure(.workspace,local:local)
                 let service = try cloudService(fullSync: true)
                 return try await performCloudJob(command) {
                     let validateWorkspace: () async throws -> Void = {
@@ -314,6 +331,7 @@ struct CloudRestoreSelection {
                     return ["status": "complete", "files": result.files, "conflicts": result.conflicts]
                 }
             }
+            if command == "cloud.syncPersonal" { try confirmDisclosure(.personal,local:local) }
             let service = try cloudService()
             if command == "cloud.syncPersonal" {
                 guard payload.isEmpty else { throw DesktopError.message("同步入口只使用已保存的 WebDAV 连接") }
@@ -354,7 +372,11 @@ struct CloudRestoreSelection {
                     self.store.reconcileSyncedNoteConflicts(plan.noteConflicts)
                     if self.nativeNotesRequestedVisible { self.nativeNotesController?.reload() }
                     self.emit("personal.synced")
-                    return ["favorites": (merged["favorites"] as? [String] ?? []).count, "conflicts": plan.conflicts, "noteConflicts": self.store.noteConflictDictionaries()]
+                    func delta(_ field:String)->Int {
+                        Set(current[field] as? [String] ?? []).symmetricDifference(Set(merged[field] as? [String] ?? [])).count
+                    }
+                    return ["uploadedAndVerified":uploaded,"favoriteChanges":delta("favorites"),"readingChanges":delta("reading"),
+                            "favorites": (merged["favorites"] as? [String] ?? []).count, "conflicts": plan.conflicts, "noteConflicts": self.store.noteConflictDictionaries()]
                 }
             }
             if command == "cloud.check" {
@@ -452,7 +474,7 @@ struct CloudRestoreSelection {
     func performScheduledCloudBackupIfDue() async {
         guard !cloudBusy, !maintenanceBusy, !terminationPending, !cloudAutomaticPausedInMemory,
               jobs.isEmpty, !storageDetailsActive,
-              let local = try? cloudLocalStore(), local.profile.automatic, cloudAutomaticPermitted(profile: local.profile),
+              let local = try? cloudLocalStore(), local.profile.automatic, local.approved(.scheduledBackup), cloudAutomaticPermitted(profile: local.profile),
               (local.profile.retryAfter ?? .distantPast) <= Date(),
               Date().timeIntervalSince(local.profile.lastAttemptAt ?? .distantPast) >= Double(local.profile.intervalHours) * 3600 else { return }
         do { _ = try await dispatchCloud("cloud.upload", payload: [:]) }

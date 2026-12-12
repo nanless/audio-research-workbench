@@ -31,6 +31,7 @@ import CoreFoundation
         guard let service = podcast else {
             throw DesktopError.message("音频播客服务尚未初始化")
         }
+        await service.setOffline(store?.setting("podcastOffline") as? Bool == true)
         switch command {
         case "podcast.feed":
             let force = payload["refresh"] as? Bool ?? false

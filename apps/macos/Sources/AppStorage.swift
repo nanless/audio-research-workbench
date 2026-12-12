@@ -29,7 +29,12 @@ extension PaperDigestApp {
         guard let identifier=payload["id"] as? String else{throw DesktopError.message("请选择真实离线包")}
         try await flushEdits()
         guard generation==contextGeneration,!terminationPending,!maintenanceBusy else{throw DesktopError.message("阅读上下文已变化，请重新打开离线资料")}
-        let result=try await storage.openPackage(id:identifier)
+        var result=try await storage.openPackage(id:identifier)
+        if var article=result["article"] as? [String:Any] {
+            article["localReadAt"]=LibraryService.now()
+            article.removeValue(forKey:"catalogVerifiedAt")
+            result["article"]=article
+        }
         guard generation==contextGeneration,!terminationPending,!maintenanceBusy,let paper=result["paper"] as? [String:Any],let article=result["article"] as? [String:Any],let id=paper["id"] as? String else{throw DesktopError.message("阅读上下文已变化，离线包未安装")}
         try Task.checkCancellation()
         if beforeInstall==nil {try requireMainContextAvailable()}

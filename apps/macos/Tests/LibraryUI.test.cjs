@@ -25,7 +25,7 @@ async function fillDebouncedSearch(page,query){
 (async()=>{try{await new Promise(r=>server.listen(0,'127.0.0.1',r));browser=await chromium.launch({headless:true,executablePath:process.env.PD_MAC_BROWSER||(fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined)});const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}/`);
 await page.evaluate(async()=>{
  const papers=Array.from({length:1227},(_,i)=>({id:`arxiv:2501.${String(i).padStart(5,'0')}`,title:`Paper ${String(i).padStart(4,'0')}`,titleZh:`真实交互测试标题 ${String(i).padStart(4,'0')}`,authors:[i===0?'Kohei Yamamoto':'作者 '+i],date:i%2?'2026-10-23':'2026-10-24',score:5+i%5,task:i%3?'音频分类':'语音编码',method:i%2?'自监督学习':'对比学习',sourceKind:i%10?'arxiv':'conference',tags:['测试'],blogURL:'https://example.org/paper/'+i}));
- window.testApp={state:{view:'library',catalog:papers,summary:{paperCount:1227,recordCount:1400},personal:{favorites:[],reading:[]}},events:[],call:async function(command,payload){this.events.push({command,payload});if(command==='library.status')return this.state.summary;if(command==='library.list')return{papers:this.state.catalog,total:this.state.catalog.length,snapshotID:'qa-library'};if(command==='library.tagIndex')return{snapshotID:'qa-library',papers:{[papers[0].id]:[{score:'8',identityStatus:'verified',pageType:'paper',arxivId:'2501.00000',permalink:'/paper/0/',date:'2026-10-24',summary:'索引摘要',citation:{authors:['索引作者']},inherit:['title','titleZh','tags','sourceKind','task','method']}]}};if(command==='library.paperDetail'){const paper=this.state.catalog.find(p=>p.id===payload.paperID);return{snapshotID:'qa-library',paper:paper?{...paper,citation:{paperKey:paper.id}}:undefined};}if(command==='personal.snapshot')return structuredClone(this.state.personal);if(command==='personal.list.edit'){const current=new Set(this.state.personal[payload.key]||[]);payload.ids.forEach(id=>payload.action==='remove'?current.delete(id):current.add(id));this.state.personal[payload.key]=[...current];return structuredClone(this.state.personal);}if(command==='personal.setList'){this.state.personal[payload.key]=payload.ids;return structuredClone(this.state.personal);}if(command==='library.search')return{cachedTextIDs:payload.query==='fulltextToken'?[papers[1207].id]:[]};if(command==='personal.search')return{ids:payload.query==='privateNoteToken'?[papers[1208].id]:[]};if(command==='library.retryLoad')return copy(this.state.summary);if(command==='app.external')return{};throw Error('Unknown '+command);},openPaper(p){this.events.push({open:p.id});},setView(view){this.state.view=view;},toast(t){this.events.push({toast:t});},error(e){throw e;}};
+ window.testApp={state:{view:'library',catalog:papers,summary:{paperCount:1227,recordCount:1400},personal:{favorites:[],reading:[]}},events:[],call:async function(command,payload){this.events.push({command,payload});if(command==='library.paperDetail')return {snapshotID:'qa-library',paper:this.state.catalog.find(p=>p.id===payload.paperID)};if(command==='library.status')return this.state.summary;if(command==='library.list')return{papers:this.state.catalog,total:this.state.catalog.length,snapshotID:'qa-library'};if(command==='library.tagIndex')return{snapshotID:'qa-library',papers:{[papers[0].id]:[{score:'8',identityStatus:'verified',pageType:'paper',arxivId:'2501.00000',permalink:'/paper/0/',date:'2026-10-24',summary:'索引摘要',citation:{authors:['索引作者']},inherit:['title','titleZh','tags','sourceKind','task','method']}]}};if(command==='library.paperDetail'){const paper=this.state.catalog.find(p=>p.id===payload.paperID);return{snapshotID:'qa-library',paper:paper?{...paper,citation:{paperKey:paper.id}}:undefined};}if(command==='personal.snapshot')return structuredClone(this.state.personal);if(command==='personal.list.edit'){const current=new Set(this.state.personal[payload.key]||[]);payload.ids.forEach(id=>payload.action==='remove'?current.delete(id):current.add(id));this.state.personal[payload.key]=[...current];return structuredClone(this.state.personal);}if(command==='personal.setList'){this.state.personal[payload.key]=payload.ids;return structuredClone(this.state.personal);}if(command==='library.search')return{cachedTextIDs:payload.query==='fulltextToken'?[papers[1207].id]:[]};if(command==='personal.search')return{ids:payload.query==='privateNoteToken'?[papers[1208].id]:[]};if(command==='library.retryLoad')return copy(this.state.summary);if(command==='app.external')return{};throw Error('Unknown '+command);},openPaper(p){this.events.push({open:p.id});},setView(view){this.state.view=view;},toast(t){this.events.push({toast:t});},error(e){throw e;}};
  const {mountLibrary}=await import('/library-ui.js');window.testLibrary=mountLibrary(window.testApp);document.querySelector('#reader-view').hidden=true;document.querySelector('#library-view').hidden=false;await window.testLibrary.render();
 });
 assert.equal(await page.locator('#library-task,#library-method').count(),0,'official tree replaces duplicate flat controls');assert.equal(await page.locator('#paper-rows tr[data-library-row]').count(),100);assert.match(await page.locator('#result-count').innerText(),/1,227/);
@@ -65,6 +65,33 @@ await page.evaluate(()=>{const original=testApp.call;testApp.call=async function
 await page.evaluate(()=>testLibrary.refresh());
 assert.equal(await page.locator('#paper-rows tr[data-library-row]').count(),100,'a loading summary still renders the ready catalog without a snapshot mismatch error');
 assert.equal(await page.evaluate(()=>document.getElementById('library-count').textContent),'1227','a loading summary falls back to the loaded catalog count');
+await page.evaluate(async()=>{
+ const title=document.querySelector('[data-library-open]');title.focus();
+ title.dispatchEvent(new KeyboardEvent('keydown',{key:'F10',shiftKey:true,bubbles:true}));
+ if(!document.activeElement.closest('.library-context'))throw Error('keyboard menu missing');
+ document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ if(document.activeElement.dataset.libraryOpen!==title.dataset.libraryOpen)throw Error('keyboard focus lost');
+ const old=testApp.call,buttons=[...document.querySelectorAll('[data-library-open]')];
+ let pending,opened=[],reads=0;
+ testApp.openPaper=p=>opened.push(p.id);
+ testApp.call=async function(command,payload){
+   if(command!=='library.paperDetail')return old.call(this,command,payload);
+   reads++;
+   const result={snapshotID:'qa-library',paper:{id:payload.paperID}};
+   if(payload.paperID===buttons[0].dataset.libraryOpen)await new Promise(resolve=>pending=resolve);
+   return result;
+ };
+ for(let i=0;i<100;i++){
+   testLibrary.invalidate();
+   buttons[0].click();buttons[1].click();pending();
+   await new Promise(r=>setTimeout(r,0));
+   if(opened.length!==i+1||opened[i]!==buttons[1].dataset.libraryOpen)throw Error('late detail won');
+ }
+ buttons[0].click();testLibrary.invalidate();pending();
+ await new Promise(r=>setTimeout(r,0));
+ buttons[0].click();if(reads!==202||opened.length!==100)throw Error('stale detail cached');
+ testLibrary.cancelDetail();pending();testApp.call=old;
+});
 assert.deepEqual(errors,[]);assert.equal(await page.evaluate(()=>Object.keys(localStorage).length),0);
 console.log('PASS Library UI: pagination, multi-select, native persistence, private/fulltext search, combined filters, context actions, independent view filters/page/selection/scroll, refresh continuity, hidden-selection notice, desktop width, no localStorage');
 }catch(error){console.error(error);process.exitCode=1;}finally{try{await browser?.close();}catch{}if(server.listening)await new Promise(r=>server.close(r));}})();

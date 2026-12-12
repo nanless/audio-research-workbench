@@ -91,6 +91,7 @@ export function mountNoteConflicts({
       remoteRevision,
       remoteUpdatedAt,
       baseRevision,
+      ticket:raw.ticket,
       hasExplicitBaseRevision,
       additionalRemotes,
     };
@@ -287,6 +288,7 @@ export function mountNoteConflicts({
         await waitForPendingWrites();
         if (!isCurrent(owner)) return false;
         const activeConflict = currentConflict();
+        if (activeConflict?.ticket!==conflict.ticket) throw Error("冲突版本已变化，请重新选择。");
         if (!activeConflict || activeConflict.paperID !== owner.id || isEditorDirtyFor(activeConflict)) {
           return false;
         }
@@ -298,6 +300,7 @@ export function mountNoteConflicts({
           strategy,
           expectedRevision,
           expectedLocalNote: activeConflict.localNote,
+          ...(activeConflict.ticket?{ticket:activeConflict.ticket}:{}),
         };
         const result = await call('personal.resolveNoteConflict', payload);
         ++refreshSequence;

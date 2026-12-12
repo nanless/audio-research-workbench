@@ -182,8 +182,10 @@ extension LibraryService {
                 return true
             }
             if matchesKnownPage(document.source.responseURL), let fragment = URLComponents(url: url, resolvingAgainstBaseURL: false)?.fragment, !fragment.isEmpty { return .anchor(fragment) }
+            // Only a bare representative URL can safely be reduced to a paper ID.
+            if url.query != nil || url.fragment != nil { return .external(url) }
             if let record = try aggregateCatalog()?.records.first(where: { matchesKnownPage($0.sourceURL) }) { return .aggregate(record.id) }
-            if let paper = snapshot.papers.first(where: { $0.identityStatus == "verified" && (matchesKnownPage($0.blogURL) || $0.appearances.contains(where:matchesKnownPage)) }) { return .paper(paper.id) }
+            if let paper = snapshot.papers.first(where: { $0.identityStatus == "verified" && matchesKnownPage($0.blogURL) }) { return .paper(paper.id) }
         }
         return .external(url)
     }

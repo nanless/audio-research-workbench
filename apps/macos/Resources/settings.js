@@ -8,7 +8,7 @@ let cloudUI,zoteroUI;
 let reloadAttempt=0, credentialRevision=0;
 const dirty=new Set(); let saveTimer, savePromise=null, discardPromise=null, discarding=false, reloadGeneration=0;
 const textKeys=['appearance','endpoint','model','protocol','httpProxy','reasoningEffort'];
-const booleanKeys=['reduceMotion','responsesStream'];
+const booleanKeys=['reduceMotion','responsesStream','podcastOffline'];
 const numericKeys=['font','maxTokens','dailyRequests','syncHours'];
 const defaults={appearance:'system',endpoint:'',model:'',protocol:'auto',reasoningEffort:'default',httpProxy:'',font:18,maxTokens:8192,dailyRequests:50,syncHours:12};
 const call=(command,payload={})=>window.webkit.messageHandlers.desktop.postMessage({command,payload});

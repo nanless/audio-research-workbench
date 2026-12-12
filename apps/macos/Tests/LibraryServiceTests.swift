@@ -17,6 +17,7 @@ actor LibraryFixtureTransport {
         return data
     }
     func update(_ path: String, _ data: Data) { files[path] = data }
+    func remove(_ path:String){files[path]=nil}
     func setDelay(_ value: UInt64) { delay = value }
     func count() -> Int { requests.count }
 }
@@ -113,6 +114,21 @@ final class LibraryURLFixtureProtocol: URLProtocol, @unchecked Sendable {
         let firstRequests = await transport.count()
         _ = try await library.sync()
         try expect(await transport.count() == firstRequests + 3, "unchanged immutable shards reused with bytes/SHA validation")
+        let cache = folder.appendingPathComponent("PublishedLibrary/index")
+        let shard = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys:nil).first!
+        let original = try Data(contentsOf:shard)
+        for bad in [Data([0]),Data(repeating:0,count:original.count),Data(repeating:0,count:1048577)] {
+            try bad.write(to:shard)
+            let start = await transport.count()
+            _ = try await library.sync()
+            try expect(await transport.count() == start + 4, "repair exactly one shard")
+            try expect(try Data(contentsOf:shard) == original, "repair restores bytes")
+        }
+        let link = cache.appendingPathComponent("bad-link")
+        try FileManager.default.createSymbolicLink(at:link,withDestinationURL:shard)
+        var refused=false
+        do { _ = try LibraryService.cachedShard(link,expected:original.count) } catch { refused=true }
+        try expect(refused,"reject linked cache")
         let listing = try await library.handle(command: "library.list", payload: ["query": "Beta", "limit": 100])
         try expect(listing["total"] as? Int == 1, "search pagination total matches filter")
         let restarted = try service(folder, transport)
@@ -243,9 +259,18 @@ final class LibraryURLFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(article.markdown?.contains("data:image/png;base64,") == true && article.resources.count == 3, "three checksum-verified seed images embedded offline")
         try expect(article.completeOffline && article.plainText.contains("MiCLA"), "full seed text available without repository runtime")
         try expect(await library.searchCachedText("MiCLA").contains("arxiv:2610.27491"), "cached full text searchable")
+        let opened=try await library.handle(command:"library.article",payload:["paperID":article.paperID])
+        try expect(opened["localReadAt"] is String && opened["catalogVerifiedAt"]==nil,"reading a bundled guide cannot claim website verification")
         let coldSearch=try LibraryService(dataDirectory:folder,seedDirectory:seed,transport:{_,_ in throw LibraryService.ServiceError.network("typed cached search must not network")})
         let searched=try await coldSearch.handle(command:"library.search",payload:["query":"MiCLA"])
         try expect(searched["cachedTextIDs"] as? [String]==searched["ids"] as? [String] && (searched["cachedTextIDs"] as? [String])?.contains("arxiv:2610.27491")==true,"cold persisted fulltext search declares typed cachedTextIDs and preserves legacy ids")
+        var revised=article
+        revised.plainText="beamforming with neural masking 声音识别"
+        revised.revisionSHA256=sha(Data(revised.plainText.utf8))
+        await coldSearch.indexText(revised)
+        try expect(await coldSearch.searchCachedText("masking beamforming 声音")==[article.paperID],"nonadjacent tokens")
+        try expect(await coldSearch.searchCachedText("masking missing").isEmpty,"all tokens required")
+        try expect(await coldSearch.searchCachedText("MiCLA").isEmpty,"retire prior revision")
         let citationText=String(data:try JSONEncoder().encode(article.citationSidecar),encoding:.utf8) ?? ""
         let contextText=String(data:try JSONEncoder().encode(article.researchContext),encoding:.utf8) ?? ""
         try expect(citationText.contains("Oki Electric") && citationText.contains("Kohei Yamamoto"), "seed citation keeps actual author affiliation metadata")
@@ -304,8 +329,15 @@ final class LibraryURLFixtureProtocol: URLProtocol, @unchecked Sendable {
         let expiredRefresh=try await library.article(for:"arxiv:2501.00001")
         try expect(expiredRefresh.plainText.contains("期限到达"),"expired cache revalidates without another directory sync")
         await transport.update("/blog/posts/a/",Data("<html><p>invalid new template</p></html>".utf8))
-        let stale=try await library.article(for:"arxiv:2501.00001",refresh:true)
-        try expect(stale.isStale==true && stale.plainText==expiredRefresh.plainText && stale.notices.contains(where:{$0.contains("旧导读")}),"failed refresh preserves and clearly labels old offline revision")
+        let savedCache=try Data(contentsOf:cacheFile)
+        var rejectedInvalid=false
+        do {_ = try await library.article(for:"arxiv:2501.00001",refresh:true)} catch {rejectedInvalid=true}
+        try expect(rejectedInvalid,"explicit invalid refresh must not claim a verified response")
+        try expect(try Data(contentsOf:cacheFile)==savedCache,"failed refresh retains old offline bytes")
+        _ = try await library.sync()
+        await transport.remove("/blog/posts/a/")
+        let stale=try await library.article(for:"arxiv:2501.00001")
+        try expect(stale.isStale==true && stale.plainText==expiredRefresh.plainText && stale.notices.contains(where:{$0.contains("旧导读")}),"transient failure labels retained revision")
         await transport.update("/blog/posts/a/",body("显式刷新恢复"))
         try expect(try await library.article(for:"arxiv:2501.00001",refresh:true).isStale==false,"explicit refresh recovers stale cache without waiting backoff")
         let imageBytes=Data([0x89,0x50,0x4e,0x47,1,2,3])

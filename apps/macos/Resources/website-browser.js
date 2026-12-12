@@ -268,6 +268,7 @@ function score(value) {
 /** Display index only. The website resolver keeps each issued guide independent. */
 export function createWebsiteIndex(app) {
   let assetRef, sourceRef, graph = null, groupsByPaper = new Map(), notice = '', revision=0;
+  let plainMatches=new Map();
   let groups = [], preparedByID=new Map(), eligibleIDs = new Set(), lastSelection={facets:{},scope:'subtree',role:'any'};
   function ensure() {
     const assets = app.state.websiteTaxonomy, papers = app.state.catalog;
@@ -285,7 +286,7 @@ export function createWebsiteIndex(app) {
     }
   }
   function prepare(papers, {query = '', filters = {}, extraIDs = new Set()} = {}) {
-    ensure(); const tokens = tokenizeQuery(query); eligibleIDs = new Set(); const byID = new Map();
+    ensure(); const tokens = tokenizeQuery(query); plainMatches=new Map(); eligibleIDs = new Set(); const byID = new Map();
     const resourceOptions = {resourceBadges: app.state.resourceBadges || null, cachedDemoIds: app.state.cachedDemoIds || null};
     const taxonomyTerms = row => {
       if (!graph) return [];
@@ -321,8 +322,9 @@ export function createWebsiteIndex(app) {
     };
     for (const paper of papers) {
       const id = idOf(paper), records = paper.websiteTagRecords;
-      if ((Array.isArray(records) ? records : [paper]).some(row => eligible(row, id, paper))) eligibleIDs.add(id);
-      if (!graph) continue;
+      const eligibleRows=(Array.isArray(records) ? records : [paper]).filter(row=>eligible(row,id,paper));
+      if(eligibleRows.length)eligibleIDs.add(id);
+      if (!graph) {plainMatches.set(id,new Set(eligibleRows));continue;}
       for (const group of groupsByPaper.get(id) || []) {
         const indices=group.articles.map((row,i)=>eligible(row,id,paper)?i:-1).filter(i=>i>=0),classifications=indices.map(i=>group.classifications[i]),articles=indices.map(i=>group.articles[i]);
         if (!classifications.length) continue;
@@ -363,6 +365,7 @@ export function createWebsiteIndex(app) {
   }
   function guides(paper){
     ensure();const id=idOf(paper),prepared=preparedByID.get(id),hasSelection=Object.values(lastSelection.facets||{}).some(ids=>ids.length)||(lastSelection.researchType||'all')!=='all'||(lastSelection.domainScope||'all')!=='all',valid=selectionValid(lastSelection);
+    if(!graph)return (paper.websiteTagRecords||[]).map(row=>({row,matched:!hasSelection&&!!plainMatches.get(id)?.has(row),paths:[],status:'unavailable'}));
     return (groupsByPaper.get(id)||[]).flatMap(group=>group.articles.map((row,i)=>{const classification=group.classifications[i],eligible=prepared?.articles.some(value=>value.permalink===row.permalink),matched=!!eligible&&(!hasSelection||(valid&&tags.query([{...group,classifications:[classification]}],lastSelection,graph).length>0)),paths=classification.status==='verified'?classification.conceptIds.map(id=>graph.path(id).map(node=>node.zh).join(' › ')):[];
       return {row,matched,paths,status:classification.status};}));
   }

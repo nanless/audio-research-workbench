@@ -41,7 +41,7 @@ import UniformTypeIdentifiers
     }
     func validateSettings(_ value:[String:Any]) throws {
         for key in ["appearance","endpoint","model","protocol","httpProxy"]{if let item=value[key],!(item is String){throw DesktopError.message("设置字段类型无效："+key)}}
-        for key in ["reduceMotion","responsesStream"]{if let flag=value[key],!(flag is NSNumber) || CFGetTypeID(flag as CFTypeRef) != CFBooleanGetTypeID(){throw DesktopError.message("布尔设置无效："+key)}}
+        for key in ["reduceMotion","responsesStream","podcastOffline"]{if let flag=value[key],!(flag is NSNumber) || CFGetTypeID(flag as CFTypeRef) != CFBooleanGetTypeID(){throw DesktopError.message("布尔设置无效："+key)}}
         if let effort=value["reasoningEffort"]{guard let text=effort as? String,["default","none","minimal","low","medium","high","xhigh"].contains(text) else{throw DesktopError.message("Responses 推理强度设置无效")}}
         if let item=value["protocol"] as? String,!["auto","responses","chat"].contains(item){throw DesktopError.message("请求协议选项无效")}
         for key in ["endpoint","httpProxy"] {if let raw=value[key] as? String,!raw.isEmpty {guard let url=URL(string:raw),url.user==nil,url.password==nil,url.query==nil,url.fragment==nil,url.host != nil else{throw DesktopError.message("端点和代理不得携带凭据、查询参数或片段")};if key=="httpProxy" {guard url.scheme=="http",url.port != nil else{throw DesktopError.message("代理须为带端口的 HTTP CONNECT 地址")}}else{guard url.scheme=="https" || (url.scheme=="http" && ["127.0.0.1","localhost","::1"].contains(url.host!)) else{throw DesktopError.message("模型端点须为 HTTPS，本机服务可用 HTTP")}}}}
@@ -247,6 +247,10 @@ import UniformTypeIdentifiers
         try requireDocumentContext(access,kinds:[.export])
         let (data,ext,title)=built
         let panel=NSSavePanel();panel.nameFieldStringValue=String(title.prefix(70)).replacingOccurrences(of:"/",with:"-")+"."+ext
+        let format=payload["format"] as? String ?? "markdown"
+        panel.message=["guide","pdf","bib","ris","citation"].contains(format)
+            ? "只保存所选导读、原文或引用文件。文件未额外加密。"
+            : "导出含笔记、标注、研究原文、问题、回答及使用记录。文件未额外加密，请核对目标目录。"
         guard try await documentPanel(panel,access:access,kinds:[.export]) == .OK,let url=panel.url else{throw DesktopOperationCancelled("已取消导出")};try Task.checkCancellation()
         guard owner==currentPaperID,generation==contextGeneration else{throw DesktopError.message("论文已切换，导出未写入")}
         try requireDocumentContext(access,kinds:[.export])
@@ -259,6 +263,7 @@ import UniformTypeIdentifiers
         guard jobs.isEmpty else{throw DesktopError.message("请待当前任务结束再备份，保证资料和任务检查点属于同一快照")}
         let payload=try BackupCodec.collect(sourceDirectory:directory)
         let panel=NSSavePanel();panel.nameFieldStringValue="音频研究工作台-"+ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-")+".paperdigest"
+        panel.message="完整备份包含个人资料、研究原件、模型请求与响应及用量记录，不含钥匙串与本机校验密钥。请保存在受保护的位置，文件未额外加密。"
         guard try await documentPanel(panel,access:access,kinds:[.help]) == .OK,let url=panel.url else{throw DesktopOperationCancelled("已取消备份")}
         try requireDocumentContext(access,kinds:[.help])
         try Task.checkCancellation()
@@ -279,7 +284,8 @@ import UniformTypeIdentifiers
         guard maintenanceBusy,jobs.keys.allSatisfy({$0==activeCloudJob}),!terminationPending else{throw DesktopError.message("请先结束任务再恢复完整资料")}
         let fm=FileManager.default,parent=directory.deletingLastPathComponent(),old=parent.appendingPathComponent("PaperDigest-before-restore-"+UUID().uuidString)
         let staged=try BackupCodec.stage(payload,parentDirectory:parent),stage=staged.stageDirectory
-        defer{try? fm.removeItem(at:stage)}
+        var preserveStage = false
+        defer{if !preserveStage { try? fm.removeItem(at:stage) }}
         try RestoreLocalPolicy.apply(stage:stage,current:directory)
         let stagedStore=try DesktopStore(directory:stage);try validateSettings(stagedStore.value["settings"] as? [String:Any] ?? [:]);let stagedLibrary=try LibraryService(dataDirectory:stage);do{try await stagedLibrary.waitUntilReady();await stagedLibrary.invalidateSession()}catch{await stagedLibrary.invalidateSession();throw error}
         let alert=NSAlert()
@@ -297,10 +303,12 @@ import UniformTypeIdentifiers
         try Task.checkCancellation()
         // Retained cloud originals remain available after restoring an older workspace.
         try cloudLocalStore().invalidateFullSyncReceipts()
-        try fm.moveItem(at:directory,to:old)
-        do{try fm.moveItem(at:stage,to:directory)}catch{try? fm.moveItem(at:old,to:directory);throw error}
         let previousLibrary:LibraryService?=library
+        preserveStage = true
+        let swap = try RestoreSwap.prepare(live:directory,backup:old,stage:stage)
         do{
+            try fm.moveItem(at:directory,to:old)
+            try fm.moveItem(at:stage,to:directory)
             let restoredStore=try DesktopStore(directory:directory),restoredLibrary=try LibraryService(dataDirectory:directory),restoredZotero=ZoteroService(dataDirectory:directory),restoredModel=ModelService(directory:directory,store:restoredStore)
             do{
                 try await restoredLibrary.waitUntilReady()
@@ -309,11 +317,16 @@ import UniformTypeIdentifiers
                 await restoredLibrary.invalidateSession()
                 throw error
             }
+            try swap.commit(live:directory)
             store=restoredStore;library=restoredLibrary;zotero=restoredZotero;model=restoredModel;storage=DesktopStorage(directory:directory,store:restoredStore)
         }catch{
-            let failed=parent.appendingPathComponent("PaperDigest-failed-restore-"+UUID().uuidString)
-            try? fm.moveItem(at:directory,to:failed)
-            do{try fm.moveItem(at:old,to:directory)}catch{throw DesktopError.message("恢复失败且旧资料未能移回原位：" + error.localizedDescription + "。旧资料保留在 " + old.path)}
+            do { try RestoreSwap.recover(directory) }
+            catch {
+                restoreBlocked = true
+                schedule?.invalidate()
+                cloudSchedule?.invalidate()
+                throw RestoreSwap.blocked
+            }
             throw error
         }
         await previousLibrary?.invalidateSession()

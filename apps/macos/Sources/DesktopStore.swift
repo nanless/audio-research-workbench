@@ -1,6 +1,32 @@
 import Foundation
 import Security
 import CryptoKit
+import Darwin
+
+/// Lives outside the swappable workspace. Never unlink a held lock.
+final class WorkspaceLease {
+    private let fd: Int32
+    init(directory: URL) throws {
+        let fm = FileManager.default
+        let parent = directory.deletingLastPathComponent().resolvingSymlinksInPath()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        var root = stat()
+        if lstat(directory.path, &root) == 0 {
+            guard root.st_mode & S_IFMT == S_IFDIR else { throw DesktopError.message("资料库必须是本机普通目录") }
+        } else if errno != ENOENT { throw DesktopError.message("无法确认资料库位置") }
+        let lock = parent.appendingPathComponent("." + directory.lastPathComponent + ".writer.lock")
+        let handle = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        var info = stat()
+        guard handle >= 0, fstat(handle, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, flock(handle, LOCK_EX | LOCK_NB) == 0 else {
+            if handle >= 0 { close(handle) }
+            throw DesktopError.message("无法独占资料库。请用 ⌘Q 退出其他工作台，再重新打开。")
+        }
+        fd = handle
+    }
+    deinit { close(fd) }
+}
+
 
 enum DesktopError: LocalizedError {
     case message(String)
@@ -42,16 +68,29 @@ enum DesktopKeychain {
     static let maxPersonalBytes = NoteConflictMerger.maxPersonalBytes
     let directory:URL
     private(set) var value:[String:Any]
+    private var conflictTickets: [String: String] = [:]
     private var pendingNoteConflicts:[String:NoteConflictSnapshot]=[:]
     private let file:URL
+    private var diskDigest: SHA256.Digest?
+    private func readPersonalFile() throws -> Data? {
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw DesktopError.message("无法核对个人资料，请先另存草稿。")
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= Self.maxPersonalBytes else {
+            throw DesktopError.message("个人资料不是普通文件或超过 32 MiB，原文件已保留")
+        }
+        let data = try Data(contentsOf: file)
+        guard data.count <= Self.maxPersonalBytes else { throw DesktopError.message("个人资料过大") }
+        return data
+    }
     init(directory:URL) throws {
         self.directory=directory; file=directory.appendingPathComponent("personal.json")
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        if FileManager.default.fileExists(atPath:file.path) {
-            let size=(try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
-            guard size<=Self.maxPersonalBytes else { throw DesktopError.message("个人资料超过 32 MiB 读取上限，原文件已保留") }
-            let data=try Data(contentsOf:file)
-            guard data.count<=Self.maxPersonalBytes else { throw DesktopError.message("个人资料超过 32 MiB 读取上限，原文件已保留") }
+        value = [:]
+        if let data = try readPersonalFile() {
+            diskDigest = SHA256.hash(data: data)
             guard let object=try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw DesktopError.message("个人资料格式损坏，原文件已保留") }
             try Self.validate(object);value=object
         } else { value=try ClientProtocols.record(Self.personalFamily,fields:["notes":[:],"favorites":[],"reading":[],"readingState":[:],"annotations":[:],"sessions":[],"jobs":[],"settings":["appearance":"system","font":18,"syncHours":12]]) }
@@ -89,7 +128,21 @@ enum DesktopKeychain {
     func save() throws {
         let data=try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys])
         guard data.count<=Self.maxPersonalBytes else { throw DesktopError.message("个人资料超过 32 MiB 保存上限，原文件已保留") }
-        try data.write(to:file,options:[.atomic]); try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        let current = try readPersonalFile().map { SHA256.hash(data: $0) }
+        guard current == diskDigest else {
+            throw DesktopError.message("磁盘上的个人资料已变化。已停止保存，请另存草稿后重新打开工作台。")
+        }
+        if current == SHA256.hash(data: data) {
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+            return
+        }
+        let temp = directory.appendingPathComponent(".personal-" + UUID().uuidString)
+        guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw DesktopError.message("无法暂存个人资料")
+        }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard rename(temp.path, file.path) == 0 else { throw DesktopError.message("无法替换个人资料") }
+        diskDigest = SHA256.hash(data: data)
     }
     func snapshot()->[String:Any] { value }
     func browserSnapshot()->[String:Any] {
@@ -99,7 +152,7 @@ enum DesktopKeychain {
     }
     func setting(_ key:String)->Any? { (value["settings"] as? [String:Any])?[key] }
     func updateSettings(_ changes:[String:Any]) throws {
-        let allowed:Set<String>=["appearance","font","reduceMotion","syncHours","httpProxy","endpoint","model","protocol","responsesStream","reasoningEffort","maxTokens","timeoutMs","dailyRequests","lastSettingPane"]
+        let allowed:Set<String>=["appearance","font","reduceMotion","podcastOffline","syncHours","httpProxy","endpoint","model","protocol","responsesStream","reasoningEffort","maxTokens","timeoutMs","dailyRequests","lastSettingPane"]
         var settings=value["settings"] as? [String:Any] ?? [:]
         for (key,item) in changes where allowed.contains(key) { settings[key]=item }
         let old=value; value["settings"]=settings
@@ -128,15 +181,23 @@ enum DesktopKeychain {
     func editFavorites(_ payload:[String:Any],now:Date=Date())throws{
         try persist(FavoriteCollections.edit(value,payload:payload,now:now))
     }
-    func saveNote(id:String,text:String,baseRevision:Int) throws -> [String:Any] {
+    func saveNote(id:String,text:String,baseRevision:Int,decision:String="edit") throws -> [String:Any] {
         guard !id.isEmpty,text.utf8.count<=Self.maxNoteBytes else { throw DesktopError.message("笔记过长或文献身份缺失") }
         var notes=value["notes"] as? [String:[String:Any]] ?? [:]
         let previous=notes[id] ?? [:], revision=previous["revision"] as? Int ?? 0
         guard revision==baseRevision else { throw DesktopError.message("笔记已在其他视图更新，当前编辑仍保留；请先载入新版本或导出你的草稿") }
+        guard revision < Int(Int32.max)-1 else { throw DesktopError.message("笔记修订已达上限") }
+        if let conflict = pendingNoteConflicts[id] {
+            guard conflict.localNote.utf8.elementsEqual((previous["text"] as? String ?? "").utf8) else {
+                throw DesktopError.message("冲突原稿已变化，请重新同步。")
+            }
+            try archiveInputs(conflict,revision:revision,decision:decision)
+        }
         let note:[String:Any]=["text":text,"revision":revision+1,"updatedAt":ISO8601DateFormatter().string(from:Date())]
         notes[id]=note; let old=value; value["notes"]=notes
         do {
             try save()
+            conflictTickets[id]=nil
             pendingNoteConflicts.removeValue(forKey:id)
             return note
         } catch { value=old; throw error }
@@ -150,6 +211,7 @@ enum DesktopKeychain {
     func noteConflictDictionary(for conflict:NoteConflictSnapshot)->[String:Any] {
         var result=conflict.dictionary
         let stored=(value["notes"] as? [String:[String:Any]])?[conflict.paperID]
+        result["ticket"]=conflictTickets[conflict.paperID]
         result["baseRevision"]=(stored?["revision"] as? Int) ?? 0
         return result
     }
@@ -158,6 +220,7 @@ enum DesktopKeychain {
     }
     func recordNoteConflicts(_ conflicts:[NoteConflictSnapshot]) {
         for conflict in conflicts {
+            conflictTickets[conflict.paperID]=UUID().uuidString
             pendingNoteConflicts[conflict.paperID]=conflict
         }
     }
@@ -166,10 +229,78 @@ enum DesktopKeychain {
         for conflict in conflicts {
             reconciled[conflict.paperID]=conflict
         }
+        conflictTickets=reconciled.mapValues { _ in UUID().uuidString }
         pendingNoteConflicts=reconciled
     }
     func clearNoteConflict(paperID:String) {
         pendingNoteConflicts.removeValue(forKey:paperID)
+    }
+    func verifyConflictTicket(id:String,ticket:String?) throws {
+        guard let ticket, conflictTickets[id] == ticket, pendingNoteConflicts[id] != nil else {
+            throw DesktopError.message("冲突中的版本已经变化，请重新核对后选择。")
+        }
+    }
+
+    // This sibling is deliberately outside the archive collector and cloud workspace.
+    private func historyRoot(_ id:String, create:Bool) throws -> URL? {
+        let fm=FileManager.default
+        var path=directory.deletingLastPathComponent()
+        for part in ["."+directory.lastPathComponent+".note-history", Self.digest(Data(id.utf8))] {
+            path.appendPathComponent(part,isDirectory:true)
+            var info=stat()
+            if lstat(path.path,&info) != 0 {
+                guard errno==ENOENT else { throw DesktopError.message("无法核对冲突历史目录") }
+                if !create { return nil }
+                try fm.createDirectory(at:path,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            }
+            guard lstat(path.path,&info)==0,info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_uid==geteuid(),info.st_mode & 0o077 == 0 else { throw DesktopError.message("冲突历史目录不安全，已停止保存") }
+        }
+        return path
+    }
+    private static func digest(_ bytes:Data)->String {
+        SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined()
+    }
+    private func archiveInputs(_ conflict:NoteConflictSnapshot,revision:Int,decision:String) throws {
+        guard let root=try historyRoot(conflict.paperID,create:true) else { throw DesktopError.message("无法保存原稿") }
+        var record=conflict.dictionary
+        record["baseRevision"]=revision
+        record["decision"]=decision
+        record["created"]=ISO8601DateFormatter().string(from:Date())
+        record["heads"]=conflict.heads.map { head -> [String:Any] in
+            ["device":head.device,"revision":head.revision,"deleted":head.text==nil,"text":head.text ?? ""]
+        }
+        let bytes=try JSONSerialization.data(withJSONObject:record,options:.sortedKeys)
+        let file=root.appendingPathComponent(Self.digest(bytes)+".json")
+        if !FileManager.default.fileExists(atPath:file.path) {
+            try bytes.write(to:file,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        }
+        _ = try historyRecord(file, id:conflict.paperID)
+    }
+    private func historyRecord(_ url:URL,id:String) throws -> [String:Any] {
+        var info=stat()
+        guard lstat(url.path,&info)==0,info.st_mode & S_IFMT == S_IFREG,info.st_nlink==1,
+              info.st_uid==geteuid(),info.st_mode & 0o077 == 0,info.st_size<=256*1024*1024 else {
+            throw DesktopError.message("无法验证本机冲突原稿")
+        }
+        let data=try Data(contentsOf:url)
+        guard Self.digest(data)+".json"==url.lastPathComponent,
+              let record=try JSONSerialization.jsonObject(with:data) as? [String:Any],record["paperID"] as? String==id
+        else { throw DesktopError.message("冲突历史摘要或论文编号不符") }
+        return record
+    }
+    func history(id:String, offset:Int) throws -> [String:Any] {
+        guard let root=try historyRoot(id,create:false) else { return ["count":0] }
+        let files=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:[.creationDateKey])
+            .filter{$0.pathExtension=="json"}.sorted {
+                ((try? $0.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) >
+                ((try? $1.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast)
+            }
+        guard files.indices.contains(offset) else { return ["count":files.count] }
+        var result=try historyRecord(files[offset],id:id)
+        result["count"]=files.count
+        return result
     }
     func resolveNoteConflict(paperID:String,strategy:NoteConflictMerger.Strategy,baseRevision:Int,expectedLocalNote:String?=nil) throws -> [String:Any] {
         guard let conflict=pendingNoteConflicts[paperID] else {

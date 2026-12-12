@@ -455,6 +455,7 @@ private actor FixtureTransport {
             let host = try await newFindHost(), body = try await readyBody(host)
             _ = try await body.callAsyncJavaScript("window.scrollTo(0,480);return true", arguments: [:], in: nil, contentWorld: .defaultClient)
             let before = await host.scrollPosition() ?? 0
+            print("aggregate scroll saved y",before)
             try check(before > 100, "native body did not scroll")
             let session = app.aggregateSession!
             _ = try await app.dispatchAggregates("aggregates.leave", payload: ["id":id,"sessionID":session.id])
@@ -465,18 +466,21 @@ private actor FixtureTransport {
                 if let y = await next.scrollPosition(), abs(y - before) < 2 { restored = true; break }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+            print("aggregate scroll restored y",await next.scrollPosition() ?? -1,"within tolerance",restored)
             try check(restored && next !== host, "new native host lost saved same-revision position")
             // Outline jump inside the 1s initial-scroll window must cancel ResizeObserver pull-back.
             let nextBody = try await readyBody(next), outline = next.view.subviews.compactMap { $0 as? NSPopUpButton }.first!
-            outline.selectItem(withTag: 2); _ = NSApp.sendAction(outline.action!, to: outline.target, from: outline)
+            outline.selectItem(withTag: 2); print("aggregate selected tag before action",outline.selectedTag()); _ = NSApp.sendAction(outline.action!, to: outline.target, from: outline)
             let outlineDeadline = Date().addingTimeInterval(5)
             var jumped = 0.0
             while Date() < outlineDeadline {
                 if let y = await next.scrollPosition(), y > before + 200 { jumped = y; break }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+            print("aggregate outline y",await next.scrollPosition() ?? -1,"threshold crossing",jumped,"tag",outline.selectedTag())
             _ = try await nextBody.callAsyncJavaScript("const spacer=document.createElement('div');spacer.style.height='120px';document.body.appendChild(spacer);return new Promise(r=>setTimeout(()=>r(true),80))", arguments: [:], in: nil, contentWorld: .defaultClient)
             let afterResize = await next.scrollPosition() ?? 0
+            print("aggregate after layout y",afterResize,"delta from saved",afterResize-before)
             try check(jumped > before + 200 && abs(afterResize - before) > 150, "initial scroll observer pulled outline jump back to saved y")
         }
         await run("native refresh button requests explicit website refresh") {

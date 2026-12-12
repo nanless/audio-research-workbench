@@ -7,6 +7,10 @@ const {server,installFixture}=require('./DesktopUI.test.cjs');let browser;
  await page.addInitScript(()=>{if(window.top!==window)return;const original=window.webkit.messageHandlers.desktop.postMessage;window.holdTail=true;window.catalogReadMode='good';window.webkit.messageHandlers.desktop.postMessage=async message=>{
   if(message.command==='personal.note'){const p=message.payload||{},revision=window.__fixture.personal.notes?.[p.paperID]?.revision||0;if(p.baseRevision!==revision)throw Error('Synthetic native note revision conflict');}
   if(message.command==='library.status')return{paperCount:10004,recordCount:10004,snapshotID:window.summaryMismatch?'synthetic-other-summary':'synthetic-original',syncedAt:'2026-11-01T00:00:00Z'};
+  if(message.command==='library.paperDetail'){
+   const result=await original(message);
+   return {...result,snapshotID:'synthetic-original'};
+  }
   if(message.command==='library.list'){
    const payload=message.payload||{},offset=payload.offset||0;window.__calls.push({command:message.command,payload:structuredClone(payload)});
    if(offset&&window.holdTail)await new Promise(resolve=>window.releaseTail=resolve);
@@ -16,6 +20,8 @@ const {server,installFixture}=require('./DesktopUI.test.cjs');let browser;
  };});
  await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.waitForFunction(()=>typeof releaseTail==='function');
  assert.match(await page.locator('[role=status]').filter({hasText:'10,000 / 10,005'}).innerText(),/正在读取本机目录/);assert.equal(await page.locator('[data-library-row]').count(),0);
+ assert.equal(await page.locator('.library-preview button:visible').count(),100);
+ assert.equal(await page.locator('.library-controls').evaluate(node=>node.inert),true);
  await page.evaluate(()=>{holdTail=false;releaseTail();});await page.waitForSelector('[data-library-row]');
  assert.match(await page.locator('#result-count').innerText(),/10,005/);assert.match(await page.locator('#library-subtitle').innerText(),/10,004 篇当前网站目录 · 1 篇本机保留/);assert.deepEqual(await page.evaluate(()=>__calls.filter(c=>c.command==='library.list').map(c=>c.payload.offset)),[0,10000]);
  await page.locator('[data-view=favorites]').click();await page.waitForSelector('[data-library-row="synthetic:10004"]');assert.match(await page.locator('[data-library-row="synthetic:10004"]').innerText(),/本机保留/);assert.match(await page.locator('#library-subtitle').innerText(),/^1 篇收藏/);

@@ -81,9 +81,19 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
     var storageDetailDocumentAccess:DetailDocumentAccess?
     var storageDetailArchiveMaterials:[String:Any]?
     var storageCleanupConfirmation:((NSAlert,NSWindow?) async ->NSApplication.ModalResponse)?
+    var disclosurePrompt: ((NSAlert) -> NSApplication.ModalResponse)?
+    var restoreBlocked = false
+    private var workspaceLease: WorkspaceLease?
     func applicationDidFinishLaunching(_ notification:Notification) {
         do {
             directory=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("PaperDigest",isDirectory:true)
+            workspaceLease = try WorkspaceLease(directory: directory)
+            let otherInstances = NSRunningApplication.runningApplications(withBundleIdentifier: "com.nanless.PaperDigest")
+            guard otherInstances.contains(where: { $0.processIdentifier == getpid() }),
+                  !otherInstances.contains(where: { !$0.isTerminated && $0.processIdentifier != getpid() }) else {
+                throw DesktopError.message("无法确认旧版工作台已退出。请用 ⌘Q 退出所有旧窗口所属的应用。")
+            }
+            try RestoreSwap.recover(directory)
             store=try DesktopStore(directory:directory)
             library=try LibraryService(dataDirectory:directory)
             zotero=ZoteroService(dataDirectory:directory)
@@ -227,6 +237,7 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
         for target in (targets ?? [web,settingsWeb,storageDetailWeb].compactMap({$0})) {target.evaluateJavaScript("window.dispatchEvent(new CustomEvent(\(json).at(0),{detail:\(text)}));",completionHandler:nil)}
     }
     func dispatch(_ command:String,payload:[String:Any]) async throws->[String:Any] {
+        guard !restoreBlocked else { throw RestoreSwap.blocked }
         let readingCommands:Set<String>=["app.setPaper","library.article","pdf.open","pdf.close","pdf.page","pdf.fit","pdf.zoom","pdf.locate","pdf.highlight","pdf.removeAnnotation","storage.open","storage.prepare","model.run","archive.materials","zotero.archive","storage.cleanupPlan","storage.cleanup","app.openLocal","app.restore","app.export","app.backup","app.diagnostics","app.findQuery","model.preview","pdf.selection","pdf.outline","pdf.find","pdf.openExternal"]
         if readingCommands.contains(command){try requireMainContextAvailable()}
         let savingCommands:Set<String>=["personal.note","personal.noteConflicts","personal.resolveNoteConflict","personal.reading","personal.annotationNote","personal.flush","settings.save","pdf.frame","personal.snapshot"]
@@ -256,10 +267,39 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
                 guard currentPaperID==id else{throw DesktopError.message("论文已切换")}
                 let generation=contextGeneration,stamp=currentPaperCatalogStamp
                 var paper=currentPaper
+                let explicit=payload["refresh"] as? Bool == true
+                if explicit {
+                    guard currentPaper["offlinePackageID"] == nil, currentArticle["offlineMode"] as? Bool != true else {
+                        throw DesktopError.message("离线快照保持原修订。请从论文库打开网站版本后刷新。")
+                    }
+                    _ = try await syncCatalog(payload:[:])
+                    guard generation==contextGeneration,currentPaperID==id else { throw CancellationError() }
+                }
+                let verifiedStamp=await library.currentCatalogStamp()
+                if explicit {
+                    let detail=try await library.paperDetailResponse(id:id)
+                    guard let refreshed=detail["paper"] as? [String:Any],
+                          refreshed["localRetained"] as? Bool != true,
+                          refreshed["blogURL"] as? String==paper["blogURL"] as? String,
+                          refreshed["sourceVersion"] as? String==paper["sourceVersion"] as? String else {
+                        throw DesktopError.message("目录已更新，这篇导读已撤下或换版。请从论文库重新选择。")
+                    }
+                    paper=refreshed
+                }
+                guard generation==contextGeneration,currentPaperID==id else { throw CancellationError() }
                 let result=try await runJob(command,payload:payload){notify in try await self.library.handle(command:command,payload:payload,progress:notify)}
                 guard currentPaperID==id,contextGeneration==generation else{throw DesktopError.message("论文已切换，旧正文未覆盖当前论文")}
                 try requireMainContextAvailable()
-                paper = try await refreshBoundPaperIfSameCatalog(id: id, generation: generation, stamp: stamp, fallback: paper)
+                if explicit {
+                    guard await library.currentCatalogStamp()==verifiedStamp, generation==contextGeneration, currentPaperID==id else {
+                        throw DesktopError.message("刷新期间目录或论文已切换，原导读保留。")
+                    }
+                    try verifyArticleBinding(result,paper:paper)
+                    currentPaperCatalogStamp=verifiedStamp
+                    currentPaper=paper
+                } else {
+                    paper = try await refreshBoundPaperIfSameCatalog(id: id, generation: generation, stamp: stamp, fallback: paper)
+                }
                 try requireMainContextAvailable()
                 try verifyArticleBinding(result,paper:paper);currentArticle=result;return result
             }
@@ -286,6 +326,25 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
         case "personal.favorite.edit":try store.editFavorites(payload);return store.browserSnapshot()
         case "personal.setList":guard let key=payload["key"] as? String,let ids=payload["ids"] as? [String] else{throw DesktopError.message("资料清单无效")};try store.setList(key,ids:ids);return store.browserSnapshot()
         case "personal.note":return try store.saveNote(id:payload["paperID"] as? String ?? currentPaperID,text:payload["text"] as? String ?? "",baseRevision:payload["baseRevision"] as? Int ?? 0)
+        case "personal.exportOriginal":
+            guard payload["paperID"] as? String == currentPaperID, !currentPaperID.isEmpty,
+                  let text=payload["text"] as? String, text.utf8.count <= DesktopStore.maxNoteBytes else {
+                throw DesktopError.message("请重新核对原稿。")
+            }
+            let panel=NSSavePanel()
+            panel.nameFieldStringValue="冲突原稿.txt"
+            panel.message="将所选笔记明文保存到指定位置。"
+            let owner=contextGeneration
+            guard panel.runModal() == .OK, let url=panel.url, owner==contextGeneration else {
+                throw DesktopOperationCancelled("已取消另存")
+            }
+            try Data(text.utf8).write(to:url,options:.atomic)
+            return [:]
+        case "personal.noteHistory":
+            guard let id=payload["paperID"] as? String, !id.isEmpty, id==currentPaperID else {
+                throw DesktopError.message("请先打开原论文")
+            }
+            return try store.history(id:id,offset:payload["offset"] as? Int ?? 0)
         case "personal.noteConflicts":
             if let id=payload["paperID"] as? String,!id.isEmpty {
                 return ["conflicts":store.noteConflict(for:id).map{[store.noteConflictDictionary(for:$0)]} ?? []]
@@ -324,6 +383,7 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
                   let baseRevision=resolvedBaseRevision else {
                 throw DesktopError.message("笔记冲突处理参数无效，原笔记与冲突副本均保留")
             }
+            try store.verifyConflictTicket(id:id,ticket:payload["ticket"] as? String)
             let saved=try store.resolveNoteConflict(paperID:id,strategy:strategy,baseRevision:baseRevision,expectedLocalNote:expectedLocalNote)
             if nativeNotesRequestedVisible { nativeNotesController?.reload() }
             emit("personal.synced")
@@ -349,13 +409,19 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
         case "personal.search":
             let query=(payload["query"] as? String ?? "").lowercased();let notes=store.value["notes"] as? [String:[String:Any]] ?? [:]
             let annotations=store.value["annotations"] as? [String:[[String:Any]]] ?? [:]
-            var ids=Set(notes.filter{($0.value["text"] as? String ?? "").lowercased().contains(query)}.map(\.key))
-            for(id,marks) in annotations where marks.contains(where:{(($0["text"] as? String ?? "")+"\n"+($0["comment"] as? String ?? "")).lowercased().contains(query)}){ids.insert(id)}
+            let tokens=LibraryService.searchTokens(query)
+            func matches(_ text:String)->Bool {
+                let normalized=LibraryService.normalizedSearchText(text)
+                return !tokens.isEmpty && tokens.allSatisfy{LibraryService.containsSearchToken(normalized,$0)}
+            }
+            var ids=Set(notes.filter{matches($0.value["text"] as? String ?? "")}.map(\.key))
+            for(id,marks) in annotations where marks.contains(where:{matches(($0["text"] as? String ?? "")+"\\n"+($0["comment"] as? String ?? ""))}){ids.insert(id)}
             return ["ids":ids.sorted()]
         case "settings.save":
             try validateSettings(payload)
             _=try await library.handle(command:"library.network",payload:["httpProxy":payload["httpProxy"] ?? store.setting("httpProxy") ?? ""])
             do{try store.updateSettings(payload)}catch{_=try? await library.handle(command:"library.network",payload:["httpProxy":store.setting("httpProxy") ?? ""]);throw error}
+            await podcast?.setOffline(store.setting("podcastOffline") as? Bool == true)
             await updatePodcastProxy(store.setting("httpProxy") as? String)
             configureSchedule();emit("settings.changed");return model.configuration()
         case "settings.open":
@@ -471,7 +537,7 @@ final class BundleScheme: NSObject,WKURLSchemeHandler {
             }
             let localSnapshotOpened = result["localSnapshotOpened"] as? Bool == true
             row["status"]=(result["status"] as? String=="partial" || (result["isStale"] as? Bool==true && !localSnapshotOpened)) ? "partial":"complete";row["message"]=result["readOnly"] as? Bool==true ? (result["warning"] as? String ?? "旧记录账号未绑定，本次仅只读回读，未继续写入") : localSnapshotOpened ? "已打开本机核验快照" : result["isStale"] as? Bool==true ? "当前来源复验失败，保留可读旧缓存，请核对提示":"操作已结束，请查看实际结果";row["result"]=result.filter{["status","archiveID","parentKey","retryable","reused","sha256","paperCount","recordCount","identity","title","readOnly","warning"].contains($0.key)};row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");return result
-        } catch {jobs[identifier]=nil;row=(store.value["jobs"] as? [[String:Any]])?.first{$0["id"] as? String==identifier} ?? row;row["status"]=(task.isCancelled || error is CancellationError || error is DesktopOperationCancelled) ? "cancelled":"failed";row["message"]=error is CancellationError ? "已取消；已完成的步骤和原材料保留。":error.localizedDescription;row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");throw error}
+        } catch {jobs[identifier]=nil;row=(store.value["jobs"] as? [[String:Any]])?.first{$0["id"] as? String==identifier} ?? row;row["status"]=(task.isCancelled || error is CancellationError || error is DesktopOperationCancelled) ? "cancelled":"failed";row["message"]=error is CancellationError ? "已取消；已完成的步骤和原材料保留。":(command.hasPrefix("cloud.") || command=="app.export" ? command+" · "+String((error as NSError).code) : error.localizedDescription);row["endedAt"]=ISO8601DateFormatter().string(from:Date());try store.upsertJob(row);emit("jobs.changed");throw error}
     }
     func recordProgress(id:String,update:[String:Any]) {
         guard var row=(store.value["jobs"] as? [[String:Any]])?.first(where:{$0["id"] as? String==id}) else{return}

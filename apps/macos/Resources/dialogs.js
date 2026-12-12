@@ -63,7 +63,7 @@ export function installDialogs(){
    if(entry){const heading=entry.surface.querySelector('h1,h2');if(heading)entry.surface.setAttribute('aria-label',heading.textContent);focusModal(entry);return;}
    const previousFocus=document.activeElement,surface=document.createElement('section');
    surface.id=id;surface.className=classes;surface.dataset.dialogSurface='';surface.setAttribute('role','dialog');surface.setAttribute('aria-modal','true');surface.setAttribute('open','');
-   const heading=originalQuery('h1,h2');surface.setAttribute('aria-label',heading?.textContent||(id==='archive-dialog'?'存入 Zotero':'研究详情'));
+   const heading=originalQuery('h1,h2');surface.setAttribute('aria-label',heading?.textContent||dialog.getAttribute('aria-label')||(id==='archive-dialog'?'存入 Zotero':'研究详情'));
    surface.style.cssText='display:block;position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);margin:0;z-index:200;overflow:auto;max-height:calc(100vh - 48px)';
    // Keep the existing facade reference valid for Zotero/storage async callbacks,
    // while global ID lookups and CSS resolve to the actual visible region.
@@ -105,4 +105,5 @@ export function installDialogs(){
  });
  window.addEventListener('personal.changed',()=>{for(const entry of [...opened].reverse())entry.dialog.close('cancel');});
  scan();
+ return bind;
 }
