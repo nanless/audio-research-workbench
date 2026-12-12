@@ -8,6 +8,8 @@
 
 | 分组 | 登记文件 / 目录 | 来源 | 用途 | 能否重构 | 可删条件 |
 |---|---|---|---|---|---|
+| 日更筛选范围 | `filter-scope` | 归档批次的编号、提示词和输入摘要 | 核对盲评样本身份与选样分层 | 需保留相同候选、证据和提示词 | 对应样本替换且完成回放后 |
+| 长文恢复 | `reader-recovery` | 构造的合并与额度事故 | 在干净检出中复现恢复条件和拒绝分支 | 可按相同事故条件构造 | 等价回归覆盖后 |
 | 词表历史哈希快照 | `68bbb2a0fb3c142ef21369320aca58f17b0ff7072e85923ec1c33dc2be98428c.json`、`8c89a69ffe7daba6cc9da4ea5789101d6118e326b9978ec3edae1a85e965c8e3.json`、`a3b75a149852076933ec2895de77c09c73667c8334bff046dde3b20b69ded03d.json` | 真实封存片段：生产词表历史快照，按内容 SHA-256 命名，不含用户数据 | 校验词表历史文件的内容寻址、展示策略与发布记录（`tests/python/test_tag_display_policy.py` 等） | 能：按原 SHA 从词表历史重新导出 | 对应内容寻址断言删除或改为临时生成后 |
 | 日更运行片段 | `daily-arxiv-lg-cursor-20261020.json.gz`、`daily-math-profile-calibration.json`、`daily-python-table-axis-20261028-real.json.gz`、`daily-reader-paid-20261016.json`、`daily-source-display-20261021-real.json`、`daily-table4-column-unit-real-20261027.json` | 混合：构造样本 + 真实运行片段（文件名含 `real`/`paid` 者为真实封存） | 日更抓取游标、来源展示、表格单位与付费 Reader 响应回归 | 部分能：游标与校准样本可构造；真实响应只能重放 | 对应日更测试不再回放该批次样本后 |
 | 抓取流程测试脚本 | `daily-fetch-unpublished-hf.cjs`、`full-fetch-archive-stop.cjs`、`full-fetch-archived-prompt-resume.cjs`、`full-fetch-capture-final-sync.cjs`、`full-fetch-cleanup-stop.cjs`、`full-fetch-explicit-refilter.cjs`、`full-fetch-prompt-version-resume.cjs`、`full-fetch-published-prompt-resume.cjs`、`full-fetch-source-before-filter.cjs`、`full-fetch-start-date.cjs` | 构造 | 以子进程和桩替换 `full-fetch` 行为：停表、断点、版本续抓、去重与起始日期边界 | 能：可内联进测试或改为纯函数 | 测试改为纯函数或内联脚本后 |

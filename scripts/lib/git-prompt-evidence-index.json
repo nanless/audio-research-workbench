@@ -291,6 +291,12 @@
         "prompts/current/deep-analysis.md"
       ]
     },
+    "1017134e35d1b553d73cb64c90da284edce4cd4b6723f993d1da9b5230ff767e": {
+      "blobOid": "bbed5918ad15162937e6e50b15c23a9e4104125f",
+      "paths": [
+        "prompts/current/api-reader-article.md"
+      ]
+    },
     "10ee37e6baeea9e30110bae192eca7705554933451f73c97dd1bf404ff5f379a": {
       "blobOid": "ac988da822e22cce8de80531e2f3a83b37ccf374",
       "paths": [
