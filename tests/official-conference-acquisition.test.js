@@ -404,8 +404,8 @@ test('AAAI 的 PDF 下载只跟随一次保持身份的 OJS 查看转下载重�
             return httpResponse(aaaiIssueFixture(issue), 'text/html');
         }));
     const requested = [];
-    const result = await acquisition.downloadPapers({ providerId: 'aaai-2026', outputRoot,
-        apply: true, limit: 1 }, dependencies(async url => {
+    const options = { providerId: 'aaai-2026', outputRoot, apply: true, limit: 1 };
+    const deps = dependencies(async url => {
         requested.push(url);
         if (url === 'https://ojs.aaai.org/index.php/AAAI/article/view/40001/50001') {
             return httpResponse('', 'text/plain', 302,
@@ -413,7 +413,12 @@ test('AAAI 的 PDF 下载只跟随一次保持身份的 OJS 查看转下载重�
         }
         assert.equal(url, 'https://ojs.aaai.org/index.php/AAAI/article/download/40001/50001');
         return httpResponse('%PDF-aaai', 'application/pdf');
-    }));
+    });
+    const samples = [];
+    deps.onConferenceTiming = row => samples.push(row);
+    assert.equal(cli.downloadDependencies(acquisition, { ...options, apply:false }, deps), deps);
+    const result = await acquisition.downloadPapers(options, cli.downloadDependencies(acquisition, options, deps));
+    assert.deepEqual(samples.map(row => [row.phase,row.attempt]), [['download_headers',1]]);
     assert.deepEqual(requested, [
         'https://ojs.aaai.org/index.php/AAAI/article/view/40001/50001',
         'https://ojs.aaai.org/index.php/AAAI/article/download/40001/50001'
@@ -550,12 +555,12 @@ test('显式的重试预算只重试同一 URL 的暂时性失败', async t => {
     const samples = [];
     deps.onConferenceTiming = row => samples.push(row);
     deps.sleep = async delay => { delays.push(delay); };
-    const result = await acquisition.downloadPapers({ providerId: 'odyssey-2026', outputRoot,
-        apply: true, retries: 1 }, deps);
+    const options = { providerId: 'odyssey-2026', outputRoot, apply: true, retries: 1 };
+    const result = await acquisition.downloadPapers(options, cli.downloadDependencies(acquisition, options, deps));
     assert.equal(result.complete, true);
     assert.equal(result.retries, 1);
     assert.deepEqual(samples.map(s => [s.phase,s.attempt,s.status]), [
-        ['download',1,'failed'],['download_backoff',1,'ok'],['download',2,'ok']
+        ['download_headers',1,'failed'],['download_retry_wait',2,'ok'],['download_headers',2,'ok']
     ]);
     assert.ok(samples.every(s => s.paperId.startsWith('conference:odyssey:2026:conference-paper-id:')));
     assert.equal(calls, 2);

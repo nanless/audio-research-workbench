@@ -80,6 +80,44 @@ function parseArgs(argv, { acquisitionRoot = FILES.officialConferenceAcquisition
         outputRoot, apply: mode === '--apply', limit, concurrency, retries };
 }
 
+// 基础适配器的完整文件字节绑定旧凭证，只在调用方观察首跳响应头。
+// 重定向沿用同一 signal，不能算成一次新尝试。响应体仍由原适配器限长、校验。
+function downloadDependencies(api, options, deps) {
+    if (api !== acquisition || !options.apply || (!deps.onConferenceTiming && process.env.PD_CHECKPOINT_TIMING !== '1')) return deps;
+    const fetchImpl = deps.fetchImpl || globalThis.fetch;
+    if (typeof fetchImpl !== 'function') return deps;
+    const timing = require('./lib/conference-timing');
+    const byUrl = new Map(), previous = new Map(), observed = new WeakSet();
+    try {
+        const catalog = api.replayCatalog(options.providerId, options.outputRoot);
+        for (const paper of catalog.metadata.papers) {
+            if (!paper.pdfUrl) continue;
+            const url = new URL(paper.pdfUrl).href;
+            byUrl.set(url, byUrl.has(url) ? null : timing.downloadIdentity(catalog.provider.conference, paper, deps));
+        }
+    } catch { return deps; } // 原下载函数仍独立重放，失败按原路径报错。
+    return { ...deps, fetchImpl: async (url, init) => {
+        if (observed.has(init.signal)) return fetchImpl(url, init);
+        observed.add(init.signal);
+        const data = byUrl.get(url);
+        if (!data) return fetchImpl(url, init);
+        const last = previous.get(url);
+        const identity = { ...data, attempt: (last?.attempt || 0) + 1 };
+        if (last) timing.start('download_retry_wait', identity, last.end)();
+        const finish = timing.start('download_headers', identity);
+        try {
+            const response = await fetchImpl(url, init);
+            finish(response.status >= 400);
+            return response;
+        } catch (error) {
+            finish(true);
+            throw error;
+        } finally {
+            previous.set(url, { end: timing.clock(), attempt: identity.attempt });
+        }
+    } };
+}
+
 async function main(argv = process.argv.slice(2), dependencies = {}) {
     requireExternalRuntime('official-conference-acquire.js');
     requireWorkspaceRole('daily');
@@ -88,7 +126,7 @@ async function main(argv = process.argv.slice(2), dependencies = {}) {
     const api = dependencies.acquisition || resolveAcquisitionModule(options.providerId);
     let result;
     if (options.command === 'catalog') result = await api.acquireCatalog(options, dependencies);
-    else if (options.command === 'download') result = await api.downloadPapers(options, dependencies);
+    else if (options.command === 'download') result = await api.downloadPapers(options, downloadDependencies(api, options, dependencies));
     else if (options.command === 'status') result = api.acquisitionStatus(options);
     else result = api.verifyAcquisition(options);
     const output = { ...result, conferenceId: options.conferenceId, year: options.year };
@@ -103,4 +141,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { USAGE, parseArgs, main };
+module.exports = { USAGE, parseArgs, main, downloadDependencies };
