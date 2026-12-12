@@ -49,7 +49,7 @@ private actor FocusCredentialCounters {
  func retarget(){current=false}
 }
 @main struct CloudSessionCredentialsTests {
- static func main(){_=NSApplication.shared;NSApp.setActivationPolicy(.prohibited);Task{@MainActor in do{try await run();exit(0)}catch{fputs("FAIL Cloud session focused test\n",stderr);exit(1)}};NSApplication.shared.run()}
+ static func main(){setbuf(stdout,nil);_=NSApplication.shared;NSApp.setActivationPolicy(.prohibited);Task{@MainActor in do{try await run();exit(0)}catch{fputs("FAIL Cloud session focused test\n",stderr);exit(1)}};NSApplication.shared.run()}
  @MainActor static func run() async throws {
   var failures=0,passed=0
   func check(_ value:Bool,_ label:String){if value{passed+=1;print("PASS "+label)}else{failures+=1;print("FAIL "+label)}}
@@ -59,6 +59,8 @@ private actor FocusCredentialCounters {
   defer{for a in apps{a.cloudSchedule?.invalidate();a.schedule?.invalidate()};try?fm.removeItem(at:root)}
   func make(_ name:String,_ password:String="memory-fixture")throws->(PaperDigestApp,CloudLocalStore,SessionProbe){
    let app=PaperDigestApp();app.directory=root.appendingPathComponent(name).appendingPathComponent("Research");app.store=try DesktopStore(directory:app.directory)
+   // Fail unexpected transfer requests instead of waiting for an unattended AppKit modal.
+   app.disclosurePrompt={_ in check(false,"unexpected transfer disclosure");return .alertSecondButtonReturn}
    let local=try app.cloudLocalStore();try local.save(account:"fixture@example.test",folder:"PaperDigest",automatic:true,intervalHours:24)
    let probe=SessionProbe(password);app.cloudVaultLoadOverride={_ in await probe.load()};app.cloudServiceTransportOverride={r,l in try await probe.request(r,l)};apps.append(app);return(app,local,probe)
   }
@@ -134,8 +136,34 @@ private actor FocusCredentialCounters {
    do{_=try await request.value;check(false,"retired or cancelled suspended lookup rejects credentials")}catch{check(retire ? (error as? CloudArchiveService.CloudError == .credentialsUnavailable) : error is CancellationError,"retired or cancelled suspended lookup rejects credentials")}
    check(await values.reads==0,retire ? "retarget during suspended session lookup cannot initiate vault access" : "cancel during suspended session lookup cannot initiate vault access")
   }
-  let(upload,uploadLocal,uploadProbe)=try make("upload");_=prompt(upload,"memory-fixture");_=try await upload.dispatchCloud("cloud.setSessionPassword",payload:[:]);_=try await upload.dispatchCloud("cloud.upload",payload:[:])
+  let(upload,uploadLocal,uploadProbe)=try make("upload");_=prompt(upload,"memory-fixture");_=try await upload.dispatchCloud("cloud.setSessionPassword",payload:[:])
+  // This fixture enables automatic backup. A session password alone is not consent.
+  var prompts=0,allow=false
+  upload.disclosurePrompt={alert in
+   prompts+=1
+   let message=alert.informativeText
+   let expected=message.contains("fixture@example.test") && message.contains("PaperDigest") &&
+       message.contains(CloudLocalStore.Disclosure.scheduledBackup.description)
+   check(expected,"disclosure identifies the fixture account, folder and scheduled scope")
+   return expected && allow && prompts==2 ? .alertFirstButtonReturn : .alertSecondButtonReturn
+  }
+  do {
+   _=try await upload.dispatchCloud("cloud.upload",payload:[:])
+   check(false,"declined disclosure must cancel upload")
+  } catch is DesktopOperationCancelled {
+   check(prompts==1 && !uploadLocal.approved(.scheduledBackup) && !upload.cloudBusy,
+         "decline leaves no permission or active transfer")
+  }
+  let declined=await uploadProbe.counts()
+  let pendingUpload=try uploadLocal.pending()
+  check(declined.0==0 && declined.1==0 && pendingUpload==nil && uploadLocal.profile.lastBackup==nil,
+        "decline never requests credentials, creates a pending backup or starts transport")
+  allow=true
+  _=try await upload.dispatchCloud("cloud.upload",payload:[:])
   let reloaded=try CloudLocalStore(dataDirectory:upload.directory)
+  check(prompts==2 && reloaded.approved(.scheduledBackup) && !reloaded.approved(.backup) &&
+        !reloaded.approved(.personal) && !reloaded.approved(.workspace),
+        "explicit approval persists only the scheduled backup scope")
   check(reloaded.profile.lastBackup != nil&&reloaded.profile.automaticPaused==true,"memory upload completion atomically keeps cold-start pause and actual complete record")
   check((await uploadProbe.counts()).0==0,"full in-memory fixture backup and readback never reads Keychain")
   await upload.finishJobsForTermination();check(!upload.cloudSessionCredentials.available(for:target(uploadLocal)) && !upload.cloudAutomaticPermitted(profile:uploadLocal.profile),"termination clears memory and cannot authorize a cold-start automatic request")
