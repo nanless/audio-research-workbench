@@ -614,7 +614,8 @@ test('R1-W3: verify-web 日更前置凭证绑定、自动解析 deployOid、后�
         remoteVerifiedOid: pubOid
     }));
 
-    const ghMockForOid = targetOid => (bin, args) => {
+    // 仅替代 gh。git cat-file --batch 要从 stdin 收取对象列表并返回原始字节。
+    const ghMockForOid = targetOid => (bin, args, opts) => {
         if (bin === 'gh' && args[0] === 'run' && args[1] === 'list') {
             return {
                 status: 0,
@@ -632,7 +633,7 @@ test('R1-W3: verify-web 日更前置凭证绑定、自动解析 deployOid、后�
         if (bin === 'gh' && args[0] === 'run' && args[1] === 'view') {
             return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
         }
-        return spawnSync(bin, args, { encoding: 'utf8' });
+        return spawnSync(bin, args, opts);
     };
     const okFetch = async url => ({
         status: 200,
@@ -655,6 +656,8 @@ test('R1-W3: verify-web 日更前置凭证绑定、自动解析 deployOid、后�
     assert.equal(autoArtifact.partial, false);
     assert.equal(autoArtifact.publicationOid, pubOid);
     assert.equal(autoArtifact.deployOid, pubOid);
+    assert.equal(autoArtifact.results[0].expectedTitle, `音频研究日报 ${date}`);
+    assert.equal(autoArtifact.results[0].fullTitleOk, true);
 
     // (b2) Descendant --deploy commit writes publicationOid=pubOid AND deployOid=descendantOid
     const codeDesc = await verifyWeb.runVerifyWebCli(['--date', date, '--deploy', descendantOid], {
@@ -762,7 +765,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
         currentDir,
         blogRepo,
         env: { PAPER_DIGEST_BLOG_URL: 'https://nanless.github.io/audio-research-portal/posts' },
-        spawnSync: (bin, args) => {
+        spawnSync: (bin, args, opts) => {
             if (bin === 'gh' && args[0] === 'run' && args[1] === 'list') {
                 return {
                     status: 0,
@@ -776,7 +779,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
             if (bin === 'gh' && args[0] === 'run' && args[1] === 'view') {
                 return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
             }
-            return spawnSync(bin, args, { encoding: 'utf8' });
+            return spawnSync(bin, args, opts);
         },
         fetchImpl: async url => {
             // Mutate manifest BEFORE verify() finishes? Actually verify() reads manifest before fetchImpl,
@@ -799,7 +802,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
         currentDir,
         blogRepo,
         env: { PAPER_DIGEST_BLOG_URL: 'https://nanless.github.io/audio-research-portal/posts' },
-        spawnSync: (bin, args) => {
+        spawnSync: (bin, args, opts) => {
             if (bin === 'gh' && args[0] === 'run' && args[1] === 'list') {
                 return {
                     status: 0,
@@ -819,7 +822,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
                 }));
                 return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
             }
-            return spawnSync(bin, args, { encoding: 'utf8' });
+            return spawnSync(bin, args, opts);
         },
         fetchImpl: async url => ({
             status: 200,

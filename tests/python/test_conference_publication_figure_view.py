@@ -356,7 +356,7 @@ class PublicationFigureViewTests(unittest.TestCase):
              patch.object(pub,'shared_blog_repository_lock',return_value=nullcontext()), \
              patch.object(pub,'validate_generation',side_effect=validate),patch.object(pub,'require_content_review_runtime'), \
              patch.object(pub,'load_publish_to_blog',return_value=module),patch.object(pub,'content_review_protocol',return_value='1'*64), \
-             patch.object(pub,'_content_review_failure_index',return_value={}),patch.object(pub,'text_review_unit_pass',return_value=None), \
+             patch.object(pub,'_content_review_failure_index',return_value={}), \
              patch.object(pub,'interpret_readonly_text_unit',side_effect=lambda original,proposed:(True,[],proposed)), \
              patch.object(pub,'run_bounded_llm_tasks',side_effect=dispatch_pages), \
              patch.object(pub,'target_bytes',side_effect=lambda repo,record:Path(record['sourcePath']).read_bytes()), \
@@ -365,6 +365,11 @@ class PublicationFigureViewTests(unittest.TestCase):
             pub.review(CONFERENCE,PROCESS)
         self.assertEqual(dispatch,[(['paper'],5),(['aggregate'],5)])
         sealed=json.loads(seal.call_args.args[1]);self.assertEqual([r['path'] for r in sealed['contentReview']['pages']],[r['path'] for r in pub.publication_page_files(g)])
+        # 保留真实块凭证读写，确认两个页面都能从临时缓存追溯原审结果。
+        with patch.object(pub, 'PUBLICATION_ROOT', self.root / 'review'):
+            for page in sealed['contentReview']['pages']:
+                pub.verify_page_review_details(page)
+                self.assertEqual(page['reviewEvidence']['text'][0]['origin'], 'review')
         self.assertEqual(len(calls),1)
         self.assertLess(events.index('cold generation verified'),events.index('shared image review'))
         content,kwargs=calls[0];self.assertIs(kwargs['required'],True)
