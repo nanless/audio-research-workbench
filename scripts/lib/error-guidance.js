@@ -204,7 +204,8 @@ const RULES = [
         cause: '模型账号池不可用：额度耗尽或鉴权失败，本次运行已停止派发新请求。',
         nextSteps: [
             '先核对项目根 .env 的同一账号池（PAPER_ANALYZER_API_KEY、PAPER_ANALYZER_FALLBACK_API_KEYS 等）和模型配置，不要在论文请求里循环重试。',
-            '只有 HTTP 429 GoUsageLimitError 或 HTTP 401 Insufficient balance 才允许在同一逻辑请求内按等权轮转切换账号（每个账号至多一次）；普通 401、5xx、网络错误和输出截断都不切换。',
+            '只有 HTTP 429 GoUsageLimitError 或 HTTP 401 Insufficient balance 才允许在同一逻辑请求内按配置策略切换账号（默认到期优先，可配置等权轮转，每个账号至多一次）；普通 401、5xx、网络错误和输出截断都不切换。',
+            '普通 401 须停产并保存全部在途稿，停稳后按实际路由逐号独立探测全池，禁止按单号失败判定全池不可用。仅按账号序号报告结果。',
             '修复或确认账号后，从失败记录/检查点继续当前批次，已成功的论文不重跑。',
             '密钥、认证头和凭据指纹只做本地核对，不要写进日志或提交。'
         ],

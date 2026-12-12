@@ -1,0 +1,16 @@
+{
+  "now": 1796083200000,
+  "responses": [
+    [429, {"error":{"type":"GoUsageLimitError","metadata":{"limitName":"weekly"}}}, {"Retry-After":"61"}, 61000],
+    [401, {"error":{"message":"Insufficient balance"}}, {}, 1800000],
+    [401, {"error":{"message":"invalid credential"}}, {}, null],
+    [429, {"message":"GoUsageLimitError"}, {}, null],
+    [401, {"message":"Insufficient balance? retry"}, {}, null],
+    [503, {"type":"GoUsageLimitError"}, {}, null],
+    [429, {"type":"rate_limit_error"}, {"Retry-After":"5"}, null],
+    [0, {"message":"ECONNRESET"}, {}, null]
+  ],
+  "windows": [
+    {"monthly":1000}, {"weekly":2000}, {"rolling_5h":3000}, {"monthly":1000,"weekly":3000,"rolling_5h":2000}
+  ]
+}

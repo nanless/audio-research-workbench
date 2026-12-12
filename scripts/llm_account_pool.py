@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """Python 调用方使用的跨进程 OpenCode Go 账号池。
 
-同一个池内的所有 API key 完全同权：按账号 ID 的稳定排序（与配置里的
-key 顺序无关）做跨请求轮转，每次选择把游标推进到下一个可用账号；
-冷却中的账号被跳过，冷却到期后重新回到轮转。activeAccountId 只作为
-可观测字段，不再代表优先账号。
-
-一次逻辑请求（一次 call_publish_llm_api / 发布请求）内部不会因为普通
-故障切换账号：调用方把本次请求已试过的账号放进 exclude_account_ids，
-保证每个账号至多尝试一次；只有明确的 GoUsageLimitError / Insufficient
-balance 才会在同一请求内切到下一个账号并写冷却。普通的 401/429/5xx/
-网络故障不额外切换、不写冷却，但选择本身已经推进并持久化了轮转游标，
-所以外层重试（新的逻辑请求）会按等权轮转继续使用下一个账号。
+默认按到期日和三窗口可用量选取账号，平局时考虑论文亲和。
+equal_rotation 显式启用等权轮转。普通认证失败必须停派并保全在途稿。
+仅明确的 429 GoUsageLimitError 和 401 Insufficient balance 可在同一请求内
+写入冷却并换号，已试账号由 exclude_account_ids 排除。
 
 单账号配置（len(api_keys) < 2）不经过本模块的选择函数：调用方直接发
 请求（既有行为，见 publish_common.py 的单账号分支），不写账号池状态。
