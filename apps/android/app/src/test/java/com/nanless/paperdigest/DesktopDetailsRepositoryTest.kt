@@ -498,6 +498,132 @@ class DesktopDetailsRepositoryTest {
         }
     }
 
+    private class PreloadFixture(
+        val repo: CatalogRepository,
+        val personal: PersonalStore,
+        val mock: MockSite,
+        val targets: List<PublishedAggregate>,
+    ) {
+        val stamp = repo.aggregateStamp()
+        val library = File(personal.directory, "PublishedLibrary")
+        suspend fun prepare() = requireNotNull(repo.prepareAggregatePreload(stamp))
+        fun offline() = personal.updateSettings(JSONObject().put("offlineMode", true))
+    }
+
+    private fun withAggregatePreload(test: suspend PreloadFixture.() -> Unit) = runBlocking {
+        withWorkspace { _, personal ->
+            val mock = MockSite()
+            val paper = buildPaperFixture("posts/2026-11-17-speech-llm-2611-19844/", "arxiv:2611.19844")
+            val days = listOf("2026-11-15", "2026-11-17", "2026-11-16")
+            val rows = days.map { buildAggregateRow("posts/$it/", "daily", "$it 日报", it) } + listOf(
+                buildAggregateRow("posts/interspeech2026-task-asr/", "conference", "ASR 分组"),
+                buildAggregateRow("posts/interspeech2026-summary/", "conference", "会议汇总"),
+            )
+            publishSnapshotToMock(mock, listOf(paper), rows)
+            val repo = CatalogRepository(null, personal) { url, limit -> mock.fetch(url, limit) }
+            repo.sync()
+            val records = requireNotNull(repo.aggregateCatalog()).records
+            val targets = listOf("posts/2026-11-17/", "posts/2026-11-16/", "conferences/",
+                "posts/interspeech2026-summary/").map { path -> records.single { it.sourceURL == site + path } }
+            for (target in targets) {
+                val attrs = if (target.kind == "page") "id='conference-directory' class='conference-directory'"
+                    else "id='article-body' class='post-content'"
+                mock.putBytes(target.sourceURL, "<html><body><div $attrs><p>预载正文 ${target.title}</p></div></body></html>".toByteArray())
+            }
+            mock.requests.clear()
+            PreloadFixture(repo, personal, mock, targets).test()
+        }
+    }
+
+    @Test fun aggregatePreloadSelectsBoundedTargetsAndReusesVerifiedRevisions() = withAggregatePreload {
+        val batch = prepare()
+        assertTrue(batch.allCachesChecked)
+        assertEquals(4, batch.pending.size)
+        assertTrue(mock.requests.isEmpty())
+        batch.pending.forEach { it.fetch { commit -> commit() } }
+        assertEquals(targets.map { it.sourceURL }, mock.requests.toList())
+        for (target in targets) {
+            val raw = mock.routes.getValue(target.sourceURL) as ByteArray
+            assertEquals(sha256(raw), repo.aggregateCachedRevisions(target.id).single().rawHTMLSHA256)
+        }
+        val warm = prepare()
+        assertTrue(warm.allCachesChecked)
+        assertTrue(warm.pending.isEmpty())
+        assertEquals(4, mock.requests.size)
+    }
+
+    @Test fun aggregatePreloadRejectsSameSnapshotWithNewEpochAtCommit() = withAggregatePreload {
+        val batch = prepare()
+        val failure = runCatching {
+            batch.pending.first().fetch { commit ->
+                repo.sync()
+                commit()
+            }
+        }.exceptionOrNull()
+        assertEquals(stamp.snapshotSHA256, repo.aggregateStamp().snapshotSHA256)
+        assertNotEquals(stamp.validationEpoch, repo.aggregateStamp().validationEpoch)
+        assertTrue(failure is IllegalStateException)
+        assertNull(repo.prepareAggregatePreload(stamp))
+        assertTrue(repo.aggregateCachedRevisions(targets.first().id).isEmpty())
+        assertEquals(4, requireNotNull(repo.prepareAggregatePreload(repo.aggregateStamp())).pending.size)
+    }
+
+    @Test fun aggregatePreloadStopsOfflineBeforePreparationFetchAndCommit() = withAggregatePreload {
+        val batch = prepare()
+        val failure = runCatching { batch.pending.first().fetch { commit -> offline(); commit() } }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertNull(repo.prepareAggregatePreload(stamp))
+        val blocked = runCatching { batch.pending[1].fetch { commit -> commit() } }.exceptionOrNull()
+        assertTrue(blocked is IllegalStateException)
+        assertEquals(listOf(targets.first().sourceURL), mock.requests.toList())
+        assertTrue(targets.all { repo.aggregateCachedRevisions(it.id).isEmpty() })
+    }
+
+    @Test fun aggregatePreloadIsolatesTamperedRevisionWithoutRefetchingIt() = withAggregatePreload {
+        prepare().pending.first().fetch { commit -> commit() }
+        val original = File(library, "aggregate-documents-android").walkTopDown().single { it.name == "original.html" }
+        original.writeText("tampered")
+        mock.requests.clear()
+        val batch = prepare()
+        assertFalse(batch.allCachesChecked)
+        assertEquals(3, batch.pending.size)
+        batch.pending.forEach { it.fetch { commit -> commit() } }
+        assertEquals(targets.drop(1).map { it.sourceURL }, mock.requests.toList())
+        assertEquals("tampered", original.readText())
+        val retry = prepare()
+        assertFalse(retry.allCachesChecked)
+        assertTrue(retry.pending.isEmpty())
+    }
+
+    @Test fun aggregatePreloadKeepsRevisionSavedDuringFetch() = withAggregatePreload {
+        val target = targets.first()
+        val foreground = "<div id='article-body' class='post-content'><p>前台保存的正文</p></div>".toByteArray()
+        prepare().pending.first().fetch { commit ->
+            PublishedAggregateStore(library).cacheDocument(
+                foreground, target, target.sourceURL, "2026-11-17T12:00:00Z",
+            )
+            commit()
+        }
+        assertEquals(listOf(target.sourceURL), mock.requests.toList())
+        assertEquals(sha256(foreground), repo.aggregateCachedRevisions(target.id).single().rawHTMLSHA256)
+    }
+
+    @Test fun aggregatePreloadRechecksManifestAfterTransportBeforeWriting() = withAggregatePreload {
+        val manifest = File(library, "aggregate-manifests/${stamp.snapshotSHA256}.json")
+        val bytes = manifest.readBytes()
+        val failure = runCatching {
+            prepare().pending.first().fetch { commit ->
+                manifest.writeBytes(bytes + byteArrayOf(32))
+                commit()
+            }
+        }.exceptionOrNull()
+        assertEquals(listOf(targets.first().sourceURL), mock.requests.toList())
+        assertTrue(failure is IllegalArgumentException)
+        assertFalse(File(library, "aggregate-documents-android").walkTopDown().any { it.isFile })
+        manifest.writeBytes(bytes)
+        assertEquals(4, prepare().pending.size)
+    }
+
     @Test
     fun endToEndSyncExcludesAggregatesDeduplicatesMultiAppearancesAndSupportsColdReload() = runBlocking {
         withWorkspace { _, personal ->

@@ -512,8 +512,7 @@ class RootControllerModularizationAndConflictTest {
                         override suspend fun hasPublishedCatalogUpdate(): Boolean = false
                         override suspend fun sync(onProgress: (Int, Int, String) -> Unit): JSONObject = JSONObject()
                         override fun aggregateStamp(): AggregateCatalogStamp = AggregateCatalogStamp("a".repeat(64), "e1")
-                        override suspend fun aggregateCatalog(): PublishedAggregateCatalog? = null
-                        override suspend fun preloadAggregateDocument(id: String, expected: AggregateCatalogStamp, withCommitLock: suspend (() -> Unit) -> Unit) {}
+                        override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch? = null
                         override fun papers(): List<Paper> = emptyList()
                         override suspend fun preloadArticle(paper: Paper) {}
                     },
@@ -634,20 +633,6 @@ class RootControllerModularizationAndConflictTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         try {
-            val descriptor = PublishedAggregate(
-                id = "daily:2026-11-01",
-                kind = "daily",
-                conferenceScope = null,
-                title = "2026-11-01 论文速递",
-                titleZh = "2026-11-01 论文速递",
-                summary = "受控日更摘要",
-                rawDate = "2026-11-01",
-                displayDate = "2026-11-01",
-                categories = emptyList(),
-                tags = emptyList(),
-                sourceURL = "https://nanless.github.io/audio-paper-digest-blog/posts/2026-11-01/",
-                source = AggregateSource("a".repeat(64), "b".repeat(64), 128, "search-index/part-0001-bbbbbbbbbbbb.json", 0, "c".repeat(64), "foundation-sorted-keys-json"),
-            )
             val samplePaper = Paper(
                 id = paperA,
                 title = "Sample Audio Paper",
@@ -667,17 +652,12 @@ class RootControllerModularizationAndConflictTest {
                     return JSONObject().put("synced", true)
                 }
                 override fun aggregateStamp(): AggregateCatalogStamp = stamp
-                override suspend fun aggregateCatalog(): PublishedAggregateCatalog = PublishedAggregateCatalog(
-                    snapshotSHA256 = stamp.snapshotSHA256,
-                    sourceRecordCount = 1,
-                    records = listOf(descriptor),
-                )
-                override suspend fun preloadAggregateDocument(
-                    id: String,
-                    expected: AggregateCatalogStamp,
-                    withCommitLock: suspend (() -> Unit) -> Unit,
-                ) {
-                    withCommitLock { preloadedAggregates += id }
+                override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch {
+                    assertEquals(stamp, expected)
+                    val request = PendingAggregatePreload { withCommitLock ->
+                        withCommitLock { preloadedAggregates += "daily:2026-11-01" }
+                    }
+                    return AggregatePreloadBatch(listOf(request), allCachesChecked = true)
                 }
                 override fun papers(): List<Paper> = listOf(samplePaper)
                 override suspend fun preloadArticle(paper: Paper) {
@@ -892,12 +872,8 @@ class RootControllerModularizationAndConflictTest {
                 override suspend fun hasPublishedCatalogUpdate(): Boolean = false
                 override suspend fun sync(onProgress: (Int, Int, String) -> Unit): JSONObject = JSONObject()
                 override fun aggregateStamp(): AggregateCatalogStamp = AggregateCatalogStamp("a".repeat(64), "e1")
-                override suspend fun aggregateCatalog(): PublishedAggregateCatalog = PublishedAggregateCatalog("a".repeat(64), 0, emptyList())
-                override suspend fun preloadAggregateDocument(
-                    id: String,
-                    expected: AggregateCatalogStamp,
-                    withCommitLock: suspend (() -> Unit) -> Unit,
-                ) {}
+                override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp) =
+                    AggregatePreloadBatch(emptyList(), allCachesChecked = true)
                 override fun papers(): List<Paper> = emptyList()
                 override suspend fun preloadArticle(paper: Paper) {}
             }

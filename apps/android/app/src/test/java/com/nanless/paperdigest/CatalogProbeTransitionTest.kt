@@ -12,6 +12,65 @@ import java.nio.file.Files
 import java.time.Instant
 
 class CatalogProbeTransitionTest {
+    @Test fun onlyThePreloadRequestDeadlineIsRecoverable() = kotlinx.coroutines.test.runTest {
+        val requestFailure = runCatching {
+            fetchPreloadBytes { kotlinx.coroutines.awaitCancellation() }
+        }.exceptionOrNull()
+        assertTrue(requestFailure is java.io.IOException)
+        assertArrayEquals(byteArrayOf(1), fetchPreloadBytes { byteArrayOf(1) })
+        val parentFailure = runCatching {
+            kotlinx.coroutines.withTimeout(100L) {
+                fetchPreloadBytes { kotlinx.coroutines.awaitCancellation() }
+            }
+        }.exceptionOrNull()
+        assertTrue(parentFailure is kotlinx.coroutines.TimeoutCancellationException)
+    }
+
+    @Test fun preloadRetriesIncompleteChecksAndFailedFetchesUntilBatchCompletes() = runBlocking {
+        val lock = Mutex()
+        val stamp = AggregateCatalogStamp("a".repeat(64), "epoch")
+        val phases = mutableListOf<String>()
+        var attempts = 0
+        val port = object : CatalogMaintenancePort {
+            override fun summary() = JSONObject()
+            override suspend fun hasPublishedCatalogUpdate() = false
+            override suspend fun sync(onProgress: (Int, Int, String) -> Unit) = error("unexpected sync")
+            override fun aggregateStamp() = stamp
+            override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch {
+                assertEquals(stamp, expected)
+                assertTrue(lock.isLocked)
+                val attempt = ++attempts
+                val request = PendingAggregatePreload { withCommitLock ->
+                    assertFalse(lock.isLocked)
+                    phases += "fetch $attempt"
+                    if (attempt == 2) throw java.io.IOException("temporary failure")
+                    withCommitLock {
+                        assertTrue(lock.isLocked)
+                        phases += "commit $attempt"
+                    }
+                }
+                return AggregatePreloadBatch(listOf(request), allCachesChecked = attempt != 1)
+            }
+            override fun papers() = emptyList<Paper>()
+            override suspend fun preloadArticle(paper: Paper) = Unit
+        }
+        val coordinator = CatalogMaintenanceCoordinator(
+            installBackground = false, foregroundOwners = mutableSetOf(), scope = { this },
+            maintenance = { lock }, settings = { JSONObject() }, library = port,
+            hasActiveTasks = { false }, hasSelectedAggregate = { false }, readingGeneration = { 0L },
+            pauseAggregatePreviews = {}, resumeAggregatePreviews = {}, enterAggregateBrowser = {},
+            leaveAggregateBrowser = {}, retireAggregateBrowser = {}, executeAggregateBrowser = { _, _, _, _ -> JSONObject() },
+            runTask = { _, gate, body -> gate(); body() }, onCatalogCheckedAt = {}, onNotice = {}, onRefresh = {},
+            updatePeriodicSchedule = {},
+        )
+        repeat(4) {
+            coordinator.schedulePublishedPreload()
+            coordinator.publishedPreload.get()?.join()
+        }
+        assertEquals(3, attempts)
+        assertEquals(listOf("fetch 1", "commit 1", "fetch 2", "fetch 3", "commit 3"), phases)
+    }
+
     @Test fun offlineDuringManifestFailureStopsBeforeFallback() = runBlocking {
         val root = Files.createTempDirectory("probe-offline").toRealPath().toFile()
         try {
@@ -48,9 +107,7 @@ class CatalogProbeTransitionTest {
                 return summary()
             }
             override fun aggregateStamp() = AggregateCatalogStamp("a".repeat(64), "epoch")
-            override suspend fun aggregateCatalog(): PublishedAggregateCatalog? = null
-            override suspend fun preloadAggregateDocument(id: String, expected: AggregateCatalogStamp,
-                withCommitLock: suspend (() -> Unit) -> Unit) = Unit
+            override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch? = null
             override fun papers() = emptyList<Paper>()
             override suspend fun preloadArticle(paper: Paper) = Unit
         }
@@ -170,9 +227,7 @@ class ManualCatalogEpochTest {
                     return summary()
                 }
                 override fun aggregateStamp() = AggregateCatalogStamp("a".repeat(64), "epoch")
-                override suspend fun aggregateCatalog(): PublishedAggregateCatalog? = null
-                override suspend fun preloadAggregateDocument(id: String, expected: AggregateCatalogStamp,
-                    withCommitLock: suspend (() -> Unit) -> Unit) = Unit
+                override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch? = null
                 override fun papers() = emptyList<Paper>()
                 override suspend fun preloadArticle(paper: Paper) = Unit
             }

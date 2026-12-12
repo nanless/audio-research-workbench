@@ -56,6 +56,7 @@ data class UiState(
     val cachedDemoIds: Set<String> = emptySet(),
     val nativePodcastEnabled: Boolean = false,
     val nativeResourceBadgesEnabled: Boolean = false,
+    val badgeGeneration: Long = 0,
 )
 
 enum class SecretKind { MODEL, ZOTERO, ZOTERO_DAV, CLOUD }

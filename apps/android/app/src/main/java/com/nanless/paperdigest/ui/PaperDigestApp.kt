@@ -97,18 +97,16 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
     val pendingActions=remember{mutableStateMapOf<String,Boolean>()}
     var restoreCommand by rememberSaveable { mutableStateOf("app.restore.commit") }
     val snackbar = remember { SnackbarHostState() }
-    var badgesSyncStamp by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.notice) {
         val message = state.notice?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         snackbar.currentSnackbarData?.dismiss()
         snackbar.showSnackbar(message)
     }
-    LaunchedEffect(state.nativeResourceBadgesEnabled, state.catalogSyncedAt, state.workspaceEpoch) {
-        if (state.nativeResourceBadgesEnabled) {
-            val isPostSyncRefresh = badgesSyncStamp != null && badgesSyncStamp != state.catalogSyncedAt && !state.settings.optBoolean("offlineMode")
-            badgesSyncStamp = state.catalogSyncedAt ?: ""
+    val badgeSnapshot = state.catalogSummary.optString("snapshotID")
+    LaunchedEffect(controller, state.nativeResourceBadgesEnabled, renderedEpoch, badgeSnapshot, state.badgeGeneration, state.settings.optBoolean("offlineMode")) {
+        if (state.nativeResourceBadgesEnabled && renderedEpoch != null) {
             try {
-                controller.execute("library.resourceBadges", obj("refresh" to isPostSyncRefresh))
+                controller.execute("library.resourceBadges", obj("snapshotID" to badgeSnapshot, "generation" to state.badgeGeneration))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

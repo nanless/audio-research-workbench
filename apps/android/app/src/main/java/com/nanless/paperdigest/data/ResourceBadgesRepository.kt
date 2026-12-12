@@ -105,6 +105,16 @@ class ResourceBadgesRepository(
                 cachedDemoIds = demoIds,
             )
         }
+        val index = fetchIndex()
+        if (index != null) {
+            cachedSignals = index.papers.takeIf { index.available }
+            loaded = true
+        }
+        ResourceBadgesResult(cachedSignals != null, cachedSignals.orEmpty(), demoIds)
+    }
+
+    // No cache mutation here. The controller owns adoption by workspace and snapshot.
+    internal suspend fun fetchIndex(): ResourceBadgesResult? {
         val url = CatalogRepository.sameSite("client/signals/resource-badges.json")
         val response = try {
             if (transport != null) {
@@ -117,31 +127,13 @@ class ResourceBadgesRepository(
         } catch (invalid: IllegalArgumentException) {
             throw invalid
         } catch (_: Exception) {
-            // Optional Tier 2 network / transport error: preserve prior cachedSignals,
-            // do not mark Tier 2 loaded, and still return Tier 1 local cachedDemoIds.
-            return@withLock ResourceBadgesResult(
-                available = cachedSignals != null,
-                papers = cachedSignals.orEmpty(),
-                cachedDemoIds = demoIds,
-            )
+            return null
         }
-        if (response.code == 404 || response.code == 410) {
-            cachedSignals = null
-            loaded = true
-            return@withLock ResourceBadgesResult(available = false, papers = emptyMap(), cachedDemoIds = demoIds)
+        return when (response.code) {
+            404, 410 -> ResourceBadgesResult(false, emptyMap(), emptySet())
+            200 -> ResourceBadgesResult(true, parseIndex(response.bytes), emptySet())
+            else -> null
         }
-        if (response.code != 200) {
-            // Transient non-404/410 HTTP error: preserve prior cachedSignals and Tier 1 cachedDemoIds.
-            return@withLock ResourceBadgesResult(
-                available = cachedSignals != null,
-                papers = cachedSignals.orEmpty(),
-                cachedDemoIds = demoIds,
-            )
-        }
-        val parsed = parseIndex(response.bytes)
-        cachedSignals = parsed
-        loaded = true
-        return@withLock ResourceBadgesResult(available = true, papers = parsed, cachedDemoIds = demoIds)
     }
 
     companion object {

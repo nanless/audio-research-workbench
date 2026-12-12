@@ -137,9 +137,8 @@ class RootController private constructor(
             onStateChanged = { next -> _state.update { it.copy(podcast = next) } },
         )
     }
-    private val resourceBadgesRepository: ResourceBadgesRepository by lazy {
-        ResourceBadgesRepository(File(research, "PublishedLibrary"))
-    }
+    private val badgeRefresh = ResourceBadgeRefresh<ResourceBadgesResult>(exportScope)
+    private var resourceBadgesRepository = ResourceBadgesRepository(File(research, "PublishedLibrary"))
     private val pdfAdmission: Mutex = Mutex()
     private val pdfCommittedResults: ConcurrentHashMap<String, JSONObject> = ConcurrentHashMap()
     private val pdfAcquisition: AtomicReference<Deferred<JSONObject>?> = AtomicReference(null)
@@ -236,6 +235,7 @@ class RootController private constructor(
                 podcastRepository.setOffline(personal.settings().optBoolean("offlineMode"))
                 studyCoordinator.workspaceRestored()
                 catalogCoordinator.workspaceRestored()
+                resourceBadgesRepository = ResourceBadgesRepository(File(research, "PublishedLibrary"))
                 cloudCoordinator.clearNoteConflicts()
                 offlineReading = null
                 generation.incrementAndGet()
@@ -251,6 +251,7 @@ class RootController private constructor(
                         pdfPage = 1,
                         noteConflicts = emptyList(),
                         cachedDemoIds = emptySet(),
+                        resourceBadges = emptyMap(),
                     )
                 }
                 refresh(publishingRestore = true)
@@ -395,12 +396,8 @@ class RootController private constructor(
         override suspend fun hasPublishedCatalogUpdate(): Boolean = library.hasPublishedCatalogUpdate()
         override suspend fun sync(onProgress: (Int, Int, String) -> Unit): JSONObject = library.sync(onProgress)
         override fun aggregateStamp(): AggregateCatalogStamp = library.aggregateStamp()
-        override suspend fun aggregateCatalog(): PublishedAggregateCatalog? = library.aggregateCatalog()
-        override suspend fun preloadAggregateDocument(
-            id: String,
-            expected: AggregateCatalogStamp,
-            withCommitLock: suspend (() -> Unit) -> Unit,
-        ) = library.preloadAggregateDocument(id, expected, withCommitLock)
+        override suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp) =
+            library.prepareAggregatePreload(expected)
         override fun papers(): List<Paper> = library.papers()
         override suspend fun preloadArticle(paper: Paper) {
             library.article(paper)
@@ -614,8 +611,15 @@ class RootController private constructor(
                 article = article,
                 pdfReceipt = receipt,
             )
+            val summary = library.summary()
+            val sameCatalog = it.workspaceEpoch == viewEpoch &&
+                it.catalogSummary.optString("snapshotID") == summary.optString("snapshotID")
+            val sameMode = it.settings.optBoolean("offlineMode") == p.getJSONObject("settings").optBoolean("offlineMode")
             reading.copy(
                 workspaceEpoch = viewEpoch,
+                badgeGeneration = if (sameCatalog && sameMode) it.badgeGeneration else it.badgeGeneration + 1,
+                resourceBadges = if (sameCatalog) it.resourceBadges else emptyMap(),
+                cachedDemoIds = if (sameCatalog) it.cachedDemoIds else emptySet(),
                 readingMaterialID = readingID(reading),
                 personal = p,
                 settings = p.getJSONObject("settings").copy(),
@@ -623,8 +627,8 @@ class RootController private constructor(
                 sessions = p.getJSONArray("sessions").objects(),
                 cloud = cloudCoordinator.cloudView(p),
                 zotero = zotero.projectCredentialState(zoteroView),
-                catalogSyncedAt = library.summary().nullableString("syncedAt"),
-                catalogSummary = library.summary(),
+                catalogSyncedAt = summary.nullableString("syncedAt"),
+                catalogSummary = summary,
                 storageWarning = personal.startupPersistenceWarning,
                 busy = active.isNotEmpty(),
                 offlinePaperIDs = library.offlinePaperIDs(),
@@ -773,7 +777,44 @@ class RootController private constructor(
     override suspend fun executeInWorkspace(command: String, payload: JSONObject, expectedEpoch: String): JSONObject =
         executeForWorkspace(command, payload, expectedEpoch)
 
+    private suspend fun refreshBadges(payload: JSONObject, expectedEpoch: String?): JSONObject = withContext(Dispatchers.IO) {
+        val skipped = JSONObject().put("status", "not-adopted")
+        val rendered = _state.value
+        val target = BadgeVisit(
+            expectedEpoch ?: rendered.workspaceEpoch ?: return@withContext skipped,
+            payload.optString("snapshotID", rendered.catalogSummary.optString("snapshotID")),
+            payload.optLong("generation", rendered.badgeGeneration),
+            rendered.settings.optBoolean("offlineMode"),
+        )
+        fun current(state: UiState): Boolean =
+            !workspacePhase.installing && dispatch.epoch == target.workspaceEpoch &&
+                state.workspaceEpoch == target.workspaceEpoch && state.badgeGeneration == target.generation &&
+                state.catalogSummary.optString("snapshotID") == target.snapshotID &&
+                library.aggregateStamp().snapshotSHA256 == target.snapshotID &&
+                personal.settings().optBoolean("offlineMode") == target.offline
+
+        // Keep the local scan on one side of a restore. Never hold maintenance over HTTP.
+        val (repository, demos) = maintenance.withLock {
+            workspaceActionEpoch(target.workspaceEpoch)
+            if (!current(_state.value)) return@withContext skipped
+            val repo = resourceBadgesRepository
+            val ids = repo.scanCachedAudioDemoPaperIds()
+            ensureActive()
+            _state.update { if (current(it)) it.copy(cachedDemoIds = ids) else it }
+            repo to ids
+        }
+        val index = badgeRefresh.request(target, { current(_state.value) }, repository::fetchIndex)
+        ensureActive()
+        if (!current(_state.value)) return@withContext skipped
+        if (index != null) _state.update { if (current(it)) it.copy(resourceBadges = index.papers) else it }
+        val accepted = _state.value
+        if (!current(accepted)) return@withContext skipped
+        JSONObject().put("available", index?.available ?: accepted.resourceBadges.isNotEmpty())
+            .put("count", accepted.resourceBadges.size).put("cachedDemoIds", JSONArray(demos.sorted()))
+    }
+
     private suspend fun executeForWorkspace(command: String, payload: JSONObject, expectedEpoch: String?): JSONObject {
+        if (command == "library.resourceBadges") return refreshBadges(payload, expectedEpoch)
         val passivePosition = command == "personal.reading" || command == "personal.studyScroll"
         val dispatchAtStart = try {
             workspaceActionEpoch(expectedEpoch)
@@ -796,22 +837,6 @@ class RootController private constructor(
             if (prioritized) withContext(Dispatchers.IO) { catalogCoordinator.giveForegroundPriority() }
             if (command == "library.search") {
                 return withContext(Dispatchers.IO) { maintenance.withLock { library.searchCached(payload.getString("query")) } }
-            }
-            if (command == "library.resourceBadges") {
-                return withContext(Dispatchers.IO) {
-                    val force = payload.optBoolean("refresh", false)
-                    val offline = personal.settings().optBoolean("offlineMode")
-                    val loaded = resourceBadgesRepository.load(forceRefresh = force, offlineMode = offline)
-                    dispatch.requireCurrent(dispatchAtStart)
-                    _state.update { current ->
-                        if (dispatch.epoch != dispatchAtStart) current
-                        else current.copy(resourceBadges = loaded.papers, cachedDemoIds = loaded.cachedDemoIds)
-                    }
-                    JSONObject()
-                        .put("available", loaded.available)
-                        .put("count", loaded.papers.size)
-                        .put("cachedDemoIds", JSONArray(loaded.cachedDemoIds.sorted()))
-                }
             }
             if (command.startsWith("podcast.")) {
                 return withContext(Dispatchers.IO) {

@@ -20,12 +20,7 @@ internal interface CatalogMaintenancePort {
     suspend fun hasPublishedCatalogUpdate(): Boolean
     suspend fun sync(onProgress: (Int, Int, String) -> Unit): JSONObject
     fun aggregateStamp(): AggregateCatalogStamp
-    suspend fun aggregateCatalog(): PublishedAggregateCatalog?
-    suspend fun preloadAggregateDocument(
-        id: String,
-        expected: AggregateCatalogStamp,
-        withCommitLock: suspend (() -> Unit) -> Unit,
-    )
+    suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch?
     fun papers(): List<Paper>
     suspend fun preloadArticle(paper: Paper)
 }
@@ -330,26 +325,31 @@ internal class CatalogMaintenanceCoordinator(
         if (settings().optBoolean("offlineMode") || preloadedCatalog == expected || publishedPreload.get()?.isCompleted == false) return
         val work = scope().launch(start = CoroutineStart.LAZY) {
             try {
-                val catalog = maintenance().withLock { library.aggregateCatalog() } ?: return@launch
-                val records = workbenchAggregateOrder(catalog.records)
-                val targets = (
-                    records.filter { it.kind == "daily" }.take(2) +
-                        records.filter { workbenchConferenceDirectory(it) }.take(1) +
-                        records.filter { it.kind == "conference" && !workbenchConferenceTask(it) }.take(1)
-                    ).distinctBy { it.id }
-                for (record in targets) {
+                fun current() = library.aggregateStamp() == expected && !settings().optBoolean("offlineMode")
+                val batch = maintenance().withLock {
                     ensureActive()
-                    if (library.aggregateStamp() != expected || settings().optBoolean("offlineMode")) return@launch
+                    if (!current()) return@launch
+                    library.prepareAggregatePreload(expected)
+                } ?: return@launch
+                var complete = batch.allCachesChecked
+                for (request in batch.pending) {
+                    ensureActive()
+                    if (!current()) return@launch
                     try {
-                        library.preloadAggregateDocument(record.id, expected) { commit ->
-                            maintenance().withLock { ensureActive(); commit() }
+                        request.fetch { commit ->
+                            maintenance().withLock {
+                                ensureActive()
+                                if (current()) commit() else complete = false
+                            }
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        /* Optional prefetch never grants display or overwrites the last readable version. */
+                        // One failed optional fetch must not authorize reuse of an incomplete batch.
+                        complete = false
                     }
                 }
+                if (!current()) return@launch
                 val retired = library.summary().ids("missingFromLatest").toSet()
                 val latest = library.papers().asSequence()
                     .filter { it.sourceKind != "local" && it.blogURL.isNotBlank() && it.id !in retired }
@@ -368,10 +368,10 @@ internal class CatalogMaintenanceCoordinator(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        /* Explicit reads keep their own visible errors. */
+                        complete = false // A later visit can retry. Successful local revisions remain reusable.
                     }
                 }
-                if (library.aggregateStamp() == expected) preloadedCatalog = expected
+                if (complete && current()) preloadedCatalog = expected
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

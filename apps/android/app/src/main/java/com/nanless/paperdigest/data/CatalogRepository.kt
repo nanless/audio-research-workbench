@@ -34,6 +34,19 @@ internal val HTML_ALLOWED_TAGS=("div p span a h1 h2 h3 h4 h5 h6 ul ol li blockqu
 internal val HTML_ALLOWED_ATTRS=("id class title alt width height colspan rowspan scope display mathvariant xmlns encoding").split(' ').toSet()
 internal val HTML_MATHML_ALLOWED_ATTRS=("display mathvariant encoding stretchy fence separator accent accentunder symmetric movablelimits largeop lspace rspace width height depth voffset minsize maxsize mathsize mathcolor mathbackground displaystyle scriptlevel columnalign rowalign columnspacing rowspacing columnlines rowlines columnspan rowspan equalrows equalcolumns frame framespacing notation linethickness numalign denomalign bevelled form dir id class title xmlns").split(' ').toSet()
 
+/** A missing document may be fetched once the synchronous catalog read has closed. */
+internal fun interface PendingAggregatePreload {
+    suspend fun fetch(withCommitLock: suspend (() -> Unit) -> Unit)
+}
+
+// Only this request's deadline is recoverable. Parent cancellation must
+// still stop the batch before it can schedule another network operation.
+internal suspend fun fetchPreloadBytes(read: suspend () -> ByteArray): ByteArray =
+    kotlinx.coroutines.withTimeoutOrNull(12_000L) { read() }
+        ?: throw java.io.IOException("汇总预载超时")
+
+internal class AggregatePreloadBatch(val pending: List<PendingAggregatePreload>, val allCachesChecked: Boolean)
+
 class CatalogRepository(private val context: Context?, private val personal: PersonalStore,
     private val fetchOverride: (suspend (String, Int) -> ByteArray)? = null) {
     private val directory = File(personal.directory, "PublishedLibrary").also { it.mkdirs() }
@@ -245,24 +258,57 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         coroutineContext.ensureActive();require(snapshot.epoch==before.epoch){"保存期间目录验证代变化，旧原件保留但未采纳到新目录"}
         result
     }
-    /** Optional bounded public-HTML prefetch. Network never holds the workspace maintenance lock.
-     * Only the still-current native descriptor may be committed; no paper, image or model is opened. */
-    internal suspend fun preloadAggregateDocument(id:String,expected:AggregateCatalogStamp,commit:suspend (()->Unit)->Unit) {
-        if(personal.settings().optBoolean("offlineMode")||aggregateStamp()!=expected)return
-        val store=PublishedAggregateStore(directory);val before=snapshot
-        val candidate=store.withSourceReadScope {
-            val catalog=store.load(before.summary.optString("snapshotID"),before.epoch)?:return@withSourceReadScope null
-            val descriptor=catalog.records.firstOrNull{it.id==id}?:return@withSourceReadScope null
-            descriptor to store.cachedRevisions(descriptor).isNotEmpty()
-        }?:return
-        if(candidate.second)return
-        val descriptor=candidate.first
-        val raw=kotlinx.coroutines.withTimeout(12_000){read(descriptor.sourceURL,16*1024*1024)}
-        coroutineContext.ensureActive()
-        commit {
-            require(!personal.settings().optBoolean("offlineMode")&&aggregateStamp()==expected){"预载期间目录或离线设置已变化"}
-            store.cacheDocument(raw,descriptor,descriptor.sourceURL,now())
-        }
+    /** Only the synchronous local selection runs under the caller's maintenance lock. */
+    internal suspend fun prepareAggregatePreload(expected: AggregateCatalogStamp): AggregatePreloadBatch? {
+        val before = snapshot
+        val operation = coroutineContext
+        fun current() = snapshot === before && aggregateStamp() == expected && !personal.settings().optBoolean("offlineMode")
+        operation.ensureActive()
+        if (!current()) return null
+        val store = PublishedAggregateStore(directory)
+        var complete = true
+        val missing = store.withSourceReadScope {
+            val catalog = store.load(expected.snapshotSHA256, expected.validationEpoch) { operation.ensureActive() }
+                ?: return@withSourceReadScope null
+            val records = workbenchAggregateOrder(catalog.records)
+            val targets = (
+                records.filter { it.kind == "daily" }.take(2) +
+                    records.filter { workbenchConferenceDirectory(it) }.take(1) +
+                    records.filter { it.kind == "conference" && !workbenchConferenceTask(it) }.take(1)
+                ).distinctBy { it.id }
+            targets.filter { descriptor ->
+                operation.ensureActive()
+                if (!current()) return@withSourceReadScope null
+                try {
+                    !store.hasPreloadRevision(descriptor)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A corrupt native or restored revision is never a cache miss.
+                    complete = false
+                    false
+                }
+            }
+        } ?: return null
+        operation.ensureActive()
+        if (!current()) return null
+        return AggregatePreloadBatch(missing.map { descriptor ->
+            PendingAggregatePreload { withCommitLock ->
+                val request = coroutineContext
+                request.ensureActive()
+                check(current()) { "预载前目录或离线设置已变化" }
+                val raw = fetchPreloadBytes { read(descriptor.sourceURL, 16 * 1024 * 1024) }
+                request.ensureActive()
+                withCommitLock {
+                    request.ensureActive()
+                    check(current()) { "预载期间目录或离线设置已变化" }
+                    PublishedAggregateStore(directory).cachePreloadedDocument(expected, descriptor, raw) {
+                        request.ensureActive()
+                        check(current()) { "保存前目录或离线设置已变化" }
+                    }
+                }
+            }
+        }, complete)
     }
 
     fun aggregateCachedDocument(id:String,rawHTMLSHA256:String):JSONObject {

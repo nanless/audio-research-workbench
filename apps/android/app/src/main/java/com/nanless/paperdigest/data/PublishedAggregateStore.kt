@@ -294,9 +294,40 @@ class PublishedAggregateStore(private val directory:File) {
         val rows=JSONArray(PublishedUtf8.decode(raw));require(descriptor.source.rowIndex in 0 until rows.length())
         return PublishedAggregateReader.normalizedRow(rows.getJSONObject(descriptor.source.rowIndex)).also{require(PublishedAggregateReader.sha(it)==descriptor.source.normalizedRowSHA256)}
     }
+    /** Only the enclosing batch owns the catalog proof. Every member has its own
+     * revision, file and image checks. Neither store is retained by the network task. */
+    internal fun hasPreloadRevision(descriptor: PublishedAggregate): Boolean {
+        val sha = descriptor.source.manifestSHA256
+        val parsed = requireNotNull(ownedSourceReadScope()?.catalogs?.get(sha))
+        require(descriptor in parsed.catalog.records)
+        val member = PublishedAggregateStore(directory)
+        return member.withSourceReadScope {
+            requireNotNull(member.ownedSourceReadScope()).catalogs[sha] = parsed
+            member.cachedRevisions(descriptor).isNotEmpty()
+        }
+    }
+
+    /** Revalidate after transport. Finish the cold read before the first write. */
+    internal fun cachePreloadedDocument(
+        expected: AggregateCatalogStamp, descriptor: PublishedAggregate, raw: ByteArray, checkCurrent: () -> Unit,
+    ) {
+        check(sourceReadScope == null)
+        val missing = withSourceReadScope {
+            val catalog = requireNotNull(load(expected.snapshotSHA256, expected.validationEpoch))
+            require(descriptor in catalog.records) { "预载汇总与当前目录不符" }
+            // nativeRevisions also verifies originalRow even when there are no revisions.
+            cachedRevisions(descriptor).isEmpty()
+        }
+        checkCurrent()
+        if (missing) writeVerifiedDocument(raw, descriptor, descriptor.sourceURL, now())
+    }
+
     /** Platform-specific derivation namespace preserves any restored Mac rendering instead of replacing it. */
     fun cacheDocument(raw:ByteArray,descriptor:PublishedAggregate,responseURL:String,fetchedAt:String):JSONObject {
         originalRow(descriptor)
+        return writeVerifiedDocument(raw,descriptor,responseURL,fetchedAt)
+    }
+    private fun writeVerifiedDocument(raw:ByteArray,descriptor:PublishedAggregate,responseURL:String,fetchedAt:String):JSONObject {
         val parsed=AggregateHtml.parseAll(raw,descriptor,responseURL,fetchedAt);val document=parsed.document
         val rawHTMLSHA256=document.getString("rawHTMLSHA256")
         // This sealed derivation feeds the plan immediately afterwards; no consumer rebuilds the same DOM.
