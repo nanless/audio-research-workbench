@@ -399,9 +399,11 @@ curl -sS -L -o /dev/null -w '%{http_code} %{size_download}\n' \
 
 ## 草稿到公开的顺序
 
+下面按 1.5.2 之后的源码说明。前文的历史凭证只覆盖当轮实际执行的项目。两端仍可显示 1.5.2（26），请同时核对提交和包摘要。[会议名映射](workbench-1.5.2-review.md)从发行时的 58 个键扩至 78 个键，就是版本字段不变而源码变化的例子。
+
 1. 固定发行提交和附注标签，确认标签对象指向的提交就是两端构建使用的来源提交。
-2. Mac 执行 `inspect → prepare → verify`；Android 执行 `prepare → sign → verify`。两端包体、版本、架构或 ABI、签名和来源必须一致。
-3. 用同一份已核验产物生成 `joint-private-draft-plan`，人工复核后创建私有草稿，保存实际 Release ID。
+2. Mac 执行 `inspect → prepare → verify`；Android 在 `prepare` 后执行 `sign`，或用 `finalize-signed` 接收已签名 APK，再对签名产物执行 `verify`。两端包体、版本、架构或 ABI、签名和来源必须一致。
+3. 按[设备验收要求](mac-app-release.md)实测对应 ZIP 与签名 APK。联合草稿和公开计划都要传入 `--mac-device-evidence` 与 `--android-device-evidence`，缺少任一份均不能生成计划。用同一份已核验产物生成 `joint-private-draft-plan`，人工复核后创建私有草稿，保存实际 Release ID。
 4. 按资产 ID 从草稿下载全部附件，用 `verify-downloaded` 逐件核对大小和 SHA；完成 Mac 的 `REL-03`、`REL-04` 与 Android 的 `A-REL-03`、`A-REL-04` 草稿侧记录。
 5. 用同一固定输入和同一草稿 ID 生成 `joint-public-plan`，人工复核后公开。
 6. 公开后重新匿名核对 Release 页面、标签、草稿未变和全部附件；晚到的验收记录在公开后单独提交，不回头改已固定资产。

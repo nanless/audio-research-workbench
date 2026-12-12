@@ -10,7 +10,7 @@
 
 - 在 macOS Swift、macOS WebView JS、Android Kotlin 与音频研究门户间对齐 58 组会议显示名、三步分隔符归一化与 ASCII 年份校验规则。
 - 加固 Android `StudyCoordinator` 恢复防死锁对账、macOS 图片 `responseTooLarge` 与 `PodcastPlayerService` 竞态、Gradle `verifyClientProtocols` 全量监听 12 份 `clients*.json` 及双端测试完整性守卫。
-- 两端已同步公开发布 1.5.2（构建号 26）；正式包继续沿用 1.4.4–1.5.1 的 Android 发布签名库，已安装 1.4.4–1.5.1 的用户可直接覆盖升级；1.4.3 用户仍需先导出备份、卸载旧版再安装。
+- 两端已同步公开发布 1.5.2（构建号 26）；正式包继续沿用 1.4.4–1.5.1 的 Android 发布签名库，已安装 1.4.4–1.5.1 的用户可直接覆盖升级。1.4.3 用户须先导出完整备份并确认可恢复，再卸载旧版并安装。
 
 | 项目 | 1.5.2 公开发行配置 |
 |---|---|
@@ -84,7 +84,9 @@ apps/macos/release.sh verify \
 
 ## 4. Android 安装包的准备、签名与验证
 
-Android 正式包按 `prepare → sign → verify` 单独处理，不修改已签名 APK：
+**1.4.3 迁移前先保护原件。** 将完整备份导出到应用目录外，在隔离环境恢复并核对资料，确认能取回原件后再卸载旧版。不要用合成资料测试结果代替自己的备份验证。
+
+以下用 1.5.2 的版本号和构建号说明参数，实际操作须匹配本轮来源。先用 `prepare` 准备未签名输入，再选择 `sign` 或 `finalize-signed`，最后核验新生成的签名产物目录 `ANDROID_SIGNED`。
 
 ```sh
 python3 apps/android/release_tools.py --repo "$PWD" prepare \
@@ -99,7 +101,15 @@ python3 apps/android/release_tools.py --repo "$PWD" verify \
   --prepared "$ANDROID_SIGNED" --certificate "$ANDROID_CERTIFICATE_SHA256"
 ```
 
-签名入口要求本机终端交互，运行时提示输入签名库密码和密钥密码。1.4.4 重新生成的签名库（1.4.5 至 1.5.2 沿用）的口令取自本机登录钥匙串的 `com.nanless.PaperDigest.android-release-signing.v1` 条目；该条目只保存口令，不保存签名库、私钥或证书。1.4.4 重新生成的签名库在仓库外以 `0600` 权限单独保存，父目录为 `0700`。不要把口令、签名库或私钥写入仓库、Release 或终端历史。
+1.5.2 记录采用外部签名包（`provided-signed-apk`）。已有对应的正式签名 APK 时，只将上例中间的 `sign` 替换为以下命令。
+
+```sh
+python3 apps/android/release_tools.py --repo "$PWD" finalize-signed \
+  --prepared "$ANDROID_PREPARED" --signed-apk "$ANDROID_SIGNED_APK" \
+  --output "$ANDROID_SIGNED" --certificate "$ANDROID_CERTIFICATE_SHA256"
+```
+
+`sign` 签名入口要求本机终端交互，运行时提示输入签名库密码和密钥密码。1.4.4 重新生成的签名库（1.4.5 至 1.5.2 沿用）的口令取自本机登录钥匙串的 `com.nanless.PaperDigest.android-release-signing.v1` 条目；该条目只保存口令，不保存签名库、私钥或证书。1.4.4 重新生成的签名库在仓库外以 `0600` 权限单独保存，父目录为 `0700`。不要把口令、签名库或私钥写入仓库、Release 或终端历史。
 
 1.4.4 的证书 SHA-256 为 `6a0c3138f9a49b01f868a123490a7e562f6d78d951160afb2ea5b1e44274e5bb`，公开的 `android-build-info.json` 记录了这一值。1.4.3 的证书是 `d7c680d9225c5b90ba960bf6c890f84d702c7bcc9a166951b56d01af08c40e00`，两版不同，已安装 1.4.3 的用户不能覆盖升级到 1.4.4 及后续版本：先导出完整备份、卸载旧版，再安装新版、恢复资料并重新配置设备凭据。1.4.4 至 1.4.6 的公开 `android-build-info.json` 记录 `signingOrigin: apksigner-sign`、`buildTools 36.0.0`；1.4.7 至 1.5.2 沿用同一发布签名库，经 `apksigner` 36.0.0 签名（1.4.7 为 APK Signature Scheme v2 + v3，1.5.0 至 1.5.2 为 v3）并由 `finalize-signed` 封存核验，公开 `android-build-info.json` 记录 `signingOrigin: provided-signed-apk`，签名工具指纹与实际发行包一致；本页只登记这些可复核的来源，签名方案与证书主题以发行机器上 `apksigner verify --print-certs` 的输出为准。Android 来源、版本、四种 ABI、16 KiB 对齐、许可与包体核验必须与 Mac 使用同一发行提交。1.4.5 至 1.5.2 均沿用 1.4.4 的发布签名库与证书，因此已安装 1.4.4–1.5.1 的用户可直接覆盖升级至 1.5.2；1.4.3 用户仍需先导出备份、卸载旧版再安装。
 
@@ -111,11 +121,20 @@ python3 apps/android/release_tools.py --repo "$PWD" verify \
 
 1.4.3 的公开记录由该轮自动测试、包体校验和未变化功能的原通过记录组成；该轮没有重新执行 69 项人工图形验收，不能把沿用记录写成重新完成。1.4.4 同样没有重新执行 69 项人工图形验收，其附件与签名核验见[客户端发行核验](client-release-verification.md)。[原69项功能检查](mac-app-acceptance.md)和[新增17项](mac-app-cloud.md)保留全部原 ID，状态唯一。创建私有草稿前须有 84 项通过记录；仅依赖真实草稿的 `REL-03`、`REL-04` 可为待验；公开前须有全部 86 项通过记录，失败、受阻或不适用不能替代通过。1.4.5 公开发行前没有重新执行 84/86 项人工矩阵；受影响项为 Mac `APP-03`、`DATA-01`、`DATA-05`、`DATA-11`，Android `DATA-05`、`DATA-13`，以及两端 `APP-01`、`APP-09`、`REL-01`、`REL-02`、`REL-05`，只完成自动测试与包体层面覆盖。1.4.6 至 1.5.2 公开发行前同样没有重新执行 84/86 项人工矩阵，只完成双端及服务端自动测试、打包回读与签名下载复核覆盖。其余项目按原证据范围复用，并在验收表中注明来源版本；不能用旧记录冒充本版重跑。
 
-1.5.2 已于 2026-11-27 23:05（北京时间）按上述流程公开发布：附注标签 `v1.5.2`（`37d11f7d…`）指向发行提交 `63fa298f`，Release 含 12 件附件，逐件名称、字节与 SHA-256 见[客户端发行核验](client-release-verification.md)（此前 1.5.1 于 2026-11-27 发布，指向 `7622f2ec`；1.5.0 于 2026-11-26 发布，指向 `5b5a8e79`；1.4.7 于 2026-11-23 发布，指向 `520e93c3`；1.4.6 于 2026-11-20 发布，指向 `fcf7e05b`；1.4.5 于 2026-11-12 发布，指向 `f9241190`）。下列命令保留为下一次发行或复核的操作说明；单端 `private-draft-plan` 只生成草稿参数；两端联合使用 Android 工具，以下路径变量代表已正常生成的对应产物和实际验收快照：
+1.5.2 已于 2026-11-27 23:05（北京时间）按当时流程公开发布。附注标签 `v1.5.2`（`37d11f7d…`）指向发行提交 `63fa298f`，Release 含 12 件附件，逐件名称、字节与 SHA-256 见[客户端发行核验](client-release-verification.md)（此前 1.5.1 于 2026-11-27 发布，指向 `7622f2ec`；1.5.0 于 2026-11-26 发布，指向 `5b5a8e79`；1.4.7 于 2026-11-23 发布，指向 `520e93c3`；1.4.6 于 2026-11-20 发布，指向 `fcf7e05b`；1.4.5 于 2026-11-12 发布，指向 `f9241190`）。下列命令保留为下一次发行或复核的操作说明；单端 `private-draft-plan` 只生成草稿参数；两端联合使用 Android 工具，以下路径变量代表已正常生成的对应产物和实际验收快照：
+
+### 1.5.2 之后的源码要求
+
+生成联合草稿和公开计划前，另备两份本地 JSON 设备记录。下列规则来自两端 `release_tools.py`。记录留在本地，不作为附件上传。原验收表和签名、下载核验仍须完成。现有自动测试使用合成记录，尚未取得本轮候选包的真机结果。
+
+- `MAC_DEVICE_EVIDENCE` 使用 `mac-device-acceptance-v1`，绑定来源、发行提交、标签、签名及唯一 ZIP 的名称和摘要。用 arm64 真机覆盖 macOS 15 和更高版本。每次记录机型、系统和 WebKit，检查首次启动、VoiceOver、PDFKit、离线阅读和内置 Node。
+- `ANDROID_DEVICE_EVIDENCE` 使用 `android-device-acceptance-v1`，绑定来源、标签、APK 和证书摘要。按候选源码的 `WebsiteLibraryIndex.kt` 提取并排序全部会议键。合计覆盖 API 28、35、37，并包含 arm64-v8a 中端机和折叠屏真机。各次合计覆盖全新安装、从 1.5.1 升级、从 1.4.3 隔离恢复、离线阅读、笔记冲突和折叠姿态。每次真机记录至少 30 个冷启动和 20 个长滚动样本，并记录首次可读耗时及退出内存。
+- 两端真机都要用同机同数据对照首次可点击耗时和搜索耗时第 95 百分位。任一超过基线的 110% 时写明复测结果。记录中不能有跳过或失败。Mac 单端计划传 `--device-evidence`，Android 单端计划传 `--android-device-evidence`。本地准备、签名和验包不代替设备验收。
 
 ```sh
 python3 apps/android/release_tools.py --repo "$PWD" joint-private-draft-plan \
-  --prepared "$ANDROID_PREPARED" --certificate "$ANDROID_CERTIFICATE_SHA256" \
+  --mac-device-evidence "$MAC_DEVICE_EVIDENCE" --android-device-evidence "$ANDROID_DEVICE_EVIDENCE" \
+  --prepared "$ANDROID_SIGNED" --certificate "$ANDROID_CERTIFICATE_SHA256" \
   --mac "$MAC_PREPARED" \
   --android-acceptance "$ANDROID_ACCEPTANCE" \
   --mac-acceptance "$MAC_ACCEPTANCE" --mac-cloud "$MAC_CLOUD_ACCEPTANCE"
@@ -127,13 +146,16 @@ python3 apps/android/release_tools.py --repo "$PWD" joint-private-draft-plan \
 
 ```sh
 python3 apps/android/release_tools.py --repo "$PWD" joint-public-plan \
-  --prepared "$ANDROID_PREPARED" --certificate "$ANDROID_CERTIFICATE_SHA256" \
+  --mac-device-evidence "$MAC_DEVICE_EVIDENCE" --android-device-evidence "$ANDROID_DEVICE_EVIDENCE" \
+  --prepared "$ANDROID_SIGNED" --certificate "$ANDROID_CERTIFICATE_SHA256" \
   --mac "$MAC_PREPARED" --draft-id "$RELEASE_ID" \
   --android-acceptance "$ANDROID_ACCEPTANCE" \
   --mac-acceptance "$MAC_ACCEPTANCE" --mac-cloud "$MAC_CLOUD_ACCEPTANCE"
 ```
 
 公开计划重新核对包和来源，查询指定草稿 ID，按固定资产 ID 下载全部文件并比较真实字节，之后再次核对标签与草稿未变化。检查通过只生成针对同一 ID 的公开参数，不创建、上传或自动公开。维护者最终复核后执行，并核对公开状态、标签和附件。
+
+### 已公开版本的标签与附件
 
 1.5.2 使用附注标签，标签对象（`37d11f7d…`）指向提交 `63fa298f`；1.5.1 使用附注标签，标签对象（`2f9ba004…`）指向提交 `7622f2ec`；1.5.0 使用附注标签，标签对象（`24a48710…`）指向提交 `5b5a8e79`；1.4.7 使用附注标签，标签对象（`3ca347ac…`）指向提交 `520e93c3`；1.4.6 使用附注标签，标签对象（`29f9e269…`）指向提交 `fcf7e05b`；1.4.5 使用附注标签，标签对象指向提交 `f9241190`；1.4.4 使用附注标签，标签对象指向提交 `aecf5c25`；七版各十二件附件的名称、字节与 SHA-256 均见[客户端发行核验](client-release-verification.md)。1.4.3 于 2026-11-05 公开后，Release 页面与十二件附件在未登录状态下均返回 HTTP 200；Mac 按 `SHA256SUMS`、Android 按 `ANDROID-SHA256SUMS` 复核，远端大小与本地产物一致。1.4.3 的实际附件如下：
 

@@ -1,5 +1,7 @@
 # 工作台 1.5.0 发版记录
 
+**范围补注。** 下文所说的清单未改动只针对播放器接入。与 1.4.7 比较，`AndroidManifest.xml` 随品牌迁移更新了应用名，权限和组件未变。播客和资源徽章的现行声明见 [clients-feeds.json](../config/protocols/clients-feeds.json)。
+
 [English](README.en.md) · 返回[文档索引](README.md)
 
 版本 **1.5.0（构建号 24）** 带来双端原生每日音频播客播放器、Wave 12 / Track 13.3 音频速览与评分审计排版、离线检索/筛选对齐、全仓库及线上门户品牌统一（**音频研究工作台** / **音频研究门户**）及默认站点路径迁移，同时冻结 `client/details/*` 既有公开契约与 Android 发行权限/依赖边界。1.5.0 已于 2026-11-26 10:12（北京时间）公开发布：附注标签 `v1.5.0`（`24a48710…`）指向发行提交 `5b5a8e79`，[发行页](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.0)含 12 件附件；签名、附件与匿名下载核验见[客户端发行核验](client-release-verification.md)。

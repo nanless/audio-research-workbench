@@ -1,5 +1,7 @@
 # 工作台 1.5.1 发版记录
 
+**对比度测试范围。** Android 的 `ThemeContrastTest.kt` 在深、浅主题各检查列出的 13 对颜色。下文结果限于这些组合，未覆盖任意前景与背景、透明叠加或不同设备的实际屏幕。
+
 [English](README.en.md) · 返回[文档索引](README.md)
 
 版本 **1.5.1（构建号 25）** 是 `1.5.0 / 构建号 24`（2026-11-26 公开发布，来源提交 `5b5a8e79`）之后的双端质量加固与 Studio Monograph 界面升级版本，同时完成内容生产引擎中官方会议与历史更新产线的全面日更齐平改造。1.5.1 已于 2026-11-27 02:11（北京时间，`2026-11-26T18:11:07Z`）公开发布：附注标签 `v1.5.1`（`2f9ba004…`）指向冻结发行提交 `7622f2ec`，[发行页](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.1)（Release ID `459751293`）含 12 件附件；签名、附件与匿名下载核验见[客户端发行核验](client-release-verification.md)。
