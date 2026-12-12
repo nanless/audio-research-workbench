@@ -119,7 +119,7 @@ history:inventory / history:conference-local-sources → history:inputs
 
 三条流程共用 `analysis-engine.js`、`deep-analyzer.js`、当前 Prompt 与来源守卫：
 
-- **正文与评分**：13 节主分析，`核心摘要`（`executive-abstract`）`700–1,400` 汉字（目标 `850–1,150`）、`10–26` 句、3–4 段全景导读；Reader（`structured-pipeline`）5–9 节（推荐 5–7 节、标题直写问题或机制，禁“功能锚点 + 冒号”）、5000–18000 中文字（散文汉字建议 ≥4500）、0–4 术语桥（`conceptBridges`）、`implementationSpecs` 及自然 4 段式原图（不再强制 `> **看图路径：**`）；评分用 `type-aware` 八维全 0–10 分制、代码重算封顶 10；历史存稿冷核按原 `schemaFingerprint` 兼容。
+- **正文与评分**：13 节主分析，`核心摘要`（`executive-abstract`）`700–1,400` 汉字（目标 `850–1,150`）、`10–26` 句、3–4 段全景导读；Reader（`structured-pipeline`）5–9 节（推荐 5–7 节、标题直写问题或机制，禁“功能锚点 + 冒号”）、5000–18000 中文字（新稿散文至少 4500 个汉字）、0–4 术语桥（`conceptBridges`）、`implementationSpecs` 及自然 4 段式原图（不再强制 `> **看图路径：**`）；评分用 `type-aware` 八维全 0–10 分制、代码重算封顶 10；历史存稿冷核按原 `schemaFingerprint` 兼容。
 - **分类词表**：400 项九维中文首选（仅 8 个既定英文专名配中文别名），总目录完整，单篇只显直接命中项与祖先路径且页头分类仅一次（[标签规则](docs/tag-display-policy.md#三条流程共用的目录与呈现)、[页面切换](docs/tag-display-policy.md#已发布页面切换到当前呈现)）；会议与历史发布前核站点双份版本目录与本批快照。
 - **表、公式、原图与 Prompt**：表格须对应原 DOM 或完整数字/单位引文，禁拼造占位结果表（`reader_placeholder_result_table` 对新稿与存稿同效）；展示公式写原 TeX；作者与资源逐项核源。日更异常或黑底不可读 SVG 可按四封存来源派生认证 PDF 完整原页并图审。Prompt 以 `scripts/lib/prompt-contracts.js` 为准（首围栏代码块），旧提示词经 `scripts/lib/git-prompt-evidence-index.json` 从 Git 冷重放，不补签旧结果。
 

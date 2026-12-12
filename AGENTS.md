@@ -103,7 +103,7 @@ npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 - **会议恢复与迁移细则**：后处理池、本地超时复试、`--postprocess-only`、`--source-corrections`、混合追加窗口、零请求修正、博客拒稿维护与认证 PDF 出版视图见[会议恢复与迁移执行细则](docs/conference-workflow.md#会议恢复与迁移执行细则从-agentsmd-归口)。ICML/OpenReview 跨标题预印本唯一白名单仍仅 `conference:icml:2026:openreview-forum-id:n1mAjfRDZ6`，禁推广。
 - **内容与来源契约**：
   - 主分析含 13 个一级标题，`核心摘要`（`executive-abstract`）为 `700–1,400` 汉字（目标 `850–1,150`）、`10–26` 句、3–4 段粗体引导全景导读。
-  - 公开正文来自 `beginner-researcher` API Reader（`structured-pipeline`）：5–9 节（推荐 5–7 节）、5000–18000 中文字、0–4 术语桥（`conceptBridges`）、含 `implementationSpecs`；标题直写具体问题、机制或发现（禁空洞单名及强套“功能锚点 + 冒号”）；原图紧凑 4 段式自然衔接（不强插 `> **看图路径：**`）；历史归档按原 `schemaFingerprint` 冷核兼容（见[写作约定](docs/writing-guide.md#全景导读摘要与长文模块分节)）。
+  - 公开正文来自 `beginner-researcher` API Reader（`structured-pipeline`）：5–9 节（推荐 5–7 节）、5000–18000 中文字（新稿散文至少 4500 个汉字）、0–4 术语桥（`conceptBridges`）、含 `implementationSpecs`；标题直写具体问题、机制或发现（禁空洞单名及强套“功能锚点 + 冒号”）；原图紧凑 4 段式自然衔接（不强插 `> **看图路径：**`）；历史归档按原 `schemaFingerprint` 冷核兼容（见[写作约定](docs/writing-guide.md#全景导读摘要与长文模块分节)）。
   - 表格单元格须对应原表 DOM 或逐字引文（覆盖全数字与单位），展示公式由程序写入原 TeX；作者机构与外部资源逐项核源，仅 `available` 可写“已开源/可用”。
   - 八维 `type-aware` 评分（全维 `0–10`，代码重算封顶 `10`，旧版冷核兼容）；400 项九维词表中文首选（仅 8 个既定英文专名留原形配中文别名）。封存 SVG 异常可派生四源 PDF 原页（`reader-sealed-pdf-page-asset-v1`）或走 `reader-official-inline-svg-pixels-v2` 裁切。摘要级分析默认不可发布。
 

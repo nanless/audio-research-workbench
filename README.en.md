@@ -50,7 +50,7 @@ Dozens of new speech, music, acoustics, and Audio LLM papers arrive on arXiv and
 
 | Common Reading Pain Point | How Audio Research Workbench Solves It |
 |---|---|
-| Jargon-heavy summaries that hide how a method actually works | Public **Reader** guides span **5,000–18,000 Chinese characters** across 5–9 problem/mechanism/finding sections with structured implementation specs and optional concept bridges—kept separate from the 13-section internal audit analysis. |
+| Jargon-heavy summaries that hide how a method actually works | Public **Reader** guides span **5,000–18,000 Chinese characters** (including at least 4,500 in prose for new guides) across 5–9 problem/mechanism/finding sections with structured implementation specs and optional concept bridges—kept separate from the 13-section internal audit analysis. |
 | Hallucinated metrics, broken equations, mismatched figures | Official HTML and PDF bytes are sealed into a 4-file SHA-256 bundle before writing starts; table cells trace back to original tables, display equations come from source TeX, and original figures pass visual and caption checks. |
 | Dead "open-source" links and inflated scores | Code, weight, and demo URLs are probed for reachability (only verified `available` resources are marked open-source); scores use **type-aware 8-dimension rubrics (`type-aware`)** recomputed in code. |
 | Silent publish regressions or broken live pages | Every release executes `generate → 3-layer review → receipt-bound push → GitHub Pages deploy check → live HTTP 200 & title verification`, blocking publication on any failure. |
