@@ -7653,7 +7653,8 @@ def _normalize_api_reader_display_artifacts(value, explicit_cells=True):
     """合并数值一致的明确 TeX 显示副本，以及连续重复的加粗说明标题。"""
     value = _normalize_api_reader_explicit_symbol_projection(value) if explicit_cells else str(value or '')
     # LaTeXML 的 PDF 目标锚点不是可排版数学；KaTeX 遇到它会退回 math-fallback。
-    value = blog_formula_tex_display.project_layout(value)
+    from blog_formula_tex_display import project_layout
+    value = project_layout(value)
     if explicit_cells:
         # 只接受完整表格格值，保留百分比尾注及全部脚注；不猜裸重复或续式。
         def fraction_projection(match):
