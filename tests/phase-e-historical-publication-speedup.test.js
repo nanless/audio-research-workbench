@@ -571,7 +571,6 @@ test('Phase E-1b [5]: 统一托管博客锁（blog_repository_lock.py --hold）�
     const res = api.withManagedBlogPublicationLock(repo, info => {
         assert.equal(info.status, 'acquired');
         const owner1 = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
-        observedInitialIno = fs.lstatSync(ownerFile).ino;
         observedBootTime = owner1.bootTime;
         observedPidStart = owner1.pidStartTime;
         assert.ok(typeof observedPidStart === 'string' && observedPidStart.length > 0);
@@ -582,9 +581,25 @@ test('Phase E-1b [5]: 统一托管博客锁（blog_repository_lock.py --hold）�
         assert.throws(() => api.withManagedBlogPublicationLock(repo, () => assert.fail('contender must not enter'), {
             lockTimeoutMs: 120
         }), /等待共享博客仓库锁超时/);
-        // Block JS synchronously while Python helper heartbeats in parallel!
-        Atomics.wait(sleepBuf, 0, 0, 220);
-        observedRenewedIno = fs.lstatSync(ownerFile).ino;
+        // Pin the original inode. Several atomic renewals can otherwise recycle
+        // its number before the synchronous callback observes the final file.
+        const original = fs.openSync(ownerFile, 'r');
+        try {
+            observedInitialIno = fs.fstatSync(original).ino;
+            const before = JSON.parse(fs.readFileSync(original, 'utf8'));
+            Atomics.wait(sleepBuf, 0, 0, 220);
+            const renewed = fs.openSync(ownerFile, 'r');
+            try {
+                observedRenewedIno = fs.fstatSync(renewed).ino;
+                const after = JSON.parse(fs.readFileSync(renewed, 'utf8'));
+                assert.equal(after.token, owner1.token);
+                assert.ok(after.heartbeatUptimeNs > before.heartbeatUptimeNs);
+            } finally {
+                fs.closeSync(renewed);
+            }
+        } finally {
+            fs.closeSync(original);
+        }
         return 'ok-managed';
     }, { lockTimeoutMs: 60000, lockStaleSeconds: 0.15 });
     assert.equal(res, 'ok-managed');
