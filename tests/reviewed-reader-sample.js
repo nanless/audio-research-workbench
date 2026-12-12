@@ -20,16 +20,17 @@ async function createReviewedReaderSample(t, options = {}) {
         Config.FILES.dailyFreshSourceRunsDir = previous;
         fs.rmSync(root, { recursive: true, force: true });
     });
-    const signed = require('./reader-signed-draft-fixture').fixture({ noFigures: true, sourceText: options.sourceText
+    const signed = require('./reader-signed-draft-fixture').fixture({ noFigures: options.noFigures ?? true, sourceText: options.sourceText
         || 'The source reports a controlled measurement of 1.0 under the same protocol.\n' + 'Additional method evidence describes experimental conditions and evaluation protocols. '.repeat(100) });
     const sourceText = signed.sourceDetails.text;
     const sourceArtifacts = deep.bindStructuredArtifactsToText(signed.sourceDetails.structuredArtifacts, sourceText);
     const id = signed.paper.arxivId.replace(/v\d+$/, '');
     const plan = daily.createDailyFreshSourcePlan({ batchDate: '2026-10-11', batchId: 'reader-seed',
         papers: [{ arxivId: signed.paper.arxivId, title: '正文已纠正的修订参考', authors: signed.paper.authors }] });
-    await daily.captureDailyFreshSources(plan, { concurrency: 1, capture: options =>
-        sourceApi.captureFreshArxivRewriteSource(options, {
+    await daily.captureDailyFreshSources(plan, { concurrency: 1, capture: captureOptions =>
+        sourceApi.captureFreshArxivRewriteSource(captureOptions, {
             fetchText: async sourceId => ({ ...signed.sourceDetails, text: sourceText, structuredArtifacts: sourceArtifacts, source: 'html',
+                ...(options.imageInfos === undefined ? {} : { imageInfos: options.imageInfos }),
                 htmlAvailability: 'available', htmlAttempts: 1, warnings: [], sourceId,
                 url: `https://arxiv.org/html/${sourceId}`, fetchedAt: '2026-10-11T00:00:00.000Z' }),
             fetchPdf: async sourceId => ({ bytes: Buffer.from('%PDF-1.7\n%%EOF\n'),

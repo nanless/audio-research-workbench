@@ -3,22 +3,25 @@ process.env.VERIFY_PROJECT_DISABLE_FILE_LOGS = '1';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const path = require('node:path');
 const Module = require('node:module');
 
-// Reuse the normal sealed-source fixture, including real parent fingerprints,
-// without running its tests or mocking a source/lock/Reader qualification gate.
-const fixtureFile = path.join(__dirname, 'normal-reader-only-feedback.test.js');
-const fixtureModule = new Module(fixtureFile, module);
-fixtureModule.filename = fixtureFile; fixtureModule.paths = module.paths;
-fixtureModule._compile(fs.readFileSync(fixtureFile, 'utf8').split("const saved = require('../scripts/lib/saved-fact-feedback');")[0]
-    .replace('fixture({ noFigures: true,', 'fixture({ noFigures: options.noFigures ?? false,')
-    .replace('capture: options =>', 'capture: captureOptions =>')
-    .replace('captureFreshArxivRewriteSource(options,', 'captureFreshArxivRewriteSource(captureOptions,')
-    .replace('...signed.sourceDetails, text: sourceText,',
-        "...signed.sourceDetails, imageInfos:options.noFigures&&!options.sourceCandidate?[]:[{url:'https://arxiv.org/html/2609.12345v1/figure.png',caption:'Official figure'}], text: sourceText,")
-    + '\nmodule.exports={createReviewedReaderSample,deep,daily,fresh,engine};', fixtureFile);
-const { createReviewedReaderSample, deep, daily, fresh, engine } = fixtureModule.exports;
+// 只隔离双模型环境。来源封存、论文锁、父阶段指纹和签名校验均走正常实现。
+test.mock.method(require('../scripts/env-loader'), 'loadProjectEnv', () => {
+    const environment = {
+        PAPER_ANALYZER_MODEL: 'muse-spark-1.3-contributor', PAPER_ANALYZER_ENDPOINT: 'https://invalid.example/v1',
+        PAPER_ANALYZER_API_KEY: 'unused-test-no-network', PAPER_ANALYZER_FALLBACK_API_KEYS: '',
+        PAPER_ANALYZER_SECONDARY_MODEL: 'muse-spark-1.3-contributor', PAPER_ANALYZER_SECONDARY_ENDPOINT: 'https://invalid.example/v1',
+        PAPER_ANALYZER_SECONDARY_API_KEY: 'unused-test-no-network', PAPER_ANALYZER_SECONDARY_FALLBACK_API_KEYS: '',
+        PAPER_ANALYZER_TERTIARY_FALLBACK_API_KEY: '', HTTPS_PROXY: 'http://127.0.0.1:9', HTTP_PROXY: 'http://127.0.0.1:9'
+    };
+    Object.assign(process.env, environment);
+    return environment;
+});
+const { createReviewedReaderSample } = require('./reviewed-reader-sample');
+const deep = require('../scripts/deep-analyzer');
+const daily = require('../scripts/lib/daily-fresh-source-plan');
+const fresh = require('../scripts/lib/fresh-analysis-context');
+const engine = require('../scripts/analysis-engine');
 const deepFile = require.resolve('../scripts/deep-analyzer');
 const internals = new Module(deepFile, module);
 internals.filename = deepFile; internals.paths = module.paths;
@@ -26,12 +29,17 @@ internals._compile(fs.readFileSync(deepFile, 'utf8') + '\nmodule.exports.testNor
 const normal = internals.exports.testNormalImageFingerprints;
 const forbidden = require('../scripts/lib/analysis-stop-control').withModelRequestsForbidden;
 
-async function sample(t, options = {}) {
-    const f = await createReviewedReaderSample(t, options);
+async function sample(t, { noFigures = false, sourceCandidate = false } = {}) {
+    const imageInfos = noFigures && !sourceCandidate ? [] : [
+        { url: 'https://arxiv.org/html/2609.12345v1/figure.png', caption: 'Official figure' }
+    ];
+    const f = await createReviewedReaderSample(t, { noFigures, imageInfos });
+    assert.equal(f.paper.apiReaderFigures.length, noFigures ? 0 : 1);
+    assert.equal(f.source.imageInfos.length, imageInfos.length);
     delete f.paper.analysisManifest.stages.apiReaderArticle.factReview;
     delete f.paper.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256;
     f.paper.analysisStageCheckpoints.scoringAudit = f.paper.analysis;
-    if (options.noFigures) Object.assign(f.paper.analysisManifest.stages.apiReaderArticle,
+    if (noFigures) Object.assign(f.paper.analysisManifest.stages.apiReaderArticle,
         { imageEvidenceCount: 0, imageEvidenceSha256: deep.stableFingerprint([]) });
     delete f.paper.analysisManifest.stages.imageSupplement;
     const candidates = deep.selectImageCandidates(deep.normalizeImageInfos(f.source.imageInfos), 20);
