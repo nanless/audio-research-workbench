@@ -40,6 +40,37 @@ class CorrectionPreview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '未结'):
             self.preview([self.paper])
 
+    def test_explicit_legacy_pdf_conflict_cannot_be_republished(self):
+        import hashlib
+        import pymupdf
+        import tempfile
+        from unittest.mock import patch
+        from test_publication_review_integrity import blog
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(blog, 'DAILY_FRESH_SOURCE_RUNS_DIR', Path(tmp).resolve()):
+            run = '11111111-1111-4111-8111-111111111111'
+            directory = blog.DAILY_FRESH_SOURCE_RUNS_DIR / run / 'sources/2612.12345/generation-000001'
+            directory.mkdir(parents=True)
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((50, 50), 'arXiv:2612.12345v2 [cs.SD]')
+                pdf = doc.tobytes()
+            header = blog._daily_fresh_canonical_json_bytes({
+                'arxivId': '2612.12345', 'generation': 1,
+                'pdf': {'responseSha256': hashlib.sha256(pdf).hexdigest()}})
+            for name, raw in [('source-manifest.json', header), ('source.pdf', pdf)]:
+                (directory / name).write_bytes(raw)
+                (directory / name).chmod(0o600)
+            proof = dict(runId=run, sourceManifestSha256=hashlib.sha256(header).hexdigest())
+            self.module = blog
+            for version in ('v1', 'v2'):
+                paper = dict(self.paper, arxivId='2612.12345' + version, freshRewriteProvenance=proof)
+                self.manifest['publishedPapers'] = [paper]
+                if version == 'v1':
+                    with self.assertRaisesRegex(ValueError, '版号冲突'):
+                        self.preview([paper])
+                else:
+                    self.assertEqual(self.preview([paper])['changes'], [])
+
     def test_completion(self):
         extra = dict(self.paper, arxivId='2612.12346')
         for papers in ([extra], [self.paper], [self.paper, self.paper]):

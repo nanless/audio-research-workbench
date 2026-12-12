@@ -183,6 +183,32 @@ def _blob(module, commit, relative):
     return result.stdout if result.returncode == 0 else None
 
 
+def check_republication_versions(module, papers):
+    """只对重新发布追加核对。保留旧冷核，缺版号时不替作者推断。"""
+    from daily_version_evidence import pdf_evidence, verdict
+
+    for paper in papers:
+        candidate = paper.get('arxivId', '')
+        proof = paper.get('freshRewriteProvenance')
+        if not proof or not re.fullmatch(r'\d{4}\.\d{4,5}v[1-9]\d*', candidate):
+            continue
+        pid = candidate.split('v')[0]
+        run = validate_id(proof.get('runId'))
+        directory = module.DAILY_FRESH_SOURCE_RUNS_DIR
+        for part in (run, 'sources', pid, 'generation-000001'):
+            directory = module._daily_fresh_safe_directory(directory / part, pid)
+        raw, manifest = module._daily_fresh_read_canonical_json(
+            directory / 'source-manifest.json', pid, 1024 * 1024)
+        if (sha(raw) != proof.get('sourceManifestSha256') or manifest.get('arxivId') != pid
+                or manifest.get('generation') != 1):
+            raise ValueError(f'{pid} 重发来源清单与正式稿不符')
+        pdf = module._daily_fresh_read_private_file(directory / 'source.pdf', pid, 512 * 1024 * 1024)
+        if sha(pdf) != manifest['pdf']['responseSha256']:
+            raise ValueError(f'{pid} 重发 PDF 与来源清单不符')
+        if verdict(pid, candidate, candidate, pdf_evidence(pdf))[0] == 'conflict':
+            raise ValueError(f'{pid} 正式稿 {candidate} 与封存 PDF 版号冲突，须先复核来源并重分析')
+
+
 def correction_preview(module, date, manifest, formal, *, reanalyzed=False, completion=False):
     """只读列出稿件和旧受控文件。新文件范围以实际生成清单为准。"""
     if reanalyzed and completion:
@@ -208,6 +234,7 @@ def correction_preview(module, date, manifest, formal, *, reanalyzed=False, comp
     if not completion and previous.keys() != current.keys():
         raise ValueError('本次重新发布要求同一论文集合')
     pins = module._daily_publication_fact_pins(list(current.values()), date)
+    check_republication_versions(module, current.values())
     changes = []
 
     def identity(paper):
@@ -382,7 +409,9 @@ def validate_cas(module, current, directory, intent, pending):
     if sha(read(current / 'deep-analysis-result.json')) != intent['canonicalSha256']:
         raise ValueError('重新发布期间正式分析 CAS 变化')
     module.validate_daily_fresh_sources_for_publish(str(current / 'deep-analysis-result.json'), intent['date'])
-    current_pins = module._daily_publication_fact_pins(load_json(current / 'deep-analysis-result.json')['papers'], intent['date'])
+    papers = load_json(current / 'deep-analysis-result.json')['papers']
+    check_republication_versions(module, papers)
+    current_pins = module._daily_publication_fact_pins(papers, intent['date'])
     if current_pins != intent.get('factPins', {}):
         raise ValueError('重新发布期间事实处置代次变化')
     remote, error = module._remote_main_oid(); identity, identity_error = module._remote_identity_sha256()

@@ -1518,7 +1518,7 @@ function generate({ outputRoot, publicationId, authorityOptions, blogRepo, remot
     else if (!readRegular(manifestPath).bytes.equals(prettyBytes(manifest))) fail('已存在内容不同的生成清单');
     return { status: 'generated', manifest, manifestPath };
 }
-function loadGeneration(loadedPlan) {
+function loadGeneration(loadedPlan, { forPublication = false } = {}) {
     const root = safeRoot(generationDirectory(loadedPlan.directory), '生成目录');
     const loaded = strictJsonFile(path.join(root, 'manifest.json'), '生成清单'); const value = loaded.value;
     const body = clone(value); delete body.generationSha256;
@@ -1548,7 +1548,13 @@ function loadGeneration(loadedPlan) {
         || value.remoteIdentitySha256 !== loadedPlan.plan.blogBaseline.remoteIdentitySha256
         || value.remoteMainOid !== loadedPlan.plan.blogBaseline.remoteOid
         || value.exactDeltaSha256 !== loadedPlan.plan.exactDeltaSha256) fail('生成清单的字段或 SHA 已变化');
-    for (const record of value.files) if (readRegular(inside(root, path.posix.join('bundle', record.path), '生成文件集合')).sha256 !== record.sha256) fail(`生成目录中的文件内容已变化：${record.path}`);
+    for (const record of value.files) {
+        const file = readRegular(inside(root, path.posix.join('bundle', record.path), '生成文件集合'));
+        if (file.sha256 !== record.sha256) fail(`生成目录中的文件内容已变化：${record.path}`);
+        if (forPublication && record.path.endsWith('.md')) {
+            corrections.checkArticleChanges(record.path, file.bytes.toString('utf8'));
+        }
+    }
     return { root, manifest: value, fileSha256: loaded.fileSha256 };
 }
 
@@ -2038,7 +2044,7 @@ function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol, dep
     return { receipt: value, fileSha256: loaded.fileSha256 };
 }
 function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
-    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded);
+    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true });
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
@@ -2523,7 +2529,7 @@ function withBlogPublicationLock(blogRepo, callback, dependencies = {}) {
     }
 }
 function activate({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
-    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded); const reviewReceipt = loadReview(loaded);
+    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true }); const reviewReceipt = loadReview(loaded);
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
@@ -2711,7 +2717,7 @@ function loadCommit(loadedPlan) {
     return { receipt: value, fileSha256: loaded.fileSha256 };
 }
 function publish({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false, message = null } = {}, dependencies = {}) {
-    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded);
+    const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true });
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);

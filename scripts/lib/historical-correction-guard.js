@@ -10,6 +10,23 @@ function checkPending(paper) {
     }
 }
 
+// 新批次在按页复用前核对成对起止值。旧发布凭证仍按原协议读取。
+function checkArticleChanges(filename, markdown) {
+    const { changeIssues } = require('./comparison-evidence');
+    let fence = null;
+    for (const line of markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').split(/\r?\n/)) {
+        if (fence) {
+            const end = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(line);
+            if (end && end[1].startsWith(fence)) fence = null;
+            continue;
+        }
+        fence = /^ {0,3}(\x60{3,}|~{3,})/.exec(line)?.[1];
+        if (fence || !line.includes('从') || /^(?: {4}|\t| *[|>])/.test(line)) continue;
+        const issues = changeIssues(line);
+        if (issues.length) throw new Error('历史稿数值不符：' + filename + '，' + issues.join('；'));
+    }
+}
+
 function checkSourceRejections({ directory, files, readFailure, readPage, stableHash }) {
     const pages = new Map(files.filter(p => p.path.endsWith('.md')).map(p => [p.path, p]));
     for (const page of pages.values()) checkPending(page.paper);
@@ -50,4 +67,4 @@ function checkSourceRejections({ directory, files, readFailure, readPage, stable
     }
 }
 
-module.exports = { checkPending, checkSourceRejections };
+module.exports = { checkPending, checkSourceRejections, checkArticleChanges };

@@ -27,3 +27,12 @@ test('历史审查复用前阻止原页和仅改空格的来源拒稿', t => {
     check('误差降低3%。');
     assert.throws(() => checkPending({ analysisFactReviewObligation: {} }), /未结/);
 });
+
+test('历史更正不能因旧页通过而继续采用另一基线的增量', () => {
+    const { checkArticleChanges } = require('../scripts/lib/historical-correction-guard');
+    const claim = '全局仿射使误差上升 2.7 个音素点与 2.6 个词点，去掉校准则上升 3.6 个音素点与 4.4 个词点，'
+        + '从 14.3 ± 0.3% 与 25.6 ± 0.2% 升至 17.2 ± 0.5% 与 28.6 ± 0.4%，以及 18.1 ± 0.6% 与 30.4 ± 0.5%。';
+    assert.throws(() => checkArticleChanges('paper.md', claim), /基线行/);
+    checkArticleChanges('paper.md', claim.replace('14.3', '14.5').replace('25.6 ± 0.2', '26.0 ± 0.4'));
+    checkArticleChanges('paper.md', '~~~text\n' + claim + '\n~~~');
+});
