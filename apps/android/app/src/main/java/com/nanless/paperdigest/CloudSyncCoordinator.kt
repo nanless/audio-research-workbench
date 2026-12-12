@@ -13,6 +13,11 @@ import java.util.concurrent.ConcurrentHashMap
 
 internal data class RestorePreparation(val staged: BackupCodec.Staged, val workspaceEpoch: String)
 
+// CloudFailure maps codes to fixed local copy. Other exceptions can include paths,
+// account identifiers or untrusted server responses, even for a partial success.
+internal fun publicSyncFailure(error: Exception): CloudFailure =
+    error as? CloudFailure ?: CloudFailure("transport")
+
 /** Coordinates WebDAV cloud backup/restore projection, full/personal sync, and concurrent note conflict CAS resolution. */
 internal class CloudSyncCoordinator(
     private val research: File,
@@ -119,13 +124,22 @@ internal class CloudSyncCoordinator(
         text: String,
         baseRevision: Int,
         workspaceEpoch: String,
+        conflictID: String? = null,
     ): JSONObject = maintenance().withLock {
         requireCurrentEpoch(workspaceEpoch)
-        synchronized(noteConflictLock) { pendingNoteConflicts[paperId] }?.let {
+        val pending = synchronized(noteConflictLock) { pendingNoteConflicts[paperId] }
+        requireConflictIdentity(pending, conflictID)
+        pending?.let {
             NoteOriginals(cloud.controlRoot,workspaceEpoch,paperId).preserve(it,baseRevision,"manual")
         }
         personal.saveNote(paperId, text, baseRevision).also {
             clearNoteConflict(paperId)
+        }
+    }
+
+    private fun requireConflictIdentity(pending: NoteConflictItem?, expected: String?) {
+        if (pending?.identity() != expected) {
+            throw AppFailure("conflict", "云端冲突已变化。请保留草稿，重新查看笔记差异后再保存。")
         }
     }
 
@@ -152,11 +166,9 @@ internal class CloudSyncCoordinator(
         if (currentNote.optString("text") != conflict.localNote) {
             throw AppFailure("conflict", "本机笔记正文已在冲突捕获后发生变化，拒绝使用旧冲突快照覆盖当前笔记。")
         }
+        requireConflictIdentity(conflict, payload.opt("conflictID") as? String)
         val snapshot = personal.snapshot()
         val resolvedText = NoteConflictMerger.resolve(conflict, strategy, snapshot)
-        if (payload.has("conflictID")) require(payload.getString("conflictID") == conflict.identity()) {
-            "远端冲突版本已变化，请重新核对"
-        }
         NoteOriginals(cloud.controlRoot,workspaceEpoch,paperId).preserve(conflict,baseRevision,strategy.name)
         val saved = personal.saveNote(paperId, resolvedText, baseRevision)
         onNotice("已在本机保存，冲突原稿已保留。请再次同步上传并回读。")
@@ -213,8 +225,8 @@ internal class CloudSyncCoordinator(
             require(!personal.settings().optBoolean("offlineMode")) { "离线模式已开启" }
             var workspaceFailed = false
             var personalFailed = false
-            var workspaceError: Exception? = null
-            var personalError: Exception? = null
+            var workspaceError: CloudFailure? = null
+            var personalError: CloudFailure? = null
             val full = if (command == "cloud.syncWorkspace") try {
                 cloud.syncFull(
                     workspaceEpoch,
@@ -246,7 +258,7 @@ internal class CloudSyncCoordinator(
                 throw cancelled
             } catch (error: Exception) {
                 workspaceFailed = true
-                workspaceError = error
+                workspaceError = publicSyncFailure(error)
                 null
             } else null
 
@@ -287,9 +299,9 @@ internal class CloudSyncCoordinator(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (command != "cloud.syncWorkspace") throw error
+                if (command != "cloud.syncWorkspace") throw publicSyncFailure(error)
                 personalFailed = true
-                personalError = error
+                personalError = publicSyncFailure(error)
                 JSONObject()
                     .put("favorites", personal.snapshot().getJSONArray("favorites").length())
                     .put("conflicts", 0)

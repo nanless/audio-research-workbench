@@ -44,6 +44,21 @@ class RootControllerModularizationAndConflictTest {
         }
     }
 
+    @Test
+    fun syncFailuresKeepOnlyFixedLocalMessagesAndRetryDeadline() {
+        val marker = "private-note-7766"
+        val raw = IllegalArgumentException("https://example.invalid/$marker")
+        val exposed = publicSyncFailure(raw)
+        assertFalse(exposed.message.orEmpty().contains(marker))
+        assertEquals("transport", exposed.code)
+        assertNull(exposed.cause)
+        val wait = CloudFailure("throttled", 123456789L)
+        assertEquals(wait, publicSyncFailure(wait))
+        assertEquals(123456789L, publicSyncFailure(wait).untilMillis)
+        assertEquals(CloudFailure("authentication").message,
+            publicSyncFailure(CloudFailure("authentication")).message)
+    }
+
     private class MemorySecretStore : SecretStore {
         private val map = ConcurrentHashMap<String, String>()
         override fun load(scope: String): String? = map[scope]
@@ -178,8 +193,8 @@ class RootControllerModularizationAndConflictTest {
             refreshState()
         }
 
-        suspend fun savePersonalNote(paperId: String, text: String, baseRevision: Int): JSONObject {
-            val saved = coordinator.savePersonalNoteAndClearConflict(paperId, text, baseRevision, dispatch.epoch)
+        suspend fun savePersonalNote(paperId: String, text: String, baseRevision: Int, conflictID: String? = null): JSONObject {
+            val saved = coordinator.savePersonalNoteAndClearConflict(paperId, text, baseRevision, dispatch.epoch, conflictID)
             refreshState()
             return saved
         }
@@ -244,13 +259,28 @@ class RootControllerModularizationAndConflictTest {
             assertEquals("conflict", wrongBaseFailure.category)
             assertEquals(1, peerAndroid.state.value.noteConflicts.size)
 
+            for (ticket in listOf(null, "", "stale")) {
+                val request = JSONObject().put("paperID", paperA).put("strategy", "MERGE_BOTH")
+                    .put("baseRevision", conflictRev).put("conflictID", ticket)
+                assertThrows(AppFailure::class.java) {
+                    runBlocking { peerAndroid.exec("cloud.noteConflict.resolve", request) }
+                }
+                assertThrows(AppFailure::class.java) {
+                    runBlocking { peerAndroid.savePersonalNote(paperA, "迟到的保存", conflictRev, ticket) }
+                }
+                assertEquals(conflictRev, peerAndroid.personal.note(paperA).getInt("revision"))
+                assertEquals(conflict.identity(), peerAndroid.state.value.noteConflicts.single().identity())
+            }
             val resolved = peerAndroid.exec(
                 "cloud.noteConflict.resolve",
-                JSONObject().put("paperID", paperA).put("strategy", "MERGE_BOTH").put("baseRevision", conflictRev)
+                JSONObject().put("paperID", paperA).put("strategy", "MERGE_BOTH").put("baseRevision", conflictRev).put("conflictID", peerAndroid.state.value.noteConflicts.single().identity())
             )
             assertTrue(resolved.getBoolean("resolved"))
             assertEquals(conflictRev + 1, resolved.getInt("revision"))
             assertTrue(peerAndroid.state.value.noteConflicts.isEmpty())
+            assertThrows(AppFailure::class.java) {
+                runBlocking { peerAndroid.savePersonalNote(paperA, "已处理的旧冲突", conflictRev + 1, conflict.identity()) }
+            }
             val mergedText = peerAndroid.personal.note(paperA).getString("text")
             assertTrue(mergedText.contains("Android 笔记：补充消融实验对比结论"))
             assertTrue(mergedText.contains("Mac 笔记：新增定理 2 证明细节"))
@@ -291,7 +321,7 @@ class RootControllerModularizationAndConflictTest {
             val revBeforeKeep = peerAndroid.personal.note(paperA).getInt("revision")
             val kept = peerAndroid.exec(
                 "cloud.noteConflict.resolve",
-                JSONObject().put("paperID", paperA).put("strategy", "KEEP_LOCAL").put("baseRevision", revBeforeKeep)
+                JSONObject().put("paperID", paperA).put("strategy", "KEEP_LOCAL").put("baseRevision", revBeforeKeep).put("conflictID", peerAndroid.state.value.noteConflicts.single().identity())
             )
             assertEquals("Android 本机版本 V1", kept.getString("text"))
             assertEquals(revBeforeKeep + 1, kept.getInt("revision"))
@@ -313,7 +343,7 @@ class RootControllerModularizationAndConflictTest {
             val revBeforeAdopt = peerAndroid.personal.note(paperA).getInt("revision")
             val adopted = peerAndroid.exec(
                 "cloud.noteConflict.resolve",
-                JSONObject().put("paperID", paperA).put("strategy", "ADOPT_REMOTE").put("baseRevision", revBeforeAdopt)
+                JSONObject().put("paperID", paperA).put("strategy", "ADOPT_REMOTE").put("baseRevision", revBeforeAdopt).put("conflictID", peerAndroid.state.value.noteConflicts.single().identity())
             )
             assertEquals("Mac 并发修改 V2（将被采用）", adopted.getString("text"))
             assertTrue(peerAndroid.state.value.noteConflicts.isEmpty())
@@ -386,8 +416,8 @@ class RootControllerModularizationAndConflictTest {
                 peerAndroid.personal.note(paperA).getString("text")
             )
 
-            // 3. Normal "personal.note" save immediately clears paperA's pending conflict and converges on next sync
-            peerAndroid.savePersonalNote(paperA, "用户最终定稿笔记", baseRevision = newUnderlyingRev)
+            // Only an edit explicitly bound to this pending conflict may clear it.
+            peerAndroid.savePersonalNote(paperA, "用户最终定稿笔记", baseRevision = newUnderlyingRev, conflictID = peerAndroid.state.value.noteConflicts.single().identity())
             assertTrue(peerAndroid.state.value.noteConflicts.isEmpty())
             val convergedSync = peerAndroid.exec("cloud.syncPersonal")
             assertEquals(0, convergedSync.getInt("conflicts"))
@@ -530,7 +560,7 @@ class RootControllerModularizationAndConflictTest {
                 runBlocking {
                     peer.exec(
                         "cloud.noteConflict.resolve",
-                        JSONObject().put("paperID", paperA).put("strategy", "MERGE_BOTH").put("baseRevision", 1)
+                        JSONObject().put("paperID", paperA).put("strategy", "MERGE_BOTH").put("baseRevision", 1).put("conflictID", peer.state.value.noteConflicts.single().identity())
                     )
                 }
             }

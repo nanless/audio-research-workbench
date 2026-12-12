@@ -32,6 +32,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+// 允许的旧稿回退由资料库返回。这里仅处理已通知首屏可读、随后仍抛出的错误。
+internal fun UiState.afterArticleFailure(
+    paperId: String, sameOpening: Boolean, error: Exception, checkingCatalog: Boolean = false,
+): UiState {
+    val shown = article ?: return this
+    if (!sameOpening || selectedPaperId != paperId || shown.paperID != paperId) return this
+    if (!checkingCatalog && !shown.isStale) return copy(notice = "导读补充未完成，已核验的正文仍可阅读。")
+    if (checkingCatalog && mayShowPreviousArticle(error, offline = false)) {
+        val reason = "目录暂时无法联网核验，正在读取 ${shown.fetchedAt} 保存的旧导读。"
+        return copy(article = shown.copy(isStale = true, notices = (shown.notices + reason).distinct()), notice = reason)
+    }
+    val withdrawn = error is PublishedHttpStatus && error.status in setOf(404, 410)
+    return copy(article = null, articleReadAt = null, readingMaterialID = "", loading = false,
+        notice = if (withdrawn) "网站已无法提供这份导读，已收起预览。"
+            else "导读未通过核验，已收起预览。可在资料中查看独立保存的离线版本。")
+}
+
 /** The Application owns one controller for UI and workers; maintenance never opens a second store. */
 class RootController private constructor(
     private val context: Context,
@@ -988,7 +1005,8 @@ class RootController private constructor(
                     payload.getString("paperID"),
                     payload.getString("text"),
                     payload.getInt("baseRevision"),
-                    dispatchAtStart
+                    dispatchAtStart,
+                    payload.opt("conflictID") as? String
                 )
                 "personal.reading" -> maintenance.withLock {
                     if (dispatch.epoch != dispatchAtStart) return@withLock JSONObject().put("status", "not-adopted")
@@ -1203,7 +1221,18 @@ class RootController private constructor(
         if (dispatch.epoch != expectedEpoch) return JSONObject().put("status", "not-adopted")
         if (refresh && !personal.settings().optBoolean("offlineMode") && paper(requestedId).blogURL.isNotEmpty()) {
             val opening = generation.get()
-            val sync = catalogCoordinator.executeManualLibrarySync("library.sync")
+            val sync = try {
+                catalogCoordinator.executeManualLibrarySync("library.sync")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _state.update { current ->
+                    current.afterArticleFailure(requestedId,
+                        dispatch.epoch == expectedEpoch && generation.get() == opening && offlineReading == null,
+                        error, checkingCatalog = true)
+                }
+                throw error
+            }
             require(sync.optString("status") != "sync-in-progress") { "目录正在更新，请完成后重新刷新导读" }
             dispatch.requireCurrent(expectedEpoch)
             if (generation.get() != opening) return JSONObject().put("status","not-adopted")
@@ -1241,6 +1270,8 @@ class RootController private constructor(
                             selectedPaperId = id,
                             viewedPaper = Paper.fromJson(p.json()),
                             article = null,
+                            articleReadAt = null,
+                            readingMaterialID = "",
                             pdfDocument = null,
                             pdfMode = false,
                             pdfSelection = null,
@@ -1283,10 +1314,9 @@ class RootController private constructor(
                         ready.cancel(cancelled)
                     } catch (error: Exception) {
                         if (!ready.isCompleted) ready.completeExceptionally(error)
-                        else _state.update {
-                            if (generation.get() == changed && it.selectedPaperId == id) {
-                                it.copy(notice = "导读补充未完成，已显示的内容仍可阅读。")
-                            } else it
+                        else _state.update { current ->
+                            current.afterArticleFailure(id,
+                                generation.get() == changed && dispatch.epoch == expectedEpoch && offlineReading == null, error)
                         }
                     }
                 }
@@ -1303,6 +1333,8 @@ class RootController private constructor(
                             selectedPaperId = id,
                             viewedPaper = Paper.fromJson(p.json()),
                             article = null,
+                            articleReadAt = null,
+                            readingMaterialID = "",
                             pdfDocument = null,
                             pdfMode = false,
                             pdfSelection = null,

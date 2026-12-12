@@ -609,6 +609,71 @@ class DesktopDetailsRepositoryTest {
     }
 
     @Test
+    fun sameAddressPreviewIsWithdrawnOnBlockingErrorsAndReplacedAfterRecovery() = runBlocking {
+        withWorkspace { dir, personal ->
+            val mock = MockSite()
+            val id = "arxiv:2611.19844"
+            fun item(body: String) = buildPaperFixture(
+                appearanceId = "posts/2026-11-17-shared-2611-19844/", paperId = id,
+                htmlFragment = """<div class="post-content" id="article-body"><p>$body</p></div>""",
+            )
+            val a = item("最初的研究结论")
+            publishSnapshotToMock(mock, listOf(a), sourceCommit = "1".repeat(40))
+            val repo = CatalogRepository(null, personal) { url, limit -> mock.fetch(url, limit) }
+            repo.sync()
+            val original = repo.article(repo.papers().single())
+            val owner = repo.papers().single()
+            val store = OfflineStore(dir)
+            val packageId = store.register(owner, original).getString("id")
+            personal.saveAnnotation(id, JSONObject().put("id", "original").put("quote", "最初的研究结论")
+                .put("revisionSHA256", original.revisionSHA256))
+            val b = item("纠正后的研究结论")
+            publishSnapshotToMock(mock, listOf(b), sourceCommit = "2".repeat(40))
+            val syncedAt = repo.sync().getString("syncedAt")
+            val url = b.articleDescriptor.getString("url")
+            assertEquals(owner.blogURL, repo.papers().single().blogURL)
+            for (status in listOf(404, 410, 200)) {
+                if (status == 200) mock.putBytes(url, b.articleBytes.copyOf().also { it[0] = 0 })
+                else mock.putStatus(url, status)
+                var state = com.nanless.paperdigest.ui.UiState(selectedPaperId = id, catalogCheckedAt = "checked")
+                val error = runCatching {
+                    repo.article(repo.papers().single(), refresh = true) {
+                        state = state.copy(article = it, readingMaterialID = "old-token", articleReadAt = "local")
+                    }
+                }.exceptionOrNull() as Exception
+                assertEquals(original.revisionSHA256, state.article?.revisionSHA256)
+                assertTrue(state.article!!.isStale)
+                assertSame(state, state.afterArticleFailure(id, false, error))
+                val closed = state.afterArticleFailure(id, true, error)
+                assertNull(closed.article)
+                assertNull(closed.articleReadAt)
+                assertEquals("", closed.readingMaterialID)
+                assertEquals("checked", closed.catalogCheckedAt)
+                assertEquals(syncedAt, repo.summary().getString("syncedAt"))
+            }
+            mock.putHandler(url) { throw java.net.SocketTimeoutException() }
+            val stale = repo.article(repo.papers().single(), refresh = true)
+            assertTrue(stale.isStale)
+            assertEquals(original.revisionSHA256, stale.revisionSHA256)
+            personal.updateSettings(JSONObject().put("offlineMode", true))
+            mock.requests.clear()
+            assertTrue(repo.article(repo.papers().single(), refresh = true).isStale)
+            assertTrue(runCatching { repo.hasPublishedCatalogUpdate() }.exceptionOrNull() is CatalogProbeOffline)
+            assertTrue(mock.requests.isEmpty())
+            personal.updateSettings(JSONObject().put("offlineMode", false))
+            mock.putBytes(url, b.articleBytes)
+            val current = repo.article(repo.papers().single(), refresh = true)
+            assertFalse(current.isStale)
+            assertEquals(b.catalogRow.getString("articleRevisionId"), current.revisionSHA256)
+            assertTrue(current.plainText.contains("纠正后的研究结论"))
+            assertNotEquals(current.revisionSHA256, personal.annotations(id).single().getString("revisionSHA256"))
+            assertEquals(syncedAt, repo.summary().getString("syncedAt"))
+            assertTrue(File(dir, "PublishedLibrary/articles/${sha256(owner.blogURL.toByteArray())}.json").delete())
+            assertEquals(original.revisionSHA256, store.open(packageId).article.revisionSHA256)
+        }
+    }
+
+    @Test
     fun onDemandDetailAndArticleReuseContentAddressedCachePreserveWarningsSidecarsAndHonestOffline() = runBlocking {
         withWorkspace { _, personal ->
             val mock = MockSite()
@@ -905,6 +970,8 @@ class DesktopDetailsRepositoryTest {
             repo.sync()
             assertEquals(3, repo.papers().size)
 
+            val retired = repo.papers().single { it.id == "arxiv:2611.10002" }
+            repo.article(retired)
             // Create personal notes, annotations, readingState, favorites, and study sessions for these papers
             personal.saveNote("arxiv:2611.10001", "私人研究笔记：保留不删", 0)
             personal.saveNote("arxiv:2611.10002", "撤稿论文的个人复盘笔记", 0)
@@ -983,6 +1050,7 @@ class DesktopDetailsRepositoryTest {
             val missingIds = summary2.getJSONArray("missingFromLatest").strings().toSet()
             assertEquals(setOf("arxiv:2611.10001", "arxiv:2611.10002"), missingIds)
 
+            assertTrue(runCatching { repo.article(retired) }.isFailure)
             // Retired papers remain accessible in repo.papers() and personal data is 100% untouched!
             assertEquals(3, repo.papers().size)
             assertEquals("私人研究笔记：保留不删", personal.note("arxiv:2611.10001").getString("text"))

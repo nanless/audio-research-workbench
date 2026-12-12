@@ -143,7 +143,6 @@ internal class CatalogMaintenanceCoordinator(
 
     fun onValidatedNetworkAvailable() {
         lastCatalogCheckElapsed = null
-        automaticCatalogPolicy.completed()
         scope().launch { scheduleAutomaticCatalogCheck() }
     }
 
@@ -248,7 +247,13 @@ internal class CatalogMaintenanceCoordinator(
                 val probe = initialDelayMillis > 0 && catalogProbeDue()
                 val fullSync = CatalogRefreshPolicy.due(input.second, input.third, input.first.hours, nowMillis)
                 attempt = automaticCatalogPolicy.begin(input.first, input.second, input.third, nowMillis, probe) ?: return@withContext CatalogOutcome.NOT_DUE
+                fun requireOnline() {
+                    if (settings().optBoolean("offlineMode")) throw CatalogProbeOffline()
+                }
+                requireOnline()
                 if (!fullSync && !library.hasPublishedCatalogUpdate()) {
+                    currentCoroutineContext().ensureActive()
+                    requireOnline()
                     catalogCheckCompleted()
                     return@withContext CatalogOutcome.CHECKED
                 }
@@ -256,18 +261,22 @@ internal class CatalogMaintenanceCoordinator(
                 currentCoroutineContext().ensureActive()
                 pauseAggregatePreviews()
                 previewsPaused = true
-                runTask("library.sync.automatic") {
+                val before = library.summary().optString("snapshotID")
+                val synced = runTask("library.sync.automatic") {
                     maintenance().withLock {
                         withExclusiveArticleReadDrain {
                             currentCoroutineContext().ensureActive()
-                            require(!settings().optBoolean("offlineMode")) { "当前为离线模式" }
+                            requireOnline()
                             library.sync { _, _, message -> onNotice(message) }
                         }
                     }
                 }
                 catalogCheckCompleted()
                 schedulePublishedPreload()
-                CatalogOutcome.UPDATED
+                if (synced.optString("snapshotID", before) == before) CatalogOutcome.CHECKED else CatalogOutcome.UPDATED
+            } catch (_: CatalogProbeOffline) {
+                automaticCatalogPolicy.cancelled(attempt)
+                CatalogOutcome.NOT_DUE
             } catch (cancelled: CancellationException) {
                 automaticCatalogPolicy.cancelled(attempt)
                 throw cancelled

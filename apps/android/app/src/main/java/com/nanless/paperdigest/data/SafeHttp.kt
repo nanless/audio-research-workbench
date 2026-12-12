@@ -37,7 +37,7 @@ class SafeHttp private constructor(
     private val downloadCalls: Call.Factory?,
     dns: Dns = Dns.SYSTEM,
     networkDispatcher: okhttp3.Dispatcher? = null,
-    publisherOnly: Boolean = false,
+    private val publisherOnly: Boolean = false,
     private val approvedSyntheticHosts: Set<String> = emptySet(),
     private val podcastReleaseOnly: Boolean = false,
 ) {
@@ -160,7 +160,10 @@ class SafeHttp private constructor(
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object: Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resumeWithException(connectionFailure(e))
+                if (continuation.isActive) continuation.resumeWithException(
+                    if (publisherOnly && e is javax.net.ssl.SSLException) AppFailure("integrity", "网站安全连接未通过核验")
+                    else connectionFailure(e)
+                )
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -179,7 +182,13 @@ class SafeHttp private constructor(
                         }
                         if (continuation.isActive) continuation.resume(HttpBytes(response.code, response.headers.names().associateWith { response.header(it).orEmpty() }, output.toByteArray()))
                     }
-                } catch (e: Exception) { if (continuation.isActive) continuation.resumeWithException(if (e is IllegalArgumentException || e is AppFailure) e else AppFailure("transport", "读取响应未完成，已保留已有资料")) }
+                } catch (e: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(when {
+                        e is IllegalArgumentException || e is AppFailure -> e
+                        publisherOnly && e is javax.net.ssl.SSLException -> AppFailure("integrity", "网站安全连接未通过核验")
+                        else -> AppFailure("transport", "读取响应未完成，已保留已有资料")
+                    })
+                }
             }
         })
     }

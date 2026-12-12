@@ -418,14 +418,22 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         if (error.status in listOf(404, 410)) null else throw error
     }
 
+    private fun requireOnlineProbe() {
+        if (personal.settings().optBoolean("offlineMode")) throw CatalogProbeOffline()
+    }
+
     internal suspend fun hasPublishedCatalogUpdate(): Boolean {
-        if (personal.settings().optBoolean("offlineMode")) return false
+        requireOnlineProbe()
         val desktopManifest = probeDesktopManifest()
         if (desktopManifest != null) {
             val parsed = DesktopDetailsRepository.parseManifest(desktopManifest, SITE)
             return parsed.snapshotId != snapshot.summary.optString("snapshotID")
         }
-        return catalogUpdateDetected(readCatalogIndex().second, snapshot.summary.optString("snapshotID"))
+        val (_, index) = catalogIndexEntry { url ->
+            requireOnlineProbe()
+            read(url, MAX_TOTAL)
+        }
+        return catalogUpdateDetected(index, snapshot.summary.optString("snapshotID"))
     }
 
     private fun writeCurrentCatalogFile(
@@ -622,16 +630,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         if (isDesktopCatalog) {
             val desktopState = requireNotNull(startedState.desktopState) { "当前桌面目录状态未就绪，禁止回退网页抓取" }
             val desktopBinding = desktopState.resolve(paper)
-            if (desktopBinding == null) {
-                if (previous != null && parserCurrent && previous.paperID == paper.id && previous.blogURL == paper.blogURL) {
-                    return@withContext hydrateReading(previous.copy(
-                        isStale = true,
-                        completeOffline = resourcesValid(previous),
-                        notices = (previous.notices + "该论文已不在当前网站目录中，正在读取 ${previous.fetchedAt} 保存的本地导读。").distinct(),
-                    ))
-                }
-                error("当前桌面快照中不存在该论文详情描述符，禁止回退网页抓取")
-            }
+                ?: throw AppFailure("missing", "当前目录没有这份导读，普通缓存不能代替网站正文。可查看独立保存的离线版本。")
             val effectivePaper = if (paper.original?.optBoolean("desktopDetailVerified") == true) {
                 paper
             } else {
@@ -1644,10 +1643,12 @@ internal class StrictStreamJson(private val input: Reader) {
     }
 }
 
+internal class CatalogProbeOffline : IllegalStateException("目录检查已因离线模式暂停")
+
 internal fun mayShowPreviousArticle(error: Exception, offline: Boolean): Boolean = when (error) {
     is PublishedHttpStatus -> error.status in setOf(408, 429, 500, 502, 503, 504)
     is AppFailure -> error.category in setOf("transport", "dns")
-    is java.io.IOException -> error !is javax.net.ssl.SSLException
+    is java.net.SocketException, is java.net.SocketTimeoutException, is java.net.UnknownHostException -> true
     else -> offline && error is IllegalArgumentException && error.message?.let {
         it == "当前为离线模式" || it.startsWith("当前为离线模式，") || it == "离线模式下缺少未缓存捆绑资源"
     } == true
