@@ -61,6 +61,25 @@ function updateCell(table, row, column, value) {
     cell.text = value;
     for (let r = row; r < row + cell.rowspan; r++) for (let c = column; c < column + cell.colspan; c++) table.matrix[r][c] = value;
 }
+test('unverified doubled range endpoints stay blocked even after header TeX is projected', () => {
+    const api = require('../scripts/lib/reader-tables');
+    for (const raw of ['−5-5 to 55', '−20-20 to −5-5', '-1.2-1.2 to -0.3-0.3']) {
+        const { table } = accuracyFixture();
+        updateCell(table, 2, 0, raw);
+        const before = JSON.stringify(table);
+        assert.equal(display(raw), raw);
+        assert.match(api.findReaderTablePasteDuplication(raw), /区间端点/);
+        for (const check of [api.assessReaderCompleteTableEligibility, api.assessReaderTableSelectionEligibility]) {
+            const result = check(table);
+            assert.equal(result.eligible, false);
+            assert.ok(result.examples.some(x => x.code === 'source_display_cleanup_required' && x.row === 2 && x.column === 0));
+        }
+        assert.equal(JSON.stringify(table), before);
+    }
+    for (const valid of ['−5 to 5', '−20 to −5', '−5 to 55', '−20 to −55', '−5.5 to 5.5']) {
+        assert.equal(api.findReaderTablePasteDuplication(valid), null);
+    }
+});
 function splitLeafCrossTableFixture() {
     const f = accuracyFixture(), other = structuredClone(f.table);
     other.ordinal = 2; other.sourceDomSha256 = sha('other table');

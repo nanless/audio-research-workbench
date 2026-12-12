@@ -335,6 +335,11 @@ function isVerifiedBooleanTuple(text, context) {
 function findReaderTablePasteDuplication(cell, context = {}) {
     const text = String(cell || '');
     const compact = text.replace(/\s+/g, '');
+    // A Unicode minus followed by the ASCII copy is too short for the
+    // generic repeated-token detector. Never infer a repaired endpoint.
+    if (/^[−-]([0-9]+(?:\.[0-9]+)?)-\1\s+to\s+(?:\1\1|[−-]([0-9]+(?:\.[0-9]+)?)-\2)$/i.test(text.trim())) {
+        return '区间端点疑似重复粘连，须核对原表，不能推测上下限';
+    }
     if (text.includes('±') && text.includes('\\pm')) return '同一单元格同时出现 ± 与 \\pm';
     if (text.includes('×') && text.includes('\\times')) return '同一单元格同时出现 × 与 \\times';
     if (text.includes('%') && text.includes('\\%')) return '同一单元格同时出现 % 与 \\%';
