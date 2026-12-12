@@ -69,10 +69,17 @@ class RootBindingReviewInstrumentedTest {
     @Test fun actualCachedCatalogSummaryReachesUiStateWithoutInventingFreshness() = runBlocking {
         val f = Fixture()
         try {
+            val catalog = File(f.research, "PublishedLibrary/current.json")
+            val saved = catalog.readBytes()
+            assertEquals(canonical(f.expectedSummary), canonical(JSONObject(saved.decodeToString()).getJSONObject("summary")))
             f.controller.execute("app.bootstrap", JSONObject())
-            assertEquals(canonical(f.expectedSummary), canonical(f.flow.value.catalogSummary))
-            assertEquals("2026-01-02T00:00:00Z", f.flow.value.catalogSyncedAt)
-            assertTrue(f.flow.value.catalogSummary.getBoolean("fixtureOnly"))
+            // This legacy snapshot has no websiteTaxonomy. Only the in-memory summary gains its status.
+            val expected = f.expectedSummary.copy().put("websiteTaxonomyStatus", "unavailable")
+            val state = f.flow.value
+            assertEquals(canonical(expected), canonical(state.catalogSummary))
+            assertEquals("2026-01-02T00:00:00Z", state.catalogSyncedAt)
+            assertTrue(state.catalogSummary.getBoolean("fixtureOnly"))
+            assertArrayEquals(saved, catalog.readBytes())
         } finally { f.close() }
     }
 

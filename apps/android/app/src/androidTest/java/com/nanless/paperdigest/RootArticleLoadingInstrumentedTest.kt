@@ -134,12 +134,14 @@ class RootArticleLoadingInstrumentedTest {
             val aged=JSONObject(current.readText());aged.getJSONObject("summary").put("syncedAt","2020-01-01T00:00:00Z")
             JsonFiles.write(current,aged);f.repository.reload();f.root.execute("app.bootstrap")
             val before=current.readBytes();val beforeIDs=f.root.state.value.papers.map{it.id};f.failIndex=true
+            val checkedBefore = f.root.state.value.catalogCheckedAt
             f.root.personal.updateSettings(JSONObject().put("offlineMode",true))
             assertFalse(f.root.performAutomaticCatalogSync());assertEquals(1,f.indexRequests.get())
             f.root.personal.updateSettings(JSONObject().put("offlineMode",false))
             assertFalse(f.root.performAutomaticCatalogSync());assertEquals(2,f.indexRequests.get())
             assertArrayEquals(before,current.readBytes());assertEquals(beforeIDs,f.root.state.value.papers.map{it.id});assertEquals(2,f.root.state.value.catalogSummary.getInt("paperCount"));assertNull(f.root.state.value.error)
-            assertTrue(f.root.state.value.notice!!.contains("已保存的目录仍可阅读"))
+            assertEquals("自动检查未完成，保留原目录。请检查连接或稍后手动同步。", f.root.state.value.notice)
+            assertEquals(checkedBefore, f.root.state.value.catalogCheckedAt)
             assertFalse(f.root.performAutomaticCatalogSync());assertEquals(2,f.indexRequests.get());assertArrayEquals(before,current.readBytes())
         }finally{f.close()}
     }

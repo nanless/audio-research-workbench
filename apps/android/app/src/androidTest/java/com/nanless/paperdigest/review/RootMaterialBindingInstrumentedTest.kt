@@ -4,6 +4,8 @@ import android.content.ContextWrapper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nanless.paperdigest.RootController
 import com.nanless.paperdigest.data.*
+import com.nanless.paperdigest.ui.UiState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,8 +27,14 @@ class RootMaterialBindingInstrumentedTest {
         val cache = File(research, "PublishedLibrary/articles/${sha256(old.blogURL.toByteArray())}.json")
         init {
             writeCatalog(old, "original")
-            val html = "<h1>Synthetic original guide</h1><p>Original v1 source.</p>"
-            JsonFiles.write(cache, Article(old.id, html, "Original v1 source.", old.sourceURL!!, old.blogURL, sha256(html.toByteArray()), now(), sourceVersion = old.sourceVersion, completeOffline = true, citation = old.citation, catalogEpoch = "original", pdfURL = old.pdfURL, mathMLContract = "published-html-mathml-v1").json())
+            cacheGuide(old, "original", "Original v1 source.")
+        }
+        fun cacheGuide(paper: Paper, epoch: String, text: String) {
+            val html = "<h1>${paper.title} guide</h1><p>$text</p>"
+            JsonFiles.write(cache, Article(paper.id, html, text, paper.sourceURL!!, paper.blogURL,
+                sha256(html.toByteArray()), now(), sourceVersion = paper.sourceVersion, completeOffline = true,
+                citation = paper.citation, catalogEpoch = epoch, pdfURL = paper.pdfURL,
+                mathMLContract = "published-html-mathml-v1").json())
         }
         val controller = RootController(context, installBackground = false)
         private fun writeCatalog(paper: Paper, epoch: String) {
@@ -61,16 +69,58 @@ class RootMaterialBindingInstrumentedTest {
             assertEquals("2601.00001v1", state.viewedPaper!!.sourceVersion)
             assertEquals("2601.00001v1", state.article!!.sourceVersion)
             assertEquals(originalToken, state.readingMaterialID)
+            assertArrayEquals(originalCache, f.cache.readBytes())
+            // Both versions use the same guide URL. A successful offline reopen needs matching bytes.
+            f.cacheGuide(f.latest, "latest", "Updated v2 source.")
+            val latestCache = f.cache.readBytes()
             f.controller.execute("paper.open", JSONObject().put("paperID", f.old.id))
-            assertNotEquals(originalToken, f.controller.state.value.readingMaterialID)
+            val reopened = f.controller.state.value
+            assertEquals(f.latest.sourceVersion, reopened.viewedPaper!!.sourceVersion)
+            assertEquals(f.latest.sourceVersion, reopened.article!!.sourceVersion)
+            assertEquals("Updated v2 source.", reopened.article!!.plainText)
+            assertTrue(reopened.readingMaterialID.isNotBlank())
+            assertNotEquals(originalToken, reopened.readingMaterialID)
             val late = runCatching { f.controller.execute("zotero.prepare", f.prepare(originalToken)) }.exceptionOrNull()
             assertNotNull(late); assertTrue(late!!.message.orEmpty().contains("前台阅读材料已变化"))
             val oldConfirm = runCatching { f.controller.execute("zotero.archive", JSONObject().put("preparedID", id).put("readingMaterialID", originalToken)) }.exceptionOrNull()
             assertNotNull(oldConfirm); assertTrue(oldConfirm!!.message.orEmpty().contains("另一阅读材料"))
-            val mixed = runCatching { f.controller.execute("zotero.prepare", f.prepare()) }.exceptionOrNull()
-            assertNotNull(mixed); assertTrue(mixed!!.message.orEmpty().contains("原文版本或来源不同"))
-            assertArrayEquals(originalCache, f.cache.readBytes())
+            val current = f.controller.execute("zotero.prepare", f.prepare())
+            assertNotEquals(id, current.getString("preparedID"))
+            assertEquals(reopened.readingMaterialID, current.getString("readingMaterialID"))
+            assertArrayEquals(latestCache, f.cache.readBytes())
             assertEquals("prepared", JSONObject(File(f.research, "ZoteroArchives/$id/journal.json").readText()).getString("status"))
+        } finally { f.close() }
+    }
+
+    @Test fun offlineReopenRejectsWrongVersionAndMixedGuideCannotBePrepared() = runBlocking {
+        val f = Fixture()
+        try {
+            f.open()
+            val oldGuide = requireNotNull(f.controller.state.value.article)
+            val originalCache = f.cache.readBytes()
+            val id = f.controller.execute("zotero.prepare", f.prepare()).getString("preparedID")
+            val journal = File(f.research, "ZoteroArchives/$id/journal.json")
+            val originalJournal = journal.readBytes()
+            f.updateCatalog()
+            val failure = runCatching {
+                f.controller.execute("paper.open", JSONObject().put("paperID", f.old.id))
+            }.exceptionOrNull()
+            assertTrue(failure is AppFailure)
+            assertEquals("当前为离线模式", failure?.message)
+            val failed = f.controller.state.value
+            assertEquals(f.latest.sourceVersion, failed.viewedPaper!!.sourceVersion)
+            assertNull(failed.article)
+            assertArrayEquals(originalCache, f.cache.readBytes())
+
+            // The repository rejects the stale guide first. Inject it only to probe the second gate.
+            val flow = f.controller.state as MutableStateFlow<UiState>
+            flow.value = failed.copy(article = oldGuide)
+            f.controller.execute("app.bootstrap", JSONObject())
+            val mixed = runCatching { f.controller.execute("zotero.prepare", f.prepare()) }.exceptionOrNull()
+            assertTrue(mixed is AppFailure)
+            assertTrue(mixed?.message.orEmpty().contains("原文版本或来源不同"))
+            assertArrayEquals(originalCache, f.cache.readBytes())
+            assertArrayEquals(originalJournal, journal.readBytes())
         } finally { f.close() }
     }
 

@@ -39,10 +39,24 @@ class DiskSpacePlatformInstrumentedTest {
             val cloud = File(root, "Cloud").apply { check(mkdir()) }
             val device = File(root, "Device").apply { check(mkdir()) }
             val original = File(research, "original.bin").apply { writeBytes(byteArrayOf(-1, 0, 1)) }
+            val pending = File(root, "PendingExports")
+            assertFalse(pending.exists())
             val report = StorageCapacity(research, exports, cloud, device).summary()
             assertTrue(report.getLong("availableBytes") in 1 until Long.MAX_VALUE)
-            assertEquals(4, report.getJSONArray("rows").length())
+            val rows = report.getJSONArray("rows").objects()
+            val expectedIds = setOf("research", "exports", "pendingExports", "cloudTransfers", "deviceControl")
+            assertEquals(expectedIds.size, rows.size)
+            assertEquals(expectedIds, rows.map { it.getString("id") }.toSet())
+            for (row in rows) {
+                val id = row.getString("id")
+                assertEquals(id, id != "pendingExports", row.getBoolean("exists"))
+                assertEquals(id, if (id == "research") 1L else 0L, row.getLong("fileCount"))
+                assertEquals(id, if (id == "research") 3L else 0L, row.getLong("bytes"))
+            }
+            assertEquals("待保存准备材料", rows.single { it.getString("id") == "pendingExports" }.getString("label"))
+            assertFalse(pending.exists())
             assertTrue(exports.listFiles()!!.isEmpty()); assertTrue(device.listFiles()!!.isEmpty())
+            assertTrue(cloud.listFiles()!!.isEmpty())
             assertArrayEquals(byteArrayOf(-1, 0, 1), original.readBytes())
         } finally { root.deleteRecursively() }
     }

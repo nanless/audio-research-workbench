@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.nanless.paperdigest.cloud.RequestContinuity
 import com.nanless.paperdigest.data.PersonalStore
 import com.nanless.paperdigest.data.sha256
+import com.nanless.paperdigest.protocols.ClientProtocols
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -94,7 +95,7 @@ class ResponseCapturePromotionInstrumentedTest {
                 val manifest = File(usage, capture.name.removeSuffix(".bin") + ".json")
                 val record = JSONObject(manifest.readText())
                 assertEquals("body-complete", record.getString("status"))
-                assertEquals("android-http-response-capture-v1", record.getString("contract"))
+                assertTrue(ClientProtocols.isCurrentHeader(record, "android-http-response-capture"))
                 assertEquals(id, record.getString("sessionID"))
                 assertTrue(record.getBoolean("requestIssued"))
                 assertEquals(200, record.getInt("httpStatus"))
@@ -128,8 +129,12 @@ class ResponseCapturePromotionInstrumentedTest {
                 assertEquals("completed", recovered.getString("status"))
                 assertTrue(recovered.getBoolean("recovered"))
                 assertArrayEquals(raw, standardRaw.readBytes())
-                assertEquals("android-body-complete-capture-promotion-v1",
-                    JSONObject(standardReceipt.readText()).getJSONObject("capturePromotion").getString("contract"))
+                val receipt = JSONObject(standardReceipt.readText())
+                assertTrue(ClientProtocols.isCurrentHeader(receipt, "android-model-response"))
+                val promotion = receipt.getJSONObject("capturePromotion")
+                assertTrue(ClientProtocols.isCurrentHeader(promotion, "android-body-complete-capture-promotion"))
+                assertEquals(record.getString("captureID"), promotion.getString("captureID"))
+                assertEquals(sha256(manifest.readBytes()), promotion.getString("manifestSHA256"))
                 assertEquals("completed", reopened.verifySaved(recovered).getString("status"))
                 originals.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
                 assertEquals(0, recoveryKeyReads.get())
