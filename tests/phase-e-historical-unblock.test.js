@@ -886,9 +886,9 @@ test('page-staging: forwards scope & aggregateUrl, populates pixel-free paper & 
         assert.equal(st.spawnedWorkers, 1, 'pool size=1 must reuse 1 persistent Python process');
         assert.equal(st.reusedCount, 1);
     });
+});
 
-    // Review blocking #3: worker pool timeout MUST remove dead worker & drain queued tasks without deadlocking,
-    // and async EPIPE on stdin MUST NOT crash Node.
+test('render-worker: replaces two timed-out workers and drains the queue in order', { timeout: 20000 }, async t => {
     const stubDir = mkTmp(t, 'phase-e-worker-stub-');
     const timeoutStub = path.join(stubDir, 'timeout-stub.js');
     writeFile(timeoutStub, [
@@ -898,27 +898,41 @@ test('page-staging: forwards scope & aggregateUrl, populates pixel-free paper & 
         "rl.on('line', line => {",
         "  const msg = JSON.parse(line);",
         "  if (msg.cmd === 'shutdown') { process.stdout.write(JSON.stringify({ id: msg.id, ok: true, shutdown: true }) + '\\n'); process.exit(0); }",
-        "  if (msg.packet?.hang) return; // intentionally hang until pool timeout kills this worker",
+        "  if (msg.packet?.hang) { process.stderr.write('received:' + msg.packet.tag); return; }",
         "  process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { markdown: 'OK:' + msg.packet.tag, assets: [] } }) + '\\n');",
         "});"
     ].join('\n'));
     await pageStaging.withRenderWorkerPool({
         size: 1,
-        timeoutMs: 120,
+        // The pool starts its deadline at dispatch, before the child runtime has booted.
+        timeoutMs: 2000,
         pythonExecutable: process.execPath,
         scriptPath: timeoutStub
     }, async pool => {
-        // Queue 3 tasks on size=1 pool: first two hang/timeout, third MUST still spawn a fresh worker and succeed!
-        const p1 = pool.render({ hang: true, tag: 't1' });
-        const p2 = pool.render({ hang: true, tag: 't2' });
-        const p3 = pool.render({ hang: false, tag: 't3' });
-        await assert.rejects(p1, /超时/);
-        await assert.rejects(p2, /超时/);
-        const r3 = await p3;
+        // Submit all three before awaiting any result. Observe every rejection even if the pool regresses.
+        const tasks = [
+            pool.render({ hang: true, tag: 't1' }),
+            pool.render({ hang: true, tag: 't2' }),
+            pool.render({ hang: false, tag: 't3' })
+        ];
+        const settled = [];
+        const results = Promise.allSettled(tasks.map((task, i) => task.finally(() => settled.push(i + 1))));
+        assert.equal(pool.stats().spawnedWorkers, 1, 'both later tasks must wait for the only slot');
+        const [first, second, third] = await results;
+        assert.deepEqual(settled, [1, 2, 3], 'queued tasks must settle in FIFO order');
+        assert.equal(first.status, 'rejected');
+        assert.match(first.reason.message, /超时 .*received:t1/);
+        assert.equal(second.status, 'rejected');
+        assert.match(second.reason.message, /超时 .*received:t2/);
+        if (third.status === 'rejected') throw third.reason;
+        const r3 = third.value;
         assert.equal(r3.markdown, 'OK:t3');
         assert.equal(pool.stats().spawnedWorkers, 3, 'each timed-out worker must be replaced cleanly');
     });
+});
 
+test('render-worker: rejects a broken stdin pipe without crashing Node', async t => {
+    const stubDir = mkTmp(t, 'phase-e-epipe-stub-');
     const epipeStub = path.join(stubDir, 'epipe-stub.js');
     writeFile(epipeStub, "process.exit(1);\n");
     await pageStaging.withRenderWorkerPool({

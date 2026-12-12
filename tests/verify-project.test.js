@@ -230,7 +230,13 @@ test('分套件并集保持完整计划覆盖，非法分片不能伪装完整�
         ['--suite', 'static', '--quick'], ['--suite', 'all', '--suite', 'python'] ]) assert.throws(() => parseOptions(args));
 });
 
-test('真实Node分片执行恰好覆盖npm test全部普通与兼容文件，未知脚本拒绝', () => {
+test('真实Node分片执行恰好覆盖npm test全部普通与兼容文件，未知脚本拒绝', t => {
+    const previous = process.env.PD_TEST_CONCURRENCY;
+    t.after(() => {
+        if (previous === undefined) delete process.env.PD_TEST_CONCURRENCY;
+        else process.env.PD_TEST_CONCURRENCY = previous;
+    });
+    delete process.env.PD_TEST_CONCURRENCY;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-native-shards-'));
     try {
         fs.mkdirSync(path.join(root, 'tests')); fs.mkdirSync(path.join(root, 'manual/tests'), { recursive: true });
@@ -250,6 +256,8 @@ test('真实Node分片执行恰好覆盖npm test全部普通与兼容文件，�
             seen.push(...[...run.stdout.matchAll(/FILE:([a-z])/g)].map(match => match[1]));
         }
         assert.deepEqual(seen.sort(), ids);
+        process.env.PD_TEST_CONCURRENCY = '2';
+        assert.ok(javascriptShardArguments('1/4', root).includes('--test-concurrency=2'));
         pkg.scripts.test = 'PD_TEST_ISOLATE_ENV=1 PAPER_ANALYZER_ENDPOINT=https://example.invalid/v1 node --test --test-concurrency=4 tests/*.test.js manual/tests/*.test.js';
         fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg));
         const parallelArgs = javascriptShardArguments('1/4', root, { concurrency: 3 });
