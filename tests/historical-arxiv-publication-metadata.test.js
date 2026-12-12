@@ -664,3 +664,55 @@ test('G6: 提取并传递可选 comment/journalRef/doi/venueBadge，同时 100% 
     assert.equal(replayed.venueBadge, 'ICASSP 2026');
     assert.equal(replayed.doi, '10.1109/ICASSP.2026.12345');
 });
+
+test('按75条只请求缺失项，第二组暂时失败后不重取已保存的第一组', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'history-batches-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    t.mock.method(console, 'log', () => {});
+    const ids = Array.from({length:150}, (_,i) => '2601.' + String(i+1).padStart(5,'0'));
+    const plan = {queue: ids.map(arxivId => ({route:{kind:'arxiv-fresh-fetch', arxivId}}))};
+    const argv = ['--apply','--plan',path.join(root,'plan.json'),'--generation','1','--all-plan-arxiv','--concurrency','1'];
+    const groups = [];
+    const runtime = {
+        config: { FILES: { historicalArxivPublicationMetadataDir: root } },
+        projections: {readStableJson: () => ({value:plan})},
+        planApi: {normalizePlan:x=>x},
+        sidecars: {DEFAULT_BATCH_SIZE:75,
+            sidecarDirectory: (_,i) => path.join(root,i), readPublicationMetadata: () => ({}),
+            reusableOfficialAtomIndex: () => new Map(),
+            async sealPublicationMetadataBatch({arxivIds}) {
+                groups.push(arxivIds);
+                if (groups.length === 2) throw Object.assign(new Error('temporary'),{retryable:true,attempts:3});
+                const results = new Map();
+                for (const id of [...arxivIds].reverse()) {
+                    fs.mkdirSync(path.join(root,id));
+                    results.set(id,{status:'sealed',proof:{paperId:'arxiv:'+id,manifestSha256:sha(id)}});
+                }
+                return {results};
+            }
+        }
+    };
+    const dry=await cli.main(['--dry-run',...argv.slice(1)],runtime);
+    assert.equal(dry.networkRequired,150);
+    assert.equal(groups.length,0);
+    const first=await cli.main(argv,runtime);
+    assert.equal(first.status,'partial');
+    assert.equal(first.sealed,75);
+    assert.equal(first.results[75].attempts,3);
+    assert.deepEqual(first.results.map(x=>x.paperId),ids.map(x=>'arxiv:'+x));
+    assert.deepEqual(groups,[ids.slice(0,75),ids.slice(75)]);
+    const second=await cli.main(argv,runtime);
+    assert.equal(second.recovered,75);
+    assert.equal(second.sealed,75);
+    assert.deepEqual(groups[2],ids.slice(75));
+    const last=await cli.main(argv,runtime);
+    assert.equal(last.recovered,150);
+    assert.equal(groups.length,3);
+    for (const id of ids) fs.rmdirSync(path.join(root,id));
+    runtime.sidecars.sealPublicationMetadataBatch=async () => ({results:new Map()});
+    await assert.rejects(cli.main(argv,runtime),/缺少/);
+    runtime.sidecars.sealPublicationMetadataBatch=async () => ({results:new Map([
+        [ids[0],{status:'sealed',proof:{paperId:'arxiv:'+ids[1],manifestSha256:sha(ids[1])}}]
+    ])});
+    await assert.rejects(cli.main(argv,runtime),/身份或摘要不符/);
+});

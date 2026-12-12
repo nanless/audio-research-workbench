@@ -164,9 +164,9 @@ npm run history:metadata -- --apply --plan /absolute/path/direct-rewrite-plan.js
   --generation 1 --all-plan-arxiv --concurrency 3
 ```
 
-不写选择参数时也默认处理 `--all-plan-arxiv`。并发默认 1，范围 1–5，示例显式使用 3。命令只复用与本次封存来源时间及版本兼容的官方原始 Atom 响应；其余请求调用公共 `fetchOfficialArxivMetadata()`，要求项目 HTTP CONNECT、官方精确 ID 单项响应，并遵守主机调度及 429 策略。
+不写选择参数时也默认处理 `--all-plan-arxiv`。并发默认 1，范围 1–5，示例显式使用 3。命令只复用与本次封存来源时间及版本兼容的官方原始 Atom 响应；其余论文按每批最多 75 个编号请求官方 Atom，逐个核对来源要求的版本和返回集合。并发参数限制同时执行的批次，仍使用项目 HTTP CONNECT、共享源站调度与 429 退避。每批核验成功后立即逐篇封存，不等待后续批次。
 
-socket、DNS、超时和 HTTP 408/425/429/5xx 在共享主机调度器内最多尝试三次。单篇暂时错误耗尽后记为 `failed`，继续同批其他论文，最终输出 `partial` 并非零退出。失败项不创建 generation 目录，原命令续跑时核验已有项并报告 `recovered`，只重新抓取缺失项。身份、解析、代理配置或附属文件完整性错误仍立即拒绝，不当作可忽略的单项网络失败。
+socket、DNS、超时和 HTTP 408/425/429/5xx 在共享主机调度器内最多尝试三次。某批暂时错误耗尽后将该批每项记为 `failed`，继续处理其他批次，最终输出 `partial` 并非零退出。失败项不创建 generation 目录，原命令续跑时核验已有项并报告 `recovered`，只重新抓取缺失项。身份、解析、代理配置或附属文件完整性错误仍立即拒绝，不当作可忽略的单项网络失败。
 
 普通无版本号来源要求 Atom `entryUpdatedAt` 不晚于来源最早捕获时间，响应 `observedAt` 不早于来源最晚捕获时间。历史 `vN` 来源须用同一 `vN` 查询并匹配 Atom 条目的论文修订号，另要求 `publishedAt <= entryUpdatedAt`。附属文件位于 `data/runtime/historical-arxiv-publication-metadata/<arxivId>/generation-000001/`，包含原始 Atom 响应、正式论文信息和 manifest，绑定原来源获取序号、来源 manifest 与快照 SHA、全文 SHA、查询/source ID、条目论文修订号及 published/updated/observed 时间、响应、论文信息及摘要 SHA；不增加或改写原来源目录四文件。
 

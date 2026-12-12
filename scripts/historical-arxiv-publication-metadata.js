@@ -132,31 +132,64 @@ async function main(argv = process.argv.slice(2), runtime = {}) {
             networkRequired: results.filter(item => item.status === 'network_required').length, results };
         console.log(JSON.stringify(output)); return output;
     }
-    const results = await mapConcurrent(ids, options.concurrency, async id => {
+    // 先复查所有旧证明。只将真正缺失的 ID 交给网络层，每个批次独立核源并封存。
+    const inspected = new Map(ids.map(id => [id, inspect(id)]));
+    const directory = { rootDir: files.historicalArxivPublicationMetadataDir,
+        sourceRoot: files.freshArxivFetchedSourcesDir, generation: options.generation };
+    const resultFor = (id, sealed, source) => ({ paperId: `arxiv:${id}`, status: sealed.status,
+        ...(sealed.fetched === false && sealed.status === 'recovered' ? {} : { source }),
+        manifestSha256: sealed.proof.manifestSha256 });
+    const completed = new Map(existing);
+    const network = [];
+    for (const [id, item] of inspected) {
+        if (item.status === 'recovered') continue;
+        if (item.status === 'network_required') {
+            network.push(id);
+            continue;
+        }
+        const sealed = sidecars.sealPublicationMetadata({
+            ...directory, arxivId: id, officialResult: reusableById.get(id)
+        });
+        completed.set(id, resultFor(id, sealed, 'reused_official_atom'));
+    }
+    // 显式注入单篇传输时不允许旁路进入真实网络。
+    const batchSize = runtime.fetchOfficialArxivMetadata || !sidecars.sealPublicationMetadataBatch
+        ? 1 : sidecars.DEFAULT_BATCH_SIZE;
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new Error('发布元数据批次大小无效');
+    const batches = [];
+    for (let i = 0; i < network.length; i += batchSize) batches.push(network.slice(i, i + batchSize));
+    await mapConcurrent(batches, options.concurrency, async group => {
         try {
-            const inspected = inspect(id);
-            if (inspected.status === 'recovered') return inspected;
-            const reusable = inspected.status === 'reusable_atom' ? reusableById.get(id) : null;
-            const querySourceId = sidecars.querySourceIdForSource({ sourceRoot: files.freshArxivFetchedSourcesDir,
-                arxivId: id, generation: options.generation });
-            const official = reusable || await (runtime.fetchOfficialArxivMetadata
-                || metadata.fetchOfficialArxivMetadata)(id, { querySourceId });
-            const sealed = sidecars.sealPublicationMetadata({ rootDir: files.historicalArxivPublicationMetadataDir,
-                sourceRoot: files.freshArxivFetchedSourcesDir, arxivId: id, generation: options.generation,
-                officialResult: official });
-            return { paperId: `arxiv:${id}`, status: sealed.status,
-                source: reusable ? 'reused_official_atom' : 'live_official_atom',
-                manifestSha256: sealed.proof.manifestSha256 };
+            if (batchSize === 1) {
+                const [id] = group;
+                const querySourceId = sidecars.querySourceIdForSource({ ...directory, arxivId: id });
+                const officialResult = await (runtime.fetchOfficialArxivMetadata
+                    || metadata.fetchOfficialArxivMetadata)(id, { querySourceId });
+                const sealed = sidecars.sealPublicationMetadata({ ...directory, arxivId: id, officialResult });
+                completed.set(id, resultFor(id, sealed, 'live_official_atom'));
+                return;
+            }
+            const sealed = await sidecars.sealPublicationMetadataBatch({ ...directory, arxivIds: group });
+            if (sealed.results.size > group.length) throw new Error('批量封存返回了额外论文');
+            for (const id of group) {
+                const item = sealed.results.get(id);
+                if (!item) throw new Error(`批量封存结果缺少论文 ${id}`);
+                if (item.proof?.paperId !== `arxiv:${id}` || !/^[0-9a-f]{64}$/.test(item.proof.manifestSha256)) {
+                    throw new Error(`批量封存结果身份或摘要不符：${id}`);
+                }
+                completed.set(id, resultFor(id, item, 'live_official_atom'));
+            }
         } catch (error) {
-            // 只有标记为 retryable 的错误，才记成单篇论文的批次
-            // 结果。完整性、配置或程序错误仍要中断整轮运行，不能被记录成大量容易误解
-            // 的单篇失败记录。
+            // 身份、解析、配置和完整性错误不能降格为暂时网络失败。
             if (error?.retryable !== true) throw error;
-            return { paperId: `arxiv:${id}`, status: 'failed', retryable: true,
-                errorCode: String(error.code || 'ARXIV_METADATA_TRANSIENT'),
-                attempts: Number.isSafeInteger(error.attempts) ? error.attempts : null };
+            for (const id of group) {
+                completed.set(id, { paperId: `arxiv:${id}`, status: 'failed', retryable: true,
+                    errorCode: String(error.code || 'ARXIV_METADATA_TRANSIENT'),
+                    attempts: Number.isSafeInteger(error.attempts) ? error.attempts : null });
+            }
         }
     });
+    const results = ids.map(id => completed.get(id));
     const failed = results.filter(item => item.status === 'failed').length;
     const output = { status: failed ? 'partial' : 'complete', generation: options.generation, total: results.length,
         sealed: results.filter(item => item.status === 'sealed').length,
