@@ -553,8 +553,8 @@ function defaultFetchText(arxivId) {
     // HTML 不可用时，把这份字节交给提取器。
     return require('../deep-analyzer.js').fetchArxivHtmlTextDetailedUncached(arxivId);
 }
-function defaultFetchPdf(arxivId) {
-    return require('../deep-analyzer.js').fetchArxivPdfUncached(arxivId);
+function defaultFetchPdf(arxivId, options) {
+    return require('../deep-analyzer.js').fetchArxivPdfUncached(arxivId, options);
 }
 function defaultFetchFigure(url) {
     return require('../deep-analyzer.js').fetchArxivFigureBytesUncached(url);

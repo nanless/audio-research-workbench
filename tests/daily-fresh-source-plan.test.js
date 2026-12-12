@@ -49,6 +49,39 @@ async function captureHistoricalSource(plan, id, pdfSuffix = '') {
     });
 }
 
+test('日更入选后单独获取 HTML 和 PDF，失败不回退筛选材料，成功后只读正式封存', async t => {
+    fixture(t);
+    const entry = fs.readFileSync(require.resolve('../scripts/full-fetch.js'), 'utf8');
+    const captureStep = entry.slice(entry.indexOf('let dailySourcePlan ='), entry.indexOf('const sourceSkipRecord =', entry.indexOf('let dailySourcePlan =')));
+    assert.match(captureStep, /dailyFreshSources\.captureDailyFreshSources\(dailySourcePlan,/);
+    assert.doesNotMatch(captureStep, /sameRunScopeEvidenceById|buildSameRunFilterScopeEvidenceMap/);
+
+    const arxivId = '2610.81999';
+    const plan = daily.createDailyFreshSourcePlan({
+        batchDate: '2026-10-09', batchId: 'after-selection', papers: [{ arxivId }]
+    });
+    const calls = [];
+    let offline = true;
+    const capture = options => require('../scripts/lib/fresh-arxiv-rewrite-source.js')
+        .captureFreshArxivRewriteSource(options, {
+            fetchText: async id => { calls.push('html'); return sourcePayload(id); },
+            fetchPdf: async id => {
+                calls.push('pdf');
+                if (offline) throw new Error('PDF transport unavailable');
+                return { bytes: Buffer.from('%PDF-1.7\nPost-selection\n%%EOF\n'), url: `https://arxiv.org/pdf/${id}` };
+            }
+        });
+    const run = () => daily.captureDailyFreshSources(plan, { bindArxivOriginConcurrency: true, capture });
+    await assert.rejects(run(), /PDF transport unavailable/);
+    offline = false;
+    const [sealed] = (await run()).results;
+    offline = true;
+    const [recovered] = (await run()).results;
+    assert.equal(recovered.status, 'recovered');
+    assert.equal(recovered.sourceManifestSha256, sealed.sourceManifestSha256);
+    assert.deepEqual(calls, ['html', 'pdf', 'html', 'pdf']);
+});
+
 test('分析并发十路时来源封存仍正常执行，下载最多八路且非法显式值在请求前拒绝', async t => {
     fixture(t);
     const previousConcurrency = Config.ANALYSIS_CONFIG.concurrency;

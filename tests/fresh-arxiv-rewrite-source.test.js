@@ -202,7 +202,8 @@ test('默认适配器只用不走缓存的官方文本、PDF 和图片抓取器�
     deep.fetchArxivHtmlTextDetailedUncached = async requested => {
         calls.push(`text:${requested}`); return textResponse(requested);
     };
-    deep.fetchArxivPdfUncached = async requested => {
+    deep.fetchArxivPdfUncached = async (requested, options) => {
+        assert.equal(options?.preferredSourceId, `${id}v3`);
         calls.push(`pdf:${requested}`); return pdfResponse(requested);
     };
     deep.fetchArxivFigureBytesUncached = async requested => {
@@ -224,6 +225,32 @@ test('默认适配器只用不走缓存的官方文本、PDF 和图片抓取器�
         `text:${id}`, `pdf:${id}`, `figure:https://arxiv.org/html/${id}/x.png`
     ]);
     assert.equal(fs.existsSync(f.currentRoot), false);
+});
+
+test('默认适配器先探当前 PDF，404 后优先下载 HTML 选定的 v1 而非候选 v2', async t => {
+    const f = fixture(t);
+    const id = '2604.14654';
+    const selected = `${id}v1`;
+    const deep = require('../scripts/deep-analyzer.js');
+    const download = deep.fetchArxivPdfUncached;
+    const calls = [];
+    t.mock.method(deep, 'fetchArxivPdfUncached', (requested, options) => download(requested, {
+        ...options, dispatcher: {},
+        fetchImpl: async url => {
+            calls.push(url);
+            if (url === `https://arxiv.org/pdf/${id}.pdf`) return new Response(null, { status: 404 });
+            return new Response(pdfResponse(id, url).bytes, { headers: { 'Content-Type': 'application/pdf' } });
+        }
+    }));
+    const captured = await source.captureFreshArxivRewriteSource({
+        rootDir: f.sourceRoot, arxivId: id, generation: 1
+    }, {
+        fetchText: async () => ({ ...textResponse(id), sourceId: selected, url: `https://arxiv.org/html/${selected}` }),
+        extractPdfText: async () => ({ text: 'Historical PDF text. '.repeat(100) })
+    });
+    assert.deepEqual(calls, [`https://arxiv.org/pdf/${id}.pdf`, `https://arxiv.org/pdf/${selected}.pdf`]);
+    assert.equal(captured.manifest.text.sourceId, selected);
+    assert.equal(captured.manifest.pdf.url, calls[1]);
 });
 
 test('HTML 回退只从那一份已保存的 PDF 响应里提取文本，拒绝另外抓来的 PDF 文本结果', async t => {

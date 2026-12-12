@@ -2576,15 +2576,10 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
         ? dailyFreshSources.dailyFreshSourceReference(dailySourcePlan) : null;
     let captureOutcome = { results: [], skipped: [] };
     if (dailySourcePlan) {
-        const sameRunScopeEvidenceById = buildSameRunFilterScopeEvidenceMap(filteredNew, filterDecisions, {
-            batchDate: today,
-            batchId
-        });
-        console.log(`  📚 日更 source phase：封存 ${dailySourcePlan.paperIds.length} 篇官方 arXiv PDF/TXT 后再分析`
-            + (sameRunScopeEvidenceById.size > 0 ? `（其中 ${sameRunScopeEvidenceById.size} 篇具备同批官方全文取证可核验复用）` : ''));
+        // 筛选材料只用于判断范围。入选后独立获取官方来源，已有正式封存由捕获器核验。
+        console.log(`  📚 分析前核验并封存 ${dailySourcePlan.paperIds.length} 篇官方 arXiv HTML 与 PDF`);
         captureOutcome = await dailyFreshSources.captureDailyFreshSources(dailySourcePlan, {
-            bindArxivOriginConcurrency: true,
-            ...(sameRunScopeEvidenceById.size > 0 ? { sameRunScopeEvidenceById } : {})
+            bindArxivOriginConcurrency: true
         });
         // 官方 PDF 在全部候选地址都 404 的论文，按用户要求少量跳过，不阻塞整批。
         // 跳过只接受这一类确定性缺失，并且受篇数上限约束；其他失败照旧停止。
