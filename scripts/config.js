@@ -707,6 +707,12 @@ function applyEnvOverrides() {
     }
     // 推理模型（muse xhigh）的推理 token 与可见输出共用 max_output_tokens，
     // 1000/1200 的筛选预算对长列表不够；这里允许按环境抬高，便于不缩小批次就跑通。
+    const filterBudget = String(process.env.PD_FILTER_MAX_TOKENS ?? '').trim();
+    if (filterBudget) {
+        const { validateValue, SCHEMA_BY_NAME } = require('./lib/env-schema');
+        const result = validateValue(SCHEMA_BY_NAME.get('PD_FILTER_MAX_TOKENS'), filterBudget);
+        if (result.ok !== 'ok') throw new RangeError('PD_FILTER_MAX_TOKENS 必须为 1000–64000 的整数');
+    }
     const filterMaxTokens = readPositiveInt('PD_FILTER_MAX_TOKENS');
     // readPositiveInt 未设置时返回 null；不能拿 undefined 判空，否则干净检出会
     // 把 maxTokens/conferenceMaxTokens 置成 null，整条筛选链在发请求前就报错。

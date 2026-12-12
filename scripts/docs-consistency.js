@@ -86,6 +86,53 @@ function checkDocs(files, scripts, root = ROOT) {
     return missing;
 }
 
+// 只分析可识别的示例，不执行命令、加载生产配置或展开 shell 变量。
+const DAILY_OPTIONS = 'from api no-visuals allow-empty-daily previous-day-batch official-oai-recovery official-announcement-cutoff fetch-witness-recovery-manifest wait-deploy';
+const EXAMPLE_OPTIONS = new Map(Object.entries({
+    doctor: 'date offline network help json',
+    recover: 'date execute yes strict json help',
+    'reader-retry:new': 'paper all-failed mode budget full out dry-run json help',
+    'digest:prepare': DAILY_OPTIONS,
+    'digest:api': DAILY_OPTIONS,
+    'verify:web': 'date deploy receipt batch historical-publication-id publication-root workflow-source limit auto-deploy wait wait-seconds poll-interval-ms timeout-ms allow-degraded allow-partial json help'
+}).map(([name, flags]) => [name, new Set(flags.split(' ').map(flag => '--' + flag))]));
+
+function checkCommandOptions(files, root = ROOT) {
+    const issues = [];
+    for (const file of files) {
+        if (/^apps[\\/]/.test(file)) continue; // 客户端使用各自的 package.json。
+        const lines = fs.readFileSync(path.resolve(root, file), 'utf8').split(/\r?\n/);
+        for (let n = 0; n < lines.length; n++) {
+            const line = n + 1;
+            let text = lines[n];
+            while (/\\\s*$/.test(text) && n + 1 < lines.length) {
+                text = text.replace(/\\\s*$/, ' ') + lines[++n];
+            }
+            for (const m of text.matchAll(/npm run ([\w:-]+)\s+--\s+([^`#;；，。\n]+)/g)) {
+                const options = EXAMPLE_OPTIONS.get(m[1]);
+                if (!options) continue;
+                const args = m[2];
+                const report = msg => issues.push({ file, line, message: m[1] + ' ' + msg });
+                const flags = new Set(args.match(/--[\w][\w-]*/g) || []);
+                for (const flag of flags) if (!options.has(flag)) report('未登记选项 ' + flag);
+                if (args.includes('|')) continue; // 用法签名里的可选分支不能按同时传入检查。
+                if (flags.has('--offline') && flags.has('--network')) report('--offline 和 --network 互斥');
+                if (flags.has('--paper') && flags.has('--all-failed')) report('--paper 和 --all-failed 互斥');
+                if (flags.has('--budget') && /--mode\s+(?:local|full)\b/.test(args)) report('续轮不能指定 --budget');
+                for (const [option, values] of [
+                    ['--budget', ['80000','320000']], ['--mode', ['auto','base','local','full']],
+                    ['--from', ['fetch','generate','review','push','visual']]
+                ]) {
+                    if (!flags.has(option)) continue;
+                    const value = args.match(new RegExp(option + '\\s+([^\\s\\]]+)'))?.[1];
+                    if (!value || (!values.includes(value) && !/^[<$]/.test(value))) report(option + ' 参数无效');
+                }
+            }
+        }
+    }
+    return issues;
+}
+
 function readVersionSources() {
     const plist = fs.readFileSync(path.resolve(ROOT, PLIST), 'utf8');
     const gradle = fs.readFileSync(path.resolve(ROOT, GRADLE), 'utf8');
@@ -455,18 +502,26 @@ function checkEnvNames(files, root = ROOT, known = collectEnvNames(root), testKn
 // 2. env-schema.js 里未废弃且非临时白名单的正式配置项必须在 env.example 展示。
 function checkEnvExampleSync(root = ROOT, options = {}) {
     const examplePath = path.join(root, 'env.example');
-    if (!fs.existsSync(examplePath)) return [];
+    if (!fs.existsSync(examplePath)) return [{ file: 'env.example', message: '缺少配置示例文件' }];
     const { SCHEMA, KNOWN_NAMES } = require('./lib/env-schema.js');
     const schemaItems = Array.isArray(options.schema) ? options.schema : SCHEMA;
     const known = new Set(Array.isArray(options.schema) ? schemaItems.map(item => item.name) : KNOWN_NAMES);
     const issues = [];
     const shown = new Set();
+    const byName = new Map(schemaItems.map(item => [item.name, item]));
     const lines = fs.readFileSync(examplePath, 'utf8').split(/\r?\n/);
     lines.forEach((line, index) => {
         const match = line.match(/^#?\s*([A-Z][A-Z0-9_]{2,})=/);
         if (!match) return;
         const key = match[1];
+        if (shown.has(key)) issues.push({ file: 'env.example', line: index + 1, message: key + ' 重复声明' });
         shown.add(key);
+        const item = byName.get(key);
+        const sample = line.slice(match[0].length).trim();
+        if (item && ['int', 'bool', 'float'].includes(item.type) && sample
+            && require('./lib/env-schema').validateValue(item, sample).ok === 'fail') {
+            issues.push({ file: 'env.example', line: index + 1, message: key + ' 示例值与配置约束不符' });
+        }
         if (!known.has(key)) {
             issues.push({ file: 'env.example', line: index + 1, message: `env.example 中的 ${key} 未在 scripts/lib/env-schema.js 登记` });
         }
@@ -507,6 +562,7 @@ function main(argv = process.argv.slice(2)) {
     const scripts = require('../package.json').scripts || {};
     const files = markdownFiles();
     const missing = checkDocs(files, scripts);
+    const optionIssues = checkCommandOptions(files);
     const versions = readVersionSources();
     const versionIssues = checkVersionClaims(files, versions).concat(checkVersionLists(versions));
     const linkIssues = checkLinks(files);
@@ -515,18 +571,19 @@ function main(argv = process.argv.slice(2)) {
     const envIssues = checkEnvNames(files);
     const envExampleIssues = checkEnvExampleSync();
     const agentsSizeIssues = checkAgentsSize();
-    const total = missing.length + versionIssues.length + linkIssues.length
+    const total = missing.length + optionIssues.length + versionIssues.length + linkIssues.length
         + registrationIssues.length + forbiddenIssues.length + envIssues.length
         + envExampleIssues.length + agentsSizeIssues.length;
     if (json) {
         console.log(JSON.stringify({
-            missing, versionIssues, linkIssues, registrationIssues,
+            missing, optionIssues, versionIssues, linkIssues, registrationIssues,
             forbiddenIssues, envIssues, envExampleIssues, agentsSizeIssues
         }, null, 2));
     } else if (!total) {
         console.log('文档命令、版本、链接与锚点、双语索引、废弃写法、环境变量、env.example 同步与 AGENTS.md 体积检查通过。');
     } else {
         for (const item of missing) console.log(`❌ ${item.file} 引用了不存在的命令：npm run ${item.command}`);
+        for (const item of optionIssues) console.log(`❌ ${item.file}:${item.line} ${item.message}`);
         for (const item of versionIssues) console.log(`❌ ${item.file}${item.line ? `:${item.line}` : ''} ${item.message}`);
         for (const item of linkIssues) console.log(`❌ ${item.file}:${item.line} ${item.message}`);
         for (const item of registrationIssues) console.log(`❌ ${item.file} ${item.message}`);
@@ -541,7 +598,7 @@ function main(argv = process.argv.slice(2)) {
 module.exports = {
     MAX_AGENTS_BYTES,
     ROOT_DOCS,
-    checkDocs, checkVersionClaims, checkVersionLists, main, markdownFiles, readVersionSources,
+    checkDocs, checkCommandOptions, checkVersionClaims, checkVersionLists, main, markdownFiles, readVersionSources,
     githubSlug, extractAnchors,
     checkLinks, checkRegistration, checkForbidden, checkEnvNames, collectEnvNames,
     checkEnvExampleSync, checkAgentsSize

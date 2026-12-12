@@ -417,3 +417,25 @@ test('会议抽取器版本、队列并发与 Pages 部署轮询/超时变量在
         assert.ok(failed.includes(name), `${name} 越界/非法值应被拒绝`);
     }
 });
+
+test('新登记的并发与时间配置覆盖空值、前导零、边界和相对路径', () => {
+    const result = (name,value) => schema.validateValue(schema.SCHEMA_BY_NAME.get(name),value).ok;
+    for (const [key,min,max] of [
+        ['PD_FILTER_MAX_TOKENS',1000,64000],
+        ['PD_CONFERENCE_FILTER_CONCURRENCY',1,8],
+        ['PD_CONFERENCE_EXTRACT_CONCURRENCY',1,8],
+        ['PD_CHECKPOINT_COALESCE_MS',0,30000],
+        ['PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS',0,7],
+        ['PD_CONFERENCE_URL_VERIFY_CONCURRENCY',1,16],
+        ['PD_BLOG_REVIEW_IMAGE_CONCURRENCY',1,5]
+    ]) {
+        for (const v of ['', '0'+min, max]) assert.equal(result(key, v), 'ok', key);
+        for (const v of [min - 1, max + 1, '2.5', '1x']) assert.equal(result(key, v), 'fail', key);
+    }
+    assert.equal(result('PD_HISTORY_SHARED_CHECKPOINT_DIR','relative/path'), 'fail');
+    assert.equal(result('PD_HISTORY_SHARED_CHECKPOINT_DIR',ROOT), 'ok');
+    for (const key of ['PD_PARALLEL_READER_BRANCH','PD_FILTER_PIPELINE_SCOPE']) {
+        assert.equal(result(key,'OFF'),'ok');
+        assert.equal(result(key,'invalid'),'fail');
+    }
+});

@@ -170,3 +170,39 @@ test('ROOT_DOCS 纳入客户端双语 README 与 prompts/README.{md,en.md}，且
     );
     fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('诊断示例会拦截未知长选项、互斥参数、错误预算和被扩大范围的重试', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-flags-'));
+    t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+    fs.writeFileSync(path.join(dir,'README.md'), [
+        'npm run doctor -- --offline --network',
+        'npm run verify:web -- --date DATE --deply OID',
+        'npm run reader-retry:new -- --paper ID --all-failed',
+        'npm run reader-retry:new -- --mode local --budget 320000',
+        'npm run digest:api -- DATE --from analyze',
+        'npm run reader-retry:new -- --budget 64000',
+        'npm run verify:web -- --date DATE --wait --workflow-source',
+        'npm run reader-retry:new -- --paper ID --paper ID2 --dry-run',
+        'npm run reader-retry:new -- (--paper ID | --all-failed) [--budget 80000|320000]',
+        'npm run digest:prepare -- DATE --from visual --wait-deploy',
+        '示例 `npm run recover -- --date DATE` 不传 `--execute`。',
+        'npm run doctor -- --offline ' + String.fromCharCode(92),
+        ' --invalid-flag'
+    ].join('\n'));
+    const result=docs.checkCommandOptions(['README.md'],dir);
+    assert.deepEqual(result.map(r=>r.line),[1,2,3,4,5,6,12]);
+    assert.match(result[1].message,/--deply/);
+});
+
+test('示例配置缺失、重复、越界和合法前导零分别校验', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-config-'));
+    t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+    const file=path.join(dir,'env.example');
+    const schema=[{name:'PD_LIMIT',type:'int',min:1,max:8}];
+    const check=()=>docs.checkEnvExampleSync(dir,{schema});
+    assert.equal(check().length,1);
+    fs.writeFileSync(file,'# PD_LIMIT=08\n');
+    assert.deepEqual(check(),[]);
+    fs.writeFileSync(file,'# PD_LIMIT=9\nPD_LIMIT=4\n');
+    assert.deepEqual(check().map(v=>v.line),[1,2]);
+});

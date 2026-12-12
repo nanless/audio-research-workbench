@@ -141,6 +141,13 @@ npm run validate:data -- --allow-empty
 | `PD_API_READER_CONTEXT_MAX_CHARS` | 240000 字符 |
 | `PD_API_READER_CONCURRENCY` | 默认 5 个进程内解读生成任务，可显式设置 1–60 |
 | `PD_FILTER_BATCH_SIZE` | 默认 5 篇/批（≥1） |
+| `PD_FILTER_CONCURRENCY` | 日更筛选并发，正整数。显式参数优先，未指定时按筛选配置或批次大小 |
+| `PD_FILTER_PIPELINE_SCOPE`、`PD_PARALLEL_READER_BRANCH` | 分别控制正文筛选流水线和长文并行分支，默认开启，设为 0 关闭 |
+| `PD_CHECKPOINT_COALESCE_MS` | 合并检查点写入的时间间隔，默认 1500 毫秒，范围 0–30000 |
+| `PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS` | 账号池到期分组天数，默认 0，范围 0–7 |
+| `PD_CONFERENCE_FILTER_CONCURRENCY`、`PD_CONFERENCE_EXTRACT_CONCURRENCY` | 会议筛选和来源抽取并发，均默认 4，范围 1–8，显式参数优先 |
+| `PD_HISTORY_REGISTRY_SNAPSHOT_INTERVAL` | 历史进度快照间隔，正整数。未指定时启用追加日志用 25，否则为 1 |
+| `PD_HISTORY_SHARED_CHECKPOINT_DIR` | 历史审查共享缓存绝对目录。未指定时在输出根目录的上级创建默认目录 |
 | `PD_FILTER_SCOPE_CONCURRENCY` | 默认 6，范围 1–8；筛选阶段官方原文取证并发度 |
 | `PD_FILTER_MAX_TOKENS` | 默认 1000（会议 1200），范围 1000–64000；推理 token 与可见输出共用，高推理档可按需抬高（如 `16000`） |
 | `PD_KEYWORD_PREFILTER_ENABLED` | 默认 `1`（开启 `keyword-prefilter.js`、日更 `daily-filter-prefilter.js` 叠层与正文音频锚点闸门）；设为 `0` 可临时跳过关键词预筛直入 LLM |

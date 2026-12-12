@@ -83,6 +83,17 @@ const SCHEMA = Object.freeze([
     { name: 'PD_ANALYSIS_CONCURRENCY', required: false, type: 'int', min: 1 },
     { name: 'PD_REANALYZE_CONCURRENCY', required: false, type: 'int', min: 1 },
     { name: 'PD_API_READER_CONCURRENCY', required: false, type: 'int', min: 1, max: 60 },
+    { name: 'PD_FILTER_CONCURRENCY', required: false, type: 'int', min: 1 },
+    { name: 'PD_FILTER_PIPELINE_SCOPE', required: false, type: 'bool',
+        allowed: ['0','1','false','true','no','yes','off','on'] },
+    { name: 'PD_PARALLEL_READER_BRANCH', required: false, type: 'bool',
+        allowed: ['0','1','false','true','no','yes','off','on'] },
+    { name: 'PD_CHECKPOINT_COALESCE_MS', required: false, type: 'int', min: 0, max: 30000 },
+    { name: 'PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS', required: false, type: 'int', min: 0, max: 7 },
+    { name: 'PD_CONFERENCE_FILTER_CONCURRENCY', required: false, type: 'int', min: 1, max: 8 },
+    { name: 'PD_CONFERENCE_EXTRACT_CONCURRENCY', required: false, type: 'int', min: 1, max: 8 },
+    { name: 'PD_HISTORY_REGISTRY_SNAPSHOT_INTERVAL', required: false, type: 'int', min: 1 },
+    { name: 'PD_HISTORY_SHARED_CHECKPOINT_DIR', required: false, type: 'path', absolute: true },
     { name: 'PD_FILTER_BATCH_SIZE', required: false, type: 'int', min: 1 },
     { name: 'PD_FILTER_SCOPE_CONCURRENCY', required: false, type: 'int', min: 1, max: 8 },
     { name: 'PD_KEYWORD_PREFILTER_ENABLED', required: false, type: 'bool', allowed: ['1','0','true','false','yes','no','on','off'] },
@@ -350,6 +361,10 @@ function validateValue(item, rawValue) {
     case 'csv':
         return { ok: 'ok', detail: `逗号分隔 ${value.split(',').filter(Boolean).length} 项（值不显示）` };
     case 'path':
+        if (item.absolute && !require('node:path').isAbsolute(value)) {
+            return { ok: 'fail', detail: '需要绝对路径' };
+        }
+        // 其他路径与普通字符串共用非空值检查。
     case 'string':
     default:
         if (Array.isArray(item.allowed)) {
