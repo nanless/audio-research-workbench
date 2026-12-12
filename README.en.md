@@ -138,7 +138,7 @@ Replace example dates, IDs, and paths with real values before running:
 | Task | Command & guide |
 |---|---|
 | **Run today's daily digest** | `npm run digest:prepare -- YYYY-MM-DD` (`digest:api` alias); [daily procedure](SKILL.md#1-日更) |
-| **Diagnostics & source probes** | `npm run doctor -- --offline` (`--network` probes arXiv), `npm run config:check`, `npm run source:probe -- --date YYYY-MM-DD`, `npm run llm:accounts`, `npm run llm:accounts:quota -- sync` |
+| **Diagnostics & source probes** | `npm run doctor -- --offline` (replace `--offline` with `--network` to probe arXiv), `npm run config:check`, `npm run source:probe -- --date YYYY-MM-DD`, `npm run llm:accounts`, `npm run llm:accounts:quota -- sync` |
 | **Live progress & stage scorecard** | `npm run digest:status -- --date YYYY-MM-DD --watch`, `npm run digest:scorecard -- --date YYYY-MM-DD` |
 | **Diagnose failures & build recovery manifests** | `npm run recover -- --date YYYY-MM-DD`, `npm run fact-feedback:new`, `npm run reader-retry:new`, `npm run manifest:new -- --spec SPEC.json`, `npm run table:check -- --draft FILE` |
 | **Live site verification & closeout** | `npm run verify:web -- --date DATE --deploy OID`, `npm run publish:finish -- --date DATE` |
@@ -169,10 +169,10 @@ Replace example dates, IDs, and paths with real values before running:
 Use **today's Beijing date**:
 
 ```bash
-npm run digest:prepare -- YYYY-MM-DD
+npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 ```
 
-This runs the complete pipeline: portal remote sync → boundary fetch & published-page dedup → prefilter & LLM triage → four-file HTML/PDF sealing → full analysis, scoring, tagging & Reader writing → page generation & three-layer review → receipt-bound push & no-visuals attestation. After push, confirm GitHub Pages deployment and verify every live URL, HTTP 200 status, and title.
+This runs the complete pipeline: portal remote sync → boundary fetch & published-page dedup → prefilter & LLM triage → four-file HTML/PDF sealing → full analysis, scoring, tagging & Reader writing → page generation & three-layer review → receipt-bound push. The example waits for the Pages build, deployment, and page checks before recording the no-visuals attestation and reading status again. Without `--wait-deploy`, the command returns after push and attestation. Deployment, page verification and the final status check are still required.
 
 Three hard boundaries:
 

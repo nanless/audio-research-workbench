@@ -148,7 +148,7 @@
 | 场景 | 命令与入口 |
 |---|---|
 | **当天日更** | `npm run digest:prepare -- YYYY-MM-DD`（`digest:api` 为等价别名）；见 [日更步骤](SKILL.md#1-日更) |
-| **开跑前体检与探源** | `npm run doctor -- --offline`（加 `--network` 探 arXiv）、`npm run config:check`、`npm run source:probe -- --date YYYY-MM-DD`、`npm run llm:accounts`、`npm run llm:accounts:quota -- sync` |
+| **开跑前体检与探源** | `npm run doctor -- --offline`（探测 arXiv 时改用 `--network`，不要同时传两项）、`npm run config:check`、`npm run source:probe -- --date YYYY-MM-DD`、`npm run llm:accounts`、`npm run llm:accounts:quota -- sync` |
 | **进度监控与记分卡** | `npm run digest:status -- --date YYYY-MM-DD --watch`、`npm run digest:scorecard -- --date YYYY-MM-DD` |
 | **失败诊断与恢复清单** | `npm run recover -- --date YYYY-MM-DD`、`npm run fact-feedback:new`、`npm run reader-retry:new`、`npm run manifest:new -- --spec SPEC.json`、`npm run table:check -- --draft FILE` |
 | **上线核验与收尾** | `npm run verify:web -- --date DATE --deploy OID`、`npm run publish:finish -- --date DATE` |
@@ -179,10 +179,10 @@
 把日期替换为**北京时间当天**：
 
 ```bash
-npm run digest:prepare -- YYYY-MM-DD
+npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 ```
 
-程序依次执行：同步门户远端 → 边界补抓并按已发布页去重 → 关键词预筛与模型筛选 → 封存每篇官方 HTML 与 PDF → 多阶段深度分析、八维评分、九维分类与 Reader 长文写作 → 生成页面并通过三层审查 → 精确差异推送并登记本次不生图。推送完成后，继续确认 GitHub Pages 部署成功并逐页完成网页核验。
+程序依次执行：同步门户远端 → 边界补抓并按已发布页去重 → 关键词预筛与模型筛选 → 封存每篇官方 HTML 与 PDF → 多阶段深度分析、八维评分、九维分类与 Reader 长文写作 → 生成页面并通过三层审查 → 精确差异推送。上例显式等待 GitHub Pages 构建、部署和逐页网页核验，成功后登记不生图并重读状态。省略 `--wait-deploy` 时推送并登记后返回，仍须补齐部署、核验和状态检查。
 
 三条硬边界请提前知晓：
 

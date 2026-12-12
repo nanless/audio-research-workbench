@@ -35,7 +35,7 @@ npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 
 ## 运行前六项检查
 
-开跑前先运行 `npm run doctor -- --offline`（探测 arXiv 加 `--network`；doctor 为只读例外，仍拒 `CODEX_SANDBOX`），逐项核对：
+开跑前先运行 `npm run doctor -- --offline`（探测 arXiv 时把 `--offline` 换成 `--network`，两者互斥；doctor 为只读例外，仍拒 `CODEX_SANDBOX`），逐项核对：
 
 0. `npm run workspace:role -- status`：目录角色须为 `daily` 且真实路径匹配；不符先停，确认后再 `set daily|history [--force]`。
 1. Node 满足 `>=20.18.1 <21 || >=22.3.0`；Python `3.11+` 与 OpenSSL（`scripts/python-runtime.sh` 优先 `.venv`）。

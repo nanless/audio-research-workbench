@@ -188,7 +188,7 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
 ## 运行前体检、运行中状态与错误指引
 
-开跑前运行 `npm run doctor -- --offline` 做只读体检：Node/Python、依赖、`.env` 权限与模型配置、HTTP CONNECT 代理、工作区角色、`data/current`/`data/runtime`/`logs` 占用、博客仓库未提交改动与目标日重叠、账号池冷却情况。默认不联网；加 `--network` 才用项目代理对 arXiv Atom/官方 OAI/RSS 各探测一次，并按 RSS `pubDate` 判断目标日公告是否已生成。任何 ❌ 项会给出可复制的下一条命令并返回非零退出码；命令不写文件、不发模型请求、不打印密钥。
+开跑前运行 `npm run doctor -- --offline` 做只读体检：Node/Python、依赖、`.env` 权限与模型配置、HTTP CONNECT 代理、工作区角色、`data/current`/`data/runtime`/`logs` 占用、博客仓库未提交改动与目标日重叠、账号池冷却情况。默认不联网。将 `--offline` 替换为 `--network`（两者互斥） 才用项目代理对 arXiv Atom/官方 OAI/RSS 各探测一次，并按 RSS `pubDate` 判断目标日公告是否已生成。任何 ❌ 项会给出可复制的下一条命令并返回非零退出码；命令不写文件、不发模型请求、不打印密钥。
 
 运行中用 `npm run digest:status -- --date YYYY-MM-DD --watch`（默认 10 秒刷新，`--interval N` 可调，`--json --watch` 每行一个 JSON）查看阶段、数量、失败列表、最近日志、账号池可用数、本次费用和无进度提示；默认不带 `--watch` 时输出与原来一致。费用按日期聚合 `data/runtime/llm-usage`，不联网、不推算未记录的费用。
 
@@ -241,7 +241,7 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
   核对完整标题时，用结果中的 `file` 找到发布提交里的对应页面文件，读取文件开头声明的 `title`，再按 Hugo 的页面标题规则与记录的网页 `<title>` 比对。汇总与单篇都要覆盖。页面内主标题、规范网址标签或正文需要核验时，从实际网页按各自规则检查。
 
-  默认要求完整页面与部署证据：无 `--deploy`、`--limit` 抽样或部署未成功时标记 partial 并返回非零。`--allow-partial` 只放宽页面/抽样 partial 的退出判断；`--allow-degraded` 只放宽部署不可得或进行中的退出判断，不降低页面与凭证要求，也不把诊断记录升级为完整验收。
+  默认要求完整页面与部署证据：抽样不完整或部署未成功时标记 partial 并返回非零。省略 `--deploy` 时，默认从已绑定凭证选取发布提交。单独传 `--allow-partial` 可能跳过自动选取。需要等待时显式加 `--wait` 并确认有提交号。仅调整等待秒数不会启用等待。**诊断也会写入当天验收路径，可能替换完整记录。** 已有正式验收时，先用 `npm run digest:status -- --date YYYY-MM-DD` 查看，不用抽样覆盖它。`--allow-partial` 只放宽页面/抽样 partial 的退出判断；`--allow-degraded` 只放宽部署不可得或进行中的退出判断，不降低页面与凭证要求，也不把诊断记录升级为完整验收。
 
 ### 解释疑似误报，不改正式结论
 
@@ -266,7 +266,7 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
   - 旧摘要中的 Reader 重试率把修复、未完成或旧字段 `attempt > 1` 的记录合并去重后除以 Reader 请求记录数。成功的修复也计入其中。判断网络问题时，另看传输重试、修复请求、疑似断流和发送前拦截四项。一次修复也可能发生传输重试，不能把各项相加当作失败篇数。
   - 新增的疑似断流统计只看已发出的传输错误，包含明确记录为 `STREAM_300S_CUTOFF` 的请求。模型已返回的输出截断单独处理。旧字段保留原口径，历史记录缺少传输序号时单列未知数。
 - `npm run fact-feedback:new -- --paper <ARXIV_ID> --reader-feedback <TEXT> --reject <CLAIM> --quote <QUOTE> [--core-feedback <TEXT>] [--reject-core <CLAIM>] [--from-review-failure [PATH]] [--out <PATH>] [--dry-run] [--json]`：读取当前日更分析与封存四来源，自动计算并核验全部 SHA，0600 原子生成 `daily-bound-fact-review-v1` 事实反馈文件并输出下一步 `batch` 命令。
-- `npm run reader-retry:new -- (--paper <ARXIV_ID> ... | --all-failed) [--mode auto|base|local|full] [--budget 80000|320000] [--full] [--out <PATH>] [--dry-run] [--json]`：为原额度已耗尽的日更 Reader 失败候选自动校验资格与来源 SHA，0600 原子生成经 `assertGrant` 校验的重试清单（默认预算 `320000`）。
+- `npm run reader-retry:new -- (--paper <ARXIV_ID> ... | --all-failed) [--mode auto|base|local|full] [--budget 80000|320000] [--full] [--out <PATH>] [--dry-run] [--json]`：为原额度已耗尽的日更 Reader 失败候选自动校验资格与来源 SHA，0600 原子生成经 `assertGrant` 校验的重试清单。仅首轮可指定预算（默认 `320000`），已有显式轮时不能再传 `--budget`。先按[相同目标预览](reader-explicit-retry.md)，不要把单篇预览换成全批写入。
 - `npm run blog:activate-fresh -- --run-id UUID [--dry-run]`：历史 fresh 重写启用工具（走 `history` 角色守卫，调用 `scripts/activate-fresh-publication.js` 与 `scripts/publication_activation.py`）。仅接受状态为 `promoted` 的历史 fresh 运行，持运行目录 `.operation` 锁将旧发布状态文件归档，使新正式分析结果可按正常博客三阶段重新生成与推送，中断后可幂等恢复；不生成内容、不请求模型、不写博客，也不改动任何科研状态。
 - `npm run papers:compact` 默认只预览 `data/current/papers.json` 的变化。默认保留近期 14 天的记录，保留全部论文 ID，按条件移除历史摘要、筛选详情和已经核验归档的分析内容。预览节省量未扣除完整备份的占用。
   - 确认要写入时运行 `npm run papers:compact -- --write`。有变更时，程序先在 `data/runtime/papers-compaction/` 保存并核验 gzip 备份和清单，再在账本旁写入 `papers.json.compaction-pending`，原子替换账本并设为 `0600`，核验回执后移除待办文件。

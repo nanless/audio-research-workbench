@@ -4,6 +4,10 @@
 
 This repository maintains three default LLM/API content workflows: daily digests, official conferences, and historical blog updates. Authoritative npm entry points live in root `package.json`, workflow-to-code mappings live in [docs/three-workflows.md](../docs/three-workflows.md) (Chinese), and the complete per-file catalog is auto-generated in [scripts/INDEX.md](INDEX.md) via `node scripts/generate-scripts-index.js`.
 
+## Diagnostics and recovery
+
+Without `--execute`, `npm run recover -- --date YYYY-MM-DD` summarizes saved records. Running `npm run batch -- --refresh-reader-diagnostics` resumes unfinished work and may send paid requests and write results. Preview the same set of papers before creating a new round, keeping earlier drafts and usage records. See the [retry guide](../docs/reader-explicit-retry.md). Sample web checks can replace the saved verification for that date. Check the existing status first.
+
 ## Architecture Layers
 
 | Layer | Entry Points & Adapters | Shared Core |

@@ -20,7 +20,7 @@
 
 以下任一项未通过先停止，不用生产任务测试配置：
 
-1. 运行只读体检 `npm run doctor -- --offline`（探测 arXiv 加 `--network`）；核对 `pwd` 展开后等于 `$HOME/code/github_repos/audio-research-workbench`；确认 `npm run workspace:role -- status` 为 `daily`（历史命令凭本机跨角色开关在此运行，不进废弃工作区）。
+1. 运行只读体检 `npm run doctor -- --offline`（探测 arXiv 时把 `--offline` 换成 `--network`，两者互斥）；核对 `pwd` 展开后等于 `$HOME/code/github_repos/audio-research-workbench`；确认 `npm run workspace:role -- status` 为 `daily`（历史命令凭本机跨角色开关在此运行，不进废弃工作区）。
 2. 确认 Node、Python、依赖与 `.env`（`0600`）正常；主及启用副模型均为 `muse-spark-1.3-contributor`（上限 `xhigh`，默认按阶段分级推理，见[模型与预算](AGENTS.md#模型代理并发与预算)）；Muse 与 arXiv 强制走项目 HTTP CONNECT 代理（Node 握手预算 60 秒）。多账号池默认到期优先（`PD_LLM_ACCOUNT_POOL_STRATEGY=expiry_priority`），可用 `npm run llm:accounts:quota -- sync` 与 `npm run llm:accounts` 核对额度。
 3. 确认真实博客仓库无与目标日期重叠的人工修改；三流程错峰运行并持共享博客锁。
 4. 所有脚本、测试与检查须在沙箱外执行；严禁将 `data/`、`logs/`、`.env`、缓存或密钥纳入 Git。

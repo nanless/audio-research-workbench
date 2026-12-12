@@ -87,10 +87,12 @@ npm run validate:data
 
 ### 选择已有资格允许的恢复入口
 
+只查看已保存问题时用 `npm run recover -- --date YYYY-MM-DD`，不加 `--execute`。报告不保证列全所有失败项。
+
+以下命令按目标选用，不能整块顺序执行。它们可能写入新结果并发起付费请求。刷新诊断仍会续跑未完成项，保留已付费草稿、原调用次数与费用。
 
 ```bash
 npm run deep -- --date YYYY-MM-DD
-# 保留已付费草稿及原调用次数，只更新核验后的修复诊断
 npm run batch -- --refresh-reader-diagnostics
 
 # 仅在原候选额度已耗尽、重试清单已核验且有明确授权时，开启有界付费轮
@@ -231,13 +233,18 @@ npm run fact-feedback:new -- --from-review-failure --paper 2611.12345 --quote "�
 
 如需同步修正核心摘要，可追加 `--core-feedback <TEXT>` 与 `--reject-core <CLAIM>`；支持 `--out <PATH>` 与 `--json`。命令通过校验后会直接打印下一步可复制的 `npm run batch` 命令。
 
-原额度已技术耗尽的日更 Reader 失败候选，用 `npm run reader-retry:new` 自动校验资格、原候选证据与四源 SHA，并按 `0600` 原子生成重试清单（默认写入 `data/runtime/reader-retry-manifests/`，默认输出预留预算 `320000` tokens）：
+原额度已技术耗尽的日更 Reader 失败候选，用 `npm run reader-retry:new` 自动校验资格、原候选证据与四源 SHA，并按 `0600` 原子生成重试清单（默认写入 `data/runtime/reader-retry-manifests/`，首轮默认预留 `320000` tokens）。
+
+先确认目标集合。以下两条预览只选一条，替换示例编号。核对结果后仅去掉同一条命令的 `--dry-run` 写入清单。清单生成不调用模型，随后运行 `batch` 才进入可能付费的分析流程。
 
 ```bash
-# 指定单篇/多篇，或用 --all-failed 覆盖全部未完成失败论文（两者互斥）
-npm run reader-retry:new -- --paper 2611.12345 --mode auto --budget 320000 --dry-run
-npm run reader-retry:new -- --all-failed --mode auto
+# 单篇预览
+npm run reader-retry:new -- --paper 2611.12345 --mode auto --dry-run
+# 仅当目标确为全部未完成失败论文时预览
+npm run reader-retry:new -- --all-failed --mode auto --dry-run
 ```
+
+只有首轮可以指定 `--budget`，已有显式轮时传此选项会被拒绝。局部和全文续轮的预留分别为 96000 和 128000。若已有活跃轮且仍有余额，继续原账，不重新开轮。
 
 `--mode` 支持 `auto`（默认：首次开窗走 `base`，已有显式轮时走父轮 `local`）、`base`、`local`、`full`；`--budget` 支持 `80000` 或 `320000`；首轮要求完整再生加 `--full`（须具备 `complete_failed_draft_no_progress` 证明）。命令同样支持 `--out <PATH>`、`--dry-run`、`--json`，落盘后按提示执行 `npm run batch -- --retry-failed-readers --reader-retry-manifest <PATH>`。
 

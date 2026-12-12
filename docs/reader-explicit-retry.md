@@ -97,13 +97,18 @@ Reader 保存资格与发布校验对术语采用同一窄显示规则：完整�
 
 合法 JSON、已有正文和局部补丁不使用这项处理，摘录也不能作为成功稿采纳。新请求仍受原全文及响应余额限制，源码变化沿正常实现迁移保留旧身份、次数与费用；提示词仍超限时继续停止。
 
-日更中可直接用辅助命令按当前封存四来源与失败候选自动生成并校验重试清单（默认 0600 原子写入 `data/runtime/reader-retry-manifests/`，不调用模型）：
+日更中可直接用辅助命令按当前封存四来源与失败候选自动生成并校验重试清单（默认 0600 原子写入 `data/runtime/reader-retry-manifests/`，不调用模型）。
+
+先确认目标集合。以下两条预览只选一条，替换示例编号。核对结果后仅去掉同一条命令的 `--dry-run` 写入清单。清单生成不调用模型，随后运行 `batch` 才进入可能付费的分析流程。
 
 ```bash
-# 先 --dry-run 核验资格与预算，再去掉 --dry-run 落盘
-npm run reader-retry:new -- --paper 2611.12345 --mode auto --budget 320000 --dry-run
-npm run reader-retry:new -- --all-failed --mode auto
+# 单篇预览
+npm run reader-retry:new -- --paper 2611.12345 --mode auto --dry-run
+# 仅当目标确为全部未完成失败论文时预览
+npm run reader-retry:new -- --all-failed --mode auto --dry-run
 ```
+
+只有首轮可以指定 `--budget`，已有显式轮时传此选项会被拒绝。局部和全文续轮的预留分别为 96000 和 128000。若已有活跃轮且仍有余额，继续原账，不重新开轮。
 
 `--mode` 支持 `auto`（默认：尚无显式轮时生成首轮 `base`，已有显式轮时生成父轮续轮 `local`）、`base`、`local` 与 `full`；`--budget` 支持 `80000` 或 `320000`（默认 `320000`）；首轮完整再生加 `--full`（须满足 `complete_failed_draft_no_progress` 证明）。生成后按提示执行：
 

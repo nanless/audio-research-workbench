@@ -4,6 +4,10 @@
 
 本仓库只维护三条默认 LLM/API 内容生产流程：当天日更、官方会议整理与历史博客更新。权威命令表见根 `package.json`，三流程代码与提示词分工见[三流程对应表](../docs/three-workflows.md)，逐文件清单见由脚本自动维护的 [scripts/INDEX.md](INDEX.md)。
 
+## 诊断与恢复
+
+`npm run recover -- --date YYYY-MM-DD` 不加 `--execute` 时只汇总已有记录。`npm run batch -- --refresh-reader-diagnostics` 会续跑未完成项，可能发起付费请求并写入结果。准备新轮前按[重试说明](../docs/reader-explicit-retry.md)预览相同目标，保留旧稿和原账。网页抽样验收会写当天记录，应先查看已保存的状态。
+
 ## 三流程入口与共享核心
 
 | 职责分层 | 流程入口与适配 | 共享核心 |
