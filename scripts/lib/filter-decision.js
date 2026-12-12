@@ -34,6 +34,60 @@ function extractFilterReason(responseText) {
 }
 
 function parseFilterDecisionDetails(responseText, paperId = '') {
+    const rawResponse = String(responseText || '').trim();
+    const reason = extractFilterReason(rawResponse);
+    const conflict = () => ({ related:null, reason, rawResponse, parseSource:'conflicting_decision_retryable',
+        retryable:true, fallback:true, suggestedRelated:null });
+    const answers = [];
+    const add = (related, parseSource) => answers.push({ related, parseSource });
+    const start = rawResponse.indexOf('{'), end = rawResponse.lastIndexOf('}');
+    let body = rawResponse;
+    if (start >= 0 && end > start) {
+        const fragment = rawResponse.slice(start, end + 1);
+        try {
+            const data = require('./strict-json').strictJson(Buffer.from(fragment), '筛选决定');
+            for (const [key, value] of Object.entries(data)) {
+                if (!/^(decision|related|conclusion)$/i.test(key)) continue;
+                if (!['boolean','string'].includes(typeof value)) return conflict();
+                const field = parseLegacyDecision(JSON.stringify({decision:value}), paperId);
+                if (typeof field.related !== 'boolean' || field.parseSource !== 'json') return conflict();
+                add(field.related, 'json');
+            }
+            body = rawResponse.slice(0,start) + '\n' + rawResponse.slice(end+1);
+        } catch {
+            if (/"(?:decision|related|conclusion)"\s*:/i.test(fragment)) return conflict();
+        }
+    }
+    // Only labels at the start of a line qualify. A wrapped negative remains one value.
+    const lines = body.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    let lastConclusionEnd = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (!/^(?:结论|判断|是否相关|conclusion|judgment|related)\s*[:：]/i.test(lines[i])) continue;
+        if (/^(?:not|non|no|un)$/i.test(lines[i-1]) && /^related/i.test(lines[i])) continue;
+        let label = lines[i];
+        if (/[:：]$/.test(label) && lines[i+1]) label += ' ' + lines[++i];
+        if (/[:：]\s*(?:not|non|un)$/i.test(label) && /^related\b/i.test(lines[i+1] || '')) label += ' ' + lines[++i];
+        if (/(?:结论|判断|是否相关|conclusion|judgment|related)\s*[:：]/i.test(label.slice(label.search(/[:：]/)+1))) return conflict();
+        const result = parseLegacyDecision(label, paperId);
+        if (result.parseSource !== 'conclusion_line') return conflict();
+        lastConclusionEnd = i;
+        add(result.related, 'conclusion_line');
+    }
+    if (lastConclusionEnd < lines.length - 1 && !/^(?:not|non|no|un)$/i.test(lines.at(-2))) {
+        const last = parseLegacyDecision(lines.at(-1), paperId);
+        if (last.parseSource === 'last_line') add(last.related, 'last_line');
+    }
+    if (answers.length) {
+        if (answers.some(a => a.related !== answers[0].related)) return conflict();
+        return { ...answers[0], reason, rawResponse };
+    }
+    const mentions = rawResponse.replace(/不相关|非相关|无关|\b(?:(?:not|non)[\s_-]+related|un[\s_-]*related)\b/ig, '');
+    if (mentions !== rawResponse && /相关|\brelated\b/i.test(mentions)) return conflict();
+    const fallback = parseLegacyDecision(rawResponse, paperId);
+    return fallback.retryable ? fallback : conflict();
+}
+
+function parseLegacyDecision(responseText, paperId = '') {
     const rawText = String(responseText || '').trim();
     const answer = rawText.toLowerCase();
     const reason = extractFilterReason(responseText);
@@ -96,7 +150,6 @@ function parseFilterDecisionDetails(responseText, paperId = '') {
     }
 
     // 无法可靠解析时保留为可重试状态，不得作为正式相关结论进入缓存。
-    console.log(`[filter] 无法判断 ${paperId}: "${answer.substring(0, 50)}" → 标记为待重试`);
     return makeRetryable('fallback_retryable');
 }
 

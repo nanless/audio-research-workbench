@@ -199,6 +199,7 @@ async function fetchCategoryPrefix(categoryId, boundary, existingIds, options = 
                     health.continuity.encounters.push({ arxivId: id, published: paper.published });
                     Object.assign(health.provider.continuity, { status: 'verified', matchedIds: [id], encounterVerified: true });
                 }
+                if (published >= since && published <= until && old.has(id)) options.onPublished?.(paper, categoryId);
                 if (published >= since && published <= until && !old.has(id)) papers.push(paper);
             }
             prefix.pages.push(proof); start += page.entries.length;
@@ -411,7 +412,7 @@ async function fetchDailyArxivCategory(categoryId, boundary, existingIds, option
         try {
             evidenceDir = options.createOaiEvidenceDir?.();
             const result = await require('./daily-arxiv-oai-source').fetchDailyOaiCategory(categoryId, boundary, existingIds,
-                { evidenceDir, requestScheduler: options.requestScheduler, triggerFailure,
+                { evidenceDir, requestScheduler: options.requestScheduler, onPublished: options.onPublished, triggerFailure,
                     announcementEvidence: options.announcementEvidence });
             returnedHealth = result._sourceHealth;
             if (previousFailure) writeOaiContinuationAnchor(returnedHealth, previousFailure, boundary, categoryId, existingIds);

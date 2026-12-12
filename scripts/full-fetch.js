@@ -5,6 +5,7 @@ if (require.main === module) {
 }
 const { setupScriptLogging, writeStageSummary } = require('./log-setup');
 const { printErrorGuidance, redactSensitive } = require('./lib/error-guidance.js');
+const { filterCounts } = require('./lib/daily-filter-counts');
 const sourceAcquisitionPolicy = require('./lib/source-acquisition-policy.js');
 
 // 顶层 catch 需要知道失败发生在哪个阶段，以及该阶段的批次日期与起始时间。
@@ -1018,14 +1019,10 @@ function writeFilterArtifacts({
 }) {
     const timestamp = stats.batchStartedAt || getBeijingISOString();
     const coverage = validateFilterDecisionCoverage(allPapersFiltered, filterDecisions);
-    const keywordRejected = Object.values(filterDecisions || {})
-        .filter(decision => decision?.parseSource === 'keyword_prefilter').length;
     const keywordStats = {
         keywordPrefilterEnabled: Config.FILTER_CONFIG.keywordPrefilterEnabled,
         keywordPrefilterProfile: KEYWORD_PREFILTER_PROFILE,
-        keywordRejected,
-        llmCandidates: Math.max(0, coverage.totalCandidates - keywordRejected),
-        llmDecided: Math.max(0, coverage.decided - keywordRejected)
+        ...filterCounts(coverage.totalCandidates, filterDecisions, stats.filterReuseCount ?? null)
     };
     if (complete && !coverage.complete) {
         throw new Error(`筛选决策覆盖不完整，禁止标记 complete：明确决定 ${coverage.decided}/${coverage.totalCandidates}，待重试/缺失 ${coverage.missingIds.join(', ') || '无'}`);
@@ -1107,6 +1104,7 @@ async function resumeFilterStage({
         useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
         pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
         initialDecisions: filterDecisions,
+        filterBatchId: baseFilterStats.batchId,
         decisionMetadata: { filterModel, filterPromptHash, batchDate: today },
         onBatchComplete: async ({ results, decisions, retryableDecisions }) => {
             filterDecisions = decisions;
@@ -1129,6 +1127,7 @@ async function resumeFilterStage({
     });
 
     const filterRunStats = filtered._filterStats || validateFilterDecisionCoverage(allPapersFiltered, filterDecisions);
+    baseFilterStats.filterReuseCount = filterRunStats.reused ?? null;
     if (!filterRunStats.complete) {
         writeFilterArtifacts({
             allPapers,
@@ -1186,9 +1185,7 @@ async function resumeFilterStage({
             ...baseFilterStats,
             keywordPrefilterEnabled: Config.FILTER_CONFIG.keywordPrefilterEnabled,
             keywordPrefilterProfile: KEYWORD_PREFILTER_PROFILE,
-            keywordRejected: Object.values(filterDecisions).filter(decision => decision?.parseSource === 'keyword_prefilter').length,
-            llmCandidates: allPapersFiltered.length - Object.values(filterDecisions).filter(decision => decision?.parseSource === 'keyword_prefilter').length,
-            llmDecided: Object.values(filterDecisions).filter(decision => decision?.parseSource !== 'keyword_prefilter').length,
+            ...filterCounts(allPapersFiltered.length, filterDecisions, filterRunStats.reused ?? null),
             afterBlogSkip: allPapersFiltered.length,
             afterFilter: filtered.length,
             afterArchiveSkip: filteredNew.length,
@@ -1672,7 +1669,7 @@ function prepareExplicitRefilter(today, expected, request) {
     pending.stats = { ...original.stats, complete: false, decided: pendingCoverage.decided,
         related: definitiveDecisions.filter(decision => decision.related === true).length,
         retryable: Object.keys(pending.retryableDecisions).length,
-        llmDecided: definitiveDecisions.filter(decision => decision.parseSource !== 'keyword_prefilter').length };
+        ...filterCounts(raw.papers.length, definitiveDecisions) };
     writeFileAtomic(FILTER_DECISIONS_FILE, JSON.stringify(pending, null, 2));
     return { ...loaded, decisionsData: pending,
         coverage: validateFilterDecisionCoverage(raw.papers, initialDecisions), audit, auditFile };
@@ -1834,6 +1831,8 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
     const blogRepo = Config.PUBLISH_CONFIG.blogRepo;
     const publishedIds = refreshCommittedPublishedPaperIds(blogRepo);
     // 库内见过或分析过不等于已发布；补更只排除正式提交的独立论文页。
+    const fetchDiagnostics = require('./lib/daily-fetch-diagnostics');
+    const revisions = fetchDiagnostics.watchPublished(publishedIds.publishedVersions);
     const historicalDedupIds = Array.from(publishedIds).sort();
     const existingIds = new Set(historicalDedupIds);
     const historicalExistingIds = new Set(historicalDedupIds);
@@ -2125,6 +2124,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
                             {
                                 requestScheduler: arxivRequestScheduler,
                                 strategyState: arxivStrategyState,
+                                onPublished: revisions.observe,
                                 officialOaiRecovery: options.officialOaiRecovery === true,
                                 announcementEvidence: announcementRestart?.announcements.get(category.id),
                                 triggerFailure: cachedCategory?.status === 'failed' ? cachedCategory.health : undefined,
@@ -2207,6 +2207,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
                     return { reused: true, papers: cachedHf.papers, health: cachedHf.health };
                 }
                 const fetched = await fetchHuggingFacePapers(historicalExistingIds, {
+                    onPublished: revisions.observe,
                     days: Config.HUGGINGFACE_CONFIG.defaultDays,
                     minUpvotes: Config.HUGGINGFACE_CONFIG.defaultMinUpvotes,
                     fetchedAt: batchStartedAt,
@@ -2357,7 +2358,8 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
                 arxivOnly,
                 hfOnly,
                 both,
-                zeroCandidates: zeroCandidateGate.zeroCandidates
+                zeroCandidates: zeroCandidateGate.zeroCandidates,
+                fetchDiagnostics: fetchDiagnostics.diagnose(fetchCheckpoint, allPapersFiltered, revisions.rows())
             },
             sourceHealth,
             papers: allPapersFiltered
@@ -2411,6 +2413,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
             pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
             initialDecisions: filterDecisions,
+            filterBatchId: batchId,
             decisionMetadata: {
                 filterModel,
                 filterPromptHash,
@@ -2435,6 +2438,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             }
         });
         const filterRunStats = filtered._filterStats || validateFilterDecisionCoverage(allPapersFiltered, filterDecisions);
+        baseFilterStats.filterReuseCount = filterRunStats.reused ?? null;
         if (!filterRunStats.complete) {
             writeFilterArtifacts({
                 allPapers,
@@ -2505,9 +2509,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
                 ...baseFilterStats,
                 keywordPrefilterEnabled: Config.FILTER_CONFIG.keywordPrefilterEnabled,
                 keywordPrefilterProfile: KEYWORD_PREFILTER_PROFILE,
-                keywordRejected: Object.values(filterDecisions).filter(decision => decision?.parseSource === 'keyword_prefilter').length,
-                llmCandidates: allPapersFiltered.length - Object.values(filterDecisions).filter(decision => decision?.parseSource === 'keyword_prefilter').length,
-                llmDecided: Object.values(filterDecisions).filter(decision => decision?.parseSource !== 'keyword_prefilter').length,
+                ...filterCounts(allPapersFiltered.length, filterDecisions, filterRunStats.reused ?? null),
                 afterBlogSkip: allPapersFiltered.length,
                 afterFilter: filtered.length,
                 afterArchiveSkip: filteredNew.length,
@@ -2570,7 +2572,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
     // 官方 HTML 与 PDF，之后才进入 LLM 各阶段。旧的分析结果即使当时成功过也不能直接
     // 复用，必须能对上这一天的 PDF/TXT 清单。
     let dailySourcePlan = filteredNew.length ? dailyFreshSources.createDailyFreshSourcePlan({
-        batchDate: today, batchId, papers: filteredNew
+        batchDate: today, batchId, papers: filteredNew, bindCandidateVersions: true
     }) : null;
     const dailyFreshSourceRun = dailySourcePlan
         ? dailyFreshSources.dailyFreshSourceReference(dailySourcePlan) : null;

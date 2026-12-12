@@ -888,6 +888,7 @@ async function fetchHuggingFacePapers(existingIds = new Set(), options = {}) {
     if (existingIds.size > 0) {
         const before = papers.length;
         const dupPapers = papers.filter(p => existingIds.has(normalizedId(p.paper_id)));
+        for (const paper of dupPapers) options.onPublished?.(paper, 'huggingface');
         const newPapers = papers.filter(p => !existingIds.has(normalizedId(p.paper_id)));
 
         // 详细打印被去重的论文

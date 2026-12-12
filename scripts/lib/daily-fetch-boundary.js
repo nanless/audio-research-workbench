@@ -529,7 +529,8 @@ function readCommittedPublishedPaperIds(blogRepo) {
     });
     const head = git('rev-parse', '--verify', 'refs/remotes/origin/main^{commit}').toString().trim();
     git('merge-base', '--is-ancestor', head, 'HEAD');
-    const ids = new Set(); let skippedLegacyPages = 0;
+    const ids = new Set(), publishedVersions = new Map();
+    let skippedLegacyPages = 0;
     const names = git('ls-tree', '-r', '--name-only', head).toString().split('\n').filter(p => /^content\/posts\/.*\.md$/.test(p));
     // 用单次 git cat-file --batch 替代逐篇 git show（9,000+ 篇文章时省去 9,000+ 次子进程派生）。
     const BATCH_CHUNK = 1000;
@@ -561,10 +562,17 @@ function readCommittedPublishedPaperIds(blogRepo) {
                 || !/^paper_digest_arxiv_id:/m.test(block)) { skippedLegacyPages++; continue; }
             const metadata = frontmatter(bytes);
             if (metadata.paper_digest_pipeline_owned === true && metadata.paper_digest_page_type === 'paper' && metadata.draft === false) {
-                const id = normalizedId(metadata.paper_digest_arxiv_id); if (/^\d{4}\.\d{4,5}$/.test(id)) ids.add(id);
+                const id = normalizedId(metadata.paper_digest_arxiv_id);
+                if (/^\d{4}\.\d{4,5}$/.test(id)) {
+                    ids.add(id);
+                    const version = String(metadata.paper_digest_arxiv_version || '');
+                    if (/^[1-9]\d*$/.test(version) && metadata.paper_digest_arxiv_versioned_id === id + 'v' + version
+                        && BigInt(version) > BigInt(publishedVersions.get(id) || '0')) publishedVersions.set(id, version);
+                }
             }
         }
     }
+    Object.defineProperty(ids, 'publishedVersions', { value: publishedVersions });
     Object.defineProperty(ids, 'skippedLegacyPages', { value: skippedLegacyPages });
     return ids;
 }

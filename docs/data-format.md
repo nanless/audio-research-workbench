@@ -45,9 +45,9 @@ Node 与 Python 使用同一目录锁和原子写入方式；锁只覆盖账号�
 
 ### `fetch-checkpoint.json`
 
-当前补抓使用 `fetchSourceFormat` 声明 `daily-fetch-source` 及其结构指纹，并保存 `coverageStrategy: previous-digest-window`、`pageSize: 100` 和完整 `fetchBoundary`。它绑定上次已发布日期、固定 `since`/`until` 与身份 SHA；七类 arXiv 和 HuggingFace 均须提供对应窗口的完整覆盖证明。续跑须以原 `until` 重新解析远端已发布基线并核对全部身份，不能移动终点后拼接旧检查点。旧记录只有在保存了完整边界和逐源证明时，才能按原格式复验为完整抓取。更早的记录仍可保留用于查阅。
+当前补抓使用 `fetchSourceFormat` 声明 `daily-fetch-source` 及其结构指纹，并保存 `coverageStrategy: previous-digest-window`、`pageSize: 100` 和完整 `fetchBoundary`。它绑定上次已发布日期、固定 `since`/`until` 与身份 SHA；本批要求的全部 arXiv 类别和 Hugging Face 均须提供对应窗口的完整覆盖证明。续跑须以原 `until` 重新解析远端已发布基线并核对全部身份，不能移动终点后拼接旧检查点。旧记录只有在保存了完整边界和逐源证明时，才能按原格式复验为完整抓取。更早的记录仍可保留用于查阅。
 
-按 arXiv 类别和 HuggingFace 保存 `status`、`papers`、`papersCount`、`papersSha256`、`health` 及恢复信息，并用 `fetchSourcesSha256` 汇总核对；`categoryOrder` 必须完整覆盖当前七个 arXiv 类别，`historicalDedupIds` 是无重复字符串数组。某一来源损坏只使该来源的记录失效；新筛选和筛选续跑都须先确认全部必需来源完整。未完成的来源不能进入付费筛选或分析，已有记录仍保留供恢复。仅有完整窗口的抓取检查点、尚缺原始候选时，数据校验会报告批次未完整；同日抓取仍可按核验后的检查点恢复。
+按 arXiv 类别和 HuggingFace 保存 `status`、`papers`、`papersCount`、`papersSha256`、`health` 及恢复信息，并用 `fetchSourcesSha256` 汇总核对；新批的 `categoryOrder` 必须完整覆盖当前九个 arXiv 类别（七个基础类加 cs.CV 和 cs.HC），旧批按原完整类别集合核验，`historicalDedupIds` 是无重复字符串数组。某一来源损坏只使该来源的记录失效；新筛选和筛选续跑都须先确认全部必需来源完整。未完成的来源不能进入付费筛选或分析，已有记录仍保留供恢复。仅有完整窗口的抓取检查点、尚缺原始候选时，数据校验会报告批次未完整；同日抓取仍可按核验后的检查点恢复。
 
 更早的整数版本头（如 `sourceContractVersion: 7`）按原登记只读兼容。抓取来源协议升级会改变整个 `candidateFingerprint`，所以旧协议版本的抓取检查点整体不能复用，与同一协议下仅某个来源损坏的处理不同。目标日期仍为北京时间当天时，重新运行同一日更入口可以重新抓取；历史日期不能从抓取阶段续跑，须使用受控历史维护流程。升级不改写或重签已有运行数据；条目格式完整也不等于全文真实性已经核验。
 
@@ -57,15 +57,52 @@ Node 与 Python 使用同一目录锁和原子写入方式；锁只覆盖账号�
 
 根对象为 `{ stats, sourceHealth, papers }`。`stats` 还必须包含 `beforeBlogSkip`、`afterBlogSkip`、`skippedFromBlog`、`arxivOnly`、`hfOnly`、`both`，且 `afterBlogSkip` 等于 `papers` 数量、`beforeBlogSkip` 等于 `arxivOnly + hfOnly + both`；`rawPapersSha256` 与 `papers` 内容一致。`stats.zeroCandidates` 表示本批进入筛选的候选是否为 0：来源全部正常、但候选数为 0 时为 `true`，程序在付费筛选前停止，只有确认当天确实没有新论文并显式加 `--allow-empty-daily` 重跑才继续，见[零候选停止](daily-fetch-boundary.md#zero-candidates)。放行后该批仍会正常写完成的分析结果；生成阶段据此只产出“今日没有新论文”汇总页，没有单篇页和论文图片。
 
+新抓取的 `stats.fetchDiagnostics` 不参与入选判断。`sources` 列来源、时间字段和见证情况，`crossListed` 列跨类命中，`differences` 列双源摘要压平空白后仍不同的编号、两份哈希和采用理由。`observedPublishedOnly` 仅列抓取时实际看见、因已发表而未入池且有候选版号的待核项，区分有更新与原页版号未知。缓存续跑或来源未返回时可能没有这项观察，不能据空数组推断全部论文都未更新。见[窗口与去重诊断](daily-fetch-boundary.md#从来源记录查到候选)。
+
 ### `filter-decisions.json`
 
-按规范论文 ID 保存模型或关键词预筛的决定、理由、原始响应、解析方式、输入 SHA 和配置指纹。根对象为 `{ decisions, stats }`，并保存 `filterModel`、`filterPromptHash`、`filterConfigFingerprint` 和 `rawPapersSha256`；逐篇决定必须有布尔 `related` 和 `inputSha256`，`retryable`/`fallback` 为真会被数据校验拒绝。`filter-decision` 的合同和结构指纹计入本批筛选配置身份；解析规则变化会使旧决定失效。模型、提示词、协议或关键词规则变化时须重新筛选；仍完整有效的候选数据不必重新抓取。
+按规范论文 ID 保存模型或关键词预筛的决定、理由、原始响应、解析方式、输入 SHA 和配置指纹。根对象包含 `decisions`、`retryableDecisions` 和 `stats`，并保存 `filterModel`、`filterPromptHash`、`filterConfigFingerprint` 和 `rawPapersSha256`；逐篇决定必须有布尔 `related` 和 `inputSha256`，`retryable`/`fallback` 为真会被数据校验拒绝。`filter-decision` 的合同和结构指纹计入本批筛选配置身份；解析规则变化会使旧决定失效。同日续跑时，模型、模板、协议或规则指纹不匹配的决定不能冒充当前决定。仍有效的候选数据不必重新抓取，历史记录按原声明核验。
 
 官方 PDF 在全部候选地址上都返回 404 时，筛选阶段可写一条跳过记录，避免整批停在这一篇：字段为 `related: false`、`retryable: false`、`fallback: false`、`parseSource: official_pdf_404_skipped`、`errorCode: ARXIV_PDF_NOT_FOUND`、`errorStatus: 404`，并保留原始 `error`、`reason`、`decidedAt` 和输入 SHA；该记录不带 `filterScopeEvidence`。`error` 不逐字比对，只要求是含本论文规范化编号的非空文本；新记录另写入 `arxivId`，旧记录可缺。它只说明这篇取不到官方来源，不是“论文不相关”的模型结论；读取时须逐字段核验，跳过项不进入后续正常筛选与分析集合。
 
-仅命中泛多模态词、未明确声音模态的候选会交给模型判断，并在任何付费筛选请求前取得全部这类候选的官方材料；取得或核验失败时停止，已保存的完整材料可核验后复用。日更叠层 `scripts/lib/daily-filter-prefilter.js` 会先在剔除 References 尾节后的官方正文上检查音频锚点：若整篇非参考文献正文零音频锚点且不属于 `eess.AS`/`cs.SD`，则以 `parseSource: scope_body_audio_anchor_prefilter` 零模型请求确定性排除并保留四文件来源证明。摘要达到80字只满足本地预筛的长度条件，不证明它列全了论文模态。人工流程不因此新增联网。`filterScopeEvidence` 保存四个来源文件的核验信息、选取的实际原文和内容 SHA；这份证据也进入决定的输入 SHA。恢复和数据校验会重新读取核验，不能只信保存的 SHA 字段。材料只帮助模型判断实际输入、输出和评测模态，不直接把论文标为相关，也不改写原始候选。
+抓取来源完整后，日更先按撤稿声明、类别、题名、摘要和多义词等规则分流。需要补证的论文先取得自己的官方材料，其余就绪论文可并行送判。关闭 `PD_FILTER_PIPELINE_SCOPE` 才会先等齐全部取证。取证失败停止继续派发，但不撤销已发请求。详见[筛选阶段的官方全文](daily-fetch-boundary.md#脚本怎样处理筛选阶段的官方全文)。
+
+正文规则在非参考文献全文查找声音线索。核心音频类或去首尾空白后不足 4,000 个 JavaScript 字符串长度单位的正文不会因缺线索直接排除。其他需要取证且在此规则生效范围内的候选，正文没有强线索时可记为 `scope_body_audio_anchor_prefilter`。模型只读实际选段。决定中的 `filterScopeEvidence` 绑定筛选用的四份来源文件和选段，参与输入哈希；恢复时重验原文件，不可直接拿来作正式首次封存。
 
 范围证据的片段端点和字符预算不得切断数学字母等补充平面 Unicode 字符。当前 `official-modality-scope`（结构指纹 `94541e58…`）采用 `selectionProfile: codepoint-safe-excerpt-v2`（上限 30,000 字符：10K 开头 + 最多 9 个聚类强锚点窗 + 4 个结构窗，最坏约 28,741 ≤ 30,000 字符，数学保证不裁丢已选锚点窗），并由真实片段重算输入 SHA。旧 120,000 字符的 `codepoint-safe-excerpt` 与 `unchanged-excerpt` 记录保持只读冷核兼容，已有筛选决定按原记录格式复验并保留原输入指纹。官方来源原字节、原决定、请求及费用不因截取修复而改签或清零。
+
+#### 如何复算筛选漏斗
+
+先核对批次和候选编号，再读 `filter-decisions.json` 的 `stats.filterBreakdown`。各项以当批论文为单位。同一编号跨批出现时各算一次。除最后一行外，各行合计应等于候选数。
+
+| 字段 | 如何理解 |
+|---|---|
+| `keyword` | 题摘与日更追加规则排除，含明确撤稿 |
+| `body` | 正文没有强声音线索，未请求筛选模型 |
+| `pdf404` | 筛选时官方 PDF 全地址 404，未判断相关性 |
+| `modelAccept`、`modelReject` | 有明确结构化判断的模型正、负例，含有效格式修复 |
+| `other` | 不能归入以上路径的明确决定，例如旧人工判断 |
+| `pending` | 尚无明确决定，含待重试；勿另加 `stats.retryable` |
+| `reused` | 本轮复用的既有决定数，已在对应类别内；未知为 null，不能再加一次 |
+
+旧字段 `llmCandidates` 等于候选数减题摘排除，`llmDecided` 等于明确决定数减题摘排除。两者都可能含正文排除或 404。没有新分层时按 `parseSource` 和布尔决定复算，不能把旧字段直接当请求数。2026-12-11 保存的 1,311 个候选中，题摘排除 1,153，正文排除 47，模型拒绝 57、入选 54。旧 `llmDecided` 为 158，模型决定只有 111。
+
+请求次数另从用量主账按 `eventId` 配对。新日更用 `filterBatchId` 关联批次，`unitId` 关联同篇原判与修复，`contentAttempt` 的 1 和 2 分别标识原判和格式修复，`transportAttempt` 标识一次调用内的传输尝试。重复事件、传输前阻断、缺终态、缺尝试序号分开核对；旧记录不猜补。没有模型请求也可能复用已有决定，传输重试也可能只产生一条决定。可用 `npm run usage:report -- --date 2026-12-11 --stage dailyFilter` 查看 `filterTransports`。其中 `sent` 统计已配对且有发送记录的终态，按终态日期计算，`pending` 是缺终态的请求，`missingAttempt` 是已配对但尝试序号未知的子集。日期范围可能含多个运行，不等同单批费用。结论字段相互冲突时保留未决，不能按字段顺序取首项。只有单一倾向的非结构化回答才尝试格式修复，修复反转原倾向不能直接采用。
+
+#### 如何独立复核范围
+
+[范围复核工具](../scripts/audit-filter-scope.js)只读核对固定样本，不更改筛选缓存、不补抓全文、不请求模型。先按[样本清单](../tests/fixtures/filter-scope/cases.json)核对日期及原输入摘要。以下为仓库根目录下的 Bash 示例。若最后一批已经轮换，将该目录改为同批的实际归档目录；不能用其他日期替代。
+
+```bash
+batches=(data/archive/2026-12-{01,02,03,04,07,08,09} data/current)
+npm run audit:filter-scope -- anonymous "${batches[@]}"
+npm run audit:filter-scope -- compare review-1.json review-2.json "${batches[@]}"
+```
+
+1. 主持人只分发 `anonymous` 输出的 `packets` 和空白 `form`，两位评审人独立填写。54 条按批次与编号区分，题名相同也要逐条判断。材料隐藏原结论、编号、直接链接及题头署名，保留题名和研究内容，不能保证完全不可识别。`blind` 只隐藏判断，保留未脱敏原文。
+2. 每人交回一份表对象，顶层 `reviewer` 填不同代号，`rows` 中保留所有 `token`。每条用 `input`、`variable`、`metric`、`evidence` 记录实际材料、改变的变量、计分目标和原句依据，`verdict` 只填 `include`、`exclude` 或 `uncertain`。缺证要写明缺什么。
+3. 主持人收到两表后执行 `compare`。不同判定或任一未定均标为 `needsAdjudication`，再按封存原文裁决。程序能检查代号、覆盖和分歧，不能证明评审相互独立。
+4. 另用 `diagnose` 代替 `anonymous` 模拟组合线索分流。只给主持人看。新增取证及送判数是建议量，缺少全文时保留待核，不计为已救回。定向样本不能估计全库误收率或漏选率。盲核不直接修改提示词或放行任何论文。
 
 ### `filtered-papers.json`
 
@@ -94,7 +131,21 @@ Node 与 Python 使用同一目录锁和原子写入方式；锁只覆盖账号�
 
 这些文件是保留的论文来源，不是随日期轮换的缓存。图片字节、base64、缓存路径和临时文件名不得写入这组文件。来源引用、获取序号、清单及快照 SHA 须共同匹配，不能只补一个 SHA 字段让旧结果看起来符合要求。
 
-当前无版本号的官方 PDF 确认返回 HTTP 404 后，获取器才可尝试同一论文的官方历史版本。`source-runtime.json.sourceVersion` 按已登记的历史版本来源格式记录实际选中的 `selectedSourceId`、PDF 地址、当前 PDF 的 404、固定警告和身份 SHA。文本必须从选中的 PDF 提取；普通当前 PDF 不携带这条历史版本记录。Node 与 Python 都检查这些条件，而不只比较文件哈希。
+### 如何核对锁定版本与旧回退
+
+新日更由 `full-fetch.js` 创建锁版运行。`run.json` 的 `sourceExpectations[基础编号].candidateId` 保留候选原编号，可能不带版号。实际修订版从 `source-runtime.json` 的 `versionEvidence.resolvedId` 读取。该对象以 `daily-version-evidence` 登记，含候选编号、HTML 自身声明 `htmlId`、PDF 首页与 XMP 标识及请求和返回地址。其字节通过清单的 `runtimeMetadata.responseSha256` 绑定。目录名、去重键和锁仍用基础编号。
+
+明确指定版本的成功直取无需伪造一次 404。缺候选版号时保留原值，必须能从实际 PDF 唯一确认版号。若 HTML 自身没有版号证明，可从已确认版本的 PDF 提取正文。显式冲突、缺少可用 PDF 版号或四件不完整时停止，不能借旧版记录回退放行。发布时分别核对原文链接和四份引用附件。只换页头不会修复来源不一致。
+
+在仓库根执行以下只读核查，可重复传 `--date`。需要对应本地批次、来源运行、生成清单、审查回执和门户仓库的发布提交对象。
+
+```bash
+npm run audit:daily-source-versions -- --data data --portal ../audio-research-portal --date 2026-12-11
+```
+
+逐篇检查标准输出的 JSON，汇总见标准错误。退出码 0 表示本次对账相符，1 表示有冲突或未知，2 表示完整性故障。HTML 自身声明另看 `htmlStatus`，不能把图片地址当作整篇版号。旧候选或旧页面缺号时，即使 PDF 有明确版本，三方比较仍可能为未知。对账不证明在线部署，也不能授权重发。
+
+旧运行仍按原格式核验。对原有的历史回退路径，当前无版本号的官方 PDF 确认返回 HTTP 404 后，获取器才可尝试同一论文的官方历史版本。`source-runtime.json.sourceVersion` 按已登记的历史版本来源格式记录实际选中的 `selectedSourceId`、PDF 地址、当前 PDF 的 404、固定警告和身份 SHA。文本必须从选中的 PDF 提取；普通当前 PDF 不携带这条历史版本记录。Node 与 Python 都检查这些条件，而不只比较文件哈希。
 
 论文的 `sourceVersion` 须与保存记录一致，两处来源记录中的 `sourceVersionIdentitySha256` 也须匹配。缺少该绑定的旧历史版本分析必须重新分析，不能在旧成功记录上补写证明。普通来源不增加这些可选字段；传递标题或版本说明也不改变既有来源快照字段、顺序和 SHA 的计算方式。
 
@@ -113,6 +164,22 @@ Reader 子阶段的 `reviewFeedbackSha256` 对应实际签发时父包与子包�
 已签名日更 Reader 的 `daily-reader-signed-fact-correction` 记录保存完整当前 `parentPaper`、四源和退休付费稿身份，以及受拒原句内的精确范围补丁；真实旧人工修正按 `operatorHistory` 逐项重放。原 API 阶段和次数不变，新阶段明确记为零新请求的 operator。正文、计划及图注由正常装配器派生；不直接写成功标记，完整规则见[签名稿修正](reader-explicit-retry.md#已签稿的事实修正)。
 
 解读失败候选只供恢复，不能作为成功分析或发布依据。新版表格数量诊断使用 `code=reader_table_count_insufficient`、`requiredCount` 和 `actualCount`。计数必须是安全整数，满足 `requiredCount >= 1`、`0 <= actualCount < requiredCount`；带该错误代码却缺少有效计数时，不得从说明文字补出计数。`diagnosticOnly: true` 的记录仅供参考，不触发修复动作。旧保存诊断只由限定的兼容读取处理，不能让新的自然语言报错决定修复动作。通用草稿哈希及已有恢复身份的计算规则不变。
+
+## 同一研究的不同来源与多场展示
+
+跨入口核对使用[研究关联工具](../scripts/audit-research-links.js)。在仓库根传数据根目录、门户独立页目录和已完成的会议筛选 UUID，以下是本地 Interspeech 2026 记录示例。工具直接读取本地文件，不调用筛选、模型或发布入口。
+
+```bash
+node scripts/audit-research-links.js data ../audio-research-portal/content/posts 020e3ebc-2d74-4364-a34a-694da1a55418
+```
+
+先看 `dailyBatches`、`skipped`、`total` 和 `uniqueDaily`，分清完整批次、排除的未完成批次、决定条数和不同编号。再看题名规范化、作者顺序相同和双方入选的数量。输出的研究计数只覆盖匹配记录。当前用本地门户工作树反查，不能替代对应发布提交或上线证明。改题、未归档日期和缺少对应证据目录的会议可能无法核对。
+
+题名或作者一致只生成候选。需要统计确认后的研究数时，第四个参数传入人工处置 JSON 文件。用 `evidenceSha256` 作键，值是依次追加的记录数组。每条填写同一 `evidenceSha256`、`reviewer`、`reason`、`action` 和 `previous`。首次确认用 `confirm` 和 null，撤销用 `revoke` 和上一条的规范摘要，重新确认也要接续上一条。摘要算法见 [research-links.js](../scripts/lib/research-links.js) 的 `digest`。关联不合并来源、费用、版本得分和发布地址，不能跨入口复用已付分析。
+
+同届多场展示还有更严格的条件。当前只为 ECCV 2026 实现[活动分组](../scripts/lib/conference-activities.js)。在现有 `npm run conference:discover -- --dry-run` 的完整参数上查看 `activityGroups`，核对官方 PDF 字节摘要、论文题名、作者顺序、官方地址和海报与其他展示的关系。没有复核表时保留全部活动。再次预演时追加 `--activity-review` 和复核表绝对路径，使用该组自己的证据摘要和上述处置格式。确认后检查 `analysisMembers` 和 `activityPlan.activities` 的逐项映射。正式写入仍走原发现流程和独占输出要求，不能修改已签发清单。
+
+已确认组用海报身份承接一次分析，发现目录仍保留每条展示的原始索引、地址和代表身份。筛选、暂存与导入按同一个目录摘要复核。存量清单按旧记录读取，撤销后需重新发现和核验，不得拆开原任务自动重复派发。
 
 ## 会议独立追加窗口
 

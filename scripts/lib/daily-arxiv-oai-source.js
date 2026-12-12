@@ -262,7 +262,7 @@ function checkPage(page, prefix, categoryId, boundary, token, seen, previousResp
     }
 }
 
-function mergeStreams(raw, normal, categoryId, boundary, existingIds) {
+function mergeStreams(raw, normal, categoryId, boundary, existingIds, onPublished) {
     if (!same([...raw.keys()].sort(), [...normal.keys()].sort())) throw new Error('OAI formats have different complete member sets');
     const witness = validateBoundary(categoryId, boundary), old = new Set(existingIds), papers = [];
     let witnessEncounter = null;
@@ -300,6 +300,9 @@ function mergeStreams(raw, normal, categoryId, boundary, existingIds) {
         if (witness?.status === 'expected' && id === witness.arxivId) {
             if (Date.parse(published) !== Date.parse(witness.published)) throw new Error('OAI original witness publication changed');
             witnessEncounter = { arxivId: id, published };
+        }
+        if (Date.parse(published) >= Date.parse(boundary.since) && Date.parse(published) <= Date.parse(boundary.until) && old.has(id)) {
+            onPublished?.({ arxivId: id + 'v' + versions.length }, categoryId);
         }
         if (Date.parse(published) >= Date.parse(boundary.since) && Date.parse(published) <= Date.parse(boundary.until) && !old.has(id)) {
             papers.push({ arxivId: `${id}v${versions.length}`, title: text(second.title), abstract: text(second.abstract), authors,
@@ -534,7 +537,7 @@ async function fetchDailyOaiCategory(categoryId, boundary, existingIds, options 
             proof.replays[prefix] = repeated.descriptor;
             sets[prefix] = seen;
         }
-        const merged = mergeStreams(sets.arXivRaw, sets.arXiv, categoryId, boundary, proof.existingIds);
+        const merged = mergeStreams(sets.arXivRaw, sets.arXiv, categoryId, boundary, proof.existingIds, options.onPublished);
         if (!announcement.ids.every(id => sets.arXivRaw.has(id) && sets.arXiv.has(id))) {
             throw new Error('OAI complete streams omit current official announcement members');
         }

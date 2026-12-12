@@ -7,7 +7,7 @@ if (require.main === module && !process.argv.includes('--json')) {
 /**
  * Paper Digest - 论文抓取与筛选模块
  * 功能：
- * 1. 从 7 个 arXiv 类别抓取最新论文
+ * 1. 从配置的 arXiv 类别抓取最新论文
  * 2. 向完整抓取入口返回候选，由该入口保存正式论文库
  * 3. LLM 筛选语音/音频相关论文（统一使用 PAPER_ANALYZER_* 环境变量）
  */
@@ -579,8 +579,13 @@ async function callModelForFilter(messages, maxTokens = 1000, maxRetries = FILTE
         console.log(`[filter] 检测到代理: ${redactProxyUrl(proxyUrl)}，${route}`);
     }
 
+    const filterUnit = options.filterUnit || require('node:crypto').randomBytes(32).toString('hex');
+    let ordinal = 0;
     const usageContext = {
         stage: options.usageStage || 'dailyFilter',
+        unitId: filterUnit, logicalRequestId: require('node:crypto').randomUUID(),
+        contentAttempt: options.filterRepair ? 2 : 1,
+        filterBatchId: options.filterBatchId, batchDate: options.batchDate,
         ...(options.paperId ? { paperId: options.paperId } : {})
     };
     const filterRuntimeTemperature = Number.isFinite(options.temperature) ? options.temperature : 0;
@@ -617,7 +622,8 @@ async function callModelForFilter(messages, maxTokens = 1000, maxRetries = FILTE
                         : FILTER_CFG.timeoutMs,
                     apiKeys: runtimeApiKeys,
                     accountPoolStateFile: Config.FILES.llmAccountPoolState,
-                    usageContext
+                    usageContext: { ...usageContext, transportAttempt: attempt },
+                    nextFilterTransport: () => ++ordinal
                 }
             );
             if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -1644,6 +1650,7 @@ async function fetchCategoryPapersSince(categoryId, boundary, existingIds = null
                         Object.assign(health.provider.continuity, { status: 'verified',
                             matchedIds: [id], encounterVerified: true });
                     }
+                    if (published >= since && published <= until && historicalIds.has(id)) options.onPublished?.(paper, categoryId);
                     if (published >= since && published <= until && !historicalIds.has(id)) papers.push(paper);
                 }
                 window.pages++;
@@ -1928,7 +1935,7 @@ async function repairMalformedFilterDecision(initialDecision, paperId, requestFn
         // 输出格式仍然要求严格，但要给这次补救调用留够余量。
         const repairedText = await requestFn([{ role: 'user', content: repairPrompt }], 2048);
         const repaired = parseFilterDecisionDetails(repairedText, paperId);
-        if (typeof repaired.related === 'boolean' && !repaired.retryable && !repaired.fallback) {
+        if (repaired.related === initialDecision.suggestedRelated && !repaired.retryable && !repaired.fallback) {
             return {
                 ...repaired,
                 reason: initialDecision.reason || repaired.reason,
@@ -1937,7 +1944,9 @@ async function repairMalformedFilterDecision(initialDecision, paperId, requestFn
                 repairedFrom: initialDecision.parseSource
             };
         }
-        return initialDecision;
+        return { ...initialDecision, suggestedRelated: null,
+            parseSource: 'unresolved_format_repair',
+            rawResponse: initialDecision.rawResponse + '\n\n[format-repair]\n' + repairedText };
     } catch (err) {
         if (err?.stopBatch || err?.code === 'FILTER_CIRCUIT_OPEN') throw err;
         console.warn(`[filter] 格式修复失败 ${paperId}: ${err.message}`);
@@ -1965,16 +1974,19 @@ async function getSpeechAudioDecision(paper, options = {}) {
     try {
         circuitBreaker.assertClosed();
         const reasoningStage = options.reasoningStage || 'dailyFilter';
-        const request = (messages, maxTokens) => callModelForFilter(
+        const filterUnit = require('node:crypto').randomBytes(32).toString('hex');
+        const request = (messages, maxTokens, filterRepair = false) => callModelForFilter(
             messages,
             maxTokens,
             options.maxRetries,
-            { ...options, paperId, reasoningStage }
+            { ...options, paperId, reasoningStage, filterUnit, filterRepair }
         );
         const response = await request([{ role: 'user', content: prompt }], FILTER_CFG.maxTokens);
         circuitBreaker.recordSuccess();
         const initialDecision = parseFilterDecisionDetails(response, paperId);
-        return repairMalformedFilterDecision(initialDecision, paperId, request);
+        const result = await repairMalformedFilterDecision(initialDecision, paperId,
+            (messages, maxTokens) => request(messages, maxTokens, true));
+        return { ...result, filterUnit };
     } catch (err) {
         const classified = classifyFilterRequestError(err);
         const circuitError = circuitBreaker.recordFailure(classified);
@@ -2039,7 +2051,8 @@ async function filterPapersWithLLM(papers, options = {}) {
     } = options;
     const circuitBreaker = createFilterCircuitBreaker(decisionOptions.circuitBreakerOptions);
     const activeDecisionFn = decisionFn === getSpeechAudioDecision
-        ? paper => getSpeechAudioDecision(paper, { ...decisionOptions, batchDate: decisionMetadata.batchDate, circuitBreaker })
+        ? paper => getSpeechAudioDecision(paper, { ...decisionOptions, batchDate: decisionMetadata.batchDate,
+            filterBatchId: options.filterBatchId, circuitBreaker })
         : decisionFn;
     const effectiveBatchSize = decisionFn === getSpeechAudioDecision
         ? getEffectiveFilterBatchSize(batchSize)
@@ -2407,6 +2420,7 @@ async function filterPapersWithLLM(papers, options = {}) {
                 reason: modelDecision.reason || '',
                 rawResponse: modelDecision.rawResponse || '',
                 parseSource: modelDecision.parseSource || '',
+                ...(modelDecision.filterUnit ? { filterUnit: modelDecision.filterUnit } : {}),
                 error: modelDecision.error || null,
                 errorCode: modelDecision.errorCode || null,
                 errorStatus: modelDecision.errorStatus ?? null,
@@ -2567,6 +2581,7 @@ async function filterPapersWithLLM(papers, options = {}) {
 
     const results = getFilteredFromDecisions();
     const filterStats = {
+        reused: reusedDecisions,
         totalCandidates: papers.length,
         llmCandidates: getLlmCandidatesCount(),
         keywordRejected: keywordDecisions.size,
