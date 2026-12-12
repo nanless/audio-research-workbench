@@ -295,9 +295,10 @@ test('三个汇总必须同时等待验证矩阵和两个客户端，取消或�
     }
 });
 
-test('保留作者机构和编辑规则的性能断言，单独串行运行这两份文件', () => {
+test('保留作者机构、开源资源和编辑规则的性能断言，分别串行运行', () => {
     const { SERIAL_JS_TEST_FILES } = require('../scripts/lib/test-runner-helpers');
-    for (const name of ['wave7-author-affiliation-regressions', 'r1-w1-core-bugfixes-and-cli']) {
+    for (const name of ['wave7-author-affiliation-regressions', 'wave8-scoring-opensource-regressions',
+        'r1-w1-core-bugfixes-and-cli']) {
         assert.ok(SERIAL_JS_TEST_FILES.has('tests/' + name + '.test.js'));
     }
 });

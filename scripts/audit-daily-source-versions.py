@@ -208,4 +208,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from runtime_guard import require_external_runtime
+    require_external_runtime(__file__)
     sys.exit(main())

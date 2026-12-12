@@ -38,6 +38,7 @@ const SERIAL_JS_TEST_FILES = new Set([
     'tests/text-recovery-empty-scan-input.test.js',
     'tests/r1-w1-core-bugfixes-and-cli.test.js',
     'tests/wave7-author-affiliation-regressions.test.js',
+    'tests/wave8-scoring-opensource-regressions.test.js',
     'tests/wave3-analysis-reader-regressions.test.js'
 ]);
 

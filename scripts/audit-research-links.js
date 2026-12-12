@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+if (require.main === module) require('./env-loader').requireExternalRuntime('audit-research-links.js');
 // Does not grant retrieval, publication, source reuse or billing authority.
 const fs = require('node:fs');
 const path = require('node:path');

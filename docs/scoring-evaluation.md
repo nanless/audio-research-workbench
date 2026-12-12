@@ -4,7 +4,7 @@
 
 ## 评分盲评
 
-`npm run --silent digest:score-blind < input.json` 生成计划。输入包括固定种子 seed、模型名 model、正整数输出预算 budget，以及按论文版本唯一的 papers 数组。每篇需要以下字段。
+`npm run digest:score-blind --silent < input.json` 生成计划。输入包括固定种子 seed、模型名 model、正整数输出预算 budget，以及按论文版本唯一的 papers 数组。每篇需要以下字段。
 
 | 字段 | 约定 |
 |---|---|
@@ -26,7 +26,7 @@
 
 ## 推荐盲测
 
-`npm run --silent digest:recommend-eval < queries.json` 先生成候选清单。输入含 seed、固定带时区的 asOf、queries 和 versions。每条查询写唯一 id、任务 task（code、deployment 或 method）、非空直接标签数组 tags、最低分 minScore，部署查询另有 device。每项任务至少十条查询，预先冻结，不因结果为空删除查询。
+`npm run digest:recommend-eval --silent < queries.json` 先生成候选清单。输入含 seed、固定带时区的 asOf、queries 和 versions。每条查询写唯一 id、任务 task（code、deployment 或 method）、非空直接标签数组 tags、最低分 minScore，部署查询另有 device。每项任务至少十条查询，预先冻结，不因结果为空删除查询。
 
 每份导读包含符合 `scripts/lib/paper-identity.js` 的 identity、版本 version、该版本记录摘要 recordSha256、观察时间 observedAt、直接标签 tags 与原始分 score。另由核验者给出同版的 authorCode（代码文件已核时取 verified-files）、restricted、measured、device 和 comparisonVerified。只对已确认属于同一研究的版本共享 link 对象，其中 confirmed 为真、evidenceSha256 指向关联凭证。不要按标题合并。先逐版本过滤，再按研究去重，按版本摘要打破并列。接入可选 coverage 时，校准输入的 paperId 必须使用本次 key 中的 versionKey，不能跨版本套用结果。
 

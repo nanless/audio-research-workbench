@@ -31,6 +31,7 @@ DEFAULT_TIMEOUT_SECONDS = 480.0
 # subprocess kill-timing assertions run in a small serial tail bucket so
 # parallel worker CPU contention never causes timing flakes.
 SERIAL_TIMING_MODULES = frozenset({
+    "test_markdown_hugo_gate_katex",
     "test_publish_node_replay_worker",
     "test_reader_author_source_replay",
     "test_wave14_1_arxiv_tex_extract",

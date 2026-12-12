@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+if (require.main === module) require('./env-loader').requireExternalRuntime('audit-filter-scope.js');
 // Read-only review. No project environment, model access or production writes.
 const fs = require('node:fs');
 const path = require('node:path');

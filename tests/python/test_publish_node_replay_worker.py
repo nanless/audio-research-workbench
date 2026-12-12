@@ -168,6 +168,19 @@ module.exports = {{ runReplayFd, formatReplayError }};
                 encoding='utf-8',
             )
 
+            # Establish readiness before timing the hung request. A cold Node
+            # launch can exhaust the deadline before the child even exists.
+            ready = replay_client.run_node_replay_request(
+                node=self.node, cli_path=slow_cli, payload=b'{"hang":false}',
+                cwd=tmp, env=self._base_env(), timeout_seconds=10,
+                max_output_bytes=64 * 1024,
+            )
+            self.assertEqual(ready.returncode, 0)
+            self.assertFalse(ready.timed_out)
+            ready_pid = json.loads(ready.stdout)['pid']
+            self.assertTrue(_pid_alive(ready_pid))
+            self.assertFalse(pid_record.exists())
+
             # 1. Per-request timeout_seconds -> timed_out=True, nonzero returncode & entire process group SIGKILLed
             res_timeout = replay_client.run_node_replay_request(
                 node=self.node,
@@ -183,6 +196,7 @@ module.exports = {{ runReplayFd, formatReplayError }};
             self.assertFalse(res_timeout.output_truncated)
             self.assertEqual(replay_client.idle_worker_count(), 0)
             recorded = json.loads(pid_record.read_text(encoding='utf-8'))
+            self.assertEqual(recorded['workerPid'], ready_pid)
             time.sleep(0.05)
             self.assertFalse(_pid_alive(recorded['workerPid']))
             self.assertFalse(_pid_alive(recorded['childPid']))
@@ -217,6 +231,7 @@ module.exports = {{ runReplayFd, formatReplayError }};
                         max_output_bytes=64 * 1024,
                     )
             recorded2 = json.loads(pid_record.read_text(encoding='utf-8'))
+            self.assertEqual(recorded2['workerPid'], recovered_data['pid'])
             time.sleep(0.05)
             self.assertFalse(_pid_alive(recorded2['workerPid']))
             self.assertFalse(_pid_alive(recorded2['childPid']))
