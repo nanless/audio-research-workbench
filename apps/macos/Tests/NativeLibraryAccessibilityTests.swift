@@ -31,21 +31,30 @@ private final class LibraryAXScheme:NSObject,WKURLSchemeHandler {
  case "personal.snapshot":replyHandler(personal,nil)
  case "personal.noteConflicts":replyHandler(["conflicts":[]],nil)
  case "personal.annotations":replyHandler(["annotations":[]],nil)
- case "library.article":replyHandler(["paperID":"qa:0","html":"<h2>Explicit isolated reader body</h2><p>Not scientific output or source eligibility.</p>","markdown":"","revisionSHA256":String(repeating:"a",count:64),"completeOffline":false,"notices":[]],nil)
+ case "library.article":
+  guard let paper=requestedPaper(body),let identifier=paper["id"] as? String else {
+   replyHandler(nil,"Unknown fixture article");return
+  }
+  replyHandler(["paperID":identifier,"html":"<h2>Explicit isolated reader body</h2><p>Not scientific output or source eligibility.</p>","markdown":"","revisionSHA256":String(repeating:"a",count:64),"completeOffline":false,"notices":[]],nil)
  case "library.search","personal.search":replyHandler(["ids":[]],nil)
  case "library.paperDetail":
   // The browsing row omits citation; opening a row asks the host for the full record.
-  let wanted=(body["paperID"] as? String) ?? ""
-  let papers=fixture["papers"] as? [[String:Any]] ?? []
-  replyHandler(["paper":papers.first{($0["paperID"] as? String)==wanted || ($0["id"] as? String)==wanted} as Any],nil)
+  guard let paper=requestedPaper(body) else {replyHandler(nil,"Unknown fixture paper");return}
+  replyHandler(["paper":paper],nil)
  case "aggregates.list":replyHandler(["records":[["id":"page:/qa-daily/","kind":"daily","title":"Isolated daily fixture","displayDate":"2026-10-30","sourceURL":"https://nanless.github.io/audio-paper-digest-blog/qa-daily/","tags":[]]],"available":true],nil)
  case "app.setPaper","pdf.close","personal.reading","pdf.frame","aggregates.preload":replyHandler([:],nil)
  default:blocked.append(command);replyHandler(nil,"Own isolated fixture prohibits command: "+command)
  }}}
+ private func requestedPaper(_ body:[String:Any])->[String:Any]? {
+  guard let payload=body["payload"] as? [String:Any],
+        let id=payload["paperID"] as? String,!id.isEmpty,
+        let papers=fixture["papers"] as? [[String:Any]] else {return nil}
+  return papers.first{($0["paperID"] as? String)==id || ($0["id"] as? String)==id}
+ }
  var window:NSWindow!,web:WKWebView!,scheme:LibraryAXScheme!
  let root:URL
  init(_ root:URL){self.root=root}
- func wait(_ script:String)async throws{for _ in 0..<200{if (try? await web.evaluateJavaScript(script)) as? Bool==true{return};try await Task.sleep(nanoseconds:20_000_000)};throw NSError(domain:"probe",code:1,userInfo:[NSLocalizedDescriptionKey:"readiness timeout"])}
+ func wait(_ script:String)async throws{for _ in 0..<200{if (try? await web.evaluateJavaScript(script)) as? Bool==true{return};try await Task.sleep(nanoseconds:20_000_000)};throw NSError(domain:"probe",code:1,userInfo:[NSLocalizedDescriptionKey:"readiness timeout at \(script); blocked fixture commands: \(blocked)"])}
  func ownAX()->[String:Any]{let app=AXUIElementCreateApplication(getpid());AXUIElementSetMessagingTimeout(app,0.5);var value:CFTypeRef?;let error=AXUIElementCopyAttributeValue(app,kAXWindowsAttribute as CFString,&value);let windows=(value as? [AXUIElement]) ?? [];guard let root=windows.first else{return ["validWindow":false,"trusted":AXIsProcessTrusted(),"windowError":error.rawValue,"windowCount":windows.count]};var windowRole:CFTypeRef?;let roleError=AXUIElementCopyAttributeValue(root,kAXRoleAttribute as CFString,&windowRole);guard roleError == .success,(windowRole as? String)=="AXWindow" else{return ["validWindow":false,"observedRole":windowRole as? String ?? "unavailable","trusted":AXIsProcessTrusted()]};var queue:[(AXUIElement,Int)]=[(root,0)],seen=Set<CFHashCode>(),roles:[String:Int]=[:],errors:[String:Int]=[:],position=0
   while position<queue.count&&position<600{let(node,depth)=queue[position];position+=1;guard seen.insert(CFHash(node)).inserted else{continue};var role:CFTypeRef?;let result=AXUIElementCopyAttributeValue(node,kAXRoleAttribute as CFString,&role);if result != .success{errors[String(result.rawValue),default:0]+=1;continue};if let role=role as? String{roles[role,default:0]+=1};if depth<20{var children:CFTypeRef?;let result=AXUIElementCopyAttributeValue(node,kAXChildrenAttribute as CFString,&children);if result != .success{errors[String(result.rawValue),default:0]+=1};if let children=children as? [AXUIElement]{queue.append(contentsOf:children.prefix(200).map{($0,depth+1)})}}}
   return ["validWindow":true,"trusted":AXIsProcessTrusted(),"windowCount":windows.count,"nodes":seen.count,"roles":roles,"errors":errors,"truncated":position<queue.count]
@@ -60,6 +69,11 @@ private final class LibraryAXScheme:NSObject,WKURLSchemeHandler {
  }
  func run()async throws{
   let resources=URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("apps/macos/Resources");fixture=try JSONSerialization.jsonObject(with:Data(contentsOf:root.appendingPathComponent("native-fixture.json"))) as! [String:Any];let config=WKWebViewConfiguration();config.userContentController.addScriptMessageHandler(self,contentWorld:.page,name:"desktop");config.websiteDataStore = .nonPersistent();scheme=LibraryAXScheme(resources,try Data(contentsOf:root.appendingPathComponent("fixture.html")));config.setURLSchemeHandler(scheme,forURLScheme:"paperapp")
+  guard requestedPaper(["paperID":"qa:0"]) == nil,
+        requestedPaper(["payload":["paperID":"qa:missing"]]) == nil,
+        requestedPaper(["payload":["paperID":"qa:2"]])?["id"] as? String == "qa:2" else {
+   throw NSError(domain:"probe",code:2,userInfo:[NSLocalizedDescriptionKey:"Invalid library fixture identity binding"])
+  }
   window=NSWindow(contentRect:NSRect(x:-8000,y:-8000,width:1440,height:900),styleMask:[.titled,.closable],backing:.buffered,defer:false);window.title="PD own-PID offscreen WK AX probe";window.alphaValue=0;window.isReleasedWhenClosed=false
   web=WKWebView(frame:window.contentView!.bounds,configuration:config);web.navigationDelegate=self;window.contentView?.addSubview(web);window.orderBack(nil);web.load(URLRequest(url:URL(string:"paperapp://app/fixture.html")!));try await wait("document.querySelector('[data-view=today]')?.classList.contains('is-active')===true && document.querySelector('#aggregate-index')?.hidden===false")
   var results:[[String:Any]]=[];results.append(try await capture("native-cold-daily-aggregate-browser-hidden"))
