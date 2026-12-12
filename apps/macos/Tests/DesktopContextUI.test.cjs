@@ -38,7 +38,12 @@ async function installFixture(page) {
       switch(command) {
         case 'app.bootstrap':return copy({personal:b.personal,settings:b.settings,paper:b.selected,library:{paperCount:b.papers.length,recordCount:b.papers.length}});
         case 'library.status':return {paperCount:b.papers.length,recordCount:b.papers.length};
-        case 'library.list':return copy({papers:b.papers});
+        case 'library.list':return copy({papers:b.papers,snapshotID:'context-catalog'});
+        case 'library.paperDetail':{
+          const paper=b.papers.find(row=>row.id===payload.paperID);
+          if(!paper)throw Error('Unknown context fixture paper '+payload.paperID);
+          return copy({paper,snapshotID:'context-catalog'});
+        }
         case 'library.search':case 'personal.search':return {ids:[]};
         case 'app.setPaper':b.selected=copy(payload);return {};
         case 'library.article':if(b.holdArticle)await new Promise(r=>b.releaseArticle=r);return copy(payload.paperID===b.primary.id?b.article:{...b.article,paperID:payload.paperID,revisionSHA256:'fixture-second-revision',markdown:'# Fixture secondary document\n\n## Isolated transition fixture\n\nNo paper analysis is claimed.'});
@@ -80,6 +85,12 @@ let browser;
   await page.waitForSelector('[data-library-open="arxiv:2610.27491"]');
   const open=async id=>{await page.locator('#back').click();await page.locator(`[data-library-open="${id}"]`).click();await page.waitForFunction(id=>paperDigestArchiveHTML()?.paperID===id,id);};
   await page.locator('[data-library-open="arxiv:2610.27491"]').click();await page.waitForFunction(()=>paperDigestArchiveHTML()?.paperID==='arxiv:2610.27491');
+  await check('opening a catalog row resolves the selected detail before setting the paper',async()=>{
+    assert.deepEqual(await page.evaluate(()=>__calls
+      .filter(({command})=>command==='library.paperDetail'||command==='app.setPaper')
+      .map(({command,payload})=>[command,payload.paperID??payload.id])),
+      [['library.paperDetail',primary.id],['app.setPaper',primary.id]]);
+  });
   await check('PDF footer uses current-page native text status and rejects a different paper update',async()=>{
    for(const [status,label]of [['available','本页可提取文字'],['empty','本页未提取到文字 · 无 OCR，可继续阅读原件'],['unknown','当前页文字状态未检查']]){
     await page.evaluate(({paperID,status})=>window.dispatchEvent(new CustomEvent('pdf.changed',{detail:{paperID,page:2,pageCount:3,scale:1,pageTextStatus:status}})),{paperID:primary.id,status});
