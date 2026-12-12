@@ -125,7 +125,12 @@ function matchesStage(stage, manifest, completion) {
         ...(!Object.hasOwn(header, 'schemaFingerprint') ? { version: header.version } : {}) };
     return equal(actual, header) && manifest?.contracts?.readerTargetOrdinalPatch === header.contract;
 }
-module.exports = { WIRE, RECORD, COMPILATION, PRIOR_MODERN_WIRE_FP, wireHeader, oldWireHeader, priorModernWireHeader,
+// Send as bound feedback, leaving all recorded wire templates byte-identical.
+function teachingFeedback(targets) {
+    if (!Array.isArray(targets) || !targets.some(t => /^\/(?:sections|implementationSpecs|conceptBridges)\//.test(t?.path))) return '';
+    return '只在许可节点内补清变量用途、一步运算和下一动作。保留比较符和单位，核对阈值相等时的动作。区分训练与反向采样、检索与融合、各组分母与合并分母。缺少依据的数值不得补写。';
+}
+module.exports = { teachingFeedback, WIRE, RECORD, COMPILATION, PRIOR_MODERN_WIRE_FP, wireHeader, oldWireHeader, priorModernWireHeader,
     readWireHeader, isWire, isCurrentWire, isModernWire,
     recordHeader: request => selectedHeader(RECORD, request), isRecord, isCompilation, compilationHeader,
     standardPatchHeader, template, templateSha: request => sha(template(request)), tokenDomain,

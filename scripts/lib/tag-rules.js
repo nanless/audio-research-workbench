@@ -189,6 +189,31 @@ function createTagRules(options = {}) {
     });
 }
 
+// Advisory source locators. Absence from this small vocabulary cannot invalidate
+// a verified tag. In particular the title alone is never contribution evidence.
+function tagEvidenceLocations(source, selection) {
+    const checks = {
+        'artifact.benchmark': /\b(?:we (?:introduce|propose|construct|develop|present|release)|our new)\b.{0,120}\bbenchmark\b/i,
+        'artifact.dataset': /\bwe (?:introduce|collect|construct|build|release|curate)\b.{0,120}\b(?:dataset|corpus)\b/i,
+        'setting.real-time': /(?:\b(?:latency|throughput|RTF|real.time factor)\b.{0,100}\d|\d[\d.]*\s*ms\b).{0,120}(?:CPU|GPU|RTX|A100|H100|Ryzen)|(?:CPU|GPU|RTX|Ryzen|A100|H100).{0,120}(?:\d[\d.]*\s*ms\b|RTF\s*[=:]?\s*\d)/i,
+        'task.asr': /\b(?:we (?:train|develop|propose|fine.tune)|our)\b.{0,80}\b(?:ASR|speech recognition|recognizer)\b/i,
+        'task.target-speaker': /\btarget (?:speaker|speech|voice)\b.{0,80}\b(?:extract|enrollment|reference|direction)\w*/i,
+        'task.av-speech-separation': /\b(?:blind|visual|audio.visual)\b.{0,80}\b(?:speech|speaker) separation\b/i
+    };
+    const body = String(source).split('\n');
+    const selected = new Set(selection.conceptIds);
+    const findings = [];
+    for (const [id, pattern] of Object.entries(checks)) {
+        const lines = [];
+        for (let i=1; i<body.length && lines.length<4; i++) {
+            if (pattern.test(body[i]) && !/\b(?:future work|we plan|will be|we hope)\b/i.test(body[i])) lines.push(i+1);
+        }
+        if (selected.has(id) || lines.length) findings.push({ id, selected:selected.has(id), lines,
+            review: selected.has(id) !== Boolean(lines.length) });
+    }
+    return { sourceSha256:sha256(source), findings };
+}
+
 let defaultTagRules;
 function getDefaultTagRules() {
     if (!defaultTagRules) defaultTagRules = createTagRules();
@@ -205,6 +230,7 @@ module.exports = {
     LEGACY_TAG_FLAT_COMPAT_CONTRACT,
     DEFAULT_REGISTRY_PATH,
     buildTagPromptText,
+    tagEvidenceLocations,
     isSupportedTagSelectionContract,
     createTagRules,
     getDefaultTagRules

@@ -25,9 +25,11 @@
 
 应用、条件与资源标签
 
-应用场景和实验条件（`application`、`setting`）必须有实际研究证据。只在局限或未来工作中出现的场景不选，`setting.real-time` 还须有实测时延或吞吐及测量条件。标题包含 benchmark/corpus/dataset，或正文明确构造基准、语料时，`conceptIds` 必须包含 `artifact.benchmark` 或 `artifact.dataset`，并优先于泛泛的 `setting`、`model_family` 标签。
+应用场景和实验条件（`application`、`setting`）必须有实际研究证据。只在局限或未来工作中出现的场景不选，`setting.real-time` 还须有实测时延或吞吐及测量条件。标题包含 benchmark/corpus/dataset 只提示核查原文贡献。只使用、比较或跨语料迁移既有数据时不据此添加产物标签。正文明确新建可复用基准或语料时，`conceptIds` 必须包含 `artifact.benchmark` 或 `artifact.dataset`，并优先于泛泛的 `setting`、`model_family` 标签。
 
 三个键的值都必须直接从本篇证据和下方分类词表选择；不要复制任何固定论文示例。
+
+下面的中文首选名用于理解概念。主分析输出中文标签，本次修复只返回对应的已启用 ID，仍严格遵循上方三个键，不附加理由。
 
 当前可用的分类词表：
 {tagPromptText}

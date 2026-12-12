@@ -251,7 +251,7 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
     if (!paid) return { eligible: false, reason: '原活跃候选缺少唯一真实付费请求响应及费用闭合链。' };
     const articlePrompt = originalPromptDeclaration('apiReaderArticle', identity.promptSha256);
     const repairPrompt = originalPromptDeclaration('apiReaderRepair', identity.repairPromptSha256);
-    const requestPolicyFields = Object.fromEntries(['readerRequestPolicy', 'readerJsonRequestPolicy']
+    const requestPolicyFields = Object.fromEntries(['readerRequestPolicy', 'readerJsonRequestPolicy', 'evidenceSelectionVersion']
         .filter(key => Object.hasOwn(identity, key)).map(key => [key, structuredClone(identity[key])]));
     const declaration = freeze({ article: articlePrompt, repair: repairPrompt, requestPolicyFields,
         stageFields: { promptTextContract: articlePrompt.contract,

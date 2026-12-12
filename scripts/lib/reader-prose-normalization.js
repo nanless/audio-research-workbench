@@ -1795,8 +1795,8 @@ function validateApiReaderTableCommentaryAlignment(article) {
     );
 }
 
-function validateApiReaderTableExtrema(article, sections = null) {
-    const extremaIssues = require('./table-extrema-verifier.js').findTableExtremaIssues(article, sections);
+function validateApiReaderTableExtrema(article, sections = null, options = {}) {
+    const extremaIssues = require('./table-extrema-verifier.js').findTableExtremaIssues(article, sections, options);
     if (extremaIssues.length === 0) return;
     const readerIssues = extremaIssues.map(item => ({
         code: item.code,

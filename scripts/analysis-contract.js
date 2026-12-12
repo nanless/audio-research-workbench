@@ -2547,6 +2547,11 @@ function validateCoreSummarySemanticContract(analysis, options = {}) {
         issues.push(`缺少完整关键定量结果或明确的“${CORE_SUMMARY_RESULT_UNAVAILABLE}”声明`);
     }
     if (useExecutiveAbstract && sourceText) {
+        if (options.verifyComparisons) {
+            const comparison = require('./lib/comparison-evidence');
+            const tables = extractMarkdownTables(extractSection(analysis, '实验结果'));
+            issues.push(...comparison.changeIssues(rawExtractedSummary), ...comparison.columnIssues(rawExtractedSummary, tables));
+        }
         const groundedIssue = validateCoreSummarySourceGroundedClaims(rawExtractedSummary, sourceText);
         if (groundedIssue) issues.push(groundedIssue);
     }
@@ -3704,6 +3709,12 @@ function validateManualTakeoverManifest(manifest, sourceSha256 = '', options = {
     return null;
 }
 
+function emptyAnalysisSections(text) {
+    return require('./lib/analysis-section-titles').sectionRanges(text)
+        .filter(({ section, content }) => REQUIRED_ANALYSIS_SECTIONS.includes(section) && !content)
+        .map(item => item.section);
+}
+
 function validateTopLevelSectionContract(analysis) {
     const headings = analysisSectionHeadings(analysis).map(heading => heading.section);
     const evaluationIssue = getPaperEvaluationHeadingIssue(analysis);
@@ -3876,6 +3887,10 @@ function getInvalidAnalysisReason(analysis, parsed, options = {}) {
     }
     const topLevelIssue = validateTopLevelSectionContract(analysis);
     if (topLevelIssue) return `分析结果章节契约无效: ${topLevelIssue}`;
+    if (options.requireNonemptySections) {
+        const empty = emptyAnalysisSections(analysis);
+        if (empty.length) return '分析结果章节正文为空: ' + empty.join('/');
+    }
     const editorialLeakageIssue = validateAnalysisEditorialLeakageContract(analysis, {
         sourceText: options.sourceText,
         enforceCyrillicProseGarble: options.enforceCyrillicProseGarble === true
@@ -4223,6 +4238,7 @@ module.exports = {
     validateMachineSummaryContract,
     validateTagSectionContract,
     validateTopLevelSectionContract,
+    emptyAnalysisSections,
     findAnalysisEditorialLeakages,
     validateAnalysisEditorialLeakageContract,
     findCyrillicProseGarbleIssues,

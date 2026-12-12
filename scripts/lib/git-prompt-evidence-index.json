@@ -170,6 +170,12 @@
         "prompts/current/api-reader-article.md"
       ]
     },
+    "023c5391c6b840e6f146edb127770ef6f312af38f2154f0525462f23084baa37": {
+      "blobOid": "ffacd24002e5c6f9b5c289ff3d4bb13b4ffa58f2",
+      "paths": [
+        "prompts/current/filter.md"
+      ]
+    },
     "02a67e83f5c03df8a4c97db24159ca273745faf21222b386fddb3e4be18126f4": {
       "blobOid": "c56bcc0107b838a805156c9834682a200f21f99f",
       "paths": [
@@ -261,6 +267,12 @@
         "prompts/api-reader-repair-v2.md"
       ]
     },
+    "0e152a23c18547c37db985532bff6c187ab3aadf539020e1772be8e1c24eb28a": {
+      "blobOid": "faf7741d7ffe6f8a25b679e0a7b18aefc078965e",
+      "paths": [
+        "prompts/current/core-summary-repair.md"
+      ]
+    },
     "0f3535694a5af213ef67f12abc99f33c14ca4eddbd3fedb8eb98a79a112dd5e8": {
       "blobOid": "3920144c0dabc9ef6a30e1730a79497a9b8d3deb",
       "paths": [
@@ -327,6 +339,12 @@
         "prompts/history/171a5ad339277a2b25c617d4e52db1df9dfa577d04725866012f05df35c02856.md"
       ]
     },
+    "188fe2f0db041290d5c022466f6b0f461839e84393e54175cc1d814700d82a0d": {
+      "blobOid": "cc255e0d3aca46606fc1d3174cf5755376e5645b",
+      "paths": [
+        "prompts/current/gap-fill.md"
+      ]
+    },
     "18b47bbc096203a22fecd523fe6038fd718e64764e9b693e7328b86fe6af94f3": {
       "blobOid": "b16d9685748aafeb05ead01f85db7d1ee5d6d7aa",
       "paths": [
@@ -373,6 +391,12 @@
       "blobOid": "5a4353423a6cdf6d3375edc8516d21ccb28cf4ef",
       "paths": [
         "prompts/deep-analysis.md"
+      ]
+    },
+    "1cd16ecc9d95abe9a4d58d330d846c1a581970bf8abe9798192647ad370f732f": {
+      "blobOid": "872c8f08bb1ac645b10ccb016750f058d1364df3",
+      "paths": [
+        "prompts/current/scoring-audit.md"
       ]
     },
     "1d4cb60a007ff139b3fbd69ded2f8b0832a1d4077716b2e7f27ee9e04aefdf25": {
@@ -636,6 +660,12 @@
       "blobOid": "8f6b775953ffae7d00bca934c4d13560d05be225",
       "paths": [
         "prompts/filter-v2.md"
+      ]
+    },
+    "3e1dd6c5e204c7a0df2f852fc061ce3687c2f052b97a898d5c800bd96bf8ca25": {
+      "blobOid": "f82b027ccb5c2753a97f49fa6d0026ec9123d63b",
+      "paths": [
+        "prompts/current/method-fill.md"
       ]
     },
     "3e2e507956d79a551320c4b797cff1d95f38d447273f361a4705944e49c31e1e": {
@@ -1032,6 +1062,12 @@
         "prompts/history/62d33484480cadc8f1861b4b95e31c63fc0538a0b1089461aa05801c4f1963ee.md"
       ]
     },
+    "632dca7a7f1505a559f6b4aea5ceb70f7ae4879b27ff06415f35e24f9444b270": {
+      "blobOid": "fd78962d167a19eee0cf52b9afc2046ef6fb7373",
+      "paths": [
+        "prompts/current/table-fill.md"
+      ]
+    },
     "63d7ec24f3fe7df481ab220ce4d35cffedc3dd6741c0c07725f282156fdb1159": {
       "blobOid": "911118b0cde4e913310a4e531a5dace572577971",
       "paths": [
@@ -1261,6 +1297,12 @@
       "blobOid": "d5f8b46a051affef1140663edacf5b7a0beaa8a1",
       "paths": [
         "prompts/filter-v2.md"
+      ]
+    },
+    "7df2c3de423ca4e65df677d7937655fb4e3e1de0d3c0bf11c6555631e58e6b17": {
+      "blobOid": "8505bfa1d0d8c525973852f4854b58dfefc4043d",
+      "paths": [
+        "prompts/current/api-reader-article.md"
       ]
     },
     "7e069cd46bb44e3e34a3c4fc831feaf26d7ba3d1e28e187b38077176b1794ba8": {
@@ -1582,6 +1624,12 @@
         "prompts/deep-analysis.md"
       ]
     },
+    "9babe79d45ee44f6d29dd4feb6b5c022336c8d1eca272482cb4b10cc9a39023c": {
+      "blobOid": "0e2a829ff0cc96073d18a020ced84988c1382bba",
+      "paths": [
+        "prompts/current/structure-repair.md"
+      ]
+    },
     "9bbf792c21d2e70968b55710d75011ffa82e55b6545e71d094009433443282e2": {
       "blobOid": "25aa3c4cd162ca01e09b24bec3e0d20b390d9152",
       "paths": [
@@ -1634,6 +1682,12 @@
       "blobOid": "59887c9a366aca470bfd56a0a62c17b5fcb308e4",
       "paths": [
         "prompts/api-reader-article.md"
+      ]
+    },
+    "a04274f06257c3cbc76e98994d2d23f7555c5cf0285e12a3cc43ba17cdc918df": {
+      "blobOid": "12d2a3edd0d18be35dd27a52a501c934504d3cfb",
+      "paths": [
+        "prompts/current/deep-analysis.md"
       ]
     },
     "a0b70cf7ab0646ff5acd27f504313e9571903f4ca7f573924d51ecb4d62ba2c4": {
@@ -1978,6 +2032,12 @@
       "blobOid": "98d833e2b7f9f39b48b2f010bf6b282ab77077fe",
       "paths": [
         "prompts/current/core-summary-repair.md"
+      ]
+    },
+    "c3b0976a8c6d6f0d172213ffbcb71c8d516edc04a042b08ab02a73886abc9016": {
+      "blobOid": "c6b2858055316bc684c6b45f4184c35da01352a0",
+      "paths": [
+        "prompts/current/tag-repair.md"
       ]
     },
     "c3c3b78abae9b4e8b3191ef6a20b765c55bad5e8ad999a13ae8b816cad6def0e": {
@@ -2404,6 +2464,12 @@
     },
     "f45609d3a7b9aa2cf34c295e363ac529c7689432cf661f1ac45f651b9a2b8386": {
       "blobOid": "c663ab80297272cfed1d44388d8b43b1d8bbd036",
+      "paths": [
+        "prompts/current/api-reader-repair.md"
+      ]
+    },
+    "f56e9e5c581ce6a873532b6027963f8c0af04ff736c49d31921e7e2023af29a9": {
+      "blobOid": "1072bd1bff0439937430f920fa6fb39b69d5ebab",
       "paths": [
         "prompts/current/api-reader-repair.md"
       ]

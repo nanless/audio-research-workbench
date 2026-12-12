@@ -1,0 +1,98 @@
+'use strict';
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { matrixBlock, completeArtifactLines, assertVisibleSelections } = require('../scripts/lib/reader-visible-evidence');
+const deep = require('../scripts/deep-analyzer');
+const table = { ordinal: 1, matrix: [['Method', 'WER ↓ (%)'], ['A', '10.1'], ['B', 'x'.repeat(2000)]] };
+const artifacts = { tables: [table] };
+
+test('complete rows and their original indexes survive a one-unit change of budget', () => {
+    const n = matrixBlock(table, [0], 4000).text.length;
+    for (const size of [n - 1, n, n + 1]) {
+        const { text, count } = matrixBlock(table, [0], size);
+        const [metadata, body] = text.split('\n');
+        assert.equal(count, size < n ? 2 : 3);
+        assert.deepEqual(JSON.parse(body), table.matrix.slice(0, count));
+        assert.equal(JSON.parse(metadata.slice(metadata.indexOf('{'))).shownRows, count);
+        assert.ok(text.length <= size);
+    }
+    assert.equal(matrixBlock(table, [0], 45), null);
+});
+test('partial formulas, unavailable rows and foreign table coordinates cannot be selected', () => {
+    const evidence = completeArtifactLines({ tables: [table], available: [1], figures: [],
+        formulas: [{ordinal: 2, latex: 'x'.repeat(1200)}], budget: 660,
+        describe: () => ({ header: 'TABLE_1: results', metadata: 'units: %', headerRows: [0] }) });
+    assert.match(evidence, /FORMULA_ORDINALS_AVAILABLE: \[\]/);
+    assert.match(evidence, /"shownRowIndexes":\[0,1\]/);
+    const draft = row => ({ tableBindings: [{ selection: {sourceTableOrdinal: 1, sourceRows: [0,row]} }] });
+    assertVisibleSelections(draft(1), evidence, artifacts);
+    const formula = { formulaBindings: [{formulaOrdinal: 2}] };
+    assert.throws(() => assertVisibleSelections(formula, evidence, artifacts), /未展示的公式/);
+    assertVisibleSelections(formula, evidence, artifacts, formula);
+    assert.throws(() => assertVisibleSelections({ formulaBindings: [{marker:'[[FORMULA_2]]'}] },
+        evidence, artifacts), /未展示的公式/);
+    assert.throws(() => assertVisibleSelections(draft(1),
+        evidence.replace('"shownRowIndexes":[0,1]', '"shownRowIndexes":[0,2]'), artifacts), /不一致/);
+    assert.throws(() => assertVisibleSelections(draft(2), evidence, artifacts), /未展示/);
+    assert.throws(() => assertVisibleSelections(draft(1), evidence.replace('10.1','10.2'), artifacts), /不一致/);
+    assertVisibleSelections(draft(2), evidence, artifacts, draft(2));
+});
+test('revision preserves development-only condition across skipped chunk', () => {
+    const text = Array.from({length:26}, (_,i) => i === 18 ? 'WER 10.1%. '.padStart(3750)
+        : (i === 19 ? 'Only for development set.' : 'experiment WER 2.0 dataset').padEnd(3750)).join('');
+    const seen = deep.buildTaskEvidenceContext(text,60000,undefined,'REVISION');
+    assert.ok(seen.length <= 60000);
+    assert.doesNotMatch(deep.buildTaskEvidenceContext(text,60000,undefined,'REVISION',true),
+        /WER 10\.1%\. Only for development set\./);
+    assert.match(seen,/WER 10\.1%\. Only for development set\./);
+});
+
+test('sealed matrix replay never sends the start of a ninth row as a whole table', {skip: !process.env.READER_LOCAL_MATRIX_FIXTURE}, () => {
+    const fs = require('node:fs');
+    const data = JSON.parse(fs.readFileSync(process.env.READER_LOCAL_MATRIX_FIXTURE, 'utf8'));
+    const seen = deep.buildApiReaderArtifactEvidence(data.structuredArtifacts);
+    assertVisibleSelections(null, seen, data.structuredArtifacts);
+    const old = deep.buildApiReaderEvidenceContext('', 'abstract', data.structuredArtifacts,
+        '', null, null, false, undefined, true);
+    assert.doesNotMatch(old, /"shownRowIndexes"/);
+    assert.match(old, /TABLE_2_SHAPE:/);
+    assert.match(deep.buildApiReaderEvidenceContext('', 'abstract', data.structuredArtifacts), /"shownRowIndexes"/);
+    for (const id of [2,4]) {
+        const match = seen.match(new RegExp('TABLE_' + id + '_SHAPE: (.+)\\n(.+)'));
+        assert.ok(match);
+        const shape = JSON.parse(match[1]);
+        assert.equal(shape.shownRows, JSON.parse(match[2]).length);
+        assert.ok(shape.shownRows < shape.rows);
+    }
+});
+test('reader selection distinguishes fresh policy, sealed evidence, and pre-policy records without upgrading them', () => {
+    const { selectionVersion,VERSION } = require('../scripts/lib/reader-visible-evidence');
+    const current = {status:'complete',readerProtocols:require('../scripts/lib/reader-stage-protocols').currentPipeline()};
+    assert.equal(selectionVersion(current,true),VERSION);
+    const saved = Object.freeze({...current,evidenceSha256:'a'.repeat(64)});
+    assert.equal(selectionVersion(saved,true),'task-focused-v1');
+    assert.equal(selectionVersion({...current,evidenceSelectionVersion:'task-focused-v1'},true),'task-focused-v1');
+    assert.equal(selectionVersion({status:'complete'},true),'task-focused-v1');
+    assert.equal(selectionVersion(null,false),VERSION);
+    assert.throws(()=>selectionVersion({...current,evidenceSelectionVersion:'bogus'},true), /未登记/);
+});
+
+test('旧版真实成稿使用原始资源和表格截取方式可复现历史证据摘要', {
+    skip: !process.env.READER_LOCAL_MATRIX_FIXTURE && '需要 2612.16135 封存源'
+}, () => {
+    const fs = require('node:fs'), path = require('node:path');
+    const file = process.env.READER_LOCAL_MATRIX_FIXTURE;
+    const {structuredArtifacts} = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const source = fs.readFileSync(path.join(path.dirname(file), 'source.txt'), 'utf8');
+    const saved = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../data/current/deep-analysis-result.json'), 'utf8'));
+    const paper = saved.papers.find(p => p.arxivId === '2612.16135v1');
+    const stage = paper.analysisManifest.stages.apiReaderArticle;
+    const resources = deep.replayVerifiedReaderResourceIdentity(paper.apiReaderResources, source);
+    const natural = require('../scripts/lib/reader-resource-prose').enabled({}, stage);
+    const api = require('../scripts/lib/reader-visible-evidence');
+    const render = legacy => require('node:crypto').createHash('sha256')
+        .update(deep.buildApiReaderEvidenceContext('',source,structuredArtifacts,paper.arxivId,
+            null,resources,natural,undefined,legacy)).digest('hex');
+    assert.equal(render(api.selectionVersion(stage,true) !== api.VERSION),stage.evidenceSha256);
+    assert.notEqual(render(false),stage.evidenceSha256);
+});

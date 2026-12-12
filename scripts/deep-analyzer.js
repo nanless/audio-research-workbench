@@ -650,7 +650,7 @@ const SCORING_EVIDENCE_PATTERNS = Object.freeze([
     /创新|贡献|复现|超参数|硬件|失败案例|证明|定理|假设|边界条件/
 ]);
 
-function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENCE_PATTERNS, taskLabel = '通用') {
+function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENCE_PATTERNS, taskLabel = '通用', legacy = false) {
     const source = String(sourceText || '');
     const limit = Math.max(1000, Number.parseInt(maxChars, 10) || source.length);
     if (!source) return '';
@@ -682,9 +682,11 @@ function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENC
     let used = 0;
     const add = chunk => {
         if (!chunk || selected.has(chunk.index)) return;
-        const cost = chunk.text.length + 80;
+        const context = !legacy && ['PRIMARY', 'REVISION', 'METHOD', 'RESULT', 'STRUCTURE', 'READER'].includes(taskLabel)
+            ? visibleEvidence.qualifier(source, chunk.start + chunk.text.length) : '';
+        const cost = chunk.text.length + context.length + 80;
         if (used + cost > limit) return;
-        selected.set(chunk.index, chunk);
+        selected.set(chunk.index, { ...chunk, context });
         used += cost;
     };
     for (const index of mandatoryIndexes) add(chunks[index]);
@@ -693,7 +695,7 @@ function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENC
     }
     const rendered = [...selected.values()]
         .sort((left, right) => left.index - right.index)
-        .map(chunk => `[${taskLabel}_SOURCE_${chunk.index + 1}/${chunks.length}]\n${chunk.text}`)
+        .map(chunk => `[${taskLabel}_SOURCE_${chunk.index + 1}/${chunks.length}]\n${chunk.text}${selected.has(chunk.index + 1) ? '' : chunk.context}`)
         .join('\n\n');
     return rendered.slice(0, limit);
 }
@@ -747,7 +749,7 @@ function buildTypeAwareSourceContext(
     sourceText,
     maxChars = SCORING_EVIDENCE_MAX_CHARS,
     patterns = SCORING_EVIDENCE_PATTERNS,
-    taskLabel = 'SCORING'
+    taskLabel = 'SCORING', legacy = false
 ) {
     const parsedAnalysis = parseAnalysis(analysis) || {};
     const documentType = parsedAnalysis.documentType || '待最终确认';
@@ -785,7 +787,7 @@ function buildTypeAwareSourceContext(
         return '';
     }).filter(Boolean);
     const sourceBudget = Math.max(12000, maxChars - analysisSections.join('\n\n').length - 500);
-    const sourceEvidence = buildTaskEvidenceContext(source, sourceBudget, patterns, taskLabel);
+    const sourceEvidence = buildTaskEvidenceContext(source, sourceBudget, patterns, taskLabel, legacy);
     const taskHeader = taskLabel === 'SCORING'
         ? [
             `当前文档类型：${documentType}`,
@@ -797,7 +799,10 @@ function buildTypeAwareSourceContext(
         ];
     return [
         ...taskHeader,
-        ...analysisSections,
+        ...(analysisSections.length && taskLabel !== 'SCORING'
+            ? ['以下 A_ 段落是待核前稿，不可作为论文原文引用。',
+                ...analysisSections.map(part => part.replace(/\n(?=\[\w+_SOURCE_|TABLE_\d+|FORMULA_\d+)/g, '\n前稿：')),
+                '以下为封存论文选段。'] : analysisSections),
         sourceEvidence
     ].join('\n\n');
 }
@@ -853,6 +858,11 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
     const scoringAuditPromptPath = currentTextStagePromptPath('scoringAudit');
     const promptTemplateSha256 = runtimePromptTemplateSha256(scoringAuditPromptPath);
     const auditInputAnalysis = prepareScoringAuditAnalysis(analysis);
+    const scoringEvents = [];
+    const publicationPolicy = options.verifiedResourceIdentity && !options.callModelFn ? 'verified-files' : null;
+    const publicationFacts = publicationPolicy ? require('./lib/publication-score').preflightPublication(
+        options.verifiedResourceIdentity, sourceEvidence, options.artifactProbes, options.paperId
+    ).map(({fact}) => fact) : [];
     const allowedEvidenceIds = new Set(
         [...evidenceContext.matchAll(/^\[([A-Z][A-Z0-9_/-]*)\]/gm)].map(match => match[1])
     );
@@ -860,7 +870,7 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
         const prompt = renderScoringAuditPrompt(scoringAuditPromptPath, auditInputAnalysis,
             evidenceContext, validationFeedback, factFeedback) + reviewReanalysisScoringHint;
         const request = options.callModelFn || callModel;
-        const raw = await request(
+        const invoke = () => request(
             [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
             SCORING_AUDIT_MAX_TOKENS,
             { temperature: SCORING_AUDIT_TEMPERATURE,
@@ -870,8 +880,15 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
                     contentAttempt: attempt
                 } }
         );
+        const raw = options.callModelFn ? await invoke()
+            : await require('./lib/scoring-pass-history').captureScoringRequest(invoke, scoringEvents);
+        if (!options.callModelFn && scoringEvents.length !== attempt) {
+            throw Object.assign(new Error('评分请求缺少唯一完成事件，暂停采纳'), { retryable: false });
+        }
         try {
-            const parsedAudit = parseScoringAuditResult(raw, allowedEvidenceIds);
+            const parsedAudit = parseScoringAuditResult(raw, allowedEvidenceIds, { strictResponse: true });
+            const sourceChecks = sourceEvidence
+                ? require('./lib/scoring-source-review').enforceScoringClaims(parsedAudit, sourceEvidence) : [];
             const requiredEvidence = scoringFormat.currentEvidenceProfileHeader();
             if (parsedAudit.evidenceProfile?.contract !== requiredEvidence.contract
                 || parsedAudit.evidenceProfile?.schemaFingerprint !== requiredEvidence.schemaFingerprint) {
@@ -882,9 +899,7 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
                 parsedAudit,
                 options.verifiedResourceIdentity,
                 sourceEvidence,
-                Array.isArray(options.artifactProbes) && options.artifactProbes.length > 0
-                    ? { artifactProbes: options.artifactProbes }
-                    : undefined
+                { artifactProbes: options.artifactProbes, publicationPolicy }
             );
             const audit = {
                 ...revalidateScoringAudit(normalizedAudit, allowedEvidenceIds),
@@ -896,6 +911,7 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
             scoringFactReview.validateRepairedClaims('scoringAudit', appliedAnalysis);
             return {
                 analysis: appliedAnalysis,
+                ...(options.callModelFn ? {} : { scoringPass: { events: scoringEvents, before: parsedAudit, publicationPolicy, publicationFacts, sourceChecks } }),
                 audit,
                 attempts: attempt,
                 model: DEEP_CONFIG.model,
@@ -908,6 +924,7 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
                 evidenceSha256: crypto.createHash('sha256').update(evidenceContext).digest('hex')
             };
         } catch (error) {
+            if (error?.code === 'PUBLICATION_EVIDENCE_REVIEW') throw error;
             lastError = error;
             validationFeedback = `上一次 JSON 被代码拒绝，精确错误为：${error.message}。请只纠正该错误，同时重新检查全部八个维度。`;
             console.log(`    [deep] ⚠️  评分审计结构校验失败 (${attempt}/3): ${error.message}`);
@@ -1131,13 +1148,15 @@ function generationReaderTableSelectionProfile(table) {
     } : {}) };
 }
 
+const visibleEvidence = require('./lib/reader-visible-evidence');
 function buildApiReaderArtifactEvidence(
     structuredArtifacts,
     arxivId = '',
     maxChars = Math.min(
         60000,
         Math.max(20000, Math.floor(API_READER_EVIDENCE_MAX_CHARS * 0.35))
-    )
+    ),
+    legacy = false
 ) {
     if (!structuredArtifacts || typeof structuredArtifacts !== 'object') return '';
     const lines = ['[READER_ARTIFACTS] 结构化原文图表与公式（正文细节必须优先引用这里）'];
@@ -1151,12 +1170,6 @@ function buildApiReaderArtifactEvidence(
         usedChars += value.length + 1;
         return value.length === raw.length;
     };
-    // 图的身份参与发布溯源，所以要在冗长的矩阵之前先给它留位置，而不是把它的序号或 URL
-    // 截掉。
-    for (const figure of getApiReaderFigureInventory(structuredArtifacts, arxivId)) {
-        appendLine(`FIGURE_${figure.ordinal}: ${figure.caption}`, 32);
-        appendLine(`FIGURE_${figure.ordinal}_URL: ${figure.url}`, 48);
-    }
     const allTables = Array.isArray(structuredArtifacts.tables)
         ? structuredArtifacts.tables : [];
     const tablePriorityScore = table => {
@@ -1180,30 +1193,15 @@ function buildApiReaderArtifactEvidence(
         && allTables.filter(candidate => candidate?.ordinal === table.ordinal).length === 1
         && assessReaderTableSelectionEligibility(table).eligible
     )).map(table => table.ordinal);
-    // 只提取 PDF 文本时，文中有表格标题也不代表已获得表格结构。
-    // 写明可用的表格序号，避免模型生成无法对应原表的 TABLE 标记。
-    appendLine(
-        `TABLE_ORDINALS_AVAILABLE: ${JSON.stringify(availableTableOrdinals)}`,
-        32
-    );
     const availableFormulas = (structuredArtifacts.formulas || []).filter(formula => (
         Number.isInteger(formula?.ordinal)
         && assessReaderFormulaEligibility(formula).eligible
     )).slice(0, 20);
-    appendLine(
-        `FORMULA_ORDINALS_AVAILABLE: ${JSON.stringify(availableFormulas.map(formula => formula.ordinal))}`,
-        32
-    );
-    for (const formula of availableFormulas) {
-        const latex = String(formula?.latex || '').trim();
-        if (latex) appendLine(`FORMULA_${formula.ordinal}: ${latex}`, 24);
-    }
-    for (let index = 0; index < tables.length; index++) {
-        const table = tables[index];
+    const figures = getApiReaderFigureInventory(structuredArtifacts, arxivId);
+    function describe(table) {
         const effectiveRows = effectiveReaderTableRows(table);
         const matrix = Array.isArray(table?.matrix) ? table.matrix.slice(0, 40) : [];
         const header = `TABLE_${table.ordinal}: ${String(table?.caption || '').replace(/\s+/g, ' ').trim()}`;
-        if (!appendLine(header, 24)) break;
         const tableMetadata = [
             `TABLE_${table.ordinal}_SELECTION: ${JSON.stringify(generationReaderTableSelectionProfile(table))}`,
             `TABLE_${table.ordinal}_HEADER_ROWS: ${JSON.stringify(effectiveRows.headerRows)}`,
@@ -1214,14 +1212,31 @@ function buildApiReaderArtifactEvidence(
                 distinctIndexesRequired: true,
                 action: 'Select only this table’s shown source cells. Counts are not indexes; do not copy adjacent-table dimensions.'
             })}`,
-            `TABLE_${table.ordinal}_SHAPE: ${JSON.stringify({
-                rows: Array.isArray(table.matrix) ? table.matrix.length : 0,
-                columns: Array.isArray(table.matrix?.[0]) ? table.matrix[0].length : 0,
-                shownRows: matrix.length,
-                role: 'unknown'
-            })}`
         ].join('\n');
-        // 表头身份是原文属性，绝不从图注推断（作者和单位表不会自动变成实验表）。
+        return { header, metadata: tableMetadata, headerRows: effectiveRows.headerRows, matrix };
+    }
+    if (!legacy) {
+        return visibleEvidence.completeArtifactLines({ figures, formulas: availableFormulas, tables,
+            available: availableTableOrdinals, describe, budget: maxChars });
+    }
+    // Only reconstruct historical evidence. No new request should use a split row.
+    for (const figure of figures) {
+        appendLine(`FIGURE_${figure.ordinal}: ${figure.caption}`, 32);
+        appendLine(`FIGURE_${figure.ordinal}_URL: ${figure.url}`, 48);
+    }
+    appendLine(`TABLE_ORDINALS_AVAILABLE: ${JSON.stringify(availableTableOrdinals)}`, 32);
+    appendLine(`FORMULA_ORDINALS_AVAILABLE: ${JSON.stringify(availableFormulas.map(formula => formula.ordinal))}`, 32);
+    for (const formula of availableFormulas) {
+        const latex = String(formula?.latex || '').trim();
+        if (latex) appendLine(`FORMULA_${formula.ordinal}: ${latex}`, 24);
+    }
+    for (let index = 0; index < tables.length; index++) {
+        const table = tables[index];
+        const { header, metadata, matrix } = describe(table);
+        if (!appendLine(header, 24)) break;
+        const shape = { rows: Array.isArray(table.matrix) ? table.matrix.length : 0,
+            columns: Array.isArray(table.matrix?.[0]) ? table.matrix[0].length : 0, shownRows: matrix.length, role: 'unknown' };
+        const tableMetadata = metadata + '\nTABLE_' + table.ordinal + '_SHAPE: ' + JSON.stringify(shape);
         if (!appendLine(tableMetadata, tableMetadata.length)) break;
         const remainingTables = Math.max(1, tables.length - index);
         const matrixBudget = Math.max(
@@ -1303,7 +1318,8 @@ function buildApiReaderEvidenceContext(
     readerCapabilityPolicy = null,
     verifiedResourceIdentity = null,
     naturalResourceProse = false,
-    displayBudget = API_READER_EVIDENCE_MAX_CHARS
+    displayBudget = API_READER_EVIDENCE_MAX_CHARS,
+    legacy = false
 ) {
     if (!Number.isSafeInteger(displayBudget) || displayBudget < 1
         || displayBudget > API_READER_EVIDENCE_MAX_CHARS) throw new Error('Reader 来源展示预算无效');
@@ -1317,7 +1333,7 @@ function buildApiReaderEvidenceContext(
             - capabilityEvidence.length - resourceEvidence.length - 4000)
     );
     const artifactEvidence = buildApiReaderArtifactEvidence(
-        structuredArtifacts, arxivId, artifactBudget
+        structuredArtifacts, arxivId, artifactBudget, legacy
     );
     const sourceBudget = Math.max(
         0,
@@ -1329,7 +1345,7 @@ function buildApiReaderEvidenceContext(
         sourceText,
         sourceBudget,
         BROAD_EVIDENCE_PATTERNS,
-        'READER'
+        'READER', legacy
     );
     const combined = [capabilityEvidence, resourceEvidence, sourceEvidence, artifactEvidence]
         .filter(Boolean).join('\n\n');
@@ -2127,6 +2143,7 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
     const requirements = readerRequirements({
         profile: format.profile,
         editorialProfile,
+        newWriting: options.newWriting,
         minimumIntegratedTables: options.minimumIntegratedTables,
         sourceText: options.sourceText,
         sourceTextChars: options.sourceTextChars
@@ -2551,26 +2568,14 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
         article = article.replace(token, () => bridgeParagraph);
     }
     let proseChineseCharsBelowMinimum = null;
-    const chineseChars = (article.match(/[\u3400-\u9fff]/g) || []).length;
-    // 散文汉字：去掉表格行、图片块、图注、看图路径与术语组合块后统计，
-    // 避免用术语卡和表格单元格把字数凑满。
-    const proseSurface = String(article).split('\n').filter(line => {
-        const text = line.trim();
-        if (!text) return false;
-        if (text.startsWith('|')) return false;
-        if (text.startsWith('![')) return false;
-        if (text.startsWith('> **看图路径')) return false;
-        if (/^\*论文图/.test(text)) return false;
-        if (/^\*\*[^*]+ × [^*]+：\*\*/.test(text)) return false;
-        return true;
-    }).join('\n');
-    const proseChineseChars = (proseSurface.match(/[\u3400-\u9fff]/g) || []).length;
+    const { total: chineseChars, prose: proseChineseChars } = require('./lib/reader-contract').countReaderLength(article);
     // 散文下限按总字数下限的九成计算：正常档 5000 → 4500，精简档 2800 → 2520。
     const minimumProseChineseChars = Math.max(1200,
         Math.min(requirements.minimumProseChineseChars, Math.round(requirements.minimumChineseChars * 0.9)));
-    // 散文下限只作提示，不阻断：2026-11-16 实测有 36 篇已发布存档（散文 4239–4494）
-    // 在硬门槛下会被判失败，签名修正、诊断重放与会议冷重放都会被无故阻断。
-    // 新稿的引导放在机械合同里（buildReaderContractNotice），失败仍由总字数与内容检查兜底。
+    // 历史稿按原门槛提示散文字数。新稿另验总量、散文和节数。
+    if (requirements.lengthPolicy) {
+        require('./lib/reader-contract').validateNewReaderLength(article, normalizedSections.length, options.sourceText);
+    }
     if (proseChineseChars < minimumProseChineseChars) {
         proseChineseCharsBelowMinimum = { actual: proseChineseChars, minimum: minimumProseChineseChars };
         // 只提示不阻断，但必须留下可观察的痕迹：否则「提示」等同于不存在。
@@ -2787,7 +2792,10 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
     }
     validateApiReaderTableCommentaryAlignment(article);
     if (isStructuredEditorial && options.skipTableExtremaCheck !== true) {
-        validateApiReaderTableExtrema(article, normalizedSections);
+        validateApiReaderTableExtrema(article, normalizedSections, {
+            verifyComparisons: !!requirements.lengthPolicy,
+            onComparisonReview: message => console.warn('    [deep] 分组口径待核：' + message)
+        });
     }
     // 表格和图归一化之后可能只剩下一段很短的引导，而它前面那段普通正文其实正是同一段插图
     // 引导的自然延续。在权威重新绑定之前合并掉，最后的签名引文才是对着文章的真实字节量
@@ -4105,6 +4113,7 @@ function buildApiReaderMechanicalContract({
         }).minimumTables;
     const mechanicalContract = [
         buildReaderContractNotice({
+            newWriting: !paidPromptReplay && !signedRecoveryDraft,
             profile: readerFormat.INTEGRATED,
             editorialProfile,
             minimumIntegratedTables,
@@ -4223,6 +4232,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         ...(options.resourceLocalRevision === true ? { resourceLocalRevisionContract: 'signed-reader-resource-local-repair-v1' } : {}),
         ...(options.readerFactLocalRevision === true ? { readerFactLocalRevisionContract: 'signed-reader-fact-local-repair-v1' } : {}),
         ...(paidPromptReplay ? paidPromptReplay.requestPolicyFields : apiReaderRequestPolicyFields()),
+        // Only conference recovery rebuilds its original input from a paid candidate
+        // without a completed stage. Preserve absence on pre-selector candidates.
+        ...(conference.getConferenceAnalysisContext() && !paidPromptReplay
+            ? { evidenceSelectionVersion: visibleEvidence.VERSION } : {}),
         ...(freshIdentity ? { freshAnalysis: freshIdentity } : {}),
         ...contentModeFields,
         ...require('./lib/reader-resource-prose').fields(naturalResourceProse),
@@ -4315,9 +4328,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
     const withReaderSourceTableEvidence = callback => require('./lib/reader-table-pdf-evidence')
         .withArtifacts(options.structuredArtifacts, getPaperArxivId(paper), () =>
             withReaderSourceQuoteEvidence(options.structuredArtifacts, getPaperArxivId(paper), callback));
+    const newWriting = !paidPromptReplay && !start.signedRecoveryDraft && !options.readerReplayPreparationOnly;
     const collectReaderDraftIssues = (draft, error, extra = {}) => {
         if (require('./lib/reader-authenticated-pdf-table-evidence').isSourceFailure(error)) throw error;
-        return withReaderSourceTableEvidence(() => repair.collectDraftIssues(draft, error, { sourceText: options.sourceText,
+        return withReaderSourceTableEvidence(() => repair.collectDraftIssues(draft, error, { newWriting, sourceText: options.sourceText,
             structuredArtifacts: options.structuredArtifacts, ...extra }));
     };
     let pixelFigureOrdinals = [];
@@ -4332,6 +4346,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
     let draftOrderMappings = [];
     let mechanicalNoFigureCleanupChanged = false;
     let ordinalPatchActive = false;
+    const candidateTrace = require('./lib/reader-candidate-chain').createTrace(repair.hashDraft);
     let candidateNormalizationEnabled = false;
     const candidateNormalizationWriter = require('./lib/reader-candidate-normalization').createWriter({
         directory: candidateDirectory, identity, isActive: () => ordinalPatchActive });
@@ -4348,6 +4363,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             }, state);
         } finally {
             candidate = state.draft;
+            candidateTrace.normalization(beforeDraftSha, candidate);
             draftOrderMappings = state.draftOrderMappings;
             mechanicalNoFigureCleanupChanged = state.mechanicalNoFigureCleanupChanged;
             // 序号补丁请求要求基稿与活动候选逐字一致；归一化只改了内存稿时必须写回，
@@ -4751,6 +4767,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         && !(signedDraftForSpecs && !Object.hasOwn(signedDraftForSpecs, 'implementationSpecs'));
     const parseCandidate = (raw, parseExtraOptions = {}) => {
         const parsed = parseApiReaderArticleResult(raw, {
+        newWriting: newWriting && !recovered?.resolvedReaderCandidateReplayProof,
         arxivId: getPaperArxivId(paper),
         availableFigureOrdinals: pixelFigureOrdinals,
         requireAllFigurePlacements: options.structuredArtifacts?.sourceKind === 'conference_pdf'
@@ -4798,6 +4815,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             }
             throw error;
         }
+        if (newWriting && !recovered?.resolvedReaderCandidateReplayProof &&
+            editorialProfile === require('./lib/reader-record-format').STRUCTURED_EDITORIAL) {
+            parsed.lengthPolicy = require('./lib/reader-record-format').NEW_LENGTH_POLICY;
+        }
         return parsed;
     };
     let versionMetadataRecoveryProof = recovered?.metadataRecoveryProof || null;
@@ -4819,6 +4840,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 result, repair, candidateDirectory, identity
             );
             if (retiredCandidate) result.retiredCandidate = retiredCandidate;
+            result.candidateTrace = candidateTrace.snapshot(candidate);
             return result;
         }
         catch (error) {
@@ -4923,6 +4945,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     result, repair, candidateDirectory, identity
                 );
                 if (retiredCandidate) result.retiredCandidate = retiredCandidate;
+                result.candidateTrace = candidateTrace.snapshot(candidate);
                 return result;
             } catch (error) {
                 if (ordinalPatchCompilations.length && error?.scope === 'run') throw error;
@@ -5144,6 +5167,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         const ordinalUsageRecords = [];
         let ordinalCompiled = null;
         const recordReaderDisposition = value => {
+            candidateTrace.response(value, repairContext?.targets, candidate, value.disposition, value.errorCode);
             if (!ordinalCapability) return recordDisposition(value);
             const captured = require('./lib/llm-usage').withPersistedLlmUsageRecords(() => recordDisposition({
                 ...value, unitId: repair.shaText(repairDiagnostic.id) }));
@@ -5189,6 +5213,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     options.sourceText || '', require('./lib/daily-fact-review').current(getPaperArxivId(paper)).feedback.sourceQuotes) })
             : ordinalCapability ? ordinaryOrdinal.renderPrompt(ordinalCapability, {
                 feedback: [repairContext.targetGuidance, readerSourceQuotesBindingSkeletonFeedback(currentIssues),
+                    newWriting ? require('./lib/reader-ordinal-format').teachingFeedback(repairContext.targets) : '',
                     numericSpellingGuidance, repairReviewFeedbackPrefix, retryGuidance?.prompt,
                     savedInputContinuity?.validationFeedback, ordinalRejectionTail.trim(),
                     ...currentIssues.map(issueFeedback), indexExamples].filter(Boolean).join('\n'),
@@ -5237,7 +5262,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             }
         }
         const indexExamples = readerVerifiedTableIndexExamples(
-            options.structuredArtifacts, repairContext ? repairContext.evidence : sourceEvidence,
+            options.structuredArtifacts, repairContext ? repairContext.evidence : fullRegenerationEvidence,
             currentIssues, candidate
         );
         if (indexExamples) {
@@ -5266,6 +5291,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         let versionMetadataTransportRecords = [];
         let versionRepairedRaw = null;
         let raw;
+        let terminalCapture;
         const priorCandidateSha = candidate ? repair.hashDraft(candidate) : '';
         const requestUsesEscalatedRepairBudget = Boolean(repairContext && useEscalatedRepairBudget);
         if (inputProofOnly) {
@@ -5294,6 +5320,16 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         const grantedResponseLease = grantedReaderBudget.reserveReaderResponse(
             paper, identity, repairContext ? 'patch' : 'full', attempt);
         try {
+            const priorSnapshot = Array.isArray(paper.analysisStaleSnapshots)
+                ? paper.analysisStaleSnapshots.findLast(item => item?.payload?.stages?.apiReaderArticle) : null;
+            const readerAudit = require('./lib/reader-dispatch-audit').readerDispatchAudit({
+                identity, windowId: nextRequestPlan.identitySha256, roundId: explicitRound?.roundId,
+                previous: priorSnapshot?.payload?.stages?.apiReaderArticle, priorSnapshot: priorSnapshot?.payloadSha256,
+                current: paper.analysisManifest?.stages?.apiReaderArticle,
+                factFeedback: Boolean(paper.analysisFactReviewObligation || options.readerFactLocalRevision),
+                feedback: Boolean(String(options.reviewFeedback || '').trim()), patch: Boolean(repairContext),
+                transportFailures, sourceBindingNeedsFullRetry, completedAttempts: attempt - 1
+            });
             const requestOptions = {
                 ...(resolveApiReaderJsonRequestPolicy()
                     ? { readerResponseFormat: resolveApiReaderJsonRequestPolicy().responseFormat } : {}),
@@ -5311,7 +5347,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 ...(ordinalCapability ? { readerTargetOrdinalCapability: ordinalCapability } : {}),
                 overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
                 maxRetries: API_READER_TRANSPORT_MAX_RETRIES,
-                usageContext: { paperId: getPaperArxivId(paper),
+                usageContext: { ...readerAudit, paperId: getPaperArxivId(paper),
                     stage: repairContext ? 'apiReaderRepair' : 'apiReaderArticle', contentAttempt: attempt }
             };
             const uncappedAttemptRepairTokens = requestUsesEscalatedRepairBudget
@@ -5319,7 +5355,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             const attemptRepairMaxTokens = explicitRoundRemainingTokens !== null
                 ? Math.min(uncappedAttemptRepairTokens, explicitRoundRemainingTokens)
                 : uncappedAttemptRepairTokens;
-            const performReaderRequest = () => explicitRetry.withPhysicalBudget(explicitRound, paper, () => requestReaderModelWithImageIsolation({ requestModel,
+            const sendReaderRequest = () => explicitRetry.withPhysicalBudget(explicitRound, paper, () => requestReaderModelWithImageIsolation({ requestModel,
                 buildMessages: inputs => {
                     const visibilityNotice = visibilityNoticeFor(inputs, repairContext);
                     const messages = buildReaderRequestMessages(prompt, visibilityNotice,
@@ -5367,6 +5403,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 }, imageInputs: selectedInputs,
                 maxTokens: repairContext ? attemptRepairMaxTokens : API_READER_MAX_TOKENS,
                 requestOptions }));
+            const performReaderRequest = async () => {
+                terminalCapture = await require('./lib/llm-usage').captureRequestEvents(sendReaderRequest);
+                return terminalCapture.result;
+            };
             let isolated;
             if (metadataOperation?.kind === repair.READER_VERSION_METADATA_KIND) {
                 const captured = await require('./lib/llm-usage').withPersistedLlmUsageRecords(performReaderRequest);
@@ -5496,7 +5536,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         const originalPaidResponse = raw;
         const dispositionBase = { paperId: getPaperArxivId(paper),
             stage: repairContext ? 'apiReaderRepair' : 'apiReaderArticle',
-            contentAttempt: attempt, outputTextSha256: responseSha256 };
+            contentAttempt: attempt, outputTextSha256: responseSha256,
+            requestEventId: terminalCapture?.requestEventId(responseSha256),
+            parentDraftSha256: priorCandidateSha || undefined };
+        const beforeResponse = repairContext ? candidate : null;
         let patchApplied = false;
         try {
             if (repairContext) {
@@ -5568,6 +5611,14 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 } catch (_) { /* 交给 parseRepairableDraft 与后续错误处理 */ }
                 candidate = repair.parseRepairableDraft(extractJsonObjectText(raw));
             }
+            try {
+                visibleEvidence.assertVisibleSelections(candidate, repairContext ? repairContext.evidence : fullRegenerationEvidence,
+                    options.structuredArtifacts, repairContext ? beforeResponse : null);
+            } catch (error) {
+                candidate = beforeResponse;
+                raw = previousDraft;
+                throw error;
+            }
             normalizeCandidate();
             if (candidate) raw = JSON.stringify(candidate);
             const parsed = parseCandidate(raw);
@@ -5623,6 +5674,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 result, repair, candidateDirectory, identity, acceptedRecoveryPayload
             );
             if (retiredCandidate) result.retiredCandidate = retiredCandidate;
+            result.candidateTrace = candidateTrace.snapshot(candidate);
             return result;
         } catch (error) {
             if (error?.code === 'READER_VERSION_METADATA_EVIDENCE_INVALID') {
@@ -5845,6 +5897,11 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
     const naturalResourceProse = require('./lib/reader-resource-prose').enabled(
         options, manifest?.stages?.apiReaderArticle
     );
+    // 普通刷新仍按当前模板。已核付费候选的私有只读范围仅保留原声明，
+    // 科学检查、解析器与其他实现指纹仍按当前代码执行。
+    const paidPromptReplay = conference.getConferenceAnalysisContext()
+        ? readVerifiedConferenceReaderPrompts(paper, sourceText) : null;
+    const selectionVersion = visibleEvidence.selectionVersion(paidPromptReplay?.stageFields, !!paidPromptReplay);
     const evidenceContext = buildApiReaderEvidenceContext(
         analysis,
         sourceText,
@@ -5852,12 +5909,8 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
         arxivId,
         readerCapabilityPolicy,
         readerResources,
-        naturalResourceProse
+        naturalResourceProse, API_READER_EVIDENCE_MAX_CHARS, selectionVersion !== visibleEvidence.VERSION
     );
-    // 普通刷新仍按当前模板。已核付费候选的私有只读范围仅保留原声明，
-    // 科学检查、解析器与其他实现指纹仍按当前代码执行。
-    const paidPromptReplay = conference.getConferenceAnalysisContext()
-        ? readVerifiedConferenceReaderPrompts(paper, sourceText) : null;
     const configurationFingerprint = paidPromptReplay
         ? buildApiReaderBaseFingerprint(paidPromptReplay.stageFields.promptTextContract,
             paidPromptReplay.stageFields.repairPromptTextContract, arxivId, paidPromptReplay.stageFields)
@@ -6038,7 +6091,7 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
                 repairPromptTemplateSha256: promptTemplateSha256(readerRepairPromptPath(options)),
                 repairPromptTextContract: readerRepairPromptContract(options)
             }),
-            evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION, evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
+            evidenceSelectionVersion: selectionVersion, evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
             contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
             evidenceSha256: crypto.createHash('sha256').update(evidenceContext).digest('hex'),
             reviewFeedbackSha256, ...(revisionSeed?.metadata || {}),
@@ -6127,7 +6180,8 @@ async function inspectSavedConferenceReaderCompletion(paper, { executionId, exec
     const resources = replayVerifiedReaderResourceIdentity(paper.apiReaderResources, source.text);
     const natural = require('./lib/reader-resource-prose').enabled({}, stage);
     const evidence = buildApiReaderEvidenceContext(paper.analysis, source.text, source.structuredArtifacts,
-        getPaperArxivId(paper), policy, resources, natural);
+        getPaperArxivId(paper), policy, resources, natural, API_READER_EVIDENCE_MAX_CHARS,
+        visibleEvidence.selectionVersion(stage, true) !== visibleEvidence.VERSION);
     if (crypto.createHash('sha256').update(evidence).digest('hex') !== stage.evidenceSha256) return null;
     const expected = await conference.withConferenceAnalysisSource({ ...active, sourceDetails: source, readerRetryEpoch: 1 }, () =>
         generateApiReaderArticleDetailed(paper, paper.analysis, evidence, { readerIdentityOnly: true, readerReplayPreparationOnly: true,
@@ -6379,7 +6433,7 @@ async function finalizeConferenceLocalSourceCorrection(paper, sourceDetails) {
                 newReaderApiRequests: 0, fingerprint: stableFingerprint(input.provenance),
                 operatorProvenance: structuredClone(input.provenance),
                 originApiStage: structuredClone(previous), ...counts,
-                evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION,
+                evidenceSelectionVersion: visibleEvidence.VERSION,
                 evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS, contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
                 evidenceSha256: crypto.createHash('sha256').update(evidence).digest('hex'),
                 sourceCorrectionAppliedAt: input.provenance.appliedAt }
@@ -6561,6 +6615,9 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
         resourceCount: readerResources.resources.length,
         structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
         qualityMetrics: readerResult.qualityMetrics,
+        ...require('./lib/reader-candidate-chain').stageFields(readerResult, articleSha256, planSha256),
+        ...(readerResult.lengthPolicy ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
+            readerResult.article, readerResult.plan.sections.length, sourceText) } : {}),
         ...readerIdentityFormat.stageFields(readerAuthors, readerResources),
         ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),
         ...(readerResult.resolvedReaderCandidateReplayProof ? { resolvedReaderCandidateReplayProof: readerResult.resolvedReaderCandidateReplayProof } : {}),
@@ -8133,7 +8190,7 @@ function buildApiReaderBaseFingerprint(
         repairTruncationRetryMaxTokens: resolveApiReaderRepairRetryMaxTokens(),
         repairTemperature: API_READER_REPAIR_TEMPERATURE,
         maximumContentAttempts: 6,
-        evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION,
+        evidenceSelectionVersion: visibleEvidence.selectionVersion(declaredPrompt, preservedRequestDeclaration),
         evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
         contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
         overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
@@ -8314,7 +8371,8 @@ function migrateSealedSourceOnlyReaderBeforeAnalysis(
         || manifest?.stages?.apiReaderArticle?.factReview) return false;
     if (typeof paper?.analysis !== 'string' || !paper.analysis.trim()) return false;
     const evidence = buildApiReaderEvidenceContext(
-        paper.analysis, sourceText, structuredArtifacts, arxivId
+        paper.analysis, sourceText, structuredArtifacts, arxivId, null, null, false,
+        API_READER_EVIDENCE_MAX_CHARS, true
     );
     const legacyFingerprint = buildLegacyAnalysisBoundApiReaderFingerprint(
         buildOriginalIntegratedReaderConfigurationFingerprint(arxivId),
@@ -10933,10 +10991,12 @@ function validateSavedScoringAuditCandidate(paper, analysisManifest, handle, can
     const allowedEvidenceIds = new Set(
         [...scoringEvidenceContext.matchAll(/^\[([A-Z][A-Z0-9_/-]*)\]/gm)].map(match => match[1]));
     const savedDemoArtifactProbes = analysisManifest?.stages?.demoLinkScan?.artifactProbes;
-    const audited = validateScoringAuditAgainstAnalysis(scoringInputAnalysis, original.audit,
+    const history = original.stabilityResolution?.history;
+    const before = history ? history.rows[history.selected].before : original.audit;
+    const audited = validateScoringAuditAgainstAnalysis(scoringInputAnalysis, before,
         scoringResources, sourceText,
-        Array.isArray(savedDemoArtifactProbes) && savedDemoArtifactProbes.length > 0
-            ? { artifactProbes: savedDemoArtifactProbes } : undefined);
+        { artifactProbes: savedDemoArtifactProbes,
+            publicationPolicy: history?.rows[history.selected]?.publicationPolicy });
     const validated = { ...revalidateScoringAudit(audited, allowedEvidenceIds),
         ...(Array.isArray(audited.capsApplied) ? { capsApplied: audited.capsApplied } : {}) };
     if (stableFingerprint(validated) !== original.auditSha256
@@ -12037,7 +12097,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 repairPromptTemplateSha256: promptTemplateSha256(
                     promptFilePathForContract('apiReaderRepair', apiReaderWriteRepairContract)
                 ),
-                evidenceSelectionVersion: EVIDENCE_SELECTION_VERSION,
+                evidenceSelectionVersion: visibleEvidence.VERSION,
                 evidenceMaxChars: API_READER_EVIDENCE_MAX_CHARS,
                 contextMaxChars: API_READER_CONTEXT_MAX_CHARS,
                 evidenceSha256: crypto.createHash('sha256').update(evidenceForReader).digest('hex'),
@@ -12052,6 +12112,9 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 resourceCount: targetPaper.apiReaderResources.resources.length,
                 structuredArtifactsSha256: sourceDetails.structuredArtifacts?.payloadSha256 || '',
                 qualityMetrics: readerResult.qualityMetrics,
+                ...require('./lib/reader-candidate-chain').stageFields(readerResult, targetPaper.apiReaderArticleSha256, targetPaper.apiReaderPlanSha256),
+                ...(readerResult.lengthPolicy ? { lengthEvidence: require('./lib/reader-contract').validateNewReaderLength(
+                    readerResult.article, readerResult.plan.sections.length, rawTextForAnalysis) } : {}),
                 ...readerIdentityFormat.stageFields(targetPaper.apiReaderAuthors, targetPaper.apiReaderResources),
                 ...readerProtocol.stageFields(readerResult.plan, readerResult.qualityMetrics),
                 ...(readerResult.resolvedReaderCandidateReplayProof ? { resolvedReaderCandidateReplayProof: readerResult.resolvedReaderCandidateReplayProof } : {}),
@@ -12740,7 +12803,9 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 tagSectionAndPrimaryTagsSha256: hashTagSectionAndPrimaryTags(analysis),
                 primaryTaskId: parsedForTagCheck.tagValidation.primaryTaskId,
                 primaryMethodId: parsedForTagCheck.tagValidation.primaryMethodId,
-                conceptIds: parsedForTagCheck.tagValidation.conceptIds
+                conceptIds: parsedForTagCheck.tagValidation.conceptIds,
+                contributionEvidence: require('./lib/tag-rules').tagEvidenceLocations(rawTextForAnalysis,
+                    parsedForTagCheck.tagValidation)
             };
             analysisManifest.contracts = {
                 ...(analysisManifest.contracts || {}),
@@ -12843,7 +12908,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         const coreReviewFeedback = require('./lib/daily-fact-review').reviewFeedback('coreSummaryRepair', arxivId);
         const summaryIssue = [getCoreSummaryDetailIssue(analysis, {
             sourceText: rawTextForAnalysis,
-            summaryHeader: activeSummaryHeader
+            summaryHeader: activeSummaryHeader, verifyComparisons: !isPaidCoreReplayMode
         }), coreReviewFeedback].filter(Boolean).join('\n');
         try {
             if (missingCoreSummary || duplicateCoreSummary) {
@@ -12873,7 +12938,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             }
             const coreSummaryIssue = getCoreSummaryDetailIssue(
                 analysis,
-                { sourceText: rawTextForAnalysis, summaryHeader: activeSummaryHeader }
+                { sourceText: rawTextForAnalysis, summaryHeader: activeSummaryHeader, verifyComparisons: !isPaidCoreReplayMode }
             );
             if (coreSummaryIssue) {
                 throw contractRejectedError(`核心摘要未通过最终检查：${coreSummaryIssue}`);
@@ -13226,6 +13291,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 scoringFactReview.validateRepairedClaims('scoringAudit', candidateAnalysis, paper.arxivId);
                 const parsed = parseAnalysis(candidateAnalysis);
                 const invalidReason = getInvalidAnalysisReason(candidateAnalysis, parsed, {
+                    requireNonemptySections: requireCurrentEvaluationTitle,
                     enforceExperimentTableContract: true,
                     experimentTableContractVersion: EXPERIMENT_TABLE_CONTRACT_VERSION,
                     enforceMethodDetailContract: true,
@@ -13358,15 +13424,19 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     const naturalResourceProse = require('./lib/reader-resource-prose').enabled(
         options, analysisManifest.stages.apiReaderArticle
     );
-    const apiReaderEvidenceContext = buildApiReaderEvidenceContext(
+    const storedReader = analysisManifest.stages.apiReaderArticle;
+    const legacyReaderEvidence = storedReader?.status === 'complete'
+        && visibleEvidence.selectionVersion(storedReader, true) !== visibleEvidence.VERSION;
+    const renderReaderEvidence = legacy => buildApiReaderEvidenceContext(
         analysis,
         rawTextForAnalysis,
         sourceDetails.structuredArtifacts,
         arxivId,
         readerCapabilityPolicy,
         verifiedReaderResources,
-        naturalResourceProse
+        naturalResourceProse, API_READER_EVIDENCE_MAX_CHARS, legacy
     );
+    const apiReaderEvidenceContext = renderReaderEvidence(legacyReaderEvidence);
     // 核验按当前 analysisManifest.stages.apiReaderArticle 声明的版本重算（包括刚由 Branch B
     // 完成并合并的新阶段记录），写入按当前版本，避免在续跑论文上误用 Branch B 之前的旧基础指纹。
     const currentApiReaderBaseFingerprint = buildApiReaderBaseFingerprint(
@@ -13515,7 +13585,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             verifiedResources: verifiedReaderResources,
             readerCapabilityPolicy,
             naturalResourceProse,
-            evidenceContext: apiReaderEvidenceContext,
+            evidenceContext: legacyReaderEvidence ? renderReaderEvidence(false) : apiReaderEvidenceContext,
             fingerprint: apiReaderFingerprint,
             recordConsistencyNow: true,
             persistCheckpointNow: true
@@ -14084,7 +14154,7 @@ async function repairCoreSummarySection(
     const minChineseChars = useExecutiveSummary ? CORE_SUMMARY_MIN_CHINESE_CHARS : 320;
     const maxChineseChars = useExecutiveSummary ? CORE_SUMMARY_MAX_CHINESE_CHARS : 600;
     const maxSentenceCount = useExecutiveSummary ? CORE_SUMMARY_MAX_SENTENCES : 12;
-    let issue = getCoreSummaryDetailIssue(original, { sourceText, summaryHeader: effectiveSummaryHeader });
+    let issue = getCoreSummaryDetailIssue(original, { sourceText, summaryHeader: effectiveSummaryHeader, verifyComparisons: !options.coreSummaryDiagnosticId && !options.replayLatestCoreSummaryDiagnostic });
     if (!issue && !externalFeedback && options.coreSummaryDiagnosticId === undefined
         && options.replayLatestCoreSummaryDiagnostic !== true) return original;
     const diagnosticStage = options.diagnosticStage || {};
@@ -14131,7 +14201,7 @@ async function repairCoreSummarySection(
             const updated = mergeSectionByTitle(original, '核心摘要', summary);
             if (sectionExteriorBytes(updated, '核心摘要') !== originalExterior)
                 throw contractRejectedError('原付费摘要响应改变了其他章节');
-            const issue = getCoreSummaryDetailIssue(updated, { sourceText, summaryHeader: effectiveSummaryHeader });
+            const issue = getCoreSummaryDetailIssue(updated, { sourceText, summaryHeader: effectiveSummaryHeader, verifyComparisons: !options.coreSummaryDiagnosticId && !options.replayLatestCoreSummaryDiagnostic });
             if (issue) throw contractRejectedError(`原付费摘要仍未通过当前检查：${issue}`);
             require('./lib/daily-fact-review').validateRepairedClaims('coreSummaryRepair', summary, getPaperArxivId(paper));
             if (options.paidCoreReplay) Object.assign(options.paidCoreReplay, {
@@ -14329,7 +14399,7 @@ async function repairCoreSummarySection(
                 outputTextSha256: crypto.createHash('sha256').update(rawResponse).digest('hex') });
             throw contractRejectedError('核心摘要局部修复改动了其他一级章节的内容。');
         }
-        issue = getCoreSummaryDetailIssue(updated, { sourceText, summaryHeader: effectiveSummaryHeader });
+        issue = getCoreSummaryDetailIssue(updated, { sourceText, summaryHeader: effectiveSummaryHeader, verifyComparisons: !options.coreSummaryDiagnosticId && !options.replayLatestCoreSummaryDiagnostic });
         try { require('./lib/daily-fact-review').validateRepairedClaims('coreSummaryRepair', match[1], getPaperArxivId(paper)); }
         catch (error) { issue = [issue, error.message].filter(Boolean).join('；'); }
         const candidateSummarySha256 = crypto.createHash('sha256').update(candidateSummary).digest('hex');
@@ -14392,10 +14462,21 @@ async function repairMissingAnalysisSections(
                 ...(resolveRepairRequestPolicy('structureRepair')
                     ? { repairThinkingMode: resolveRepairRequestPolicy('structureRepair').thinkingMode } : {}) });
         const cleaned = cleanGapFillPrefix(repairedText.trim());
-        if (cleaned) currentAnalysis = normalizeAnalysisStructure(removeUnapprovedMarkdownImages(cleaned, []));
+        if (cleaned) {
+            const proposed = normalizeAnalysisStructure(removeUnapprovedMarkdownImages(cleaned, []));
+            const changed = require('./lib/analysis-section-titles').changedProtectedSections(
+                currentAnalysis, proposed, structureIssues, require('./analysis-contract').REQUIRED_ANALYSIS_SECTIONS,
+                content => Boolean(validateAnalysisEditorialLeakageContract(content, { sourceText, enforceCyrillicProseGarble })));
+            if (changed.length) {
+                validationFeedback = '必须原样保留未授权章节：' + changed.join('、');
+                continue;
+            }
+            currentAnalysis = proposed;
+        }
 
         structureIssues = getRepairableAnalysisStructureIssues(currentAnalysis, {
             sourceText,
+            requireCurrentEvaluationTitle: options.requireCurrentEvaluationTitle === true,
             enforceCyrillicProseGarble,
             enforceTableCommentaryAlignment
         });

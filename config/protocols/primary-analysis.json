@@ -2,11 +2,12 @@
   "protocols": [
     {
       "name": "primary-local-fact-repair",
-      "currentVariant": "bounded-source-backed-paragraphs",
+      "currentVariant": "bounded-source-backed-sentences",
       "currentSchema": {
         "plan": [
           "inputSha256",
           "targets",
+          "sourceQuotes",
           "targetsSha256"
         ],
         "response": [
@@ -19,12 +20,39 @@
           "targetsSha256",
           "responseSha256"
         ],
-        "authority": "approved-source-feedback-only"
+        "authority": "approved-source-feedback-only",
+        "scope": "sentence-offsets-and-verified-quotes"
       },
       "historical": [
         {
           "tag": "primary-local-fact-repair-v1",
           "variant": "bounded-source-backed-paragraphs"
+        },
+        {
+          "tag": "primary-local-fact-repair",
+          "variant": "bounded-source-backed-paragraphs",
+          "header": {
+            "contract": "primary-local-fact-repair",
+            "schemaFingerprint": "9000b9bcc4fc08216dbe2ab4a836db72c914a1ed0f6683d8801d76f5b3687400"
+          },
+          "schema": {
+            "plan": [
+              "inputSha256",
+              "targets",
+              "targetsSha256"
+            ],
+            "response": [
+              "inputSha256",
+              "replacements"
+            ],
+            "receipt": [
+              "inputSha256",
+              "outputSha256",
+              "targetsSha256",
+              "responseSha256"
+            ],
+            "authority": "approved-source-feedback-only"
+          }
         }
       ]
     },

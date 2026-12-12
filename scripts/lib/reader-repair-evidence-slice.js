@@ -781,6 +781,10 @@ function selectProvableRepairSourceEvidence({
 
     const sliced = sections.filter(Boolean).join('\n\n');
     if (!sliced || !sliced.trim() || !sliced.isWellFormed()) return fallback();
+    // Do not narrow to a matrix whose row identities no longer match the source.
+    if (artifactOrdinals.size) {
+        require('./reader-visible-evidence').assertVisibleSelections(null, sliced, structuredSourcePayload);
+    }
 
     const effectiveMaxChars = Number.isSafeInteger(maxChars) && maxChars > 0
         ? maxChars

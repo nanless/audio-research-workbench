@@ -81,3 +81,26 @@ test('旧原字段可重放；新请求不接受旧响应或缺少实际指纹�
     assert.throws(() => repair.applyPatch(analysis, oldPlan, patch), /补丁字段/);
     assert.equal(repair.originalImplementationSha(), require('../config/primary-local-fact-history.json').originalImplementation.sha256);
 });
+test('授权句按原段位置核验，保留段中其余句及同句未授权数值', () => {
+    const from = '以 16 kHz 采样，输入为单声道。训练 32 轮。';
+    const analysis = '## 实验结果\n' + from;
+    const feedback = { coreAnalysisSha256: repair.sha(analysis), primaryFeedback:'双声道',
+        rejectedPrimaryClaims:['输入为单声道'],sourceQuotes:['32 epochs, 16 kHz'] };
+    const plan = repair.buildPlan(analysis,feedback);
+    const apply = to => repair.applyPatch(analysis,plan,{ ...repair.currentHeader(),
+        inputSha256:plan.inputSha256,replacements:[{from,to}] });
+    const correct = from.replace('单','双');
+    assert.equal(apply(correct).analysis,analysis.replace('单','双'));
+    for (const bad of [from.replace('。','！'), correct.replace('16','88'),
+        correct.replace('32','33'),correct.replace('。','。\n\n'),correct+'新增。']) assert.throws(()=>apply(bad));
+});
+
+test('新授权不接受围栏内伪章节或被替换的句界', () => {
+    const {analysis, feedback, plan, patch} = createLocalRepairSample();
+    const fenced = analysis.replace('无掩码基线', '\n~~~\n## 实验结果\n无掩码基线\n~~~\n');
+    assert.throws(() => repair.buildPlan(fenced,
+        {...feedback, coreAnalysisSha256: repair.sha(fenced)}), /围栏|主文局部范围/);
+    const edited = structuredClone(plan);
+    edited.targets[0].sentences[0].start++;
+    assert.throws(() => repair.applyPatch(analysis, edited, patch), /授权目标摘要/);
+});

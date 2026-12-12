@@ -2063,6 +2063,7 @@ function collectDraftIssues(draft, parserError, options = {}) {
         + draft.conceptBridges.map(bridge => `${(Array.isArray(bridge?.terms) ? bridge.terms : []).join(' ')} ${bridge?.explanation || ''}`).join('\n');
     const chineseChars = (countText.match(/[\u3400-\u9fff]/g) || []).length;
     const lengthLimits = require('./reader-contract').readerRequirements({
+        newWriting: options.newWriting,
         format: draft,
         sourceText: options.sourceText,
         sourceTextChars: options.sourceTextChars

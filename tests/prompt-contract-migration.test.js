@@ -73,7 +73,8 @@ test('current templates preserve original text apart from the declared changes; 
             const expected = originalBytes.toString().replace('主文局部事实纠错 v1', '主文局部事实纠错')
                 .replace('"contract":"primary-local-fact-repair-v1"',
                     '"contract":"primary-local-fact-repair","schemaFingerprint":"{schemaFingerprint}"');
-            assert.equal(actual.toString(), expected);
+            assert.match(actual.toString(), /只改这些句子中的错误/);
+            assert.equal(actual.toString().replace(/^targets 中的 sentences .*\n/m, ''), expected);
         } else if (current === 'prompts/current/structure-repair.md') {
             const text = actual.toString();
             assert.notEqual(text, originalBytes.toString());

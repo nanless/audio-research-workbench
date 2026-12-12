@@ -71,14 +71,17 @@ function replaceOrInsertRequiredSection(analysis, title, content) {
 }
 
 function normalizeUnexpectedTopLevelHeadings(analysis) {
-    return String(analysis || '').replace(/^##\s*([^\n]+?)\s*$/gm, (line, rawTitle) => {
-        const cleanTitle = rawTitle.replace(/^#+\s*/, '').replace(/[：:]\s*$/, '').trim();
-        // 旧评价标题只用于读取，不改写，也不能降级后隐藏重复章节。
-        if (normalizeAnalysisSectionTitle(cleanTitle) === PAPER_EVALUATION_TITLE) return line;
-        return REQUIRED_ANALYSIS_SECTIONS.includes(cleanTitle)
-            ? `## ${cleanTitle}`
-            : `### ${cleanTitle}`;
-    });
+    const text = String(analysis || '');
+    let result = '', start = 0;
+    for (const line of require('./analysis-section-titles').visibleAnalysisLines(text)) {
+        const match = /^##\s*(.+?)\s*$/.exec(line.body);
+        if (!match) continue;
+        const title = match[1].replace(/^#+\s*/, '').replace(/[：:]\s*$/, '').trim();
+        if (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE) continue;
+        result += text.slice(start, line.start) + (REQUIRED_ANALYSIS_SECTIONS.includes(title) ? '## ' : '### ') + title;
+        start = line.start + line.body.length;
+    }
+    return result + text.slice(start);
 }
 
 function normalizeMachineEnum(value, allowed, fallback) {
@@ -287,6 +290,8 @@ function recoveryFailureStatus(error) {
 function getRepairableAnalysisStructureIssues(analysis, options = {}) {
     const issues = [];
     if (options.requireCurrentEvaluationTitle === true) {
+        const empty = require('../analysis-contract').emptyAnalysisSections(analysis);
+        if (empty.length) issues.push('章节正文为空: ' + empty.join('/'));
         const issue = getCurrentPaperEvaluationHeadingIssue(analysis);
         if (issue) issues.push(issue);
     }
@@ -320,6 +325,12 @@ function getRepairableAnalysisStructureIssues(analysis, options = {}) {
     // 反复改写评分，永远无法修复真正位于上游的核心摘要或方法/结果章节。
     if (!parsed?.architecture || parsed.architecture.trim().length < 80) {
         issues.push(`方法概述内容不足: ${parsed?.architecture?.trim().length || 0}/80 字符`);
+    }
+    if (options.requireCurrentEvaluationTitle && parsed?.architecture) {
+        const paragraphs = parsed.architecture.split(/\n\s*\n/).map(p => p.trim()).filter(p => p.length > 80);
+        if (paragraphs.length >= 3 && new Set(paragraphs).size === 1) {
+            issues.push('方法概述内容不足: 三段以上长段落完全相同，请核对不同步骤');
+        }
     }
     const resultMinimumChars = ['综述', '理论研究'].includes(parsed?.documentType) ? 20 : 50;
     if (!parsed?.results || parsed.results.trim().length < resultMinimumChars) {

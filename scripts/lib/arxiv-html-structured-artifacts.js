@@ -90,7 +90,8 @@ const ARXIV_STRUCTURED_ARTIFACT_VERSION = 1;
 // v4 冷重放（`replayPersistedArxivHtmlDomV4PayloadSha`）保持 100% 不变。
 // v7 放开并排 minipage 内嵌独立 `.ltx_table` / `<figure>` 拆解，拒收纯空 `[[""]]` 伪完整表，
 // 并在表格单元格 DOM 提取层剥离 booktabs `.ltx_ERROR`（`\toprule`/`\midrule`/`\bottomrule`）。
-const ARXIV_STRUCTURED_ARTIFACT_PARSER_VERSION = 'arxiv-html-dom-v7';
+// v8 区分 pass 上标与脚注，识别误入表头的成组测量值。
+const ARXIV_STRUCTURED_ARTIFACT_PARSER_VERSION = 'arxiv-html-dom-v8';
 const STRUCTURED_ARTIFACT_LIMITS = Object.freeze({
     tables: 256,
     rowsPerTable: 512,
@@ -425,6 +426,12 @@ function extractArxivTableCellText($, cellElement) {
             }
         }
         if (!prevText) return;
+        // In pass^k, the exponent counts runs. Preserve it separately from
+        // pass@k and from trailing bibliography references on model names.
+        if (/^pass$/i.test(prevText) && /^\d+$/.test(supText)) {
+            sup.replaceWith('^' + supText);
+            return;
+        }
         // Digits immediately before a numeric superscript are numeric powers (e.g. 10^6, 2^8).
         if (/\d$/.test(prevText)) return;
         // Short SI units, math functions, or single-letter variables before numeric exponents (e.g. m^2, R^2, cos^2).
@@ -465,6 +472,13 @@ function isAnchoredHeaderSubrow(rowIndex, cells, theadRows, upperHeaderRows) {
     const col0Cell = cells.find(c => c.row === rowIndex && c.column === 0);
     const col0Text = String(col0Cell?.text || '').trim();
     if (col0Cell && TABLE_HIGHLIGHTED_METHOD_LABEL_RE.test(col0Text)) return false;
+    // Some exports extend THEAD over a baseline. Require a distinct row
+    // label plus two scalar observations, not a range or a threshold header.
+    if (col0Text && !TABLE_HEADER_COL0_KEYWORD_RE.test(col0Text)
+        && cells.filter(c => c.row === rowIndex && c.column > 0
+            && /^[+−-]?\d+\.\d+(?:\s*(?:±|\/)\s*\d+\.\d+)?%?$/.test(c.text)).length >= 2
+        && cells.some(c => c.row < rowIndex && c.column === 0
+            && TABLE_HEADER_COL0_KEYWORD_RE.test(c.text))) return false;
     if (theadRows && theadRows.has(rowIndex)) return true;
     const coveredByUpperRowspan = cells.some(c => (
         c.row < rowIndex
@@ -494,7 +508,8 @@ function isTableRowNumericData(rowVals, prevRowVals = null) {
         if (isHyphenCont(ci)) continue;
         const txt = String(rowVals[ci] || '').trim();
         if (!txt) continue;
-        if (TABLE_PURE_FLOAT_RE.test(txt) || TABLE_NUM_UNIT_OR_UNCERTAINTY_RE.test(txt)) return true;
+        if (TABLE_PURE_FLOAT_RE.test(txt) || TABLE_NUM_UNIT_OR_UNCERTAINTY_RE.test(txt)
+            || /^\d+\.\d+\s*(?:±|\/)\s*\d+\.\d+$/.test(txt)) return true;
         if (ci > 0 && TABLE_PURE_INT_OR_PCT_RE.test(txt)) intCols += 1;
     }
     return intCols >= 2;

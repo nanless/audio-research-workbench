@@ -2,7 +2,7 @@
 const crypto = require('node:crypto');
 const protocols = require('./protocol-codec');
 const CONTRACT = 'primary-local-fact-repair';
-const ORIGINAL_HEADER = Object.freeze(protocols.historicalHeader(CONTRACT, 'bounded-source-backed-paragraphs'));
+const ORIGINAL_HEADER = Object.freeze(protocols.historicalHeader(CONTRACT, 'bounded-source-backed-paragraphs', null));
 const VALIDATION_CONTRACT = protocols.historicalContract('primary-local-fact-validation', 'historic-replay-only');
 const history = require('../../config/primary-local-fact-history.json');
 const currentHeader = () => protocols.recordHeader(CONTRACT, CONTRACT);
@@ -38,20 +38,58 @@ function uniqueKeys(value, keys) {
     return value && typeof value === 'object' && !Array.isArray(value)
         && Object.keys(value).sort().join(',') === keys.slice().sort().join(',');
 }
+function sentences(text) {
+    return [...text.matchAll(/[^。！？!?\n]+[。！？!?]*|[。！？!?]+|\n/g)].map(m => ({
+        start: m.index, end: m.index + m[0].length, text: m[0]
+    }));
+}
+
+function checkSentences(target, to, quotes) {
+    const before = sentences(target.text), after = sentences(to);
+    if (before.length !== after.length || /^(?:\s*#{1,6}\s|\s*[~`]{3})/m.test(to)) reject('不得更改句数或插入标题和围栏');
+    const normalize = value => value.replace(/[\p{P}\s]/gu, '');
+    const numbers = value => value.match(/[+−-]?\d+(?:\.\d+)?(?:\s*(?:[kM]?Hz|ms|dB|%|秒|帧|倍))?/g) || [];
+    const supported = new Set(quotes.flatMap(numbers).map(n => n.replace(/\s/g,'')));
+    for (const [index, original] of before.entries()) {
+        const replacement = after[index].text;
+        const authorized = target.sentences.find(s => s.start === original.start);
+        if (!authorized) {
+            if (original.text !== replacement) reject('未授权句子发生变化');
+            continue;
+        }
+        if (!normalize(replacement) || normalize(original.text) === normalize(replacement)
+            || authorized.claims.some(c => normalize(c) && normalize(replacement).includes(normalize(c)))) {
+            reject('错误事实仍存在或只改了标点');
+        }
+        let protectedText = original.text;
+        for (const claim of authorized.claims) protectedText = protectedText.replace(claim, ' ');
+        const remaining = numbers(replacement);
+        for (const n of numbers(protectedText)) {
+            const at = remaining.indexOf(n);
+            if (at < 0) reject('未授权数值或单位发生变化');
+            remaining.splice(at, 1);
+        }
+        if (remaining.some(n => !supported.has(n.replace(/\s/g,'')))) reject('新数值或单位缺少来源引文');
+    }
+}
+
 function buildPlan(analysis, feedback, header = currentHeader()) {
     header = readHeader(header);
     if (typeof analysis !== 'string' || sha(analysis) !== feedback.coreAnalysisSha256) reject('原正文SHA不对应受控反馈');
     if (!String(feedback.primaryFeedback || '').trim()) reject('缺少主文纠错范围');
     const paragraphs = [];
-    const headings = [...analysis.matchAll(/^## ([^\n]+)\r?$/gm)];
+    const current = protocols.isCurrentHeader(header, CONTRACT);
+    const titles = require('./analysis-section-titles');
+    const visible = current ? titles.visibleAnalysisLines(analysis) : null;
+    const headings = current ? titles.sectionRanges(analysis) : [...analysis.matchAll(/^## ([^\n]+)\r?$/gm)];
     for (let index = 0; index < headings.length; index += 1) {
         const heading = headings[index];
-        const start = heading.index + heading[0].length;
-        const end = headings[index + 1]?.index ?? analysis.length;
+        const start = current ? heading.contentStart : heading.index + heading[0].length;
+        const end = current ? heading.end : headings[index + 1]?.index ?? analysis.length;
         const section = analysis.slice(start, end);
         for (const match of section.matchAll(/\S[\s\S]*?(?=\n[ \t]*\n|$)/g)) {
             paragraphs.push({ start: start + match.index, end: start + match.index + match[0].length,
-                heading: heading[1].trim(), text: match[0] });
+                heading: current ? heading.section : heading[1].trim(), text: match[0] });
         }
     }
     const allowed = new Map();
@@ -62,17 +100,33 @@ function buildPlan(analysis, feedback, header = currentHeader()) {
         if (!paragraph || ['评分', '机器摘要', '评分理由', '核心摘要', '标签'].includes(paragraph.heading)) {
             reject('主文局部范围不能跨段或修改评分、标签、核心摘要');
         }
+        if (protocols.isCurrentHeader(header, CONTRACT)) {
+            const covered = visible.reduce((sum, line) => sum + Math.max(0,
+                Math.min(line.end, first + claim.length) - Math.max(line.start, first)), 0);
+            if (covered !== claim.length) reject('错误原句须在围栏之外的正文内');
+            const offset = first - paragraph.start;
+            const sentence = sentences(paragraph.text).find(s => s.start <= offset && s.end >= offset + claim.length);
+            if (!sentence || sentence.text.trim() === '') reject('每条错误原句须定位在单句内');
+            paragraph.sentences ||= [];
+            const entry = paragraph.sentences.find(s => s.start === sentence.start);
+            if (entry) entry.claims.push(claim);
+            else paragraph.sentences.push({ ...sentence, claims: [claim] });
+        }
         allowed.set(paragraph.start, paragraph);
     }
     if (!allowed.size) reject('没有可定位错误原句');
     const targets = [...allowed.values()].sort((left, right) => left.start - right.start);
     return { ...header, inputSha256: sha(analysis), targets,
+        ...(protocols.isCurrentHeader(header, CONTRACT) ? { sourceQuotes: feedback.sourceQuotes || [] } : {}),
         targetsSha256: sha(JSON.stringify(targets)) };
 }
 function applyPatch(analysis, plan, raw) {
     let patch;
     try { patch = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) { reject('输出必须是完整JSON'); }
     const header = readHeader(plan);
+    if (protocols.isCurrentHeader(header, CONTRACT)
+        && (!Array.isArray(plan.targets) || !Array.isArray(plan.sourceQuotes)
+            || plan.targetsSha256 !== sha(JSON.stringify(plan.targets)))) reject('授权目标摘要不一致');
     if (!uniqueKeys(patch, [...Object.keys(header), 'inputSha256', 'replacements'])
         || !Object.entries(header).every(([key, expected]) => patch[key] === expected)
         || patch.inputSha256 !== plan.inputSha256
@@ -86,6 +140,7 @@ function applyPatch(analysis, plan, raw) {
         const target = plan.targets.find(target => target.text === item.from);
         if (!target || used.has(target.start) || analysis.indexOf(item.from) !== target.start
             || analysis.indexOf(item.from, target.start + 1) >= 0) reject('from必须是授权且唯一的原段落');
+        if (protocols.isCurrentHeader(header, CONTRACT)) checkSentences(target, item.to, plan.sourceQuotes);
         used.add(target.start);
         return { ...target, to: item.to };
     }).sort((left, right) => right.start - left.start);

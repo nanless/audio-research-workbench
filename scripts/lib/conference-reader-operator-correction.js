@@ -838,7 +838,7 @@ function readVerifiedConferenceReaderPrompts(paper, sourceText, identity = null)
     if (!active.promptDeclaration) {
         const original = active.candidate.identity, article = originalPrompt('apiReaderArticle', original.promptSha256),
             repair = originalPrompt('apiReaderRepair', original.repairPromptSha256);
-        const policies = Object.fromEntries(['readerRequestPolicy','readerJsonRequestPolicy'].filter(key => Object.hasOwn(original,key)).map(key => [key,clone(original[key])]));
+        const policies = Object.fromEntries(['readerRequestPolicy','readerJsonRequestPolicy','evidenceSelectionVersion'].filter(key => Object.hasOwn(original,key)).map(key => [key,clone(original[key])]));
         active.promptDeclaration = freeze({ article, repair, requestPolicyFields: policies,
             stageFields: { promptTextContract: article.contract, repairPromptTextContract: repair.contract,
                 promptTemplateSha256: article.templateSha256, repairPromptTemplateSha256: repair.templateSha256, ...policies } });

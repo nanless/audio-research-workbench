@@ -1029,10 +1029,18 @@ function splitAtomicClauses(para) {
         .filter(Boolean);
 }
 
-function findTableExtremaIssues(article, sections = null) {
+function findTableExtremaIssues(article, sections = null, options = {}) {
     const text = String(article || '');
+    const changes = [];
+    if (options.verifyComparisons) {
+        for (const [sectionIndex, part] of text.split(/^###\s+/m).entries()) {
+            for (const message of require('./comparison-evidence').changeIssues(part)) {
+                changes.push({ code: 'table_extrema_contradiction', sectionIndex: sectionIndex ? sectionIndex - 1 : null, message });
+            }
+        }
+    }
     const tables = extractMarkdownTables(text);
-    if (tables.length === 0) return [];
+    if (tables.length === 0) return changes;
 
     const lines = text.split(/\r?\n/);
     const sectionBounds = buildFenceAwareSectionBounds(lines, sections);
@@ -1047,14 +1055,12 @@ function findTableExtremaIssues(article, sections = null) {
         };
     };
 
-    const issues = [];
+    const issues = changes;
     const seenKeys = new Set();
 
     for (let tIdx = 0; tIdx < tables.length; tIdx += 1) {
         const table = tables[tIdx];
         const parsed = buildComparableGroups(table);
-        if (!parsed) continue;
-
         const startLine = Number.isInteger(table.startLine) ? table.startLine : 0;
         const endLine = Number.isInteger(table.endLine) ? table.endLine : startLine;
         const sec = locateSection(startLine);
@@ -1062,6 +1068,17 @@ function findTableExtremaIssues(article, sections = null) {
             lines, startLine, endLine, sec.startLine, sec.endLine
         );
 
+        if (options.verifyComparisons) {
+            const comparison = require('./comparison-evidence');
+            const adjacent = adjacentParagraphs.map(entry => entry.text).join('\n');
+            for (const message of [...comparison.editShareIssues(adjacent, table, options.onComparisonReview), ...comparison.columnIssues(adjacent, [table])]) {
+                if (seenKeys.has(message)) continue;
+                seenKeys.add(message);
+                issues.push({ code: 'table_extrema_contradiction', sectionIndex: sec.index,
+                    tableIndex: tIdx + 1, message });
+            }
+        }
+        if (!parsed) continue;
         if (parsed.transposed) {
             const header = table.header || [];
             const rows = table.rows || [];

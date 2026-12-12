@@ -12,6 +12,7 @@ const { createActiveTimeBudget } = require('./lib/active-time-budget');
 const {
     PAPER_EVALUATION_TITLE,
     extractAnalysisSection,
+    sectionRanges,
     getPaperEvaluationHeadingIssue
 } = require('./lib/analysis-section-titles.js');
 const { loadProjectEnv } = require('./env-loader.js');
@@ -1227,6 +1228,7 @@ function requestJson(urlString, bodyObj, headers, options = {}) {
             timeout: timeoutMs,
             agent
         }, (res) => {
+            options.requestTiming?.headers();
             const chunks = [];
             let responseBytes = 0;
             let endedCleanly = false;
@@ -1242,6 +1244,7 @@ function requestJson(urlString, bodyObj, headers, options = {}) {
                     finish(reject, error);
                     return;
                 }
+                if (isStreamedRequest) options.requestTiming?.chunk(chunk);
                 chunks.push(chunk);
             });
             res.on('end', () => {
@@ -1317,6 +1320,9 @@ function requestJson(urlString, bodyObj, headers, options = {}) {
         deadlineTimer.unref?.();
 
         req.on('socket', socket => {
+            if (options.requestTiming && socket?.once) {
+                socket.once(socket.encrypted ? 'secureConnect' : 'connect', options.requestTiming.connected);
+            }
             socket?.setKeepAlive?.(true, 20000);
         });
         req.on('error', error => finish(reject, error));
@@ -1386,6 +1392,10 @@ function buildOpenCodeRequestHeaders(endpoint, headers) {
 }
 
 async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options = {}) {
+    // Account failover can start several physical requests within one filter retry.
+    if (options.nextFilterTransport && options.usageContext?.stage === 'dailyFilter') {
+        options = { ...options, usageContext: { ...options.usageContext, transportAttempt: options.nextFilterTransport() } };
+    }
     let agent = false;
     if (requiresLlmProxy(endpoint, model)) {
         const proxyUrl = detectHttpConnectProxyUrl();
@@ -1410,6 +1420,7 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
         const transportRequestFn = typeof options.transportRequestFn === 'function'
             ? options.transportRequestFn : requestJson;
         const started = Date.now();
+        const timing = require('./lib/request-timing').requestTiming();
         const isStreamedRequest = Boolean(bodyObj && bodyObj.stream === true);
         const streamActiveBudget = isStreamedRequest
             ? createActiveTimeBudget(options.timeoutMs ?? 60000)
@@ -1434,7 +1445,7 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
                     }, { enabled: options.recordUsage !== false, directory: options.usageDirectory,
                         ...(options.usageShardByDate === false ? { shardByDate: false } : {}) });
                     transportStarted = true;
-                    return transportRequestFn(apiUrl, bodyObj, headers, { ...options, timeoutMs, agent });
+                    return transportRequestFn(apiUrl, bodyObj, headers, { ...options, timeoutMs, agent, requestTiming: timing });
                 },
                 timeoutMs
             );
@@ -1465,6 +1476,8 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
                     : failure?.pendingRequestEventId ? { eventId: failure.pendingRequestEventId } : {}),
                     protocol, model, request: bodyObj, response: response?.body,
                     rawResponse: response?.raw,
+                    timing: { ...timing.snapshot(), activeMs: streamActiveBudget?.elapsedMs(),
+                        suspendedMs: streamActiveBudget?.suspendedMs() },
                     statusCode: response?.statusCode, durationMs: Date.now() - started,
                     transportStarted,
                     errorCode: failure?.code || (failure ? 'NETWORK_ERROR' : null),
@@ -1507,6 +1520,7 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
 async function requestLlmJson(apiUrl, endpoint, model, bodyObj, headers, options = {}) {
     require('./lib/analysis-stop-control').assertMayStartRequest();
     require('./lib/analysis-stage-request-guard').assertStageModelRequestAllowed(options.usageContext?.stage);
+    options = { ...options, usageContext: { logicalRequestId: require('node:crypto').randomUUID(), ...options.usageContext } };
     let expectedApiUrl;
     try {
         const protocol = resolveRequestProtocol(endpoint, model, options);
@@ -2061,6 +2075,20 @@ function parseAnalysis(analysis, options = {}) {
     // 开源详情
     m = analysis.match(/##\s*开源(?:详情)?[：:]*\s*([\s\S]*?)$/);
     if (m) result.opensource = stripMd(m[1]);
+
+    // Canonical headings override the permissive numbered legacy parser.
+    const sections = sectionRanges(analysis);
+    const fieldsByTitle = new Map([
+        ['作者与机构', 'authors'], ['核心摘要', 'summary'], ['方法概述和架构', 'architecture'],
+        ['核心创新点', 'innovation'], ['实验结果', 'results'], ['细节详述', 'details'],
+        ['评分理由', 'scoringReason'], ['局限与问题', 'limitations'], ['开源详情', 'opensource']
+    ]);
+    for (const { section, content } of sections) {
+        const field = fieldsByTitle.get(section);
+        if (field) result[field] = field === 'scoringReason'
+            ? stripMd(content).split('\n').filter(line => !/^\s*总分[：:]/.test(line)).join('\n')
+            : stripMd(content);
+    }
 
     // 只有八维评分完整、唯一且分母/范围合法时才覆盖 LLM 给出的总分。
     const scoringText = result.scoringReason || '';

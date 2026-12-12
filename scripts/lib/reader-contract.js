@@ -175,9 +175,34 @@ function readerRequirements(options = {}) {
         : strippedSourceChars;
     return {
         ...limitsForDraftFormat({ profile, editorialProfile, sourceTextChars }),
+        ...(options.newWriting && editorialProfile === format.STRUCTURED_EDITORIAL ? {
+            minimumChineseChars: READER_LIMITS.minimumChineseChars,
+            minimumProseChineseChars: READER_LIMITS.minimumProseChineseChars,
+            lengthPolicy: format.NEW_LENGTH_POLICY
+        } : {}),
         minimumTables,
         minimumWideTables: 0
     };
+}
+
+function countReaderLength(article) {
+    const count = value => (value.match(/[\u3400-\u9fff]/g) || []).length;
+    const prose = article.split('\n').filter(line =>
+        !/^(?:\||!\[|> \*\*看图路径|\*论文图|\*\*[^*]+ × [^*]+：\*\*)/.test(line.trim())).join('\n');
+    return { total: count(article), prose: count(prose) };
+}
+
+function validateNewReaderLength(article, sections, sourceText) {
+    const rules = READER_LIMITS;
+    const { total, prose } = countReaderLength(article);
+    if (sections < rules.minimumSections || sections > rules.maximumSections
+        || total < rules.minimumChineseChars || total > rules.maximumChineseChars
+        || prose < rules.minimumProseChineseChars) {
+        throw new Error('读者文章中文字数必须为 5000-18000，当前 ' + total +
+            '；散文至少 4500，当前 ' + prose + '；正文须有 5–9 节。请按原文补足机制、条件或边界，证据不足时不能重复段落凑数。');
+    }
+    return { policy: require('./reader-record-format').NEW_LENGTH_POLICY, total, prose, sections,
+        sourceChars: effectiveSourceTextChars(sourceText) };
 }
 
 function buildReaderContractNotice(options = {}) {
@@ -191,7 +216,7 @@ function buildReaderContractNotice(options = {}) {
     const figureRule = `图片：最多 ${rules.maximumFigures} 张（没有收到像素时，figurePlacements 必须为空）；图前导读至少 ${rules.figureLeadChars} 字，图后解释至少 ${rules.figureExplanationChars} 字；focusPoints ${rules.requiresFocusBlockquote ? `应提供 ${rules.minimumFocusPoints}–${rules.maximumFocusPoints} 项` : `可填 [] 或 ${rules.minimumFocusPoints}–${rules.maximumFocusPoints} 项观察要点`}${isStructured ? '；每项附 chineseCaption，顶层输出 implementationSpecs' : ''}。`;
     const lines = [
         `本次文章动态门槛（${READER_MECHANICAL_CONTRACT}）：`,
-        `散文汉字（不含表格、图注与术语块）建议不少于 ${proseFloor} 个。`,
+        `散文汉字（不含表格、图注与术语块）${rules.lengthPolicy ? '必须不少于' : '建议不少于'} ${proseFloor} 个。`,
         sectionRule,
         rules.minimumTables > 0
             ? `表格：至少应包含 ${rules.minimumTables} 张表（列数遵循真实原表，不为凑列添加无来源列、占位值或参考文献数字）；表前说明段至少 ${rules.tableLeadChineseChars} 汉字，表后解释段至少 ${rules.tableExplanationChineseChars} 汉字。`
@@ -321,7 +346,7 @@ function findReaderSectionNearDuplicates(article, sections = [], options = {}) {
     return [...sectionPairs.values()].slice(0, READER_LIMITS.maximumSectionWarnings);
 }
 
-module.exports = { READER_MECHANICAL_CONTRACT, READER_SECTION_QUALITY_CONTRACT, READER_LIMITS, LEGACY_READER_LIMITS,
+module.exports = { countReaderLength, validateNewReaderLength, READER_MECHANICAL_CONTRACT, READER_SECTION_QUALITY_CONTRACT, READER_LIMITS, LEGACY_READER_LIMITS,
     SEVERE_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD,
     LEGACY_CROSS_SECTION_NEAR_DUPLICATE_THRESHOLD,
     INTRA_SECTION_NEAR_DUPLICATE_THRESHOLD,

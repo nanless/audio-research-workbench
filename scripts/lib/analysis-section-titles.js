@@ -51,15 +51,42 @@ function paperEvaluationHeadings(text) {
         .filter(heading => heading.section === PAPER_EVALUATION_TITLE);
 }
 
-function extractAnalysisSection(text, title) {
+function sectionRanges(text) {
     const source = String(text || '');
     const headings = analysisSectionHeadings(source);
-    const matches = headings.filter(heading => heading.section === normalizeAnalysisSectionTitle(title));
-    if (matches.length === 0 || (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE
-        && matches.length !== 1)) return '';
-    const heading = matches[0];
-    const next = headings.find(item => item.start >= heading.end);
-    return source.slice(heading.end, next ? next.start : source.length).trim();
+    return headings.map((heading, index) => {
+        const end = headings[index + 1]?.start ?? source.length;
+        const raw = source.slice(heading.end, end);
+        return { ...heading, contentStart: heading.end, end, raw, content: raw.trim() };
+    });
+}
+
+function sectionRange(text, title) {
+    const name = normalizeAnalysisSectionTitle(title);
+    const matches = sectionRanges(text).filter(item => item.section === name);
+    if (name === PAPER_EVALUATION_TITLE && matches.length !== 1) return null;
+    return matches[0] || null;
+}
+
+function extractAnalysisSection(text, title) {
+    return sectionRange(text, title)?.content || '';
+}
+
+function changedProtectedSections(before, after, issues, required, editable = () => false) {
+    const allowed = new Set();
+    const diagnostics = issues.join('\n');
+    if (/实验表格|实验或验证内容不足/.test(diagnostics)) allowed.add('实验结果');
+    if (/方法概述内容不足/.test(diagnostics)) allowed.add('方法概述和架构');
+    if (/机器摘要:/.test(diagnostics)) allowed.add('机器摘要');
+    const old = sectionRanges(before), next = sectionRanges(after);
+    const changed = [];
+    for (const { section, content } of old) {
+        if (!content || editable(content) || allowed.has(section) || !required.includes(section)
+            || old.filter(x => x.section === section).length !== 1) continue;
+        const replacement = next.find(x => x.section === section);
+        if (replacement && replacement.content !== content) changed.push(section);
+    }
+    return changed;
 }
 
 function getPaperEvaluationHeadingIssue(text) {
@@ -84,6 +111,7 @@ module.exports = {
     normalizeAnalysisSectionTitle,
     analysisSectionTitlePattern,
     visibleAnalysisLines,
+    sectionRanges, sectionRange, changedProtectedSections,
     analysisSectionHeadings,
     extractAnalysisSection,
     getPaperEvaluationHeadingIssue,

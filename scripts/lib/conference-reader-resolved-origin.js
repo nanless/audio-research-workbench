@@ -129,7 +129,10 @@ function normalReplay(source, paper, selected, request, response) {
     const deep = require('../deep-analyzer'), context = require('./conference-analysis-context');
     const policy = context.conferenceWeakReaderCapabilityPolicy(paper, source.structuredArtifacts);
     const grantFields = { conferenceReaderGrant: require('./conference-reader-recovery-window').getCurrentReaderWindow(paper) };
-    const evidence = deep.buildApiReaderEvidenceContext(paper.analysis, source.text, source.structuredArtifacts, paper.id, policy, paper.apiReaderResources, false);
+    const selector = require('./reader-visible-evidence');
+    const legacy = selector.selectionVersion(selected.identity, true) !== selector.VERSION;
+    const evidence = deep.buildApiReaderEvidenceContext(paper.analysis, source.text, source.structuredArtifacts,
+        paper.id, policy, paper.apiReaderResources, false, undefined, legacy);
     const input = deep.apiReaderSourceOnlyInputFingerprint(paper, evidence, {
         readerGrantFields: grantFields, readerCapabilityPolicy: policy, structuredArtifacts: source.structuredArtifacts,
         naturalResourceProse: false, previousDraft: '无', directSupplementaryPreflightEvidence: [] });

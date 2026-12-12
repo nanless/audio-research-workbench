@@ -3,6 +3,7 @@
 // stored plan is compiled only after all integrated-article/source checks pass;
 // a compact historical response can never be promoted by changing its header.
 const codec = require('./protocol-codec');
+const NEW_LENGTH_POLICY = 'structured-prose-floor-v1';
 const INTEGRATED = 'integrated-article';
 const COMPACT = 'compact-article';
 const STRUCTURED_EDITORIAL = 'structured-pipeline';
@@ -286,7 +287,7 @@ function draftHeaderForSavedPlan(plan) {
     }
     throw new Error('原稳定格式尚无对应冷重放编译器');
 }
-module.exports = { INTEGRATED, COMPACT, STRUCTURED_EDITORIAL, STRUCTURED_V5_EDITORIAL, HISTORICAL_STRUCTURED_EDITORIALS, COHESIVE_EDITORIAL, LEGACY_INTEGRATED,
+module.exports = { NEW_LENGTH_POLICY, INTEGRATED, COMPACT, STRUCTURED_EDITORIAL, STRUCTURED_V5_EDITORIAL, HISTORICAL_STRUCTURED_EDITORIALS, COHESIVE_EDITORIAL, LEGACY_INTEGRATED,
     OLD_DRAFT_FP, OLD_PLAN_FP, V4_DRAFT_FP, V4_PLAN_FP, V5_DRAFT_FP, V5_PLAN_FP, DRAFT_FIELDS, STRUCTURED_OPTIONAL_DRAFT_FIELDS,
     IMPLEMENTATION_SPEC_KEYS, OPTIONAL_IMPLEMENTATION_SPEC_KEYS, isStructuredEditorial, isCohesiveEditorial, isModernEditorialProfile,
     draftFormat, hexEditDistanceIsOne, normalizeCurrentDraftFingerprintTypo, isIntegratedDraft, draftFields, profileForOptions, assertRequiredProfile, compiledPlanHeader,
