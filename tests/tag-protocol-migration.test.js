@@ -36,6 +36,18 @@ test('historical prompt reconstruction equals the actual pre-migration Git imple
     }
 });
 
+test('贡献证据按声明决定绑定范围，旧指纹仍对应原十三字段',()=>{
+    const old=records.surfaceOnlyTagStageDeclaration();
+    assert.equal(old.schemaFingerprint,'6f3d9e7ee32f8c19fcc29bf791a83048a9248f87ce1a2e666188d8214735a15a');
+    for (const declaration of [old,records.tagStageRecordDeclaration()]) {
+        const {contract,schemaFingerprint}=declaration;
+        const schema=codec.declaredSchema(contract,contract,schemaFingerprint);
+        const record=records.readTagStageRecord({contracts:{tagSelectionRecord:declaration}});
+        assert.deepEqual(record.bindingFields,schema.bindingFields);
+        assert.equal(record.bindingFields.length,declaration===old?13:14);
+    }
+});
+
 test('new nested stage declaration validates its fingerprint while the original string remains read-only',()=>{
     const current=records.tagStageRecordDeclaration();
     assert.deepEqual(current,codec.recordHeader('paper-tag-stage-record','paper-tag-stage-record'));

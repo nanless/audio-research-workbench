@@ -167,6 +167,7 @@ def attach_tag_stage_record(paper, manifest, *, input_analysis=None, status='not
         'conceptIds': selection['conceptIds'],
     }
     if record_format == 'current':
+        binding['contributionEvidence'] = {'sourceSha256': 'a' * 64, 'findings': []}
         manifest.setdefault('contracts', {})['tagSelectionRecord'] = tag_stage_record_declaration()
     else:
         manifest.setdefault('contracts', {})['taxonomy'] = selection_contract

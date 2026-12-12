@@ -1,6 +1,7 @@
 """识别标签阶段的保存格式，返回原记录及其哈希绑定字段。"""
 
-from protocol_codec import contract, record_header, is_contract, has_valid_header
+import re
+from protocol_codec import contract, record_header, is_contract, has_valid_header, is_current_header
 
 TAG_STAGE_RECORD_CONTRACT = contract('paper-tag-stage-record')
 
@@ -54,6 +55,16 @@ def read_tag_stage_record(manifest, checkpoints=None):
     stage = stages.get(stage_key)
     if isinstance(stage, dict) and other_hash_key in stage:
         raise ValueError('标签阶段记录不能混用新旧格式。')
+    with_evidence = is_current_header(contracts.get('tagSelectionRecord'), TAG_STAGE_RECORD_CONTRACT)
+    if isinstance(stage, dict) and 'contributionEvidence' in stage and not with_evidence:
+        raise ValueError('旧标签阶段不能附带未绑定的贡献证据。')
+    if with_evidence and isinstance(stage, dict) and stage.get('status') in ('complete', 'not_needed'):
+        evidence = stage.get('contributionEvidence')
+        if (not isinstance(evidence, dict) or not isinstance(evidence.get('sourceSha256'), str)
+                or not re.fullmatch('[a-f0-9]{64}', evidence['sourceSha256'])
+                or not isinstance(evidence.get('findings'), list)):
+            raise ValueError('标签阶段的贡献证据缺失或无效。')
+    fields = TAG_STAGE_BINDING_FIELDS if has_current_format else LEGACY_TAG_STAGE_BINDING_FIELDS
     return {
         'format': 'current' if has_current_format else 'legacy' if has_legacy_format else None,
         'stage': stage,
@@ -61,7 +72,7 @@ def read_tag_stage_record(manifest, checkpoints=None):
         'checkpointKey': stage_key,
         'contractKey': contract_key,
         'hashKey': hash_key,
-        'bindingFields': TAG_STAGE_BINDING_FIELDS if has_current_format else LEGACY_TAG_STAGE_BINDING_FIELDS,
+        'bindingFields': (*fields, 'contributionEvidence') if with_evidence else fields,
         'checkpoint': checkpoints.get(stage_key),
     }
 

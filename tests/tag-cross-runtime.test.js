@@ -270,9 +270,20 @@ test('标签阶段的旧新完整绑定、只读结果和拒绝边界在两端�
     current.analysisManifest.contracts.tagSelectionRecord = records.tagStageRecordDeclaration();
     current.analysisStageCheckpoints.tagSelection = current.analysisStageCheckpoints.taxonomySeal;
     delete current.analysisStageCheckpoints.taxonomySeal;
+    const previous = structuredClone(current);
+    previous.analysisManifest.contracts.tagSelectionRecord = records.surfaceOnlyTagStageDeclaration();
+    const v2 = structuredClone(previous);
+    v2.analysisManifest.contracts.tagSelectionRecord = 'paper-tag-stage-record-v2';
+    newStage.contributionEvidence = require('../scripts/lib/tag-rules').tagEvidenceLocations(
+        'Title\nWe introduce a benchmark.', newStage);
+    const fields = records.readTagStageRecord(current.analysisManifest).bindingFields;
+    assert.deepEqual(fields, [...records.TAG_STAGE_BINDING_FIELDS, 'contributionEvidence']);
+    newStage.bindingSha256 = contract.manualSha256(Object.fromEntries(fields.map(k => [k, newStage[k]])));
     const fixtures = [];
     for (const [name, paper, stageKey, checkpointKey] of [
         ['旧', legacy, 'taxonomySeal', 'taxonomySeal'],
+        ['旧字符串', v2, 'tagSelection', 'tagSelection'],
+        ['原指纹', previous, 'tagSelection', 'tagSelection'],
         ['新', current, 'tagSelection', 'tagSelection']
     ]) {
         for (const status of ['complete', 'not_needed']) {
@@ -297,6 +308,16 @@ test('标签阶段的旧新完整绑定、只读结果和拒绝边界在两端�
         fixtures.push({ name, paper, valid: false });
     };
     addInvalid('复制旧签名到新记录', p => { p.analysisManifest.stages.tagSelection.bindingSha256 = oldStage.bindingSha256; });
+    addInvalid('贡献证据被删并重算旧签名', p => {
+        p.analysisManifest.stages.tagSelection = previous.analysisManifest.stages.tagSelection;
+    });
+    addInvalid('贡献证据行号被改', p => {
+        p.analysisManifest.stages.tagSelection.contributionEvidence.findings[0].lines = [99];
+    });
+    addInvalid('用旧头隐藏新增证据', p => {
+        p.analysisManifest.contracts.tagSelectionRecord = records.surfaceOnlyTagStageDeclaration();
+        p.analysisManifest.stages.tagSelection.bindingSha256 = previous.analysisManifest.stages.tagSelection.bindingSha256;
+    });
     addInvalid('双阶段同值', p => { p.analysisManifest.stages.taxonomySeal = p.analysisManifest.stages.tagSelection; });
     addInvalid('双阶段空值', p => { p.analysisManifest.stages.taxonomySeal = null; });
     addInvalid('双合同空值', p => { p.analysisManifest.contracts.taxonomy = null; });
@@ -313,7 +334,7 @@ test('标签阶段的旧新完整绑定、只读结果和拒绝边界在两端�
         const stage = p.analysisManifest.stages.tagSelection;
         stage.selectionContract = 'unknown';
         stage.bindingSha256 = contract.manualSha256(Object.fromEntries(
-            records.TAG_STAGE_BINDING_FIELDS.map(key => [key, stage[key]])));
+            fields.map(key => [key, stage[key]])));
     });
     const mismatchedLegacy = structuredClone(legacy);
     mismatchedLegacy.analysisManifest.contracts.taxonomy = 'paper-tag-selection-v2';

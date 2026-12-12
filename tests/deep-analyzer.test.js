@@ -8016,7 +8016,7 @@ describe('标签保存格式的实际执行与恢复边界', () => {
         assert.equal(manifest.stages.scoringAudit, undefined);
         const prepared = deep.prepareTextRecoveryStage(paper, manifest, 'tagSelection', input, 'source');
         assert.equal(prepared.invalidated, false);
-        manifest.contracts = { tagSelectionRecord: records.tagStageRecordDeclaration() };
+        manifest.contracts = { tagSelectionRecord: records.surfaceOnlyTagStageDeclaration() };
         deep.markRecoveryStage(manifest, 'tagSelection', 'not_needed', { fingerprint: prepared.fingerprint });
         deep.saveAnalysisCheckpoint(paper, input, manifest);
         assert.equal(paper.analysisStageCheckpoints.tagSelection, input);

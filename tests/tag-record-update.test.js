@@ -499,6 +499,28 @@ test('标签更新只读旧缓存且拒绝混用，不补造缺少的校验结�
     }
 });
 
+test('重新投影带贡献证据的标签记录仍绑定原证据，改动证据不得重新签出', () => {
+    const records = require('../scripts/lib/tag-stage-record');
+    const analysis = analysisRecord({ registrySha256: ADDITIVE_OLD_SHA, projectionSha256: 'e'.repeat(64) });
+    const paper = analysis.papers[0];
+    const { stages } = paper.analysisManifest;
+    const { taxonomySurfaceSha256, ...stage } = stages.taxonomySeal;
+    delete stages.taxonomySeal;
+    stage.tagSectionAndPrimaryTagsSha256 = taxonomySurfaceSha256;
+    stage.contributionEvidence = require('../scripts/lib/tag-rules').tagEvidenceLocations('Title\nOur ASR model.', stage);
+    stages.tagSelection = stage;
+    paper.analysisManifest.contracts = { tagSelectionRecord: records.tagStageRecordDeclaration() };
+    paper.analysisStageCheckpoints = { tagSelection: paper.analysis };
+    const fields = records.readTagStageRecord(paper.analysisManifest).bindingFields;
+    stage.bindingSha256 = contract.manualSha256(Object.fromEntries(fields.map(k => [k, stage[k]])));
+    const result = reproject({ analysis, acknowledgeDestructive: true });
+    assert.equal(result.ok, true, result.item.errors.join('; '));
+    assert.deepEqual(result.stage.contributionEvidence, stage.contributionEvidence);
+    assert.equal(result.stage.bindingSha256, contract.manualSha256(Object.fromEntries(fields.map(k => [k, result.stage[k]]))));
+    stage.contributionEvidence.sourceSha256 = 'a'.repeat(64);
+    assert.equal(reproject({ analysis, acknowledgeDestructive: true }).item.outcome, 'binding-refused');
+});
+
 test('显式重新生成采用新标签阶段格式，只读和注记保留旧字段及原内容哈希', () => {
     const records = require('../scripts/lib/tag-stage-record.js');
     const old = analysisRecord();
@@ -519,7 +541,8 @@ test('显式重新生成采用新标签阶段格式，只读和注记保留旧�
     const paper = rebuilt.analysis.papers[0];
     const record = records.readTagStageRecord(paper.analysisManifest, paper.analysisStageCheckpoints);
     assert.equal(record.format, 'current');
-    assert.deepEqual(paper.analysisManifest.contracts.tagSelectionRecord, records.tagStageRecordDeclaration());
+    assert.deepEqual(paper.analysisManifest.contracts.tagSelectionRecord, records.surfaceOnlyTagStageDeclaration());
+    assert.equal(Object.hasOwn(record.stage, 'contributionEvidence'), false);
     assert.equal(Object.hasOwn(paper.analysisManifest.stages, 'taxonomySeal'), false);
     assert.equal(Object.hasOwn(paper.analysisManifest.contracts, 'taxonomy'), false);
     assert.equal(Object.hasOwn(paper.analysisStageCheckpoints, 'taxonomySeal'), false);

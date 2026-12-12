@@ -6,7 +6,8 @@
 // 更新后的阶段记录必须通过 analysis-contract 核验，才能返回可写入的分析记录。
 // 无法继续时返回原有 blocked 结果，并按具体原因标明是否需要人工或模型重新核对。
 
-const { TAG_STAGE_RECORD_CONTRACT, tagStageRecordDeclaration, isTagStageRecordDeclaration, readTagStageRecord } = require('./tag-stage-record.js');
+const { TAG_STAGE_RECORD_CONTRACT, tagStageRecordDeclaration, surfaceOnlyTagStageDeclaration,
+    isTagStageRecordDeclaration, readTagStageRecord } = require('./tag-stage-record.js');
 const registryChange = require('./tag-catalog-change.js');
 const { isSupportedTagSelectionContract } = require('./tag-rules.js');
 
@@ -227,9 +228,11 @@ function reprojectAnalysis({ analysis, runtime: tagRules, mode = 'reproject', sn
             key === tagRecord.stageKey ? [mode === 'reproject' ? 'tagSelection' : key, updatedTagStage] : [key, value]))
     } };
     if (mode === 'reproject') {
+        const declaration = tagRecord.bindingFields.includes('contributionEvidence')
+            ? tagStageRecordDeclaration() : surfaceOnlyTagStageDeclaration();
         updatedPaper.analysisManifest.contracts = Object.fromEntries(
             Object.entries(paper.analysisManifest.contracts).map(([key, value]) =>
-                key === tagRecord.contractKey ? ['tagSelectionRecord', tagStageRecordDeclaration()] : [key, value]));
+                key === tagRecord.contractKey ? ['tagSelectionRecord', declaration] : [key, value]));
         if (paper.analysisStageCheckpoints && typeof paper.analysisStageCheckpoints === 'object'
             && !Array.isArray(paper.analysisStageCheckpoints)) {
             updatedPaper.analysisStageCheckpoints = Object.fromEntries(
@@ -289,7 +292,9 @@ function rebuildStage(stage, tagRules, annotation, contractApi, tagRecord) {
         tagSectionAndPrimaryTagsSha256: stage[tagRecord.hashKey],
         primaryTaskId: stage.primaryTaskId,
         primaryMethodId: stage.primaryMethodId,
-        conceptIds: stage.conceptIds
+        conceptIds: stage.conceptIds,
+        ...(tagRecord.bindingFields.includes('contributionEvidence')
+            ? { contributionEvidence: stage.contributionEvidence } : {})
     };
     return {
         ...Object.fromEntries(Object.entries(stage).map(([key, value]) =>
