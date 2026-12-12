@@ -556,6 +556,61 @@ def verified_remote_tag(tag, head):
     require(len(refs)==len(rows) and ref in refs and refs.get(ref+'^{}',refs[ref])==head,'远端版本标签未指向固定发行提交')
     return {'tag':tag,'commitOID':head,'annotated':ref+'^{}' in refs}
 
+DEVICE_CHECKS = frozenset(('firstLaunch', 'voiceOver', 'pdfKit', 'offlineReading', 'bundledNode'))
+
+def verify_device_evidence(prepared, path):
+    """Local measurements are bound to the verified ZIP, never included in its assets."""
+    require(isinstance(path, pathlib.Path) and not path.is_symlink() and path.is_file()
+            and path.stat().st_size <= 1024 * 1024, '缺少可核验的 Mac 设备记录')
+    info = load(prepared / 'build-info.json')
+    assets = load(prepared / 'release-manifest.json')['assets']
+    archives = [name for name in assets if name.endswith('.zip')]
+    require(len(archives) == 1, '设备记录无法确认唯一发行 ZIP')
+    archive = archives[0]
+    identity = {'sourceCommit': info['sourceCommit'], 'releaseHead': info['releaseHead'],
+                'tag': 'v' + info['version'], 'architecture': 'arm64',
+                'zipName': archive, 'zipSHA256': assets[archive].get('sha256'),
+                'signing': info.get('signing')}
+    require(info.get('architecture') == 'arm64' and identity['signing'] == 'ad-hoc; not notarized'
+            and re.fullmatch('[0-9a-f]{64}', identity['zipSHA256'] or ''), '设备记录缺少架构、签名或包摘要')
+    raw = path.read_bytes()
+    def unique(pairs):
+        require(len(dict(pairs)) == len(pairs), '设备记录含重复字段')
+        return dict(pairs)
+    try:
+        report = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, UnicodeError):
+        raise Rejected('设备记录不是有效 JSON') from None
+    require(isinstance(report,dict) and report.get('schema') == 'mac-device-acceptance-v1'
+            and all(report.get(k) == v for k,v in identity.items()), 'Mac 设备记录与发行候选不符')
+    rows = report.get('runs')
+    require(type(rows) is list and rows, '缺少 Mac 实机验收')
+    versions=set()
+    for row in rows:
+        require(type(row) is dict and row.get('kind') == 'physical' and row.get('architecture') == 'arm64'
+                and row.get('zipSHA256') == identity['zipSHA256']
+                and all(type(row.get(k)) is str and row[k].strip() for k in ('os','model','webKit')),
+                '实机环境或包身份缺失')
+        require(re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}',row['os']), '请记录实际 macOS 版本')
+        versions.add(int(row['os'].split('.')[0]))
+        checks=row.get('checks')
+        require(row.get('result') == 'passed' and not row.get('skipped') and not row.get('failures')
+                and type(checks) is dict and DEVICE_CHECKS <= checks.keys()
+                and all(v == 'passed' for v in checks.values()), '必测项未完成，不接受跳过或失败')
+        baseline=row.get('comparison')
+        require(type(baseline) is dict and baseline.get('model') == row['model']
+                and type(row.get('dataSHA256')) is str and re.fullmatch('[0-9a-f]{64}',row['dataSHA256'])
+                and baseline.get('dataSHA256') == row['dataSHA256'], '缺少同机同数据对照')
+        for field in ('firstClickableMs','searchP95Ms'):
+            require(all(type(v) in (int,float) and 0 < v < float('inf')
+                        for v in (row.get(field),baseline.get(field))), '缺少有效耗时')
+            if row[field] > 1.10 * baseline[field]:
+                require(type(row.get('regressionReview')) is str and row['regressionReview'].strip(),
+                        '性能退化超过 10%，请记录复测结果')
+    require(min(versions)==15 and max(versions)>15,'须覆盖 macOS 15 和较新系统的 Apple Silicon 真机')
+    require(path.read_bytes()==raw, '验收过程中设备记录变化')
+    return digest(raw)
+
 def publish_plan(args, private_draft=False):
     verify(args.prepared.resolve(),args.repo.resolve())
     text=args.acceptance_status.read_text(); rows=re.findall(r'^\| ((?:APP|DATA|READ|LIB|NOTE|EXP|LLM|JOB|ZOT)-\d+) \| ([^|]+) \|',text,re.M)
@@ -568,12 +623,15 @@ def publish_plan(args, private_draft=False):
     head,_=source_state(args.repo.resolve(),info['sourceCommit'])
     require(head==info['releaseHead'],'HEAD已变化，需基于最终提交重新准备产物')
     require(args.repository=='nanless/audio-research-workbench','必须明确使用当前仓库')
+    device_path=getattr(args,'device_evidence',None)
+    device_sha=verify_device_evidence(args.prepared,device_path)
     tag=verified_remote_tag('v'+info['version'],head) if private_draft else None
+    require(not device_path.is_symlink() and digest(device_path.read_bytes())==device_sha,'设备验收记录已变化')
     assets=[str(args.prepared.resolve()/name) for name in sorted(load(args.prepared/'release-manifest.json')['assets'])]+[str(args.prepared.resolve()/'release-manifest.json'),str(args.prepared.resolve()/'SHA256SUMS')]
     command=['gh','release','create','v'+info['version'],*assets,'--repo',args.repository,'--verify-tag','--target',head,'--title','音频研究工作台 '+info['version'],'--notes-file',str(args.prepared.resolve()/'RELEASE_NOTES.md'),'--draft']
     if private_draft:command[command.index('--repo')+1]='github.com/nanless/audio-research-workbench'
     if args.prerelease:command.append('--prerelease')
-    return {'stage':'private-draft' if private_draft else 'fully-qualified-draft','remoteTag':tag,'executed':False,'automaticTagCreation':False,'publicPublication':False,'qualification':('84项前置验收通过，REL-03/04仅可通过或待验；只准创建私有草稿，不能公开' if private_draft else '原69项及新增云端与发行17项通过只是本地门，维护者仍须复核对应包的实际证据；命令仅创建草稿'),'requiresExistingRemoteTag':'v'+info['version'],'argv':command}
+    return {'macDeviceEvidenceSHA256':device_sha,'stage':'private-draft' if private_draft else 'fully-qualified-draft','remoteTag':tag,'executed':False,'automaticTagCreation':False,'publicPublication':False,'qualification':('84项前置验收通过，REL-03/04仅可通过或待验；只准创建私有草稿，不能公开' if private_draft else '原69项及新增云端与发行17项通过只是本地门，维护者仍须复核对应包的实际证据；命令仅创建草稿'),'requiresExistingRemoteTag':'v'+info['version'],'argv':command}
 
 def main():
     require(not os.environ.get('CODEX_SANDBOX'),'请在本机正常开发环境准备发行产物')
@@ -585,7 +643,7 @@ def main():
         if name=='prepare':p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--dmg',action='store_true')
     for name in ['verify','publish-plan','private-draft-plan']:
         p=sub.add_parser(name);p.add_argument('--prepared',type=pathlib.Path,required=True);p.add_argument('--repo',type=pathlib.Path,default=REPO)
-        if name in {'publish-plan','private-draft-plan'}:p.add_argument('--acceptance-status',type=pathlib.Path,required=True);p.add_argument('--cloud-acceptance',type=pathlib.Path);p.add_argument('--repository',default='nanless/audio-research-workbench');p.add_argument('--prerelease',action='store_true')
+        if name in {'publish-plan','private-draft-plan'}:p.add_argument('--device-evidence',type=pathlib.Path,required=True);p.add_argument('--acceptance-status',type=pathlib.Path,required=True);p.add_argument('--cloud-acceptance',type=pathlib.Path);p.add_argument('--repository',default='nanless/audio-research-workbench');p.add_argument('--prerelease',action='store_true')
     args=parser.parse_args()
     if hasattr(args,'app'):require(not args.app.is_symlink(),'应用根不能是符号链接')
     if hasattr(args,'prepared'):require(not args.prepared.is_symlink(),'产物目录不能是符号链接')

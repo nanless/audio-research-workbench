@@ -23,6 +23,16 @@ def write(path,raw):
 def save(path,value):
     write(path,(json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode())
 
+def device_fixture(head,tag,archive,digest,checks):
+    return {'schema':'mac-device-acceptance-v1','architecture':'arm64','zipSHA256':digest,
+                  'sourceCommit':head,'releaseHead':head,'tag':tag,'zipName':archive,
+                  'signing':'ad-hoc; not notarized','runs':[
+                    {'kind':'physical','os':os_version,'architecture':'arm64','model':'synthetic','webKit':'fixture',
+                     'zipSHA256':digest,'result':'passed','checks':dict.fromkeys(checks,'passed'),
+                     'dataSHA256':'e'*64,'firstClickableMs':100,'searchP95Ms':40,
+                     'comparison':{'model':'synthetic','dataSHA256':'e'*64,'firstClickableMs':100,'searchP95Ms':40}}
+                    for os_version in ['15.0','27.1']]}
+
 class Packaging(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -255,19 +265,31 @@ class Packaging(unittest.TestCase):
         self.prepare();p=self.output/'build-info.json';r=json.loads(p.read_bytes());r['publicationEligible']=True;save(p,r);self.assertIn('正式',self.call('verify',expected=1))
 
     def test_27_pending_acceptance_cannot_even_generate_a_gh_command(self):
-        self.prepare();status=self.root/'status.md';status.write_text(self.status('待验'));self.assertIn('尚未全部通过',self.call('publish-plan','--acceptance-status',status,expected=1))
+        self.prepare();status=self.root/'status.md';status.write_text(self.status('待验'));self.assertIn('尚未全部通过',self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,expected=1))
 
     @staticmethod
     def status(state):
         return '\n'.join('| '+prefix+'-'+str(i).zfill(2)+' | '+state+' | explicit fixture |' for prefix,count in [('APP',9),('DATA',13),('READ',9),('LIB',3),('NOTE',3),('EXP',3),('LLM',10),('JOB',5),('ZOT',14)] for i in range(1,count+1))
 
     def test_28_complete_fixture_only_produces_nonexecuted_verify_tag_draft_plan(self):
-        self.make_formal();self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过'));r=self.call('publish-plan','--acceptance-status',status,'--cloud-acceptance',cloud,'--prerelease')
+        self.make_formal();self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过'))
+        info=json.loads((self.output/'build-info.json').read_bytes())
+        assets=json.loads((self.output/'release-manifest.json').read_bytes())['assets']
+        archive,=[name for name in assets if name.endswith('.zip')]
+        report=device_fixture(info['sourceCommit'],'v1.0.1',archive,assets[archive]['sha256'],
+                              ['firstLaunch','voiceOver','pdfKit','offlineReading','bundledNode'])
+        report['releaseHead']=info['releaseHead']
+        save(self.root/'device.json',report)
+        if self.arch!='arm64':
+            self.assertIn('架构',self.call('publish-plan','--device-evidence',self.root/'device.json',
+                                        '--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
+            return
+        r=self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,'--cloud-acceptance',cloud,'--prerelease')
         self.assertFalse(r['executed']);self.assertFalse(r['automaticTagCreation']);self.assertFalse(r['publicPublication']);self.assertIn('--verify-tag',r['argv']);self.assertIn('--draft',r['argv']);self.assertIn('--prerelease',r['argv']);self.assertEqual(r['argv'][3],'v1.0.1')
         self.assertEqual(success(['git','tag'],self.repo),b'')
 
     def test_29_duplicate_or_missing_acceptance_ids_refused(self):
-        self.prepare();status=self.root/'status.md';text=self.status('通过');status.write_text(text.replace('ZOT-14','ZOT-13'));self.assertIn('尚未全部通过',self.call('publish-plan','--acceptance-status',status,expected=1))
+        self.prepare();status=self.root/'status.md';text=self.status('通过');status.write_text(text.replace('ZOT-14','ZOT-13'));self.assertIn('尚未全部通过',self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,expected=1))
 
     def test_30_external_guard_cannot_be_bypassed_by_direct_python(self):
         env=dict(os.environ,CODEX_SANDBOX='1');self.assertIn('正常开发环境',self.call(expected=1,env=env))
@@ -277,10 +299,10 @@ class Packaging(unittest.TestCase):
     def cloud_status(state):return '\n'.join('| '+p+'-'+str(i).zfill(2)+' | '+state+' | fixture |' for p,n in [('CLOUD',12),('REL',5)] for i in range(1,n+1))
 
     def test_31_original69_pass_but_cloud17_pending_refuses_plan(self):
-        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('待验'));self.assertIn('17项尚未',self.call('publish-plan','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
+        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('待验'));self.assertIn('17项尚未',self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
 
     def test_32_cloud_duplicate_id_refuses_plan(self):
-        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过').replace('REL-05','REL-04'));self.assertIn('17项尚未',self.call('publish-plan','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
+        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过').replace('REL-05','REL-04'));self.assertIn('17项尚未',self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
 
     def test_33_ignored_seed_is_genuinely_not_git_tracked(self):
         self.assertEqual(success(['git','ls-files','prototypes/macos-research/assets'],self.repo),b'');self.call();self.prepare()
@@ -325,7 +347,7 @@ class Packaging(unittest.TestCase):
         self.make_formal();r=self.call();self.assertEqual('release',r['distributionChannel']);self.assertFalse((self.app/'Contents/Resources/Seed').exists());self.assertTrue((self.app/'Contents/Resources/Web/third-party-notices.html').is_file());self.prepare();self.assertTrue(self.call('verify')['verified'])
 
     def test_47_private_qa_cannot_publish_even_with_all86_fixture_checks(self):
-        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过'));self.assertIn('私有QA',self.call('publish-plan','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
+        self.prepare();status=self.root/'status.md';status.write_text(self.status('通过'));cloud=self.root/'cloud.md';cloud.write_text(self.cloud_status('通过'));self.assertIn('私有QA',self.call('publish-plan','--device-evidence',self.root/'device.json','--acceptance-status',status,'--cloud-acceptance',cloud,expected=1))
 
     def test_48_legacy_missing_channel_is_inspect_only_not_formal(self):
         self.change_metadata(lambda m:m.pop('distributionChannel'));self.assertEqual('legacy-private-qa',self.call()['distributionChannel']);self.assertIn('仅可inspect',self.call('prepare','--output',self.output,expected=1))
@@ -607,6 +629,25 @@ class VerifyDmgCleanup(unittest.TestCase):
         self.assertEqual(self.state['sleeps'],[0.25]);self.assert_empty_removed()
 
 
+class ConferenceLabels(unittest.TestCase):
+    def test_candidate_mappings(self):
+        import re
+        root=SCRIPT.parent
+        def labels(path,start,end,pattern):
+            source=path.read_text(encoding='utf-8').split(start,1)[1].split(end,1)[0]
+            pairs=re.findall(pattern,source,re.M)
+            self.assertTrue(pairs,path)
+            self.assertEqual(len(pairs),len(dict(pairs)),path)
+            return dict(pairs)
+        swift=labels(root/'Sources/LibraryCompactProjection.swift','conferenceVenueDisplayNames:',
+                     '\n    ]',r'^        "([^"]+)": "([^"]+)"')
+        web=labels(root/'Resources/website-browser.js','const VENUE_LABELS =',
+                   '\n});',r"^  '?([\w-]+)'?: '([^']+)'")
+        android=labels(root.parent/'android/app/src/main/java/com/nanless/paperdigest/ui/WebsiteLibraryIndex.kt',
+                       'val CONFERENCE_VENUE_NAMES = mapOf(','\n)',r'^\s*"([^"]+)"\s+to\s+"([^"]+)"')
+        self.assertEqual(swift,web)
+        self.assertEqual(swift,android)
+
 class ReleaseStages(unittest.TestCase):
     """Stage gates with controlled tool replies; no network, packaging or app launch."""
     def setUp(self):
@@ -617,10 +658,13 @@ class ReleaseStages(unittest.TestCase):
         self.prepared=self.root/'prepared';self.prepared.mkdir();self.status=self.root/'status.md';self.cloud=self.root/'cloud.md'
         self.status.write_text('\n'.join('| '+n+' | 通过 | fixture |' for n in sorted(self.m.IDS)))
         self.cloud.write_text('\n'.join('| '+n+' | '+('待验' if n in {'REL-03','REL-04'} else '通过')+' | fixture |' for n in sorted(self.m.CLOUD_IDS)))
-        save(self.prepared/'build-info.json',{'distributionChannel':'release','sourceCommit':self.head,'releaseHead':self.head,'version':'1.0.0'})
-        save(self.prepared/'release-manifest.json',{'assets':{'package.zip':{}}})
+        save(self.prepared/'build-info.json',{'distributionChannel':'release','sourceCommit':self.head,'releaseHead':self.head,'version':'1.0.0','architecture':'arm64','signing':'ad-hoc; not notarized'})
+        save(self.prepared/'release-manifest.json',{'assets':{'package.zip':{'sha256':'f'*64}}})
         import argparse
-        self.args=argparse.Namespace(prepared=self.prepared,repo=self.root,acceptance_status=self.status,cloud_acceptance=self.cloud,repository='nanless/audio-research-workbench',prerelease=False)
+        self.report=self.root/'evidence.json'
+        self.fixture=device_fixture(self.head,'v1.0.0','package.zip','f'*64,self.m.DEVICE_CHECKS)
+        save(self.report,self.fixture)
+        self.args=argparse.Namespace(device_evidence=self.report,prepared=self.prepared,repo=self.root,acceptance_status=self.status,cloud_acceptance=self.cloud,repository='nanless/audio-research-workbench',prerelease=False)
         self.remote=('2'*40+'\trefs/tags/v1.0.0\n'+self.head+'\trefs/tags/v1.0.0^{}\n').encode()
         self.calls=[]
         def run(argv):self.calls.append(argv);return self.remote
@@ -628,6 +672,18 @@ class ReleaseStages(unittest.TestCase):
             patcher=self.patch.object(self.m,target,**kwargs);patcher.start();self.addCleanup(patcher.stop)
     def reject(self,fn):
         with self.assertRaises(self.m.Rejected):fn()
+    def test_device_gates_before_tag_access(self):
+        for patch in [{'kind':'emulator'},{'skipped':['voiceOver']},{'architecture':'x86_64'},
+                      {'checks':{}},{'searchP95Ms':45},{'searchP95Ms':True},{'zipSHA256':'d'*64}]:
+            sample=copy.deepcopy(self.fixture)
+            sample['runs'][0].update(patch)
+            save(self.report,sample)
+            self.reject(lambda:self.m.publish_plan(self.args,True))
+        save(self.report,{**self.fixture,'sourceCommit':'3'*40})
+        self.reject(lambda:self.m.publish_plan(self.args,True))
+        self.report.unlink()
+        self.reject(lambda:self.m.publish_plan(self.args,True))
+        self.assertEqual(self.calls,[])
     def test_private_stage_accepts_only_two_late_pending_and_checks_peeled_tag(self):
         result=self.m.publish_plan(self.args,private_draft=True)
         self.assertEqual('private-draft',result['stage']);self.assertEqual(self.head,result['remoteTag']['commitOID']);self.assertTrue(result['remoteTag']['annotated'])

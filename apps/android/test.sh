@@ -2,6 +2,17 @@
 set -euo pipefail
 [[ -z "${CODEX_SANDBOX:-}" ]] || { echo "请在正常本机环境运行 Android 测试。" >&2; exit 1; }
 app_root="$(cd "$(dirname "$0")" && pwd)"
+android_check_stage() {
+ local label="$1" status
+ shift
+ if "$@"; then
+  printf 'android-check %s passed\n' "$label"
+ else
+  status=$?
+  printf 'android-check %s failed (%s)\n' "$label" "$status" >&2
+  return "$status"
+ fi
+}
 if [[ "${1:-}" == --device ]]; then
  shift
  qa_serial="${ANDROID_SERIAL:-}"
@@ -21,7 +32,8 @@ if [[ "${1:-}" == --device ]]; then
  # AGP ConnectedDeviceProvider filters connected devices using this exact single serial.
  export ANDROID_SERIAL="$qa_serial"
  # AGP otherwise uninstalls the target and deletes its data after connected tests.
- exec "$app_root/build.sh" :app:connectedDebugAndroidTest "$@" -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
+ android_check_stage connected-debug "$app_root/build.sh" :app:connectedDebugAndroidTest "$@" -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
+ exit 0
 fi
 for qa_argument in "$@"; do
  [[ "$qa_argument" == -* ]] || { echo "测试入口只接受 Gradle 选项；设备测试请使用 --device SERIAL，其他任务请使用 build.sh。" >&2; exit 1; }
@@ -91,7 +103,7 @@ for declared in "${mjs_tests[@]}"; do
  [[ -f "$app_root/$declared" ]] || { echo "Android 测试缺失：${declared} 不存在。" >&2; exit 1; }
 done
 for py_test in "${py_tests[@]}"; do
- bash "$app_root/../../scripts/python-runtime.sh" "$app_root/Tests/$py_test"
+ android_check_stage "$py_test" bash "$app_root/../../scripts/python-runtime.sh" "$app_root/Tests/$py_test"
 done
 android_cjs_tmp="$(mktemp -d "${TMPDIR:-/tmp}/android-document-tables.XXXXXX")"
 cleanup_android_cjs_tmp() {
@@ -101,7 +113,7 @@ trap cleanup_android_cjs_tmp EXIT
 for cjs_test in "${cjs_tests[@]}"; do
  cjs_out="$android_cjs_tmp/$(basename "$cjs_test" .cjs)"
  mkdir -p "$cjs_out"
- PD_DOCUMENT_TABLE_OUTPUT="$cjs_out" node "$app_root/Tests/$cjs_test"
+ PD_DOCUMENT_TABLE_OUTPUT="$cjs_out" android_check_stage "$cjs_test" node "$app_root/Tests/$cjs_test"
 done
 # exec 会替换当前进程导致 EXIT trap 不再执行，因此在移交 Gradle 前显式清理临时目录。
 cleanup_android_cjs_tmp
@@ -109,6 +121,6 @@ android_cjs_tmp=''
 trap - EXIT
 # 资产通道的 17 个负例此前只有文件、没有执行入口；这里与其它非设备检查同列。
 for mjs_test in "${mjs_tests[@]}"; do
- node --test "$app_root/$mjs_test"
+ android_check_stage "$mjs_test" node --test "$app_root/$mjs_test"
 done
-exec "$app_root/build.sh" :app:testDebugUnitTest :app:lintDebug "$@"
+android_check_stage host-tests-and-lint "$app_root/build.sh" :app:testDebugUnitTest :app:lintDebug "$@"

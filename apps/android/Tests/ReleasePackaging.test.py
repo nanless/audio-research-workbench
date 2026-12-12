@@ -179,12 +179,33 @@ class JointReleaseStages(unittest.TestCase):
   self.mstatus.write_text('\n'.join('| '+n+' | 通过 | fixture |' for n in sorted(self.mac.IDS)))
   self.cloud.write_text('\n'.join('| '+n+' | 通过 | fixture |' for n in sorted(self.mac.CLOUD_IDS)))
   (self.a/'app.apk').write_bytes(b'explicit controlled APK bytes');(self.b/'package.zip').write_bytes(b'explicit controlled Mac ZIP bytes');(self.b/'RELEASE_NOTES.md').write_text('Fixed reviewed scope\n')
-  (self.b/'build-info.json').write_text(json.dumps({'distributionChannel':'release','sourceCommit':self.head,'releaseHead':self.head,'version':'1.0.0'}))
+  (self.b/'build-info.json').write_text(json.dumps({'distributionChannel':'release','sourceCommit':self.head,'releaseHead':self.head,'version':'1.0.0','architecture':'arm64','signing':'ad-hoc; not notarized'}))
   for folder,manifest,assets,checksums in [(self.a,'android-release-manifest.json',['app.apk'],'ANDROID-SHA256SUMS'),(self.b,'release-manifest.json',['package.zip','build-info.json','RELEASE_NOTES.md'],'SHA256SUMS')]:
    (folder/manifest).write_text(json.dumps({'assets':{name:{'bytes':(folder/name).stat().st_size,'sha256':m.file_sha(folder/name)} for name in assets}}));(folder/checksums).write_text('explicit fixture checksums')
   self.expected={p.name:p for folder in [self.a,self.b] for p in folder.iterdir()}
   self.record={'id':77,'tag_name':'v1.0.0','draft':True,'published_at':None,'body':'Fixed reviewed scope\n','name':'reviewed title','prerelease':False,'target_commitish':self.head,'updated_at':'fixed','assets':[{'id':i+1,'name':n,'size':p.stat().st_size,'state':'uploaded','download_count':0} for i,(n,p) in enumerate(sorted(self.expected.items()))]}
   self.args=types.SimpleNamespace(prepared=self.a,mac=self.b,repo=REPO,sdk=self.p/'unused-sdk',certificate='0'*64,android_acceptance=self.astatus,mac_acceptance=self.mstatus,mac_cloud=self.cloud,draft_id=77)
+  self.args.android_device_evidence=self.p/'devices.json'
+  import re
+  text=(REPO/'apps/android/app/src/main/java/com/nanless/paperdigest/ui/WebsiteLibraryIndex.kt').read_text()
+  keys=sorted(re.findall(r'^\s*"([^"]+)"\s+to\s+"',text.partition("val CONFERENCE_VENUE_NAMES = mapOf(")[2].partition("\n)")[0],re.M))
+  apk='a'*64
+  row=dict(kind="physical",api=35,webView="fixture",os="test",abi="arm64-v8a",model="fixture",result="passed",
+           checks={c:"passed" for c in ("emptyInstall","upgradeFrom1.5.1","isolatedRestoreFrom1.4.3","offlineReading","noteConflict","foldPosture")},
+           profile="midrange",coldStartMs=[1]*30,longScrollMs=[1]*20,firstReadableMs=1,exitMemoryBytes=1,firstClickableMs=1,searchP95Ms=1,
+           dataSHA256='f'*64,comparison=dict(model="fixture",dataSHA256="f"*64,firstClickableMs=1,searchP95Ms=1),
+           apkSHA256=apk,certificateSHA256=self.args.certificate)
+  self.devices=dict(schema="android-device-acceptance-v1",apkSHA256=apk,certificateSHA256=self.args.certificate,sourceCommit=self.head,
+                    tag="v1.0.0",conferenceKeys=keys,runs=[row,dict(row,profile="foldable",api=37),dict(row,kind="emulator",api=28)])
+  self.args.android_device_evidence.write_text(json.dumps(self.devices))
+  self.args.mac_device_evidence=self.p/'mac-devices.json'
+  zip_sha=m.file_sha(self.b/'package.zip')
+  mac_row=dict(kind="physical",architecture="arm64",zipSHA256=zip_sha,model="fixture",webKit="fixture",result="passed",
+               checks={c:"passed" for c in self.mac.DEVICE_CHECKS},dataSHA256="f"*64,comparison=row["comparison"],firstClickableMs=1,searchP95Ms=1)
+  self.mac_devices=dict(schema="mac-device-acceptance-v1",sourceCommit=self.head,releaseHead=self.head,tag="v1.0.0",
+                        architecture="arm64",zipName="package.zip",zipSHA256=zip_sha,signing="ad-hoc; not notarized",
+                        runs=[dict(mac_row,os="15.0"),dict(mac_row,os="26.0")])
+  self.args.mac_device_evidence.write_text(json.dumps(self.mac_devices))
   self.remote=('1'*40+'\trefs/tags/v1.0.0\n'+self.head+'\trefs/tags/v1.0.0^{}\n').encode();self.api_reads=0;self.after=None;self.corrupt=None;self.omit=None
   def macrun(argv):self.commands.append(argv);return self.remote
   def androidrun(argv,code,env=None):
@@ -214,6 +235,27 @@ class JointReleaseStages(unittest.TestCase):
   for p in patches:p.start();self.addCleanup(p.stop)
  def reject(self,fn):
   with self.assertRaises((m.ReleaseError,self.mac.Rejected)):fn()
+ def test_joint_rejects_wrong_mac_zip_and_skipped_device_before_remote(self):
+  for field,value in (("zipSHA256","0"*64),("releaseHead","9"*40),("runs",[])):
+   self.args.mac_device_evidence.write_text(json.dumps({**self.mac_devices,field:value}))
+   self.reject(lambda:m.joint_plan(self.args,private_draft=True))
+  self.assertEqual([],self.commands)
+ def test_joint_device_records_cannot_change_during_public_verification(self):
+  for path in (self.args.mac_device_evidence,self.args.android_device_evidence):
+   original=path.read_bytes()
+   self.after=lambda record: path.write_bytes(original+b' ')
+   self.api_reads=0
+   self.reject(lambda:m.joint_public_plan(self.args))
+   path.write_bytes(original)
+ def test_device_evidence_rejects_wrong_build_and_incomplete_measurements(self):
+  for key in ("sourceCommit","tag","apkSHA256","certificateSHA256","conferenceKeys"):
+   self.args.android_device_evidence.write_text(json.dumps({**self.devices,key:"wrong"}))
+   self.reject(lambda:m.joint_plan(self.args,private_draft=True))
+  for field,value in [("result","skipped"),("api",34),("coldStartMs",[1]*29),("exitMemoryBytes",0),("kind","emulator"),("apkSHA256","0"*64),("searchP95Ms",2)]:
+   r=json.loads(json.dumps(self.devices));r["runs"][0][field]=value
+   self.args.android_device_evidence.write_text(json.dumps(r))
+   self.reject(lambda:m.joint_plan(self.args,private_draft=True))
+  self.assertEqual([],self.commands)
  def test_joint_private_draft_keeps_both_union_assets_and_two_pending_only(self):
   self.astatus.write_text(self.astatus.read_text().replace('| A-REL-03 | original | condition | 通过 |','| A-REL-03 | original | condition | 待验 |').replace('| A-REL-04 | original | condition | 通过 |','| A-REL-04 | original | condition | 待验 |'))
   self.cloud.write_text(self.cloud.read_text().replace('| REL-03 | 通过 |','| REL-03 | 待验 |').replace('| REL-04 | 通过 |','| REL-04 | 待验 |'))

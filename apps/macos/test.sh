@@ -92,7 +92,11 @@ done
 bash "$repo_root/scripts/python-runtime.sh" "$repo_root/apps/generate-client-protocols.py" --check
 test_work="$(mktemp -d "${TMPDIR:-/tmp}/paperdigest-tests.XXXXXX")"
 compile_pids=()
+active_mac_suite=""
 cleanup_test_work() {
+  if [[ -n "$active_mac_suite" ]]; then
+    printf 'MAC_SUITE %s failed\n' "$active_mac_suite"
+  fi
   if [[ "${#compile_pids[@]}" -gt 0 ]]; then
     for pid in "${compile_pids[@]}"; do
       kill "$pid" 2>/dev/null || true
@@ -146,6 +150,8 @@ if [[ "${#compile_pids[@]}" -gt 0 ]]; then
 fi
 echo "全部 ${#swift_suites[@]} 个 Swift 测试可执行文件链接完成，开始逐套件隔离核验。"
 for suite in "${swift_suites[@]}"; do
+  active_mac_suite="$suite"
+  skipped_before=$swift_skipped
   echo "正在核验 ${suite}（隔离临时资料，不访问用户文库或付费服务）"
   if [[ "$suite" == "ModelEvidenceExport" || "$suite" == "DesktopAppDocsEvidence" ]]; then
     "$test_work/$suite" "$(command -v node)"
@@ -168,6 +174,12 @@ for suite in "${swift_suites[@]}"; do
     "$test_work/$suite"
     swift_executed=$((swift_executed + 1))
   fi
+  if [[ $swift_skipped -gt $skipped_before ]]; then
+    printf 'MAC_SUITE %s skipped AXWindow\n' "$suite"
+  else
+    printf 'MAC_SUITE %s passed\n' "$suite"
+  fi
+  active_mac_suite=""
 done
 node --test "$app_root/Tests/DesktopProtocolReview.test.cjs" "$repo_root/tests/llm-declared-protocol.test.js"
 node "$app_root/Tests/LibraryPDFRevalidation.test.cjs"
@@ -176,6 +188,7 @@ node "$app_root/Tests/LibraryPDFRevalidation.test.cjs"
 # 删除它等于静默跳过整个模型服务套件。
 node "$app_root/Tests/ModelWorker.test.cjs"
 cjs_executed=$((cjs_executed + 1))
+echo "MAC_SUITE ModelService passed"
 node --test "$app_root/Tests/WorkerErrorPrivacy.test.cjs"
 node "$app_root/Tests/LibraryUI.test.cjs"
 node "$app_root/Tests/LibraryCatalogPagingUI.test.cjs"

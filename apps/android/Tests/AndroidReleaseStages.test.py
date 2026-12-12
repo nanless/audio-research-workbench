@@ -25,6 +25,19 @@ class AndroidReleaseStages(unittest.TestCase):
   self.notes.write_text('Android 1.3.1 独立修复版\n手机阅读与启动修复；Mac 仍为 1.3.0。\n',encoding='utf-8')
   self.args=types.SimpleNamespace(prepared=self.folder,repo=REPO,sdk=self.p/'no-sdk',certificate=self.certificate,
    android_acceptance=self.status,notes_file=self.notes,draft_id=91,downloaded=self.download)
+  self.args.android_device_evidence=self.p/'devices.json'
+  import re
+  text=(REPO/'apps/android/app/src/main/java/com/nanless/paperdigest/ui/WebsiteLibraryIndex.kt').read_text()
+  keys=sorted(re.findall(r'^\s*"([^"]+)"\s+to\s+"',text.partition("val CONFERENCE_VENUE_NAMES = mapOf(")[2].partition("\n)")[0],re.M))
+  apk=self.inspection['sha256']
+  row=dict(kind="physical",api=35,webView="fixture",os="test",abi="arm64-v8a",model="fixture",result="passed",
+           checks={c:"passed" for c in ("emptyInstall","upgradeFrom1.5.1","isolatedRestoreFrom1.4.3","offlineReading","noteConflict","foldPosture")},
+           profile="midrange",coldStartMs=[1]*30,longScrollMs=[1]*20,firstReadableMs=1,exitMemoryBytes=1,firstClickableMs=1,searchP95Ms=1,
+           dataSHA256='f'*64,comparison=dict(model="fixture",dataSHA256="f"*64,firstClickableMs=1,searchP95Ms=1),
+           apkSHA256=apk,certificateSHA256=self.args.certificate)
+  self.devices=dict(schema="android-device-acceptance-v1",apkSHA256=apk,certificateSHA256=self.args.certificate,sourceCommit=self.head,
+                    tag="v1.3.1",conferenceKeys=keys,runs=[row,dict(row,profile="foldable",api=37),dict(row,kind="emulator",api=28)])
+  self.args.android_device_evidence.write_text(json.dumps(self.devices))
   self.tag={'tag':'v1.3.1','commitOID':self.head,'annotated':True};self.tag_oid='a'*40;self.reads=0;self.after=None;self.local_mutation=None;self.corrupt=None;self.omit=None;self.commands=[];self.inspected=[]
   self.record={'id':91,'tag_name':'v1.3.1','target_commitish':self.head,'draft':True,'published_at':None,'prerelease':False,
    'name':'音频研究工作台 Android 1.3.1','body':self.notes.read_text(encoding='utf-8'),'updated_at':'fixed',
@@ -194,7 +207,7 @@ class AndroidReleaseStages(unittest.TestCase):
  def test_cli_android_entries_have_no_mac_requirement_and_never_fall_into_joint(self):
   for name,fn in [('android-private-draft-plan','android_private_draft_plan'),('android-public-plan','android_public_plan'),('verify-android-downloaded','verify_android_downloaded')]:
    argv=['release_tools.py','--repo',str(REPO),name,'--prepared',str(self.folder),'--certificate',self.certificate]
-   argv+=['--downloaded',str(self.download)] if name=='verify-android-downloaded' else ['--android-acceptance',str(self.status),'--notes-file',str(self.notes)]
+   argv+=['--downloaded',str(self.download)] if name=='verify-android-downloaded' else ['--android-device-evidence',str(self.args.android_device_evidence),'--android-acceptance',str(self.status),'--notes-file',str(self.notes)]
    if name=='android-public-plan':argv+=['--draft-id','91']
    with patch.object(m.sys,'argv',argv),patch.object(m,fn,return_value={'testOnly':True}) as called,patch('builtins.print'):
     m.main();called.assert_called_once();self.assertFalse(hasattr(called.call_args.args[0],'mac'))

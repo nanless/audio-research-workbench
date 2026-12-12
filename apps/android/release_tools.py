@@ -381,21 +381,79 @@ def android_acceptance(path,expected,private_draft=False):
 def mac_module(repo):
  spec=importlib.util.spec_from_file_location('paperdigest_mac_release',repo/'apps/macos/release_tools.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 
+def android_device_evidence(args,verified):
+ """Verify local candidate measurements. Never promote debug AVD results to signed tests."""
+ path=regular(args.android_device_evidence)
+ original=file_sha(path)
+ report=load(path)
+ require(isinstance(report,dict) and report.get("schema")=="android-device-acceptance-v1","device_schema")
+ identity={"sourceCommit":verified["sourceCommit"],"tag":"v"+verified["version"],
+           "apkSHA256":verified["apkSHA256"],"certificateSHA256":args.certificate}
+ require(all(report.get(k)==v for k,v in identity.items()),"device_candidate_identity")
+ index=regular(args.repo/"apps/android/app/src/main/java/com/nanless/paperdigest/ui/WebsiteLibraryIndex.kt")
+ source=index.read_text(encoding="utf-8")
+ mapping=source.partition("val CONFERENCE_VENUE_NAMES = mapOf(")[2].partition("\n)")[0]
+ names=re.findall(r'^\s*"([^"]+)"\s+to\s+"',mapping,re.M)
+ require(names and len(set(names))==len(names) and sorted(names)==report.get("conferenceKeys"),"device_venue_keys")
+ rows=report.get("runs")
+ require(type(rows) is list and rows,"device_runs_required")
+ levels=set();hardware=set();cases=set()
+ def measured(value):
+  return type(value) in (int,float) and 0 < value < float("inf")
+ for row in rows:
+  require(type(row) is dict and row.get("kind") in {"physical","emulator"} and
+          type(row.get("api")) is int and row["api"]>=28,"device_environment")
+  require(all(isinstance(row.get(k),str) and row[k].strip() for k in ("webView","os","abi","model")),"device_runtime")
+  require(row.get("apkSHA256")==identity["apkSHA256"] and row.get("certificateSHA256")==identity["certificateSHA256"],"device_run_identity")
+  require(row.get("result")=="passed" and not row.get("skipped") and not row.get("failures"),"device_not_passed")
+  checks=row.get("checks")
+  require(type(checks) is dict and checks and all(v=="passed" for v in checks.values()),"device_check_not_passed")
+  levels.add(row["api"]);cases.update(checks)
+  if row["kind"]=="physical":
+   require(row.get("profile") in ("midrange","foldable","other"),"device_profile")
+   if row["abi"]=="arm64-v8a":hardware.add(row["profile"])
+   for key,count in (("coldStartMs",30),("longScrollMs",20)):
+    samples=row.get(key)
+    require(isinstance(samples,list) and len(samples)>=count and all(measured(v) for v in samples),"device_timing_samples")
+   for key in ("firstReadableMs","exitMemoryBytes","firstClickableMs","searchP95Ms"):
+    require(measured(row.get(key)),"device_measurement")
+   require(isinstance(row.get("comparison"),dict),"device_comparison")
+   baseline=row["comparison"]
+   require(baseline.get("model")==row["model"] and baseline.get("dataSHA256")==row.get("dataSHA256")
+           and isinstance(row.get("dataSHA256"),str) and re.fullmatch("[0-9a-f]{64}",row["dataSHA256"]),"device_baseline")
+   for key in ("firstClickableMs","searchP95Ms"):
+    require(measured(baseline.get(key)),"device_baseline_measurement")
+    if row[key]>baseline[key]*1.10:
+     require(isinstance(row.get("regressionReview"),str) and row["regressionReview"].strip(),"device_retest_required")
+ require({28,35,37}<=levels and {"midrange","foldable"}<=hardware,"device_coverage")
+ require({"emptyInstall","upgradeFrom1.5.1","isolatedRestoreFrom1.4.3","offlineReading","noteConflict","foldPosture"}<=cases,"device_migration_coverage")
+ require(file_sha(path)==original,"device_evidence_changed")
+ return original
+
 def joint_plan(args,private_draft=False):
  android=verify(args.prepared,args.repo,SDK(args.sdk),args.certificate)
- mac=mac_module(args.repo);android_acceptance(args.android_acceptance,{'A-'+item for item in mac.IDS|mac.CLOUD_IDS},private_draft=private_draft);ns=argparse.Namespace(prepared=args.mac,repo=args.repo,acceptance_status=args.mac_acceptance,cloud_acceptance=args.mac_cloud,repository='nanless/audio-research-workbench',prerelease=False);plan=mac.publish_plan(ns,private_draft=private_draft)
+ device_digest=android_device_evidence(args,android)
+ mac=mac_module(args.repo)
+ android_acceptance(regular(args.android_acceptance),{'A-'+item for item in mac.IDS|mac.CLOUD_IDS},private_draft=private_draft)
+ mac_device=regular(args.mac_device_evidence)
+ mac_digest=mac.verify_device_evidence(args.mac,mac_device)
+ ns=argparse.Namespace(prepared=args.mac,repo=args.repo,acceptance_status=args.mac_acceptance,cloud_acceptance=args.mac_cloud,
+                       device_evidence=mac_device,repository='nanless/audio-research-workbench',prerelease=False)
+ plan=mac.publish_plan(ns,private_draft=private_draft)
+ require(plan.get("macDeviceEvidenceSHA256")==mac_digest==file_sha(regular(mac_device)), "mac_device_evidence_changed")
  mac_info=load(args.mac/'build-info.json');require(android['sourceCommit']==mac_info['releaseHead'] and android['version']==mac_info['version'],'joint_release_identity')
  names=list(load(args.prepared/'android-release-manifest.json')['assets'])+['android-release-manifest.json','ANDROID-SHA256SUMS'];mac_names=list(load(args.mac/'release-manifest.json')['assets'])+['release-manifest.json','SHA256SUMS'];require(not set(names)&set(mac_names),'joint_asset_collision')
  argv=plan['argv'];at=argv.index('--repo');argv[at:at]=[str(args.prepared/n) for n in sorted(names)]
- return {**plan,'argv':argv,'androidSourceCommit':android['sourceCommit'],'macRuntimeSourceCommit':mac_info['sourceCommit'],'downloadVerificationRequired':True,'remoteTagOIDChecked':private_draft,'formalQAInstallAndSameCertificateUpgrade':'must have separate actual evidence; never overwrite/wipe the two debug AVDs'}
+ require(file_sha(regular(args.android_device_evidence))==device_digest,"device_evidence_changed")
+ return {**plan,'deviceEvidenceSHA256':device_digest,'argv':argv,'androidSourceCommit':android['sourceCommit'],'macRuntimeSourceCommit':mac_info['sourceCommit'],'downloadVerificationRequired':True,'remoteTagOIDChecked':private_draft,'formalQAInstallAndSameCertificateUpgrade':'must have separate actual evidence; never overwrite/wipe the two debug AVDs'}
 
 def joint_public_plan(args):
  # Only read the existing draft and download it; no tag/upload/publication occurs here.
  require(type(args.draft_id) is int and args.draft_id>0,'draft_id_required')
  files=joint_release_files(args)
- paths=[args.android_acceptance,args.mac_acceptance,args.mac_cloud,*files.values()]
+ paths=[args.mac_device_evidence,args.android_device_evidence,args.android_acceptance,args.mac_acceptance,args.mac_cloud,*files.values()]
  before=android_file_snapshot(paths)
- joint_plan(args) # All 86 IDs on each platform must be actual passes.
+ bound_plan=joint_plan(args) # All 86 IDs on each platform must be actual passes.
  mac=mac_module(args.repo);info=load(args.mac/'build-info.json');tag='v'+info['version']
  identity={'version':info['version'],'sourceCommit':info['releaseHead']}
  tag_record=android_verified_remote_tag(mac,identity)
@@ -432,6 +490,7 @@ def joint_public_plan(args):
  head,_=mac.source_state(args.repo.resolve(),info['sourceCommit'])
  require(head==info['releaseHead'],'joint_release_source_changed')
  return {'executed':False,'publicPublication':False,'stage':'publish-verified-existing-draft','draftID':args.draft_id,
+         'macDeviceEvidenceSHA256':bound_plan['macDeviceEvidenceSHA256'],'androidDeviceEvidenceSHA256':bound_plan['deviceEvidenceSHA256'],
          'remoteTag':tag_record,'downloadVerification':download,'sourceCommit':info['releaseHead'],
          'qualification':'两端全部86项通过；同一私有草稿、远端标签和下载实包已核对；命令尚未执行',
          'argv':['gh','api','--hostname','github.com','--method','PATCH',endpoint,'-F','draft=false']}
@@ -491,13 +550,14 @@ def android_file_snapshot(paths):
 
 def android_qualification(args,private_draft):
  files=android_release_files(args.prepared)
- paths=[*files.values(),regular(args.android_acceptance),regular(args.notes_file)]
+ paths=[*files.values(),regular(args.android_acceptance),regular(args.android_device_evidence),regular(args.notes_file)]
  before=android_file_snapshot(paths);inputs=load(files['android-source-inputs.json'])
  with open(regular(args.notes_file),'rb') as reader:notes=reader.read(1024*1024+1)
  require(0<len(notes)<=1024*1024 and b'\0' not in notes,'android_notes_required')
  text=notes.decode('utf-8','strict');require(re.search(r'[\u3400-\u9fff]',text),'android_chinese_notes_required')
  verified=verify(args.prepared,args.repo,SDK(args.sdk),args.certificate)
  require(verified.get('verified') is True and verified.get('sourceCommit')==inputs.get('sourceCommit') and re.fullmatch('[a-f0-9]{40}',verified['sourceCommit']),'android_release_source')
+ android_device_evidence(args,verified)
  mac=mac_module(args.repo)
  android_acceptance(regular(args.android_acceptance),{'A-'+item for item in mac.IDS|mac.CLOUD_IDS},private_draft=private_draft)
  def unchanged():
@@ -597,14 +657,14 @@ def main():
   p=sub.add_parser(name);p.add_argument('--prepared',type=P,required=True);p.add_argument('--certificate',required=True)
   if name!='verify':p.add_argument('--mac',type=P,required=True)
   if name in {'joint-plan','joint-private-draft-plan','joint-public-plan'}:
-   for flag in ['android-acceptance','mac-acceptance','mac-cloud']:p.add_argument('--'+flag,type=P,required=True)
+   for flag in ['android-device-evidence','mac-device-evidence','android-acceptance','mac-acceptance','mac-cloud']:p.add_argument('--'+flag,type=P,required=True)
   if name=='joint-public-plan':p.add_argument('--draft-id',type=int,required=True)
   if name=='verify-downloaded':p.add_argument('--downloaded',type=P,required=True)
  for name in ['android-private-draft-plan','android-public-plan','verify-android-downloaded']:
   p=sub.add_parser(name);p.add_argument('--prepared',type=P,required=True);p.add_argument('--certificate',required=True)
   if name=='verify-android-downloaded':p.add_argument('--downloaded',type=P,required=True)
   else:
-   p.add_argument('--android-acceptance',type=P,required=True);p.add_argument('--notes-file',type=P,required=True)
+   p.add_argument('--android-device-evidence',type=P,required=True);p.add_argument('--android-acceptance',type=P,required=True);p.add_argument('--notes-file',type=P,required=True)
   if name=='android-public-plan':p.add_argument('--draft-id',type=int,required=True)
  args=parser.parse_args();args.repo=args.repo.resolve()
  if args.command=='prepare':result=prepare(args)
