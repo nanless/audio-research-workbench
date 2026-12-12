@@ -18,7 +18,9 @@ for(const[relative,wholeSha256]of Object.entries(promptIndex.retiredPaths)){
  promptGitBlobs[entry.blobOid]=bytes.toString('base64');
 }
 // Dedicated-root mutation guard is installed before every production import.
-require('./helpers/isolated-tmp-write-guard.cjs').installTmpOnlyWriteGuard(tmp,{readOnlyPythonScripts:[path.join(tmp,'scripts/reader_sealed_pdf_quote_evidence.py'),path.join(tmp,'scripts/reader_pdf_quote_projection.py'),path.join(tmp,'scripts/reader_sealed_pdf_table_evidence.py'),path.join(tmp,'scripts/reader_pdf_cell_evidence.py'),path.join(tmp,'scripts/pdf_author_extract.py')],readOnlyPythonStdinScripts:[path.join(tmp,'scripts/reader_pdf_cell_evidence.py')],readOnlyGitBlobOids:Object.keys(promptGitBlobs),readOnlyNodeScripts:[path.join(tmp,'scripts/lib/reader-resource-claims-replay-cli.js')]});
+require('./helpers/isolated-tmp-write-guard.cjs').installTmpOnlyWriteGuard(tmp,{
+ factDispositionLinks:{runId:fixture.parent.freshRewriteProvenance.runId,paperId:fixture.parent.analysisFactReviewObligation.paperId},
+ readOnlyPythonScripts:[path.join(tmp,'scripts/reader_sealed_pdf_quote_evidence.py'),path.join(tmp,'scripts/reader_pdf_quote_projection.py'),path.join(tmp,'scripts/reader_sealed_pdf_table_evidence.py'),path.join(tmp,'scripts/reader_pdf_cell_evidence.py'),path.join(tmp,'scripts/pdf_author_extract.py')],readOnlyPythonStdinScripts:[path.join(tmp,'scripts/reader_pdf_cell_evidence.py')],readOnlyGitBlobOids:Object.keys(promptGitBlobs),readOnlyNodeScripts:[path.join(tmp,'scripts/lib/reader-resource-claims-replay-cli.js')]});
 function write(file,bytes){fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});fs.writeFileSync(file,bytes,{mode:0o600});}
 function copy(source,dest){const st=fs.lstatSync(source);if(st.isDirectory()){fs.mkdirSync(dest,{recursive:true});for(const name of fs.readdirSync(source))copy(path.join(source,name),path.join(dest,name));}else if(st.isFile())write(dest,fs.readFileSync(source));}
 for(const name of ['scripts','manual','config','prompts'])if(fs.existsSync(path.join(ROOT,name)))copy(path.join(ROOT,name),path.join(tmp,name));
@@ -69,6 +71,11 @@ test('真实锁/checkpoint→prepare/install→正常savedFacts刷新→完整pa
  assert.ok(refreshed,'normal refresh was reached: '+result.error);assert.equal(result.success,true,JSON.stringify(result));
  actualCompleted=clone(result.result);actualRecord=s.record();assert.equal(result.result.analysisFactReviewObligation,undefined);assert.deepEqual(s.paper.analysisFactReviewObligation,before);
  assert.deepEqual(JSON.parse(fs.readFileSync(s.candidateFile)).payload,payload);assert.deepEqual(s.record().pendingProof,before);
+ const history=load('lib/daily-fact-dispositions').readHistory(s.plan.runDir,before.paperId);
+ assert.deepEqual(history.map(entry=>entry.kind),['registered','verified']);
+ assert.equal(history[0].feedbackSha256,before.feedbackSha256);
+ assert.equal(history[1].previousSha256,history[0].sha256);
+ assert.equal(history[1].articleSha256,sha(result.result.apiReaderArticle.trim()));
  assert.doesNotThrow(()=>helper.validatePublication(result.result));
  assert.deepEqual(result.result.apiReaderFigures,fixture.parent.apiReaderFigures);
 });
