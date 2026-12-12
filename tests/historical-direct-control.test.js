@@ -350,3 +350,76 @@ test('并发暂停请求复用先写入的合法时间和原因，拒绝坏记�
         assert.deepEqual(fs.readFileSync(control.controlPaths(options).pauseFile), bytes);
     }
 });
+
+test('D10 查询与执行重放一致，重读追加，不覆盖损坏日志', t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'progress-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const size of [0, 19, 20]) {
+        const plan = { ...minimalPlan(), queue: Array.from({ length: size }, (_, i) => ({
+            paperId: 'arxiv:2601.' + String(i + 1).padStart(5, '0'),
+            runId: '11111111-1111-4111-8111-' + String(i + 1).padStart(12, '0'),
+            route: { kind: 'arxiv-fresh-fetch' }, projectionSha256: 'd'.repeat(64)
+        })) };
+        const registryFile = path.join(root, size + '.json');
+        const journal = runner.registryJournalPath(registryFile);
+        const status = () => control.registrySnapshot({ plan, registryFile, currentRendererImplementationSha256: 'a'.repeat(64) });
+        assert.equal(status().counts.pending, size);
+        if (!size) continue;
+        const now = '2026-12-09T12:00:00.000Z';
+        const base = runner.initialRegistry(plan, now);
+        fs.writeFileSync(registryFile, JSON.stringify(base));
+        fs.writeFileSync(journal, '');
+        assert.equal(status().replayedCount, 0);
+        const append = seq => runner.appendRegistryJournalEntry(journal, { planSha256: plan.planSha256,
+            seq, entry: { ...base.entries[seq - 1], status: 'sourcing', updatedAt: now }, recordedAt: now });
+        append(1);
+        const raw = fs.readFileSync(journal, 'utf8');
+        const result = status();
+        assert.equal(result.replayedCount, 1);
+        assert.equal(result.counts.pending, size - 1);
+        assert.equal(result.registrySha256, runner.loadRegistryWithJournal(registryFile, plan).registry.registrySha256);
+        assert.equal(fs.readFileSync(journal, 'utf8'), raw);
+        for (const [bad, expected] of [[raw + raw, /line 2/], [raw + '{', /line 2/],
+            [raw.replace(/"recordSha256":"[a-f0-9]+"/, '"recordSha256":"' + '0'.repeat(64) + '"'), /line 1/]]) {
+            fs.writeFileSync(journal, bad);
+            assert.throws(status, expected);
+            assert.equal(fs.readFileSync(journal, 'utf8'), bad);
+        }
+        fs.writeFileSync(journal, raw);
+        const replay = runner.replayRegistryJournal;
+        const mock = t.mock.method(runner, 'replayRegistryJournal', (...args) => {
+            const first = replay(...args);
+            append(2);
+            return first;
+        }, { times: 1 });
+        assert.equal(status().counts.sourcing, 2);
+        mock.mock.restore();
+        const merged = runner.loadRegistryWithJournal(registryFile, plan).registry;
+        fs.writeFileSync(registryFile, JSON.stringify(merged));
+        fs.unlinkSync(journal);
+        assert.equal(status().registrySha256, merged.registrySha256);
+        assert.equal(status().replayedCount, 0);
+    }
+});
+
+test('D10 快照并发替换至多重读两次，孤立日志不冒充空进度', t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'progress-replace-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const plan = minimalPlan();
+    const registryFile = path.join(root, 'registry.json');
+    const journal = runner.registryJournalPath(registryFile);
+    const status = () => control.registrySnapshot({ plan, registryFile, currentRendererImplementationSha256: 'a'.repeat(64) });
+    fs.writeFileSync(journal, '');
+    assert.throws(status, /缺少执行登记快照/);
+    const bytes = JSON.stringify(runner.initialRegistry(plan, '2026-12-09T12:00:00.000Z'));
+    fs.writeFileSync(registryFile, bytes);
+    const replay = runner.replayRegistryJournal;
+    const mock = t.mock.method(runner, 'replayRegistryJournal', (...args) => {
+        const result = replay(...args);
+        fs.writeFileSync(registryFile + '.next', bytes);
+        fs.renameSync(registryFile + '.next', registryFile);
+        return result;
+    });
+    assert.throws(status, /持续变动/);
+    assert.equal(mock.mock.callCount(), 3);
+});

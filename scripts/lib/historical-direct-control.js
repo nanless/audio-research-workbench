@@ -266,20 +266,48 @@ function resumeRewrite({ phase = 'analysis', registryRoot, sourceRoot, plan, gen
     return { status: 'resumed', phase, ...paths, removedRequestSha256: existing.record.requestSha256 };
 }
 
+// 快照替换和日志追加都可能落在两次读取之间。只在观测到文件改变时重读。
+function readRegistryProgress(registryFile, plan) {
+    const journalFile = runner.registryJournalPath(registryFile);
+    function stamp(filename) {
+        const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+        if (!stat) return null;
+        if (!stat.isFile() || stat.nlink !== 1n) fail('执行登记或追加日志不是独立普通文件');
+        return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/');
+    }
+    const state = () => [stamp(registryFile), stamp(journalFile)];
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const before = state();
+        let loaded, error;
+        try {
+            if (before[0]) {
+                const base = conferencePageMappingsApi.readStableJson(registryFile, '历史重写的执行登记记录');
+                loaded = { ...runner.replayRegistryJournal(registryFile, base.value, plan), fileSha256: base.fileSha256 };
+            } else if (before[1]) fail('缺少执行登记快照，无法重放追加日志');
+        } catch (cause) { error = cause; }
+        const after = state();
+        if (before.some((value, index) => value !== after[index])) continue;
+        if (error) throw error;
+        return loaded;
+    }
+    fail('执行登记或追加日志持续变动，未取得一致的历史进度，请稍后重读');
+}
+
 function registrySnapshot({ registryFile, plan, currentRendererImplementationSha256 = null } = {}) {
     if (!SHA_RE.test(String(currentRendererImplementationSha256 || ''))) {
         fail('当前历史页面生成器的实现 SHA 无效');
     }
-    if (!fs.existsSync(registryFile)) {
+    const loaded = readRegistryProgress(registryFile, plan);
+    if (!loaded) {
         const counts = Object.fromEntries([...runner.STATES || []].sort().map(status => [status, 0]));
         if (!Object.keys(counts).length) for (const status of ['pending', 'sourcing', 'source_ready', 'analyzing', 'analysis_partial', 'analysis_complete', 'staged', 'failed']) counts[status] = 0;
         counts.pending = plan.queue.length;
-        return { present: false, registrySha256: null, counts,
+        return { present: false, registryFile, replayedCount: 0, registrySha256: null, counts,
             currentRendererImplementationSha256, currentStagedCount: 0,
             staleStagedCount: 0, staleStagedPaperIds: [], lastUpdatedAt: null, recentFailures: [] };
     }
-    const loaded = conferencePageMappingsApi.readStableJson(registryFile, '历史重写的执行登记记录');
-    const registry = runner.normalizeRegistry(loaded.value, plan); const counts = runner.registryCounts(registry);
+    const { registry, replayedCount } = loaded;
+    const counts = runner.registryCounts(registry);
     const updates = registry.entries.map(item => item.updatedAt).filter(Boolean).sort();
     const recentFailures = registry.entries.filter(item => ['failed', 'analysis_partial'].includes(item.status))
         .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
@@ -287,7 +315,7 @@ function registrySnapshot({ registryFile, plan, currentRendererImplementationSha
             updatedAt: item.updatedAt || null, error: item.latestError ? runner.safeErrorText(item.latestError) : null }));
     const staleStaged = registry.entries.filter(item => item.status === 'staged'
         && item.staging?.pageStaging?.rendererImplementationSha256 !== currentRendererImplementationSha256);
-    return { present: true, fileSha256: loaded.fileSha256, registrySha256: registry.registrySha256,
+    return { present: true, registryFile, replayedCount, fileSha256: loaded.fileSha256, registrySha256: registry.registrySha256,
         counts, currentRendererImplementationSha256,
         currentStagedCount: (counts.staged || 0) - staleStaged.length,
         staleStagedCount: staleStaged.length,
