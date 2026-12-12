@@ -1502,6 +1502,26 @@ actor DesktopDetailsFixtureServer {
         let retractedArticle = try await service.article(for: "arxiv:2611.00402")
         try expect(retractedArticle.notices.contains(where: { $0.contains("撤稿提示") && $0.contains("https://arxiv.org/abs/2611.00402v2") }), "cached article for retracted paper surfaces retraction notice and evidenceUrl")
 
+        try expect(retractedArticle.isStale==true && !retractedArticle.completeOffline &&
+                   retractedArticle.revisionSHA256==paperRetracted.articleSHA &&
+                   retractedArticle.plainText.contains("撤稿前保存的导读正文"),
+                   "retraction opens only the exact, marked historical body")
+        try await expectThrows("explicit refresh cannot revive a retraction") {
+            _=try await service.article(for:"arxiv:2611.00402",refresh:true)
+        }
+        try expect(await server.count(for:"/blog/posts/2026-11-01-retracted/")==0,
+                   "neither historical reading nor refresh requests the withdrawn page")
+        try await expectThrows("ordinary site removal does not qualify for a retraction archive") {
+            _=try await service.article(for:"arxiv:2611.00401")
+        }
+        let sealedBody=dir.appendingPathComponent("PublishedLibrary/desktop-details/articles/\(paperRetracted.articleSHA).html")
+        let originalBody=try Data(contentsOf:sealedBody)
+        try (originalBody+Data([32])).write(to:sealedBody,options:.atomic)
+        try await expectThrows("retraction archive rejects a changed historical fragment despite reader cache") {
+            _=try await service.article(for:"arxiv:2611.00402")
+        }
+        try originalBody.write(to:sealedBody,options:.atomic)
+
         // Verify ALL personal data & Zotero mappings remained 100% intact!
         try await MainActor.run {
             let store = try DesktopStore(directory: dir)

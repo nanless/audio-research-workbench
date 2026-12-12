@@ -699,6 +699,34 @@ actor LibraryService {
         let cache = cacheURL("articles", key: Self.sha256(Data(paper.blogURL.utf8)), extension: "json")
         var previous: Article?
         if let data = try? Data(contentsOf: cache), let cached = try? JSONDecoder().decode(Article.self, from: data), cached.paperID == paperID { previous = cached }
+        // A verified retraction identifies a specific historical revision. Never use
+        // a live page, an ordinary 404 or the derived reader JSON as its body.
+        if let details=activeDesktopDetails(), !snapshot.papers.contains(where:{$0.id==paperID}),
+           let tomb=details.activeTombstones.first(where:{
+               $0.paperId==paperID && $0.reason=="retracted" &&
+               (try? sameSite($0.appearanceId).absoluteString)==paper.blogURL
+           }) {
+            guard !refresh, tomb.evidenceUrl != nil, let cached=previous,
+                  Self.sourceMatches(cached,paper:paper),cached.revisionSHA256==tomb.previousArticleRevisionId,
+                  let pageURL=URL(string:paper.blogURL),
+                  let raw=try Self.verifiedOptionalLocalFile(
+                    relative:"desktop-details/articles/\(tomb.previousArticleRevisionId).html",
+                    directory:directory,maxBytes:Self.maxDesktopArticleBytes,
+                    expectedSHA256:tomb.previousArticleRevisionId),
+                  let fragment=String(data:raw.bytes,encoding:.utf8)
+            else {throw ServiceError.unavailable("论文已撤稿，无法读取已核验的本机历史版本。")}
+            try Self.verifySafeDesktopArticleHTML(fragment)
+            let (html,text,_)=try Self.parseSanitizedDesktopFragment(fragment,pageURL:pageURL)
+            let old=Article(paperID:paperID,html:try Self.localizeImagesPreservingDataURI(html,replacements:[:]),
+                            markdown:nil,plainText:text,citation:paper.citation,resources:[],
+                            sourceURL:paper.sourceURL ?? paper.blogURL,pdfURL:paper.pdfURL,
+                            sourceVersion:paper.sourceVersion,fetchedAt:cached.fetchedAt,
+                            revisionSHA256:tomb.previousArticleRevisionId,completeOffline:false,
+                            notices:["仅显示撤稿前保存的历史正文，未加载外部图片。"],
+                            blogURL:paper.blogURL,isStale:true,cacheStatus:"stale",
+                            mathMLContract:"published-html-mathml")
+            return mergeActiveTombstoneNotices(Self.presentSourceWarning(old),paper:paper)
+        }
         if let detailEntry = activeDesktopDetails()?.paperDetails[paperID] {
             if !refresh, var cached = previous {
                 let fastCheck = try verifyDesktopArticleFastPath(paper: paper, detailEntry: detailEntry, cached: cached)
