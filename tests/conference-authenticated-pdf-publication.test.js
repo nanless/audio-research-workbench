@@ -13,6 +13,7 @@ const context = require('../scripts/lib/conference-analysis-context');
 const deep = require('../scripts/deep-analyzer');
 const Config = require('../scripts/config');
 const readerProtocols = require('../scripts/lib/reader-stage-protocols');
+const readerFormat = require('../scripts/lib/reader-record-format');
 const readerContentMode = require('../scripts/lib/reader-content-mode');
 const codec = require('../scripts/lib/protocol-codec');
 const markdown = '| Method | EDT (s) | C50 (dB) |\n|---|---|---|\n|Alpha|0.10|3.2|\n|Beta|0.20|4.3|';
@@ -52,7 +53,11 @@ function fixture(t) {
         {sourceText:details.text,structuredArtifacts:details.structuredArtifacts}));
     assert.ok(bound.tableBindings[0].authenticatedPdfTableEvidence);
     const bindingHeader = readerProtocols.header('sourceBindings');
-    const plan = {...readerProtocols.header('article'),readerTitle:'Literal source table',oneSentenceThesis:'Evaluate literal source evidence.',sections:[],conceptBridges:[],
+    // This table-only replay has no long-form article. Bind its original plan
+    // before hashing and sealing; the PDF identity and table evidence stay current.
+    const articleHeader = codec.historicalHeader('beginner-researcher', readerFormat.INTEGRATED,
+        readerFormat.PRE_LENGTH_PLAN_FP);
+    const plan = {...articleHeader,readerTitle:'Literal source table',oneSentenceThesis:'Evaluate literal source evidence.',sections:[],conceptBridges:[],
         sourceBindingsContract:bindingHeader.contract,sourceBindingsSchemaFingerprint:bindingHeader.schemaFingerprint,
         tableBindings:bound.tableBindings,formulaBindings:[],sourceBindingsSha256:bound.sourceBindingsSha256};
     const resourcesBody = {contract:'api-reader-resource-identity-v1',sourceTextSha256:sha(details.text),resources:[]};
@@ -86,8 +91,34 @@ test('正常签发的新PDF字段经真实canonical和原计划冷核，再由�
         response = JSON.parse(outcome.stdout);
     } finally { fs.closeSync(fd); }
     assert.equal(response.verified,true); assert.equal(response.tableEvidence.tables[0].headerUnits.length,4);
-    const payload = path.join(f.root,'python-input.json');fs.writeFileSync(payload,JSON.stringify({paper:f.paper,evidence:response.tableEvidence}),{mode:0o600});
-    const python = `import json,sys\nsys.path.insert(0,'scripts')\nimport importlib.util\ns=importlib.util.spec_from_file_location('publisher','scripts/publish-to-blog.py');p=importlib.util.module_from_spec(s);s.loader.exec_module(p)\nx=json.load(open(sys.argv[1]));assert p._validate_api_reader_source_bindings(x['paper'],publication_table_evidence=x['evidence'])['tableCount']==1\nprint('python-cold-unit-bridge-ok')`;
+    assert.equal(readerFormat.planLengthPolicy(f.paper.apiReaderPlan), null);
+    const missingLength = structuredClone(f.paper);
+    Object.assign(missingLength.apiReaderPlan, readerProtocols.header('article'));
+    missingLength.apiReaderPlanSha256 = deep.stableFingerprint(missingLength.apiReaderPlan);
+    Object.assign(missingLength.analysisManifest.stages.apiReaderArticle, readerProtocols.stageFields(missingLength.apiReaderPlan));
+    assert.equal(readerFormat.planLengthPolicy(missingLength.apiReaderPlan), readerFormat.NEW_LENGTH_POLICY);
+    const payload = path.join(f.root,'python-input.json');
+    fs.writeFileSync(payload,JSON.stringify({paper:f.paper,evidence:response.tableEvidence,missingLength}),{mode:0o600});
+    const python = `import importlib.util,json,sys
+sys.path.insert(0,'scripts')
+s=importlib.util.spec_from_file_location('publisher','scripts/publish-to-blog.py')
+p=importlib.util.module_from_spec(s)
+s.loader.exec_module(p)
+x=json.load(open(sys.argv[1]))
+def verify(paper):
+    return p._validate_api_reader_source_bindings(paper,publication_table_evidence=x['evidence'])
+assert verify(x['paper'])['tableCount']==1
+def reject(paper, message):
+    try:
+        verify(paper)
+    except p.PublishDataValidationError as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError(message)
+reject(x['missingLength'], '缺少 lengthEvidence')
+x['evidence']['tables'][0]['headerUnits']=[]
+reject(x['paper'], '列头单位缺少对应原文证据')
+print('python-cold-unit-bridge-ok')`;
     assert.match(child.execFileSync('bash',['scripts/python-runtime.sh','-c',python,payload],{cwd:path.resolve(__dirname,'..')}).toString(),/python-cold-unit-bridge-ok/);
     assert.deepEqual(fs.readFileSync(path.join(f.loaded.directory,'analysis.json')),original);
     for (const change of ['executionId','schemaFingerprint','pdfSha','table','article']) {
