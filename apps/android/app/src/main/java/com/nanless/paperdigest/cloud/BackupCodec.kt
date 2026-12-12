@@ -294,11 +294,44 @@ object BackupCodec {
         fun array(value: () -> Unit) { expect('['); whitespace(); if (peek() == ']'.code) { take(); return }; while (true) { value(); whitespace(); when (take()) { ']'.code -> return; ','.code -> Unit; else -> error("备份JSON数组无效") } } }
         private inline fun stringChars(value: (Char) -> Unit) { expect('"'); while (true) { val c = take(); require(c >= 32) { "备份JSON字符串无效" }; if (c == '"'.code) return; if (c != '\\'.code) value(c.toChar()) else { val escaped = take(); value(when (escaped) { '"'.code -> '"'; '\\'.code -> '\\'; '/'.code -> '/'; 'b'.code -> '\b'; 'f'.code -> '\u000c'; 'n'.code -> '\n'; 'r'.code -> '\r'; 't'.code -> '\t'; 'u'.code -> { val s = (1..4).map { take().toChar() }.joinToString(""); require(s.all { it in "0123456789abcdefABCDEF" }); s.toInt(16).toChar() }; else -> error("备份JSON转义无效") }) } } }
         fun string(limit: Int): String { val b = StringBuilder(); stringChars { b.append(it); require(b.length <= limit) { "备份字符串超限" } }; return b.toString().also { require(it.toByteArray(Charsets.UTF_8).size <= limit) } }
+        // Each parser owns its buffers. Reuse them across files, never across streams.
+        private val encoded = ByteArray(8192)
+        private val decoded = ByteArray(encoded.size / 4 * 3)
         fun base64(out: OutputStream, limit: Long): Long {
-            val buffer = StringBuilder(8192); var count = 0L; var padded = false
-            fun flush() { if (buffer.isEmpty()) return; require(buffer.length % 4 == 0); val raw = Base64.getDecoder().decode(buffer.toString()); require(raw.size <= limit - count) { "备份原文件总量超过512MiB" }; out.write(raw); count += raw.size; padded = buffer.contains('='); buffer.setLength(0) }
-            stringChars { c -> require(!padded && (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '+' || c == '/' || c == '=')) { "备份Base64无效" }; buffer.append(c); if (buffer.length == 8192) flush() }
-            flush(); return count
+            val decoder = Base64.getDecoder()
+            var count = 0L
+            var size = 0
+            var padded = false
+            fun writeBlock(block: ByteArray, remaining: Long): Int {
+                // The basic decoder rejects non-alphabet bytes and misplaced padding,
+                // but accepts unpadded tails. The backup format requires full quartets.
+                require(block.size % 4 == 0) { "备份Base64无效" }
+                val bytes = decoder.decode(block, decoded)
+                require(bytes <= remaining) { "备份原文件总量超过512MiB" }
+                out.write(decoded, 0, bytes)
+                return bytes
+            }
+            stringChars { c ->
+                require(!padded && c.code < 128) { "备份Base64无效" }
+                encoded[size++] = c.code.toByte()
+                // take() has consumed the first character. Copy the plain ASCII run
+                // only; leave quotes, escapes and reader refills to the JSON parser.
+                val end = minOf(used, position + encoded.size - size)
+                while (position < end) {
+                    val ch = characters[position]
+                    if (ch == '"' || ch == '\\') break
+                    require(ch.code in 32..127) { "备份Base64无效" }
+                    encoded[size++] = ch.code.toByte()
+                    position++
+                }
+                if (size == encoded.size) {
+                    count += writeBlock(encoded, limit - count)
+                    padded = encoded.last() == '='.code.toByte()
+                    size = 0
+                }
+            }
+            if (size != 0) count += writeBlock(encoded.copyOf(size), limit - count)
+            return count
         }
         fun end() { whitespace(); require(take() == -1) { "备份JSON有尾随内容" } }
     }
