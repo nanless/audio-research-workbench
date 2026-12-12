@@ -903,7 +903,7 @@ def repair_formula_delimiters(markdown):
                     return pos, url, is_angle
             return None
 
-        def has_unpaired_close_paren(segment):
+        def _has_unpaired_close_paren_uncached(segment):
             if ')' not in segment:
                 return False
             depth = 0
@@ -942,7 +942,7 @@ def repair_formula_delimiters(markdown):
                 k += 1
             return False
 
-        def has_unpaired_open_paren(segment):
+        def _has_unpaired_open_paren_uncached(segment):
             if '(' not in segment:
                 return False
             depth = 0
@@ -980,7 +980,7 @@ def repair_formula_delimiters(markdown):
                 k += 1
             return depth > 0
 
-        def is_half_open_interval_text(text_span):
+        def _is_half_open_interval_text_uncached(text_span):
             prefix = text_span.lstrip()
             p_depth = 0
             saw_comma = False
@@ -1016,6 +1016,34 @@ def repair_formula_delimiters(markdown):
                     saw_comma = True
                 k += 1
             return False
+
+        half_open_text_memo = {}
+        unpaired_close_memo = {}
+        unpaired_open_memo = {}
+
+        def is_half_open_interval_text(text_span):
+            cached = half_open_text_memo.get(text_span)
+            if cached is not None:
+                return cached
+            result = _is_half_open_interval_text_uncached(text_span)
+            half_open_text_memo[text_span] = result
+            return result
+
+        def has_unpaired_close_paren(segment):
+            cached = unpaired_close_memo.get(segment)
+            if cached is not None:
+                return cached
+            result = _has_unpaired_close_paren_uncached(segment)
+            unpaired_close_memo[segment] = result
+            return result
+
+        def has_unpaired_open_paren(segment):
+            cached = unpaired_open_memo.get(segment)
+            if cached is not None:
+                return cached
+            result = _has_unpaired_open_paren_uncached(segment)
+            unpaired_open_memo[segment] = result
+            return result
 
         def collect_alt_escape_offsets(raw_alt, base_offset):
             offsets = []
@@ -1074,6 +1102,7 @@ def repair_formula_delimiters(markdown):
             has_real_ref_img = [False] * n_tok
             clean_peeled_brk_end = {}
             peeled_spans = []
+            peeled_mask_cache = {}
             peeled_ref_img_spans = []
             peeled_empty_img_spans = []
             closed_img_link_spans = []
@@ -1083,6 +1112,12 @@ def repair_formula_delimiters(markdown):
                     return ''
                 if not spans:
                     return seg[start_pos:end_pos]
+                use_peeled_cache = spans is peeled_spans
+                cache_key = (start_pos, end_pos)
+                if use_peeled_cache:
+                    cached = peeled_mask_cache.get(cache_key)
+                    if cached is not None:
+                        return cached
                 ordered = spans if (already_sorted or len(spans) <= 1 or spans is peeled_spans) else sorted(spans)
                 parts = []
                 cur = start_pos
@@ -1112,7 +1147,10 @@ def repair_formula_delimiters(markdown):
                     cur = max(cur, ce)
                 if cur < end_pos:
                     parts.append(seg[cur:end_pos])
-                return ''.join(parts)
+                result = ''.join(parts)
+                if use_peeled_cache:
+                    peeled_mask_cache[cache_key] = result
+                return result
 
             def add_peeled_span(span):
                 nonlocal sim_last
@@ -1120,6 +1158,7 @@ def repair_formula_delimiters(markdown):
                     peeled_spans.append(span)
                 else:
                     _bisect.insort(peeled_spans, span)
+                peeled_mask_cache.clear()
                 sim_cache.clear()
                 sim_last = None
                 surplus_clean_memo.clear()

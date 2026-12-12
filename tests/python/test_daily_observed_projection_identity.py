@@ -178,10 +178,30 @@ class ObservedProjectionIdentityTest(unittest.TestCase):
             owner._json_size(value, size - 1)
 
     def test_json_rejects_oversize_before_encoder_allocates_escaped_chunk(self):
-        with mock.patch.object(owner.json.JSONEncoder, 'iterencode',
-                               side_effect=AssertionError('encoder reached')):
-            with self.assertRaisesRegex(ValueError, 'json_bytes'):
-                list(owner._json_parts({'large': '\x00' * 100000}, 1024))
+        with (
+            mock.patch.object(owner.json.JSONEncoder, 'iterencode',
+                              side_effect=AssertionError('encoder reached')),
+            mock.patch.object(owner.json.encoder, 'encode_basestring_ascii',
+                              side_effect=AssertionError('escaped string allocated')),
+        ):
+            for count in (100000, 1000):
+                with self.subTest(count=count), self.assertRaisesRegex(ValueError, 'json_bytes'):
+                    list(owner._json_parts('\x00' * count, 1024))
+
+    def test_utf8_size_counts_bytes_and_rejects_surrogates(self):
+        for text in ('', '\x7f', '\x80\u07ff\u0800\uffff\U00010000\U0010ffff'):
+            self.assertEqual(owner._utf8_size(text), len(text.encode('utf-8')))
+        for text in ('x\ud800', '\udfff', '\ud800\udc00'):
+            with self.assertRaisesRegex(ValueError, 'surrogate'):
+                owner._utf8_size(text)
+
+    def test_ascii_json_budget_includes_escapes_and_literal_del(self):
+        for text in ('', ''.join(map(chr, range(128))), '\\"' * 1024, '\x7f'):
+            raw = json.dumps(text, ensure_ascii=False).encode()
+            with self.subTest(size=len(raw)):
+                self.assertEqual(owner._json_measure(text, len(raw)), len(raw))
+                with self.assertRaisesRegex(ValueError, 'json_bytes'):
+                    owner._json_measure(text, len(raw) - 1)
 
     def test_json_measure_matches_real_encoding_for_supported_values(self):
         value = {'quote': '\\"\b\f\n\r\t\x00\x1f中文😀',

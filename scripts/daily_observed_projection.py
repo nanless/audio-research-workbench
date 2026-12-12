@@ -122,13 +122,12 @@ def _fail(code, reason):
 def _utf8_size(value):
     if type(value) is not str:
         _fail('invalid', 'text_type')
-    size = 0
-    for char in value:
-        point = ord(char)
-        if 0xD800 <= point <= 0xDFFF:
-            _fail('invalid', 'surrogate')
-        size += 1 if point < 128 else 2 if point < 2048 else 3 if point < 65536 else 4
-    return size
+    if value.isascii():
+        return len(value)
+    try:
+        return len(value.encode('utf-8'))
+    except UnicodeEncodeError:
+        _fail('invalid', 'surrogate')
 
 
 def _json_measure(value, limit):
@@ -141,6 +140,11 @@ def _json_measure(value, limit):
             _fail('limit_exceeded', 'json_bytes')
     def string(text):
         charge(2)
+        if text.isascii():
+            charge(len(text))
+            for match in re.finditer(r'[\x00-\x1f"\\]', text):
+                charge(1 if match[0] in '\\"\b\f\n\r\t' else 5)
+            return
         for char in text:
             point = ord(char)
             if 0xD800 <= point <= 0xDFFF:
