@@ -1841,6 +1841,12 @@
         "prompts/api-reader-repair-v8.md"
       ]
     },
+    "af4cc9d2b9e0917da6d793a4e441903ba5b4f19363b259ce5425c6c079a82420": {
+      "blobOid": "fc70ed15784af927c87714fb05931e6a862640b7",
+      "paths": [
+        "prompts/current/api-reader-article.md"
+      ]
+    },
     "afaaf877e4f76d2517156b38ba3457ef8d986dd1efbf2214569afbcb1f5bc15c": {
       "blobOid": "0a861086ea24afc4c90095337d52ae429fc06ce4",
       "paths": [
