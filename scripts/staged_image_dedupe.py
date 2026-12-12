@@ -11,7 +11,7 @@ import stat
 import struct
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 
 from blog_repository_lock import assert_blog_lock_held, shared_blog_repository_lock
@@ -243,18 +243,27 @@ def operation_fence():
     return check
 
 
-def run(root, *, apply=False, limit=None, fence=None):
+def pending_snapshot(locks):
+    if not os.path.lexists(locks):
+        return {}
+    require(locks.resolve(strict=True) == locks and locks.is_dir(), locks)
+    return {p.name: stamp(p.lstat()) for p in locks.glob('.image-*.pending')}
+
+
+def run(root, *, apply=False, limit=None, fence=None, writer=nullcontext, bounded_scan=False):
     root = Path(root).absolute()
     require(root.resolve(strict=True) == root and root.is_dir(), root)
     if apply and sys.platform != 'darwin':
         raise RuntimeError('写入仅支持 macOS APFS')
     if limit is not None and limit < 1:
         raise ValueError('limit 必须是正整数')
-    counts = dict(scanned=0, candidates=0, replaced=0, bytes=0)
+    if bounded_scan and (not apply or limit is None):
+        raise ValueError('分段扫描必须同时指定 --apply 和 --limit')
+    started = time.monotonic()
+    counts = dict(scanned=0, candidates=0, replaced=0, bytes=0, scanComplete=True)
     locks = root / '.stage-locks'
-    if os.path.lexists(locks):
-        require(locks.resolve(strict=True) == locks and locks.is_dir(), locks)
-    pending = {p.name for p in locks.glob('.image-*.pending')}
+    initial_pending = pending_snapshot(locks)
+    pending = set(initial_pending)
     recovery = []
     donors = {}
     plans = {}
@@ -274,9 +283,21 @@ def run(root, *, apply=False, limit=None, fence=None):
         counts['bytes'] += size
         if apply and (limit is None or counts['candidates'] <= limit):
             plans.setdefault(image.manifest.parent, []).append((donor, image))
+        if bounded_scan and counts['candidates'] >= limit and not pending:
+            # 只读预览仍扫全量。存在未定位的恢复记录时不得提前截止。
+            counts['scanComplete'] = False
+            break
+    counts['scanMs'] = round((time.monotonic() - started) * 1000, 3)
     require(not pending, locks)
     counts['pending'] = len(recovery)
-    if apply and (plans or recovery):
+    counts['lockedMs'] = 0
+    if not apply or not (plans or recovery):
+        return counts
+    with writer():
+        acquired = time.monotonic()
+        require(root.resolve(strict=True) == root and root.is_dir(), root)
+        require(pending_snapshot(locks) == initial_pending, locks)
+        # 每个候选仍在页面锁内重核清单身份及两份原图字节。
         locks.mkdir(mode=0o700, exist_ok=True)
         require(locks.resolve(strict=True) == locks, locks)
         for image in recovery:
@@ -291,6 +312,7 @@ def run(root, *, apply=False, limit=None, fence=None):
                     counts['replaced'] += 1
                     if counts['replaced'] % 5000 == 0:
                         print(f"已核验并替换 {counts['replaced']} 份图片", file=sys.stderr, flush=True)
+        counts['lockedMs'] = round((time.monotonic() - acquired) * 1000, 3)
     return counts
 
 
@@ -299,14 +321,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--limit', type=int)
+    parser.add_argument('--bounded-scan', action='store_true', help='达到替换上限后提前停止扫描，计数仅覆盖已扫描项')
     args = parser.parse_args()
+    if args.bounded_scan and (not args.apply or not args.limit):
+        parser.error('--bounded-scan 要求 --apply 和正整数 --limit')
     if args.apply:
         from project_env import load_project_env
         env = load_project_env()
-        with shared_blog_repository_lock(Path(env['PAPER_DIGEST_BLOG_REPO']).expanduser(),
-                                         owner='conference-image-dedupe', timeout_seconds=2):
-            require_idle()
-            result = run(ROOT, apply=True, limit=args.limit, fence=operation_fence())
+        @contextmanager
+        def writer():
+            with shared_blog_repository_lock(Path(env['PAPER_DIGEST_BLOG_REPO']).expanduser(),
+                                             owner='conference-image-dedupe', timeout_seconds=2):
+                require_idle()
+                yield
+
+        result = run(ROOT, apply=True, limit=args.limit, fence=operation_fence(), writer=writer,
+                     bounded_scan=args.bounded_scan)
     else:
         result = run(ROOT, limit=args.limit)
     print(json.dumps(result))

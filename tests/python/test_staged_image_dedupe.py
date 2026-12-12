@@ -468,3 +468,43 @@ class StagedImageDedupeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check()
             self.assertTrue(operation.is_dir())
+
+    def test_lock_follows_scan_and_new_pending_stops_operation(self):
+        from contextlib import contextmanager
+        a, _ = self.stage()
+        b, _ = self.stage()
+        original = self.snapshot(a), self.snapshot(b)
+        order = []
+        def scan(root):
+            order.append('scan')
+            yield from enumerate_images(root)
+        @contextmanager
+        def writer():
+            order.append('lock')
+            locks = self.root / '.stage-locks'
+            locks.mkdir()
+            (locks / '.image-unexpected.pending').write_bytes(b'new')
+            yield
+        enumerate_images = dedupe.images
+        with patch.object(dedupe, 'images', scan), patch.object(dedupe.sys, 'platform', 'darwin'), \
+                patch.object(dedupe, 'clone_id', return_value=None), self.assertRaises(ValueError):
+            run(self.root, apply=True, writer=writer)
+        self.assertEqual(order, ['scan', 'lock'])
+        self.assertEqual(original, (self.snapshot(a), self.snapshot(b)))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires native macOS copy-on-write')
+    def test_bounded_scan_reports_partial_and_full_preview_is_unchanged(self):
+        from contextlib import nullcontext
+        for _ in range(6):
+            self.stage()
+        preview = run(self.root, limit=1)
+        self.assertEqual((preview['scanned'], preview['candidates']), (6, 5))
+        result = run(self.root, apply=True, limit=1, writer=nullcontext, bounded_scan=True)
+        self.assertFalse(result['scanComplete'])
+        self.assertEqual((result['scanned'], result['replaced']), (2, 1))
+        self.assertEqual(run(self.root)['candidates'], 4)
+
+    def test_partial_scan_never_silently_changes_preview(self):
+        self.stage()
+        with self.assertRaisesRegex(ValueError, '分段扫描'):
+            run(self.root, bounded_scan=True, limit=1)
