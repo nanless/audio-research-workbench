@@ -2,6 +2,7 @@ package com.nanless.paperdigest.ui
 
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.nanless.paperdigest.data.Paper
@@ -37,7 +38,14 @@ class CachedGuideSearchInstrumentedTest {
   compose.waitUntil(5000){compose.onAllNodes(hasText("已检查 2 份",substring=true)).fetchSemanticsNodes().isNotEmpty()}
   show("元数据命中");show("缓存正文命中");compose.onNodeWithText("其他论文").assertDoesNotExist()
   compose.onNodeWithText("收藏",useUnmergedTree=true).performClick();compose.onNodeWithText("元数据命中").assertExists();compose.onNodeWithText("缓存正文命中").assertDoesNotExist()
-  query("");compose.onNodeWithText("全部",useUnmergedTree=true).performClick();query("");show("其他论文");assertEquals(listOf("needle"),controller.queries.toList())
+  query("")
+  // 范围栏和评分栏都有“全部”。只切回与“收藏”同一横向列表里的范围选项。
+  val scopeRow=SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and hasAnyDescendant(hasText("收藏"))
+  val allPapers=hasText("全部") and hasClickAction() and hasAnyAncestor(scopeRow)
+  compose.onNodeWithTag("library-results").performScrollToNode(allPapers)
+  compose.onNode(allPapers).assertIsDisplayed().assertIsNotSelected().performClick()
+  compose.onNode(allPapers).assertIsSelected()
+  query("");show("其他论文");assertEquals(listOf("needle"),controller.queries.toList())
  }
  private fun oldQueryDoesNotPublish(oldFailure:Boolean){
   val old=CompletableDeferred<JSONObject>();val current=CompletableDeferred<JSONObject>()

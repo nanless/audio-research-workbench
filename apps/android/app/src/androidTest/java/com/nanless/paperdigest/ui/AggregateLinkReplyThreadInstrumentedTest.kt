@@ -6,11 +6,18 @@ import android.content.Intent
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.uiautomator.UiDevice
 import androidx.test.platform.app.InstrumentationRegistry
@@ -46,7 +53,17 @@ class AggregateLinkReplyThreadInstrumentedTest {
  private val background=AtomicBoolean(false)
  private fun render(){
   val body="<p><a href='https://reader.invalid/aggregate-link/$nonce/0'>$label</a></p>"+(1..45).joinToString(""){"<p>受控本地正文 $it，不代表科学材料。</p>"}+"<h2 id='destination'>受控末尾</h2>"
-  compose.setContent{if(shown.value)StaticDocument(body,aggregateLink={n,i,callback->require(n==nonce&&i==0);check(reply.compareAndSet(null,callback));requested.countDown()},aggregateNonce=nonce,aggregateCurrent={n,i->live.get()&&n==nonce&&i==0})else Text("已离开受控页面")}
+  compose.setContent {
+   // Match the app shell. On edge-to-edge windows the first line can lie under the status bar.
+   Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+    if(shown.value) StaticDocument(body,aggregateLink={n,i,callback->
+     require(n==nonce&&i==0)
+     check(reply.compareAndSet(null,callback))
+     requested.countDown()
+    },aggregateNonce=nonce,aggregateCurrent={n,i->live.get()&&n==nonce&&i==0})
+    else Text("已离开受控页面")
+   }
+  }
  }
  private fun physical():WebView {
   var views:List<WebView> = emptyList()
@@ -79,10 +96,50 @@ class AggregateLinkReplyThreadInstrumentedTest {
   }
   compose.waitForIdle();ins.waitForIdleSync()
   val q=inspect();check(q.getInt("count")==1&&q.getBoolean("label")&&q.getBoolean("visible")&&q.getBoolean("hit")&&q.getDouble("width")>0&&q.getDouble("height")>0&&q.getDouble("left")>=1&&q.getDouble("top")>=1&&q.getDouble("right")<=q.getDouble("vw")-1&&q.getDouble("bottom")<=q.getDouble("vh")-1)
-  check(physical()===w);val bounds=Rect()
-  ins.runOnMainSync{check(w.tag===owner&&owner!!.mayNavigateWithin(w.url)&&w.hasWindowFocus()&&w.isEnabled&&live.get()&&!w.settings.javaScriptEnabled&&w.settings.blockNetworkLoads&&w.getGlobalVisibleRect(bounds)&&bounds.width()==w.width&&bounds.height()==w.height)}
-  val x=bounds.left+((q.getDouble("left")+q.getDouble("right"))/2*bounds.width()/q.getDouble("vw")).toInt();val y=bounds.top+((q.getDouble("top")+q.getDouble("bottom"))/2*bounds.height()/q.getDouble("vh")).toInt();check(bounds.contains(x,y))
-  check(UiDevice.getInstance(ins).click(x,y));assertTrue(requested.await(5,TimeUnit.SECONDS))
+  check(physical()===w)
+  val rootBounds=Rect()
+  val screen=IntArray(2)
+  val frame=Rect()
+  val down=AtomicBoolean(false)
+  val up=AtomicBoolean(false)
+  val cancelled=AtomicBoolean(false)
+  ins.runOnMainSync {
+   check(w.tag===owner&&owner!!.mayNavigateWithin(w.url)&&w.hasWindowFocus()&&w.isEnabled&&live.get()&&
+    !w.settings.javaScriptEnabled&&w.settings.blockNetworkLoads&&w.getGlobalVisibleRect(rootBounds)&&
+    rootBounds.width()==w.width&&rootBounds.height()==w.height)
+   w.getLocationOnScreen(screen)
+   w.getWindowVisibleDisplayFrame(frame)
+  }
+  // getGlobalVisibleRect is relative to the root view. UiDevice injects in screen coordinates.
+  val bounds=Rect(screen[0],screen[1],screen[0]+rootBounds.width(),screen[1]+rootBounds.height())
+  val x=bounds.left+((q.getDouble("left")+q.getDouble("right"))/2*bounds.width()/q.getDouble("vw")).toInt()
+  val y=bounds.top+((q.getDouble("top")+q.getDouble("bottom"))/2*bounds.height()/q.getDouble("vh")).toInt()
+  val geometry="root=$rootBounds screen=$bounds visible=$frame tap=($x,$y) dom=$q"
+  check(bounds.contains(x,y)&&frame.contains(x,y)){geometry}
+  ins.runOnMainSync {
+   val current=IntArray(2)
+   w.getLocationOnScreen(current)
+   check(screen.contentEquals(current)&&w.width==bounds.width()&&w.height==bounds.height()&&
+    w.tag===owner&&owner!!.mayNavigateWithin(w.url)&&w.hasWindowFocus()&&live.get()&&
+    !w.settings.javaScriptEnabled&&w.settings.blockNetworkLoads){geometry}
+   w.setOnTouchListener { _,event ->
+    when(event.actionMasked){
+     MotionEvent.ACTION_DOWN->down.set(true)
+     MotionEvent.ACTION_UP->up.set(true)
+     MotionEvent.ACTION_CANCEL->cancelled.set(true)
+    }
+    false // Observe only. WebView must handle the real gesture and request the link.
+   }
+  }
+  try {
+   check(UiDevice.getInstance(ins).click(x,y)){"Screen injection failed: $geometry"}
+   val arrived=requested.await(5,TimeUnit.SECONDS)
+   val trace="$geometry down=${down.get()} up=${up.get()} cancelled=${cancelled.get()} callback=$arrived"
+   assertTrue(trace,down.get()&&up.get()&&!cancelled.get())
+   assertTrue(trace,arrived)
+  } finally {
+   ins.runOnMainSync{w.setOnTouchListener(null)}
+  }
  }
  private fun backgroundReply(result:JSONObject,returned:CountDownLatch?=null){
   worker=thread(name="controlled-native-link-reply"){

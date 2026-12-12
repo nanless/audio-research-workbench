@@ -31,9 +31,23 @@ class ResearchRendererInstrumentedTest {
  }
  @Test fun unsupportedFormulaReportsFailureRatherThanFakeMath()=runBlocking {
   val context=InstrumentationRegistry.getInstrumentation().targetContext
-  var failed=false
-  try{ResearchRenderer.render(context,"\\(\\DefinitelyUnsupportedCommand{x}\\)")}catch(_:IllegalArgumentException){failed=true}
-  assertTrue(failed)
+  // KaTeX with throwOnError=false marks unknown commands and preserves their TeX.
+  val command="\\DefinitelyUnsupportedCommand"
+  val tex=command+"{x}"
+  val unknown=Jsoup.parseBodyFragment(ResearchRenderer.render(context,"\\($tex\\)"))
+  assertEquals(tex,unknown.select("math annotation[encoding=application/x-tex]").single().wholeText())
+  assertEquals(command,unknown.select("math mstyle[mathcolor] mtext").single().wholeText())
+  assertTrue(unknown.select(".katex-html").single().text().contains(command))
+
+  val malformed="\\frac{1}{"
+  val rejected=Jsoup.parseBodyFragment(ResearchRenderer.render(context,"\\($malformed\\)"))
+  assertEquals(malformed,rejected.select(".katex-error").single().wholeText())
+  assertTrue(rejected.select("math,.katex-html").isEmpty())
+
+  val overLimit="x".repeat(12_001)
+  val failure=runCatching{ResearchRenderer.render(context,"\\($overLimit\\)")}.exceptionOrNull()
+  assertTrue(failure is IllegalArgumentException)
+  assertEquals("公式超过安全渲染上限，请查看原始 Markdown",failure?.message)
  }
  @Test fun originalArticleTeXGetsVisualFallbackWithoutChangingOriginal(){runBlocking{
   val context=InstrumentationRegistry.getInstrumentation().targetContext

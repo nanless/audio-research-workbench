@@ -27,19 +27,50 @@ class WebsiteLibraryUiInstrumentedTest {
   val search=CachedGuideSearch(directory);val calls=java.util.concurrent.CopyOnWriteArrayList<String>()
   override val state=MutableStateFlow(UiState(papers=listOf(paper),websiteTaxonomy=graph,personal=JSONObject().put("favorites",JSONArray()).put("reading",JSONArray()).put("notes",if(mode=="note")JSONObject().put(paper.id,JSONObject().put("text","OnlyGuideAlpha private idea"))else JSONObject())))
   init {if(mode=="withheld")paper.original!!.getJSONArray("websiteTagRecords").getJSONObject(1).put("tagPublicationStatus","withheld");val article=Article(paper.id,"<p>Synthetic cache only</p>",if(mode in setOf("typed","untyped"))"OnlyGuideAlpha saved body"else"No body match",a,a,"c".repeat(64),"2026-01-01T00:00:00Z");JsonFiles.write(java.io.File(directory,sha256(a.toByteArray())+".json"),article.json())}
-  override suspend fun execute(command:String,payload:JSONObject):JSONObject {calls+=command;return when(command){"library.search"->search.search(payload.getString("query"),listOf(paper)).also{if(mode=="untyped")it.remove("cachedTextIDs")};"paper.open"->{state.value=state.value.copy(viewedPaper=paper,selectedPaperId=paper.id);JSONObject().put("status","opened")};else->JSONObject()}}
+  @Volatile var completedQuery:String?=null
+  override suspend fun execute(command:String,payload:JSONObject):JSONObject {calls+=command;return when(command){"library.search"->search.search(payload.getString("query"),listOf(paper)).also{if(mode=="untyped")it.remove("cachedTextIDs");completedQuery=it.getString("query")};"paper.open"->{state.value=state.value.copy(viewedPaper=paper,selectedPaperId=paper.id);JSONObject().put("status","opened")};else->JSONObject()}}
   override suspend fun updateSecret(kind:SecretKind,value:String?){error("No credentials")};override suspend fun updatePdfSelection(selection:PdfSelection){}
  }
  private fun open(mode:String):Controller {val c=Controller(mode);compose.setContent{PaperDigestApp(c)};compose.onNodeWithText("论文库").performClick();compose.waitUntil(5000){compose.onAllNodesWithText("1 篇匹配").fetchSemanticsNodes().isNotEmpty()};compose.onNodeWithText("研究方向").performClick();compose.onNodeWithContentDescription("筛选网站方向：音乐混音").performClick();compose.onNodeWithText("查看 1 篇论文").performClick();return c}
- private fun query(){compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("OnlyGuideAlpha");compose.waitUntil(7000){compose.onAllNodes(hasText("已检查 1 份",substring=true)).fetchSemanticsNodes().isNotEmpty()||compose.onAllNodes(hasText("缺少明确的正文命中类型",substring=true)).fetchSemanticsNodes().isNotEmpty()};compose.waitForIdle()}
+ private fun query(controller:Controller){
+  val value="OnlyGuideAlpha"
+  val field=hasSetTextAction() and hasAnyAncestor(hasTestTag("library-results"))
+  compose.onNode(field).performTextInput(value)
+  compose.onNode(field).assertTextContains(value).performImeAction()
+  // 键盘和已选方向会把状态栏挤出懒加载区域。等真实缓存查询返回，再让列表生成状态项。
+  val receipt=when(controller.mode){
+   "untyped"->"缓存检索缺少明确的正文命中类型，未合并未经确认的结果"
+   "typed"->"已检查 1 份本机导读，正文命中 1 篇。"
+   "note"->"已检查 1 份本机导读，正文命中 0 篇。"
+   else->error("Unknown search fixture")
+  }
+  val count=if(controller.mode=="untyped")0 else 1
+  compose.waitUntil(7000){
+   if(controller.completedQuery!=value)return@waitUntil false
+   // 结果投影完成时会切回保存的列表状态，必要时重新定位同一个状态项。
+   if(compose.onAllNodesWithText("多选").fetchSemanticsNodes().isEmpty())scroll("多选")
+   compose.onAllNodesWithText(receipt).fetchSemanticsNodes().size==1 &&
+    compose.onAllNodesWithText("$count 篇匹配").fetchSemanticsNodes().size==1
+  }
+  compose.onNodeWithText(receipt).performScrollTo().assertIsDisplayed()
+ }
  private fun scroll(text:String)=compose.onNodeWithTag("library-results").performScrollToNode(hasText(text))
- @Test fun actualCacheProviderLegacyIdsCannotTurnMetadataIntoPaperLevelHits(){val c=open("untyped");query();scroll("当前搜索或筛选没有匹配");compose.onNodeWithText("OnlyGuideBeta").assertDoesNotExist();assertFalse(c.calls.any{it.startsWith("model")})}
+ @Test fun actualCacheProviderLegacyIdsCannotTurnMetadataIntoPaperLevelHits(){val c=open("untyped");query(c);scroll("当前搜索或筛选没有匹配");compose.onNodeWithText("OnlyGuideBeta").assertDoesNotExist();assertFalse(c.calls.any{it.startsWith("model")})}
  @Test fun typedSavedBodyCanMatchPaperButCardAndGuideChooserDoNotMixPublishedGuideFields(){
-  open("typed");query();scroll("OnlyGuideBeta");compose.onNodeWithText("OnlyGuideBeta").assertIsDisplayed();compose.onNodeWithText("5.0 分").assertExists();compose.onNodeWithText("9.0 分").assertDoesNotExist();compose.onNodeWithText("2026-10-29").assertExists();compose.onNodeWithText("Beta作者").assertExists();compose.onNodeWithText("甲方法").assertDoesNotExist();compose.onNodeWithText("正文、笔记或批注匹配").assertExists()
+  query(open("typed"));scroll("OnlyGuideBeta");compose.onNodeWithText("OnlyGuideBeta").assertIsDisplayed();compose.onNodeWithText("5.0 分").assertExists();compose.onNodeWithText("9.0 分",substring=true).assertDoesNotExist();compose.onNodeWithText("2026-10-29").assertExists();compose.onNodeWithText("Beta作者").assertExists();compose.onNodeWithText("甲方法").assertDoesNotExist();compose.onNodeWithText("正文、笔记或批注匹配").assertExists()
   compose.onNodeWithText("OnlyGuideBeta").performClick();compose.onNodeWithText("论文与已发布导读").assertExists();compose.onNodeWithText(CatalogRepository.SITE+"qa-synthetic-b/").assertExists();compose.onNodeWithText("阅读本机默认导读").assertExists()
  }
  @Test fun privateNoteIsExplicitPaperLevelButMinimumScoreStillUsesMatchedGuide(){
-  open("note");query();scroll("OnlyGuideBeta");compose.onNodeWithText("正文、笔记或批注匹配").assertExists();scroll("筛选 1 · 最新");compose.onNodeWithText("筛选 1 · 最新").performClick();compose.onNodeWithText("评分档位").assertExists();compose.onAllNodesWithText("精选 ≥ 8.0").onLast().performClick();compose.waitUntil(5000){compose.onAllNodesWithText("查看 0 篇结果").fetchSemanticsNodes().isNotEmpty()};compose.onNodeWithText("查看 0 篇结果").performClick();scroll("当前搜索或筛选没有匹配")
+  query(open("note"));scroll("OnlyGuideBeta")
+  compose.onNodeWithText("正文、笔记或批注匹配").assertExists()
+  scroll("筛选 1 · 最新");compose.onNodeWithText("筛选 1 · 最新").performClick()
+  compose.onNodeWithText("评分档位").assertExists()
+  val sheet=hasAnyAncestor(hasAnyDescendant(hasText("评分档位")) and
+   SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+  compose.onNode(hasText("精选 ≥ 8.0") and hasClickAction() and sheet).performScrollTo().performClick()
+  compose.waitUntil(5000){compose.onAllNodesWithText("查看 0 篇结果").fetchSemanticsNodes().isNotEmpty()}
+  compose.onNodeWithText("查看 0 篇结果").performScrollTo().performClick()
+  scroll("当前搜索或筛选没有匹配")
  }
  @Test fun unclassifiedOtherGuideDoesNotBorrowTheDefaultGuidesPath(){
   val c=Controller("withheld");compose.setContent{PaperDigestApp(c)};compose.onNodeWithText("论文库").performClick();compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("OnlyGuideBeta");compose.waitUntil(7000){compose.onAllNodes(hasText("已检查 1 份",substring=true)).fetchSemanticsNodes().isNotEmpty()};compose.onNodeWithTag("library-results").performScrollToNode(hasText("OnlyGuideBeta") and !hasSetTextAction());compose.onNode(hasText("OnlyGuideBeta") and !hasSetTextAction()).assertIsDisplayed();compose.onNodeWithText("甲方法").assertDoesNotExist();compose.onNodeWithText("9.0 分").assertDoesNotExist()

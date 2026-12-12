@@ -36,7 +36,7 @@ class SecretInputInstrumentedTest {
  private fun capture():Observed {
   val controller=Controller()
   compose.setContent{val state by controller.state.collectAsState();MaterialTheme{SettingsPane(state,controller,{_,_->},{})}}
-  compose.onNodeWithText("模型").performClick()
+  compose.onNodeWithText("配置模型与代理").performScrollTo().assertIsDisplayed().performClick()
   compose.onNodeWithText("为已保存连接设置模型密钥…").performScrollTo().performClick()
   compose.onNodeWithText("新的密钥").performClick().performTextInput("synthetic-editor-review-4Z9")
   compose.waitForIdle()

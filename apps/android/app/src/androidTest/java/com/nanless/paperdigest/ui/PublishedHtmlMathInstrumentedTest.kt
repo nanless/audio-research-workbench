@@ -3,6 +3,7 @@ package com.nanless.paperdigest.ui
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nanless.paperdigest.data.Article
 import com.nanless.paperdigest.data.sha256
+import com.nanless.paperdigest.protocols.ClientProtocols
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -19,17 +20,22 @@ class PublishedHtmlMathInstrumentedTest {
   val expected=JSONObject(assets.open("public-html-math/manifest.json").bufferedReader().use{it.readText()}).getJSONObject("mathObservation").getJSONArray("originalDisplayTeX")
   val html=bytes.toString(Charsets.UTF_8);val original=Jsoup.parseBodyFragment(html)
   assertEquals(0,original.select("math").size);assertEquals(4,original.select("table").size);assertEquals(3,original.select("img").size);assertTrue(original.select("img[src]").isEmpty())
-  val article=Article(source.getString("paperID"),html,original.text(),"https://arxiv.org/abs/2610.27491v1",source.getString("blogURL"),source.getString("cachedRevision"),source.getString("cachedFetchedAt"),sourceVersion=source.getString("sourceVersion"),completeOffline=false,notices=listOf("公开缓存中的3幅图尚未离线保存"),mathMLContract="published-html-mathml-v1")
-  val before=article.json().toString();val body=Jsoup.parseBodyFragment(ResearchRenderer.renderArticle(instrumentation.targetContext,article))
-  assertEquals("Four real published TeX expressions must render; do not switch to seed or expect zero",4,body.select("math").size)
-  assertEquals((0 until expected.length()).map{expected.getString(it)},body.select("math annotation[encoding=application/x-tex]").map{it.wholeText()})
-  assertTrue(body.select("script,iframe,object").isEmpty())
-  assertEquals(original.select("table").map{it.outerHtml()},body.select("table").map{it.outerHtml()})
-  assertEquals(original.select("figcaption").map{it.text()},body.select("figcaption").map{it.text()})
-  assertEquals(original.select("a[href]").map{it.attr("href")},body.select("a[href]").map{it.attr("href")})
-  // These are genuinely missing assets: no invented image pixels or unsafe source network loading.
-  assertTrue(body.select("img[src]").isEmpty())
-  assertEquals(before,article.json().toString());assertEquals("published-html-mathml",article.mathMLContract)
+  // Rendering preserves the exact input tag for both the captured and current formats.
+  for (contract in listOf("published-html-mathml-v1", "published-html-mathml")) {
+   assertTrue(ClientProtocols.isContract(contract,"published-html-mathml","preserved-published-html-formula-structure"))
+   val article=Article(source.getString("paperID"),html,original.text(),"https://arxiv.org/abs/2610.27491v1",source.getString("blogURL"),source.getString("cachedRevision"),source.getString("cachedFetchedAt"),sourceVersion=source.getString("sourceVersion"),completeOffline=false,notices=listOf("公开缓存中的3幅图尚未离线保存"),mathMLContract=contract)
+   val before=article.json().toString();val body=Jsoup.parseBodyFragment(ResearchRenderer.renderArticle(instrumentation.targetContext,article))
+   assertEquals("Four real published TeX expressions must render; do not switch to seed or expect zero",4,body.select("math").size)
+   assertEquals((0 until expected.length()).map{expected.getString(it)},body.select("math annotation[encoding=application/x-tex]").map{it.wholeText()})
+   assertTrue(body.select("script,iframe,object").isEmpty())
+   assertEquals(original.select("table").map{it.outerHtml()},body.select("table").map{it.outerHtml()})
+   assertEquals(original.select("figcaption").map{it.text()},body.select("figcaption").map{it.text()})
+   assertEquals(original.select("a[href]").map{it.attr("href")},body.select("a[href]").map{it.attr("href")})
+   // These are genuinely missing assets: no invented image pixels or unsafe source network loading.
+   assertTrue(body.select("img[src]").isEmpty())
+   assertEquals(before,article.json().toString());assertEquals(contract,article.mathMLContract)
+   assertEquals(contract,article.json().getString("mathMLContract"))
+  }
  }
  @Test fun htmlMathOnlyTransformsTextAndKeepsCodeAttributesAndOriginalMathAnnotation()=runBlocking {
   val source="<p id='plain' data-formula='\\(attribute\\)'>Text \\(x+y\\) end.</p><pre>\\[code\\]</pre><code>\$code\$</code><p title='\$title\$'>title stays</p><table data-original='yes'><tr><td>original</td></tr></table><math id='old'><semantics><mi>u</mi><annotation encoding='application/x-tex'>u+v</annotation></semantics></math>"

@@ -58,7 +58,8 @@ class ReaderRecoveryInstrumentedTest {
     val actual=org.json.JSONObject(org.json.JSONArray("[${requireNotNull(result)}]").getString(0));val table=actual.getJSONObject("table")
     assertEquals("Original column headings must not be collapsed into vertical fragments","nowrap",table.getString("whiteSpace"))
     assertTrue("Wide scientific table must scroll independently",table.getInt("scroll")>table.getInt("width"))
-    assertEquals("Phone body padding", "0px 10px",actual.getString("padding"))
+    // ReaderDocumentStyle 在紧凑基线后覆盖正文内边距，取浏览器最终计算值。
+    assertEquals("Phone body padding", "4px 14px 28px",actual.getString("padding"))
     assertEquals("Compact body remains adjustable with the system font scale",if(name.contains("-100-"))"14px" else "28px",actual.getString("font"))
     assertEquals("Paragraph must inherit the compact body size",actual.getString("font"),actual.getString("paragraph"))
     val heading=actual.getString("heading").removeSuffix("px").toFloat()
@@ -92,13 +93,35 @@ class ReaderRecoveryInstrumentedTest {
  }
 
  @Test fun verifiedReadableBodyArrivesBeforeFormulaFailureAndArticleIsUnchanged()=runBlocking {
-  val article=Article("test:reader","<h2>原章节</h2><p>原科学文字</p><math><semantics><mi>x</mi><annotation encoding='application/x-tex'>\\DefinitelyUnsupportedCommand{x}</annotation></semantics></math>","原科学文字","https://example.invalid/source","https://example.invalid/guide","a".repeat(64),"2026-11-03")
+  fun sample(tex:String)=Article("test:reader","<h2>原章节</h2><p>原科学文字</p><math><semantics><mi>x</mi><annotation encoding='application/x-tex'>$tex</annotation></semantics></math>","原科学文字","https://example.invalid/source","https://example.invalid/guide","a".repeat(64),"2026-11-03")
+  // throwOnError=false 会在显示层保留未知命令。核对原 TeX 和可见的未识别命令。
+  val command="\\DefinitelyUnsupportedCommand"
+  val tex=command+"{x}"
+  val unknown=sample(tex)
+  val original=unknown.json().toString()
+  val rendered=ResearchRenderer.renderArticleForDisplay(instrument.targetContext,unknown){assertTrue(it.contains(tex))}
+  val doc=org.jsoup.Jsoup.parseBodyFragment(rendered)
+  assertEquals(tex,doc.select("math annotation").single().wholeText())
+  assertTrue(doc.select(".katex-html").text().contains(command))
+  assertEquals(original,unknown.json().toString())
+
+  // 真实超限在 onReadable 后抛错，必须保留初稿、原式和可见错误提示。
+  val overLimit="x".repeat(12_001)
+  val article=sample(overLimit)
   val before=article.json().toString();var readable:String?=null
   val failure=runCatching{ResearchRenderer.renderArticleForDisplay(instrument.targetContext,article){readable=it}}.exceptionOrNull()
-  assertNotNull(failure);assertTrue(requireNotNull(readable).contains("原科学文字"));assertTrue(readable!!.contains("DefinitelyUnsupportedCommand"));assertEquals(before,article.json().toString())
+  assertTrue(failure is IllegalArgumentException)
+  assertEquals("原文公式超过安全渲染上限",failure?.message)
+  assertTrue(requireNotNull(readable).contains("原科学文字"))
+  assertTrue(readable!!.contains(overLimit))
+  assertEquals(before,article.json().toString())
   compose.setContent{MaterialTheme{ArticleDocument(article,18,0,{})}}
-  ready("原科学文字");compose.waitUntil(15_000){compose.onAllNodesWithText("部分公式未完成排版，已保留原式和正文。").fetchSemanticsNodes().isNotEmpty()}
-  assertNotNull(document("原科学文字"))
+  ready("原科学文字")
+  val warning="部分公式未完成排版，已保留原式和正文。"
+  compose.waitUntil(15_000){compose.onAllNodesWithText(warning).fetchSemanticsNodes().isNotEmpty()}
+  compose.onNodeWithText(warning).assertIsDisplayed()
+  assertSame(document("原科学文字"),requireNotNull(document(overLimit)))
+  assertEquals(before,article.json().toString())
  }
 
  private class HeldWeb(context:android.content.Context):WebView(context){

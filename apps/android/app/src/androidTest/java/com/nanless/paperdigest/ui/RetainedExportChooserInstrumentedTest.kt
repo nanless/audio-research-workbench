@@ -12,6 +12,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.app.ActivityOptionsCompat
+import com.nanless.paperdigest.data.AggregateBrowseState
 import com.nanless.paperdigest.pdf.PdfSelection
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
@@ -28,7 +29,7 @@ class RetainedExportChooserInstrumentedTest {
    .put("documentID",UUID.randomUUID().toString()).put("preparation","retained").put("ready",false).put("exportRoute","retained").put("retainedDelivery",JSONObject().put("state","none")).put("delivery","none")
    .put("mime","application/json").put("suggestedName",name).put("createdAt","2026-10-25T00:00:00Z").put("sourceIdentity",JSONObject())
   val a=row("Synthetic original A.json");val b=row("Synthetic original B.json")
-  override val state=MutableStateFlow(UiState(pendingExports=listOf(a,b),pendingExportsLoading=false))
+  override val state=MutableStateFlow(UiState(aggregate=AggregateBrowseState(attemptedIndex=true),pendingExports=listOf(a,b),pendingExportsLoading=false))
   val calls=mutableListOf<Pair<String,JSONObject>>()
   private var active:Pair<String,String>?=null
   private fun change(id:String,change:(JSONObject)->Unit):JSONObject {
@@ -61,19 +62,34 @@ class RetainedExportChooserInstrumentedTest {
  private fun saveButton(operationID:String):SemanticsNodeInteraction {
   val tag="pending-export-$operationID"
   compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(tag))
-  return compose.onNode(hasText("核验原完整快照并另存") and hasAnyAncestor(hasTestTag(tag)))
+  return compose.onNode(hasText("核验原完整快照并另存") and hasAnyAncestor(hasTestTag(tag))).performScrollTo().assertIsDisplayed()
+ }
+ private fun confirmRetainedSave(controller:Controller,registry:Registry,operationID:String) {
+  val before=controller.calls.count{it.first=="export.retained.prepare"}
+  val launches=registry.launches.size
+  saveButton(operationID).performClick()
+  compose.onNodeWithText("核对资料范围").assertIsDisplayed()
+  compose.onNodeWithText("保留的原始快照或导出文件，可能包含私人资料").performScrollTo().assertIsDisplayed()
+  assertEquals(before,controller.calls.count{it.first=="export.retained.prepare"})
+  assertEquals(launches,registry.launches.size)
+  compose.onNodeWithText("确认继续").assertIsEnabled().performClick()
+  compose.waitUntil(5000){registry.launches.size==launches+1}
+  val preparations=controller.calls.filter{it.first=="export.retained.prepare"}
+  assertEquals(before+1,preparations.size)
+  assertEquals(operationID,preparations[before].second.getString("operationID"))
  }
  @Test fun oldCallbackCannotSelectTheCurrentOperationOrAttempt() {
   val controller=Controller();val registry=Registry();val owner=owner(registry)
   compose.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
-  saveButton(controller.a.getString("operationID")).performClick()
-  compose.waitUntil(5000){registry.launches.size==1}
+  compose.expandPendingOriginals()
+  confirmRetainedSave(controller,registry,controller.a.getString("operationID"))
+  assertEquals(1,registry.launches.size)
   val first=controller.calls.single{it.first=="export.retained.prepare"}.second.getString("operationID")
   compose.onNodeWithText("结束本次位置选择，保留原快照").performScrollTo().performClick()
   compose.waitUntil(5000){controller.calls.any{it.first=="export.retained.delivery.cancel"}}
-  saveButton(controller.b.getString("operationID")).performClick()
-  compose.waitUntil(5000){registry.launches.size==2}
+  confirmRetainedSave(controller,registry,controller.b.getString("operationID"))
+  assertEquals(2,registry.launches.size)
   compose.runOnIdle{registry.deliver(0,"content://synthetic-documents/late-A")}
   compose.waitForIdle();assertTrue(controller.calls.none{it.first=="export.retained.save"})
   compose.runOnIdle{registry.deliver(1,"content://synthetic-documents/current-B")}
@@ -86,8 +102,9 @@ class RetainedExportChooserInstrumentedTest {
   val controller=Controller();val registry=Registry();val owner=owner(registry);val restoration=StateRestorationTester(compose)
   restoration.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
-  saveButton(controller.a.getString("operationID")).performClick()
-  compose.waitUntil(5000){registry.launches.size==1}
+  compose.expandPendingOriginals()
+  confirmRetainedSave(controller,registry,controller.a.getString("operationID"))
+  assertEquals(1,registry.launches.size)
   val original=controller.state.value.pendingExports.first().getString("attemptID")
   restoration.emulateSavedInstanceStateRestore();compose.waitForIdle()
   assertEquals(1,registry.launches.size)
@@ -100,8 +117,9 @@ class RetainedExportChooserInstrumentedTest {
   val controller=Controller();val registry=Registry();val owner=owner(registry)
   compose.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
-  saveButton(controller.a.getString("operationID")).performClick()
-  compose.waitUntil(5000){registry.launches.size==1}
+  compose.expandPendingOriginals()
+  confirmRetainedSave(controller,registry,controller.a.getString("operationID"))
+  assertEquals(1,registry.launches.size)
   compose.runOnIdle{registry.deliver(0,null)}
   compose.waitUntil(5000){controller.calls.any{it.first=="export.retained.delivery.cancel"}}
   assertTrue(controller.calls.none{it.first=="export.retained.save"})
@@ -116,6 +134,8 @@ class RetainedExportChooserInstrumentedTest {
    .put("retainedHistory",org.json.JSONArray().put(JSONObject().put("attemptID",UUID.randomUUID().toString()).put("state","unconfirmed").put("readbackProven",false)))
   val state=UiState(pendingExports=listOf(row),pendingExportsLoading=false)
   compose.setContent{androidx.compose.material3.MaterialTheme{TasksPane(state){_,_->error("No action should be dispatched")}}}
+  compose.expandPendingOriginals()
+  compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("pending-export-$id"))
   compose.onNodeWithText("原回读证明当前无法核验").performScrollTo().assertIsDisplayed()
   compose.onNodeWithText("继续保存原件").assertDoesNotExist()
   assertFalse(retainedAttemptStatus(row.getJSONArray("retainedHistory").getJSONObject(0)).contains("已确认"))
@@ -123,7 +143,7 @@ class RetainedExportChooserInstrumentedTest {
  @Test fun confirmationUsesOnlyCurrentRootIssuedNonceAndDoesNotSubmitRevisionOrSourcePath() {
   val nonce=UUID.randomUUID().toString();val calls=mutableListOf<Pair<String,JSONObject>>()
   val controller=object:AppController {
-   override val state=MutableStateFlow(UiState(pendingExportsLoading=false,retainedExportConfirmation=JSONObject().put("confirmationID",nonce).put("message","合成原生保留确认")))
+   override val state=MutableStateFlow(UiState(aggregate=AggregateBrowseState(attemptedIndex=true),pendingExportsLoading=false,retainedExportConfirmation=JSONObject().put("confirmationID",nonce).put("message","合成原生保留确认")))
    override suspend fun execute(command:String,payload:JSONObject):JSONObject {
     calls+=command to JSONObject(payload.toString());check(command=="export.retained.confirm")
     state.value=state.value.copy(retainedExportConfirmation=null)

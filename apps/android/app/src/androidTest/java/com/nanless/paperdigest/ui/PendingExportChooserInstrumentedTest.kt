@@ -9,9 +9,11 @@ import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.app.ActivityOptionsCompat
+import com.nanless.paperdigest.data.AggregateBrowseState
 import com.nanless.paperdigest.pdf.PdfSelection
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
@@ -19,6 +21,12 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import java.util.UUID
+
+internal fun ComposeTestRule.expandPendingOriginals() {
+    onNodeWithText("待保存原件").assertIsDisplayed()
+    onNodeWithText("查看").performScrollTo().performClick()
+    onNodeWithText("重新核验待保存清单").assertExists()
+}
 
 /** Actual keyed ActivityResult registration and SavedState; service authorization is separately tested on Root. */
 class PendingExportChooserInstrumentedTest {
@@ -28,7 +36,7 @@ class PendingExportChooserInstrumentedTest {
    .put("documentID",UUID.randomUUID().toString()).put("preparation","ready").put("ready",true).put("delivery","none")
    .put("mime","application/json").put("suggestedName",name).put("createdAt","2026-10-25T00:00:00Z").put("sourceIdentity",JSONObject())
   val a=row("Synthetic original A.json");val b=row("Synthetic original B.json")
-  override val state=MutableStateFlow(UiState(pendingExports=listOf(a,b),pendingExportsLoading=false))
+  override val state=MutableStateFlow(UiState(aggregate=AggregateBrowseState(attemptedIndex=true),pendingExports=listOf(a,b),pendingExportsLoading=false))
   val calls=mutableListOf<Pair<String,JSONObject>>()
   private var active:Pair<String,String>?=null
   private fun change(id:String,change:(JSONObject)->Unit):JSONObject {
@@ -61,12 +69,13 @@ class PendingExportChooserInstrumentedTest {
  private fun saveButton(operationID:String):SemanticsNodeInteraction {
   val tag="pending-export-$operationID"
   compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(tag))
-  return compose.onNode(hasText("继续保存原件") and hasAnyAncestor(hasTestTag(tag)))
+  return compose.onNode(hasText("继续保存原件") and hasAnyAncestor(hasTestTag(tag))).performScrollTo().assertIsDisplayed()
  }
  @Test fun oldCallbackCannotSelectTheCurrentOperationOrAttempt() {
   val controller=Controller();val registry=Registry();val owner=owner(registry)
   compose.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
+  compose.expandPendingOriginals()
   saveButton(controller.a.getString("operationID")).performClick()
   compose.waitUntil(5000){registry.launches.size==1}
   val first=controller.calls.single{it.first=="export.delivery.prepare"}.second.getString("operationID")
@@ -86,6 +95,7 @@ class PendingExportChooserInstrumentedTest {
   val controller=Controller();val registry=Registry();val owner=owner(registry);val restoration=StateRestorationTester(compose)
   restoration.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
+  compose.expandPendingOriginals()
   saveButton(controller.a.getString("operationID")).performClick()
   compose.waitUntil(5000){registry.launches.size==1}
   val original=controller.state.value.pendingExports.first().getString("attemptID")
@@ -100,6 +110,7 @@ class PendingExportChooserInstrumentedTest {
   val controller=Controller();val registry=Registry();val owner=owner(registry)
   compose.setContent{CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner){PaperDigestApp(controller)}}
   compose.onNodeWithText("任务",useUnmergedTree=true).performClick()
+  compose.expandPendingOriginals()
   saveButton(controller.a.getString("operationID")).performClick()
   compose.waitUntil(5000){registry.launches.size==1}
   compose.runOnIdle{registry.deliver(0,null)}

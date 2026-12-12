@@ -1,5 +1,6 @@
 package com.nanless.paperdigest.ui
 
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.nanless.paperdigest.data.*
@@ -40,7 +41,17 @@ class FavoriteCollectionsInstrumentedTest {
         compose.onNodeWithText("收藏").performClick();compose.onNodeWithText("论文、作者、编号或笔记").assertTextContains("")
         scroll("今天收藏 · 1 篇");compose.onNodeWithText("今天收藏 · 1 篇").assertExists();scroll("收藏时间未知 · 1 篇");compose.onNodeWithText("收藏时间未知 · 1 篇").assertExists()
         scroll("按月份分区");compose.onNodeWithText("按月份分区").performClick();scroll("论文、作者、编号或笔记");compose.onNodeWithText("论文、作者、编号或笔记").performTextInput("旧收藏")
-        scroll("全部");compose.onNodeWithText("全部").performClick();compose.onNodeWithText("网站").assertExists();compose.onNodeWithText("管理分类").assertDoesNotExist()
+        // 范围栏和评分栏都有“全部”，这里要切回与“收藏”同一行的范围。
+        val scopes = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
+            hasAnyDescendant(hasText("收藏"))
+        val allPapers = hasText("全部") and hasClickAction() and hasAnyAncestor(scopes)
+        compose.onNodeWithTag("library-results").performScrollToNode(allPapers)
+        compose.onNode(allPapers).assertIsDisplayed().assertIsNotSelected().performClick()
+        compose.onNode(allPapers).assertIsSelected()
+        val restoredQuery = hasSetTextAction() and hasText("网站")
+        compose.onNodeWithTag("library-results").performScrollToNode(restoredQuery)
+        compose.onNode(restoredQuery).assertIsDisplayed()
+        compose.onNodeWithText("管理分类").assertDoesNotExist()
     }
     @Test fun readerKeepsSimpleFavoriteWithoutManualClassificationMenu(){
         open();scroll("网站三级论文");compose.onNodeWithText("网站三级论文").performClick();compose.onNodeWithContentDescription("论文操作与导出").performClick()

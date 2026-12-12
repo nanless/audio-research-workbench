@@ -1,9 +1,13 @@
 package com.nanless.paperdigest.ui
 
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.nanless.paperdigest.pdf.PdfSelection
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
@@ -13,7 +17,7 @@ import org.junit.Test
 
 /** Controlled regression: no real Root, keys, files or user-data writes. */
 class SessionBindingInstrumentedTest {
- @get:Rule val compose=createComposeRule()
+ @get:Rule val compose=createAndroidComposeRule<ComponentActivity>()
  private fun record(id:String,owner:String,hash:Char,answer:String)=JSONObject().put("id",id).put("paperID",owner).put("inputSHA256",hash.toString().repeat(64)).put("question","Original question $id/$hash").put("answer",answer).put("status","completed").put("source",JSONObject().put("kind","published-guide").put("sourceVersion","v1"))
  private class Controller(initial:UiState):AppController {
   override val state=MutableStateFlow(initial)
@@ -30,6 +34,28 @@ class SessionBindingInstrumentedTest {
   override suspend fun updateSecret(kind:SecretKind,value:String?){error("No secret access in this fixture")}
   override suspend fun updatePdfSelection(selection:PdfSelection){error("No PDF access in this fixture")}
  }
+ // waitForIdle alone does not cover ResearchRenderer on Dispatchers.Default
+ // or the subsequent native load. Let the real replacement reach the view
+ // before the test host destroys its composition.
+ private fun awaitReplacement(session:JSONObject) {
+  val answer=session.getString("answer")
+  fun loaded(view:View):Boolean {
+   if(view is WebView){
+    val document=view.tag as? StreamedHtmlDocument ?: return false
+    return view.isAttachedToWindow && view.isShown && document.containsBodyText(answer) &&
+     document.mayNavigateWithin(view.url) && view.progress==100 && view.contentHeight>0
+   }
+   if(view is ViewGroup)for(i in 0 until view.childCount)if(loaded(view.getChildAt(i)))return true
+   return false
+  }
+  compose.waitUntil(20_000){
+   var ready=false
+   compose.activityRule.scenario.onActivity{ready=loaded(it.window.decorView)}
+   ready
+  }
+  compose.waitForIdle()
+  compose.onNodeWithText(session.getString("question")).assertExists()
+ }
  private fun verifyRetiredConfirmation(changeID:Boolean,changeOwner:Boolean) {
   val a=record("session-A","paper-A",'a',"Original answer A")
   val b=record(if(changeID)"session-B" else "session-A",if(changeOwner)"paper-B" else "paper-A",'b',"Replacement answer B")
@@ -40,12 +66,15 @@ class SessionBindingInstrumentedTest {
   compose.setContent{val state by controller.state.collectAsState();MaterialTheme{SessionPane(state,selected,controller,{_,_->})}}
   compose.onNodeWithText("追加到原论文笔记…").performScrollTo().performClick()
   compose.onNodeWithText("追加到这条记录所属论文的笔记？").assertIsDisplayed()
+  compose.onNodeWithText("保留原笔记并追加").assertIsDisplayed().assertIsEnabled()
   compose.runOnIdle{controller.state.value=controller.state.value.copy(sessions=listOf(b));selected=b.getString("id")}
   compose.waitForIdle()
   // A correct implementation may retire the dialog, or leave a visible explanation and reject its old confirmation.
   val confirm=compose.onAllNodesWithText("保留原笔记并追加")
   if(confirm.fetchSemanticsNodes().isNotEmpty())confirm[0].performClick()
   compose.waitForIdle()
+  awaitReplacement(b)
+  compose.onNodeWithText(a.getString("question")).assertDoesNotExist()
   assertTrue("A confirmation must not issue a write after its session/owner/material changed",controller.calls.none{it.first=="personal.note"})
   assertEquals("Both original notes must remain byte-identical",before,controller.state.value.personal.toString())
   assertEquals(originalA,a.toString());assertEquals(originalB,b.toString())
