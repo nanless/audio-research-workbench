@@ -14,10 +14,10 @@
 npm run doctor -- --offline
 ```
 
-体检通过后，把日期替换为北京时间当天，再执行：
+体检通过后，把日期替换为北京时间当天再执行。
 
 ```bash
-npm run digest:prepare -- YYYY-MM-DD
+npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 ```
 
 `digest:api` 与 `digest:prepare` 等价。这个入口会抓取来源、调用模型、保存结果，并继续生成、审查和推送博客；它不只是下载论文的命令。历史日期不能从抓取阶段开始，已有任务按原来源与阶段恢复。
@@ -26,10 +26,11 @@ npm run digest:prepare -- YYYY-MM-DD
 
 ```text
 抓取 arXiv/HuggingFace 候选，去除已经正式发布的论文
-  → 筛选 → 保存本次官方正文、PDF 与来源记录
+  → 筛选 → 逐篇独立重拉官方 HTML 与 PDF 并封存
   → 分析 → 评分与标签 → 撰写解读长文
   → 生成博客 → 审查 → 推送
-  → 登记与本次发布绑定的不生图记录
+  → 等待部署并逐页核验 → 登记本次发布不生图
+  → 重读最终状态
 ```
 
 程序中把面向读者的解读长文称为 Reader。内部主分析、解读长文和来源记录分别保存、分别核对；有一份旧成功正文，不表示最新纠错已经完成。
@@ -46,10 +47,12 @@ npm run digest:status -- --date YYYY-MM-DD --watch
 
 ### 推送后继续核验网页
 
-1. 确认对应提交的 GitHub Pages 构建和部署成功。用 `gh run view <run-id> --json jobs` 核对 `unit`、`build`、`deploy` 三个 job 及固定 step 均为成功；`npm run verify:web -- --date DATE --deploy OID --workflow-source` 会查询同一证据并写入记录。只看到 run 成功，不能代替这三个 job 的证据。
+上例传入 `--wait-deploy`，网页核验失败时脚本在登记前停止。修复后可用 `npm run digest:prepare -- DATE --from visual --wait-deploy` 继续，无须重新推送。省略 `--wait-deploy` 时脚本在推送并登记后返回，须自行核验网页并重读状态。两种方式都须核对以下结果。脚本不会自动传入 `--workflow-source`，也不会逐字比对完整标题。
+
+1. 确认对应提交的 GitHub Pages 构建和部署成功。用 `gh run view <run-id> --json jobs` 核对 `unit`、`build`、`deploy` 三个 job 及固定 step 均为成功；`npm run verify:web -- --date DATE --deploy OID --wait --workflow-source` 会查询同一证据并写入记录。只看到 run 成功，不能代替这三个 job 的证据。
 2. 核验全部目标页面的正式地址、HTTP 200 和准确标题。逐页用 `curl -sS -L -o /dev/null -w '%{http_code} %{url_effective}' <url>` 确认状态码，再请求同一地址读取 `<title>` 与发布文件声明的标题比对；`verify:web` 的自动标题检查不能代替准确标题核对，见[网页核验说明](maintenance.md#发布后网页核验与收尾)。
-3. 确认本次发布的不生图记录有效。日更默认不生图，论文原图仍正常展示与审查；只有用户另行明确改变要求，才执行对应图片任务。需要登记时运行 `npm run digest:waive-visuals -- --date DATE --reason "用户已明确要求以后日更不再生图，本次发布沿用该持续设置。"`，`--reason` 去掉首尾空白后至少 10 个字符，否则命令直接报错。
-4. 最后重新读取 `npm run digest:status -- --date YYYY-MM-DD`。
+3. 确认不生图记录绑定当前发布。已有有效记录时无需重复登记。若登记失败，按[不生图登记失败](troubleshooting.md#11-不生图登记失败)恢复。日更不生成长图或封面，论文原图仍正常展示与审查。
+4. 阅读网页核验和登记均成功后的最终状态。若脚本未重读、核验记录已更新或补办了登记，运行 `npm run digest:status -- --date YYYY-MM-DD`。
 
 Git 推送、站点部署和网页可读是不同结果。只有它们都核验通过，并保存相应记录，才能报告日更已经完成。
 
@@ -113,6 +116,6 @@ npm run digest:prepare -- YYYY-MM-DD --allow-empty-daily
 
 ### 推送后的部署与网页
 
-用 `npm run verify:web -- --date DATE --deploy OID --workflow-source` 检查本次发布，核对 `unit`、`build`、`deploy` 三个 job、逐页 HTTP 200、正式地址和标题；完成后重新读取 `npm run digest:status -- --date DATE`。`npm run publish:finish -- --date DATE` 仅打印后续清单，执行者仍须按清单完成真实检查。
+按[收尾步骤](#推送后继续核验网页)核对部署、网页、登记与最终状态。`npm run publish:finish -- --date DATE` 仅打印后续清单，执行者仍须按清单完成真实检查。
 
 已有任务的持续付费授权覆盖必要后续窗口，无需逐轮重新询问；每个窗口仍保留真实来源、限额、旧次数和全部费用。日更不生图同样已获持续授权，但登记仍须绑定当前发布。完整执行限制见[操作手册](../SKILL.md)和[AGENTS.md](../AGENTS.md)。

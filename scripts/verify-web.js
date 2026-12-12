@@ -1089,6 +1089,24 @@ function verifyWorkflowSource(oid, options = {}) {
     };
 }
 
+// 日更验收要求同一次运行的 build 和 deploy 都成功。完整 workflow 源和步骤另由 --workflow-source 核验。
+function dailyJobFailure(jobs, oid) {
+    for (const role of ['build', 'deploy']) {
+        const matches = jobs.filter(job => job?.name === role);
+        if (matches.length !== 1) {
+            return { message: `日更部署需要唯一的 ${role} job，实际找到 ${matches.length} 个。` };
+        }
+        const [job] = matches;
+        if (job.headSha != null && job.headSha !== oid) {
+            return { message: `日更 ${role} job 与部署提交不一致。` };
+        }
+        if (job.status !== 'completed' || job.conclusion !== 'success') {
+            return { jobConclusion: job.conclusion || null, message: `日更 ${role} job 未成功完成。` };
+        }
+    }
+    return null;
+}
+
 function deployStatus(oid, options = {}) {
     const runGh = options.spawnSync || defaultSpawnSync;
     const repository = assertValidRepository(options.repository || deployRepository(options.env || {}));
@@ -1127,6 +1145,10 @@ function deployStatus(oid, options = {}) {
                 try {
                     const jobs = JSON.parse(jobsResult.stdout || '{}').jobs;
                     if (Array.isArray(jobs) && jobs.length) {
+                        if (options.requireDailyJobs) {
+                            const failure = dailyJobFailure(jobs, oid);
+                            if (failure) return { ...parsed, conclusion: 'failure', jobVerified: false, ...failure };
+                        }
                         const deployJobs = jobs.filter(job => /(pages|deploy)/i.test(String(job.name || job.workflowName || '')));
                         if (!deployJobs.length) {
                             return { ...parsed, conclusion: 'failure', jobVerified: false, message: '未找到 Pages deploy job，不能证明部署完成。' };
@@ -1718,11 +1740,16 @@ async function runVerifyWebCli(argv = [], deps = {}) {
             return 2;
         }
         if (resolvedDeployOid) {
+            // 只有绑定日更发布凭证的核验能产生完整日更记录，独立查询和历史发布沿用原规则。
+            const deployOptions = {
+                spawnSync: spawnSyncImpl,
+                repository: options.repository || deployRepository(env),
+                env,
+                requireDailyJobs: Boolean(recordedOid)
+            };
             if (options.wait) {
                 const waited = await waitForDeploy(resolvedDeployOid, {
-                    spawnSync: spawnSyncImpl,
-                    repository: options.repository || deployRepository(env),
-                    env,
+                    ...deployOptions,
                     sleep,
                     pollIntervalMs: options.pollIntervalMs,
                     waitSeconds: options.waitSeconds
@@ -1741,11 +1768,7 @@ async function runVerifyWebCli(argv = [], deps = {}) {
                     }
                 }
             } else {
-                deploy = deployStatus(resolvedDeployOid, {
-                    spawnSync: spawnSyncImpl,
-                    repository: options.repository || deployRepository(env),
-                    env
-                });
+                deploy = deployStatus(resolvedDeployOid, deployOptions);
             }
         }
         // --workflow-source：在 HTTP 核验前确认该提交对应的 Pages run、workflow 源文件与 job/step 序列。
@@ -1830,7 +1853,7 @@ async function runVerifyWebCli(argv = [], deps = {}) {
         if (!options.json && partialFailed) {
             const reasons = [];
             if (!receiptPath) reasons.push('缺少审查凭证');
-            if (!deployOk) reasons.push('缺少或未通过 Pages 部署核验');
+            if (!deployOk) reasons.push(recordedOid && deploy?.message ? deploy.message : '缺少或未通过 Pages 部署核验');
             if (!workflowOk) reasons.push('workflow 源核验未通过');
             if (options.limit && summary.checked < summary.expected) {
                 reasons.push(`仅抽检 ${summary.checked}/${summary.expected} 页`);

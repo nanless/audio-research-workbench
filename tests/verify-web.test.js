@@ -151,6 +151,30 @@ test('runVerifyWebCli --json 每行可解析且没有多余日志', async t => {
     assert.strictEqual(parsed[0].partial, true);
 });
 
+test('日更 --wait 自动绑定发布凭证时仅有 deploy 成功不能通过', async t => {
+    const dir = tempDir(t);
+    writeManifest(dir, DATE, [DATE]);
+    writeReceipt(dir, DATE);
+    const lines = [];
+    const code = await verifyWeb.runVerifyWebCli(['--date', DATE, '--wait'], {
+        currentDir: dir,
+        env: { PAPER_DIGEST_BLOG_URL: 'https://example.com/posts' },
+        fetchImpl: pageFetch({ [DATE]: { title: `语音/音乐/音频论文速递 ${DATE} 汇总` } }),
+        spawnSync: (_, args) => ({ status: 0, stdout: JSON.stringify(args.includes('view')
+            ? { jobs: [{ name: 'deploy', status: 'completed', conclusion: 'success' }] }
+            : [{ headSha: OID, status: 'completed', conclusion: 'success', workflowName: 'pages', event: 'push', databaseId: 1 }]) }),
+        print: line => lines.push(line),
+        printError: line => assert.fail(line)
+    });
+    assert.strictEqual(code, 1);
+    assert.match(lines.join('\n'), /部分验收.*build/);
+    const saved = assertArtifact(dir, DATE);
+    assert.strictEqual(saved.ok, 1);
+    assert.strictEqual(saved.partial, true);
+    assert.strictEqual(saved.deploy.jobVerified, false);
+    assert.match(saved.deploy.message, /build/);
+});
+
 test('--deploy --wait: in_progress→completed success，--json 每行可解析', async t => {
     const dir = tempDir(t);
     writeManifest(dir, DATE, [`${DATE}`]);
@@ -160,7 +184,7 @@ test('--deploy --wait: in_progress→completed success，--json 每行可解析'
     const spawnSync = (command, args = []) => {
         if (args.includes('view')) {
             verifiedJobs += 1;
-            return { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'success' }] }) };
+            return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
         }
         calls += 1;
         const completed = calls >= 3;
@@ -328,13 +352,27 @@ test('CLI 部署 jobs 缺失或不可核验时保留 partial，宽松退出不�
         { name: 'view 坏 JSON', result: { status: 0, stdout: '{bad json' } },
         { name: 'run 缺少 runId', noRunId: true }
     ];
+    const build = { name: 'build', status: 'completed', conclusion: 'success' };
+    const deploy = { ...build, name: 'deploy' };
+    const rejectedJobs = (name, jobs) => ({ name, result: { status: 0, stdout: JSON.stringify({ jobs }) } });
     const rejected = [
         { name: 'jobs 空数组', result: { status: 0, stdout: JSON.stringify({ jobs: [] }) } },
         { name: 'jobs 缺失', result: { status: 0, stdout: '{}' } },
         { name: 'jobs 非数组', result: { status: 0, stdout: JSON.stringify({ jobs: {} }) } },
-        { name: '只有 build job', result: { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'build', conclusion: 'success' }] }) } },
-        { name: 'deploy cancelled', result: { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'cancelled' }] }) } },
-        { name: 'deploy skipped', result: { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'skipped' }] }) } }
+        rejectedJobs('只有 build', [build]),
+        rejectedJobs('只有 deploy', [deploy]),
+        rejectedJobs('不能用 build-pages 代替 build', [{ ...build, name: 'build-pages' }, deploy]),
+        rejectedJobs('不能用 pages 代替 deploy', [build, { ...deploy, name: 'pages' }]),
+        rejectedJobs('重复 build', [build, build, deploy]),
+        rejectedJobs('重复 deploy', [build, deploy, deploy]),
+        rejectedJobs('build 提交不匹配', [{ ...build, headSha: 'b'.repeat(40) }, deploy]),
+        rejectedJobs('build 状态缺失', [{ name: 'build', conclusion: 'success' }, deploy]),
+        rejectedJobs('deploy 未结束', [build, { ...deploy, status: 'in_progress' }]),
+        rejectedJobs('其他 Pages 部署失败仍阻断', [build, deploy, { ...deploy, name: 'pages', conclusion: 'failure' }]),
+        ...['failure', 'cancelled', 'skipped'].flatMap(conclusion => [
+            rejectedJobs(`build ${conclusion}`, [{ ...build, conclusion }, deploy]),
+            rejectedJobs(`deploy ${conclusion}`, [build, { ...deploy, conclusion }])
+        ])
     ];
     for (const sample of [...unavailable.map(item => ({ ...item, degraded: true })), ...rejected]) {
         for (const flags of [[], ['--allow-partial'], ['--allow-degraded'], ['--allow-degraded', '--allow-partial']]) {
@@ -449,6 +487,10 @@ test('无凭证/空凭证不能假通过，publicationOid 必须是字符串', a
     assert.strictEqual(noReceipt, 1, '无审查凭证不能通过');
     const noReceiptArtifact = assertArtifact(dir, DATE);
     assert.strictEqual(noReceiptArtifact.partial, true);
+    assert.strictEqual(noReceiptArtifact.deploy.jobVerified, true, '独立部署查询仍接受只有 deploy 的结果');
+    const diagnostic = await verifyWeb.runVerifyWebCli(['--date', DATE, '--deploy', OID, '--wait', '--allow-partial'], base);
+    assert.strictEqual(diagnostic, 0);
+    assert.strictEqual(assertArtifact(dir, DATE).partial, true);
     assert.strictEqual(noReceiptArtifact.publicationOid, OID);
     assert.strictEqual(typeof noReceiptArtifact.publicationOid, 'string');
 

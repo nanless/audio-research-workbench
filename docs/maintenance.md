@@ -48,7 +48,7 @@
 | 分类词表与多级路径 | `config/tag-catalog.json`、`lib/tag-rules.js`、`scripts/tag_catalog.py`、`scripts/tag_presentation.py` | 主分析/标签Prompt、旧SHA归档与双运行时证明、三种单篇/汇总渲染、站点版本目录及 `tag_catalog_publication.py` 发布守卫 |
 | Reader 写作、图表或修复 | 当前登记的 `prompts/current/api-reader-article.md`、`prompts/current/api-reader-repair.md`（旧版本通过 Git 原字节核验）、`lib/reader-contract.js`、`lib/reader-tables.js`、`lib/reader-repair.js`、`lib/reader-ordinal-format.js`、`lib/reader-draft-hash.js` | Reader 校验器、`ordinal-v2`（`static-prefix-v2` 静态前缀格式与三代冷核）、失败候选及阶段指纹、博客审查 |
 | 博客事务与发布模块 | `publish-to-blog.py`、`scripts/publish_llm_client.py`、`scripts/publish_manual_legacy.py`、`scripts/tutorial_payload_verifier_core.py`、`scripts/blog_core_summary_verifier.py` | 三个独立入口与审查凭证测试 |
-| 不生图登记与发布豁免 | `waive-post-publish-visuals.js`、`lib/post-publication-policy.js` | `digest:status`、`publish:finish`、日更第 8 阶段与登记写入 |
+| 不生图登记与发布豁免 | `waive-post-publish-visuals.js`、`lib/post-publication-policy.js` | `digest:status`、`publish:finish`、日更第 9 阶段与登记写入 |
 | 客户端版本与发行 | `apps/macos/Info.plist`、`apps/android/app/build.gradle.kts` | 两端源码的版本号与构建号、两端 README、`docs/README.md` 与 `docs/README.en.md` 的版本段和版本列表、当期 `docs/workbench-<版本>-review.md` 的发行状态、发行附件核验 |
 | 命令别名 | `package.json` | README、AGENTS、SKILL 与 docs |
 
@@ -194,7 +194,7 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
 轻量监控遇到审查记录的 `postPublishVisuals: required` 时，仍按两类任务清单推导内部 `visual` 阶段，不使用生成清单的发布前标志省略其中一项；人类可见名称为“发布收尾”。该字段只接受已知的单篇或旧维护不适用模式，旧审查记录缺该字段时沿用原生成标志，未知值不表示完成。
 
-这个视图不核验完整图片资产、当前发布豁免或部署网页，因此默认不生图的批次也可能停留在“发布收尾”。建议从 `./run-daily-digest.sh DATE --from visual` 继续，由正常日更入口重核发布并按持续设置登记不生图，不执行图片准备或生图。该提示不授予任何完成资格；最终仍查看普通 `digest:status` 的实际豁免核验，再核对部署和全部目标页面。
+这个视图不核验完整图片资产、当前发布豁免或部署网页。先用普通 `digest:status` 核对本次发布的登记。若尚未登记，可用 `npm run digest:prepare -- DATE --from visual --wait-deploy` 等待部署并逐页核验，通过后登记不生图并重读状态。已有有效登记时只需补齐缺少的[验收步骤](onboarding.md#推送后继续核验网页)，无需再次登记。
 
 显式空日也不因没有单篇页而放宽完成定义：推送后仍须登记本次发布不生图。`digest:status` 的 complete 只覆盖数据、审查、远端和不生图登记四项；部署与逐页网页核验另属六项完成定义的第 4、5 项，须单独验收，清单见[日更完成的六项](../AGENTS.md#日更完成的六项)。
 
@@ -237,7 +237,7 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
   `--workflow-source` 把上线核验推进到 workflow 源层：用 gh 核对该提交对应 run 的仓库、分支、事件与固定工作流，workflow 文件按 `.github/workflows/hugo.yaml` 的固定 SHA-256 与 git blob OID 核对，`unit`/`build`/`deploy` 三个 job 及固定 step 编号、名称、结论必须成功；任一不符或缺 gh 都在 `deploy.workflowSourceVerified`/`workflowError` 记录并返回非零，`--allow-degraded`/`--allow-partial` 不能把未核验的 workflow 源升级为通过。它仍不判定 public 产物消费链、页面正文与资产、GitHub 环境审批和部署后的真实站点；这些仍须人工或另行核验。
 
-  页面检查仅要求 HTTP 200、最终 URL 去掉查询参数、片段和末尾斜杠后与期望地址一致、标题包含站点标记，且汇总标题含日期、单篇标题去掉站点标记后长度大于 4。它不核对准确论文标题、H1、canonical 或完整正文；这些须在最终全页核验中另查，不能将该命令通过解释为全部内容正确。
+  日更逐页检查 HTTP 200 和跳转后的地址（比对时忽略查询参数、片段和末尾斜杠）。标题须含站点标记（默认也接受兼容的旧标记）并通过乱码检查。汇总标题须含日期、“专题”或“论文深度解读”，单篇标题去掉站点标记后长度须大于 4。适用日期还须通过公式渲染回退检查。它不核对准确论文标题、H1、canonical 或完整正文；这些须在最终全页核验中另查，不能将该命令通过解释为全部内容正确。
 
   核对完整标题时，用结果中的 `file` 找到发布提交里的对应页面文件，读取文件开头声明的 `title`，再按 Hugo 的页面标题规则与记录的网页 `<title>` 比对。汇总与单篇都要覆盖。页面内主标题、规范网址标签或正文需要核验时，从实际网页按各自规则检查。
 
@@ -263,10 +263,15 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 以下独立 CLI 按需手动运行，不阻塞默认日更主链：
 
 - `npm run digest:scorecard -- [--date YYYY-MM-DD] [--days N] [--run-id UUID] [--batch-date YYYY-MM-DD] [--workflow daily|conference|history] [--dir DIR] [--fast|--canonical] [--json]`：只读统计 LLM 运行成功率、前缀缓存命中率、推理 token 占比、各阶段 P50/P95 延迟、传输瞬断与匿名账号分布。`--days` 支持回看 `1–90` 天；`--batch-date` 按批次日期过滤（未传 `--days` 时自动覆盖当日与次日以涵盖跨午夜任务）；`--workflow` 按 `daily`/`conference`/`history` 过滤；默认优先读每日 JSONL 索引与日期分片子目录，`--fast` 禁止回退扫描历史平铺根目录，`--canonical` 强制全量扫描原始目录，`--json` 输出结构化结果。
+  - 旧摘要中的 Reader 重试率把修复、未完成或旧字段 `attempt > 1` 的记录合并去重后除以 Reader 请求记录数。成功的修复也计入其中。判断网络问题时，另看传输重试、修复请求、疑似断流和发送前拦截四项。一次修复也可能发生传输重试，不能把各项相加当作失败篇数。
+  - 新增的疑似断流统计只看已发出的传输错误，包含明确记录为 `STREAM_300S_CUTOFF` 的请求。模型已返回的输出截断单独处理。旧字段保留原口径，历史记录缺少传输序号时单列未知数。
 - `npm run fact-feedback:new -- --paper <ARXIV_ID> --reader-feedback <TEXT> --reject <CLAIM> --quote <QUOTE> [--core-feedback <TEXT>] [--reject-core <CLAIM>] [--from-review-failure [PATH]] [--out <PATH>] [--dry-run] [--json]`：读取当前日更分析与封存四来源，自动计算并核验全部 SHA，0600 原子生成 `daily-bound-fact-review-v1` 事实反馈文件并输出下一步 `batch` 命令。
 - `npm run reader-retry:new -- (--paper <ARXIV_ID> ... | --all-failed) [--mode auto|base|local|full] [--budget 80000|320000] [--full] [--out <PATH>] [--dry-run] [--json]`：为原额度已耗尽的日更 Reader 失败候选自动校验资格与来源 SHA，0600 原子生成经 `assertGrant` 校验的重试清单（默认预算 `320000`）。
 - `npm run blog:activate-fresh -- --run-id UUID [--dry-run]`：历史 fresh 重写启用工具（走 `history` 角色守卫，调用 `scripts/activate-fresh-publication.js` 与 `scripts/publication_activation.py`）。仅接受状态为 `promoted` 的历史 fresh 运行，持运行目录 `.operation` 锁将旧发布状态文件归档，使新正式分析结果可按正常博客三阶段重新生成与推送，中断后可幂等恢复；不生成内容、不请求模型、不写博客，也不改动任何科研状态。
-- `npm run papers:compact`：原子压缩 `data/current/papers.json` 账本文件，保留完整记录并将权限收紧为 `0600`。
+- `npm run papers:compact` 默认只预览 `data/current/papers.json` 的变化。默认保留近期 14 天的记录，保留全部论文 ID，按条件移除历史摘要、筛选详情和已经核验归档的分析内容。预览节省量未扣除完整备份的占用。
+  - 确认要写入时运行 `npm run papers:compact -- --write`。有变更时，程序先在 `data/runtime/papers-compaction/` 保存并核验 gzip 备份和清单，再在账本旁写入 `papers.json.compaction-pending`，原子替换账本并设为 `0600`，核验回执后移除待办文件。
+  - 正式压缩与日更共用操作锁。压缩先锁定当前批次，扫描归档后再取得账本锁。待办未完成时，日更在同步博客和归档前停止，其他账本写入也会在锁内停止。恢复后再继续日更。
+  - 若中断后仍有待办，预览会报错。用原路径、档位和保留天数重试 `--write`。程序按原日期重放计划，账本已更新时只补写或核验原回执。若账本、备份、计划或回执不匹配，保留现场并停止。请核对差异，勿手动删除待办。旧版没有待办文件，程序不会仅凭旧备份补造回执。
 - `npm run storage:pdf-dedupe [--apply]`：逐字节核验 `data/runtime/` 重复 PDF；`--apply` 经内核独占写时复制（APFS `clonefile`）回收重复空间而不删减任何路径。
 - `npm run digest:calibrate -- --dry-run|--replay|--live`：基于封存分析结果做瑞士轮 Bradley-Terry 批后相对分校准，输出伴生 `score-calibration.json`，不改写原 `scoringAudit`。
 - `npm run podcast:generate -- --date YYYY-MM-DD [--portal-repo <dir>] [--dry-run]`：基于已分析日批生成每日播客脚本、调用 IndexTTS2 合成音频并可选发布至 GitHub Release；正式发布模式传 `--portal-repo <dir>` 会同步更新伴生门户仓库 [audio-research-portal](https://github.com/nanless/audio-research-portal) 的 `static/feeds/podcast.xml`、`data/podcast-episodes.json` 和 `static/client/podcast/feed.json` 三份产物；所需 11 个 `PD_PODCAST_*` / `PD_INDEXTTS_*` 环境变量详见 `env.example` 与 `scripts/lib/env-schema.js`。

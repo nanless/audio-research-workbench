@@ -26,7 +26,7 @@
 - 用户要求“运行/进行 YYYY-MM-DD 日更（或音频研究日报 / 论文速递）”时，默认执行完整 LLM/API 日更：
 
 ```bash
-npm run digest:prepare -- YYYY-MM-DD
+npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 # digest:api 为等价别名；日更默认不生图，旧 --no-visuals 参数仍兼容
 ```
 
@@ -65,7 +65,7 @@ npm run digest:prepare -- YYYY-MM-DD
 `scripts/full-fetch.js` 负责归档、已发布页去重、arXiv/HuggingFace 抓取、筛选与深度分析；`data/current/` 维护 `papers.json`（累积账本，不参与去重）及检查点、候选、筛选与分析结果（字段见[数据格式](docs/data-format.md)）。
 
 - 日更抓取须先同步博客远端，仅以真正已发布独立论文页去重，并从上次已核验检查点派生每源见证受控重叠，覆盖完整窗口后才筛选。原分析输入字节不可得时默认拒绝，仅显式登记的旧检查点恢复可扩展重叠（见[补抓边界](docs/daily-fetch-boundary.md#published-input-drift-recovery)）。
-- 筛选后、分析前，须为每篇入选 arXiv ID 重拉官方 HTML 与 PDF，封存至 `data/runtime/daily-fresh-source-runs/<runId>/sources/<arxivId>/generation-000001/`（`source.txt`、`source.pdf`、`source-runtime.json`、`source-manifest.json`）。分析与恢复只读这四文件；模型用图仅在当前调用的系统临时目录准备。
+- 筛选后、分析前，须为每篇入选 arXiv ID 重拉官方 HTML 与 PDF，封存至 `data/runtime/daily-fresh-source-runs/<runId>/sources/<arxivId>/generation-000001/`（`source.txt`、`source.pdf`、`source-runtime.json`、`source-manifest.json`）。分析与恢复只读这四文件；模型用图仅在当前调用的系统临时目录准备。首次封存须[独立获取官方来源](docs/daily-fetch-boundary.md#脚本怎样处理筛选阶段的官方全文)，禁止用筛选文件、跨运行材料或旧缓存补源。
 - 官方 PDF 全地址 404 时，封存阶段默认最多跳过 2 篇（`PD_DAILY_SOURCE_SKIP_MAX`，0–5）写 `daily-source-skips.json`，`digest:status` 单列 `analysis.skipped`；超限或 5xx/超时/认证/解析失败停整批。筛选 404 记入 `filter-decisions.json`。
 - 只读完整性校验用 `npm run validate:data`（仅干净检出或 CI 可加 `--allow-empty`）。
 
@@ -119,18 +119,19 @@ npm run blog:push -- --date YYYY-MM-DD
 
 - `generate` 生成页面与来源清单；`review` 只读审查写逐页 SHA、协议、博客基线与 Hugo 门禁凭证；`push` 仅推凭证允许的精确差异并验远端 `main` OID。已发布日批仅更新呈现须走 `--republish UUID`（见[重发布协议](docs/data-format.md#同来源同分析的日批重发布)）。
 - 通过页按“相对路径 + 内容 SHA”永久复用；内容拒稿页仅在新旧协议均合法且不同时可同字节重审。审查不得原地改文件，失败回生成或修复阶段。图号区分送审位置“图片 K”、DOM 序号“论文图 N”与印刷“Figure M”。
-- `remoteOidVerified` 仅证 Git 已到远端；宣告上线前须确认对应提交（或保已审字节的后续提交）Pages 构建部署成功，逐页核验汇总与单篇 HTTP 200、正式地址与标题（`npm run verify:web`），再登记不生图并重读 `npm run digest:status -- --date YYYY-MM-DD`。
+- `remoteOidVerified` 仅证明 Git 已到远端。传入 `--wait-deploy` 时，日更脚本在推送后先执行 `verify:web --wait`，成功后登记本次发布不生图，最后运行 `digest:status`。网页核验失败时不登记、不查询最终状态。
+- 省略 `--wait-deploy` 时沿用兼容流程，推送后登记不生图并返回。须另行运行 `npm run verify:web -- --date YYYY-MM-DD --wait`，核验成功后重读状态。两种方式均须[核对完整标题](docs/maintenance.md#发布后网页核验与收尾)并阅读最终报告。当前发布已有有效登记时无需重复登记。
 
 ### 日更完成的六项
 
-以下六项全部成立，默认日更才算完成；其他文档引用本清单，不另立编号：
+六项全部成立，默认日更才算完成；其他文档引用本清单，不另立编号：
 
 1. **数据与来源**：正式分析、封存来源、解读长文、评分和标签通过当前检查。
 2. **审查**：生成清单、正文、图片与 Hugo 审查通过，审查凭证覆盖完整目标集合。
 3. **远端发布**：只推送凭证允许的精确差异，远端 `main` OID 与发布提交一致。
 4. **部署**：对应发布提交（或保留本批已审页面字节的后续提交）的 Pages workflow `build` 与 `deploy` 均成功。
 5. **网页核验**：逐页核验目标日期汇总页及已发布单篇的 HTTP 200、正式地址与标题，并保存记录。
-6. **不生图登记与重读状态**：与当前发布绑定的不生图记录有效，最后重新运行 `npm run digest:status -- --date YYYY-MM-DD` 并读取结果。
+6. **不生图登记与重读状态**：确认不生图记录与当前发布绑定且有效。网页核验和登记均成功后，须读取 `npm run digest:status -- --date YYYY-MM-DD` 的最终结果。脚本已重读且证据未变时可直接查看该结果。
 
 ## 修改与验证
 

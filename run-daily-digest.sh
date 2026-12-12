@@ -2,7 +2,7 @@
 # 日更唯一入口：共享 LLM/API 流程，单篇人工修正通过受控恢复入口处理。
 #
 # 本脚本负责项目脚本能自动跑完的所有阶段：
-# 抓取/筛选/深度分析 → 博客生成 → 审查 → 推送 → 登记本次发布不生图。
+# 抓取/筛选/深度分析 → 博客生成 → 审查 → 推送 → 按参数核验网页 → 登记不生图 → 按参数重读状态。
 # 用户已持续取消日更长图与封面；论文原图的来源、展示和审查照常核验。
 
 set -euo pipefail
@@ -19,10 +19,9 @@ usage() {
 
 日更默认不生成长图和封面，--no-visuals 保留为兼容参数，无须每次添加。
 确认当天确实没有新论文后，抓取阶段可加 --allow-empty-daily 放行零候选批次。
-脚本在真实发布后登记与本次提交绑定的不生图记录。成功结束后，还须确认
-对应提交的 GitHub Pages 构建和部署成功，逐页检查正式地址、HTTP 200 与标题，
-再重新读取 digest:status。传入 --wait-deploy 可在登记不生图后自动串联
-等待 GitHub Pages 部署、verify:web --wait 逐页核验与最终 digest:status 闭环。
+默认在推送后登记不生图并返回。传入 --wait-deploy 时先等待 GitHub Pages 构建和部署成功，
+再逐页检查正式地址、HTTP 200 与标题，verify:web --wait 成功后登记不生图，最后运行 digest:status。
+--from visual 从上述推送后的步骤继续，不重复推送。自动标题检查不比对完整标题，仍须另行核对。
 论文原图仍正常展示和审查。
 EOF
 }
@@ -272,14 +271,16 @@ run_stage 6 "模型审查博客" bash scripts/python-runtime.sh scripts/review-b
 if [ "$start_index" -le 7 ]; then
   run_stage 7 "发布博客并核对正式凭证" bash scripts/python-runtime.sh scripts/push-blog.py --date "$target_date" --require-production-receipt
 fi
-run_stage 8 "登记日更不生图" node scripts/waive-post-publish-visuals.js --date "$target_date" --reason "用户已明确要求以后日更不再生图，本次发布沿用该持续设置。"
-echo "==> 已登记当前发布版本的视觉豁免；继续完成部署与逐页上线核验。"
-
+# visual 从第 8 阶段恢复，等待模式下也必须先通过网页核验。
 if [ "$wait_deploy" -eq 1 ]; then
-  run_stage 9 "等待 GitHub Pages 部署并逐页核验上线" node scripts/verify-web.js --date "$target_date" --wait
+  run_stage 8 "等待 GitHub Pages 部署并逐页核验上线" node scripts/verify-web.js --date "$target_date" --wait
+fi
+run_stage 9 "登记日更不生图" node scripts/waive-post-publish-visuals.js --date "$target_date" --reason "用户已明确要求以后日更不再生图，本次发布沿用该持续设置。"
+if [ "$wait_deploy" -eq 1 ]; then
   run_stage 10 "重读最终日更状态报告" node scripts/digest-run-report.js --date "$target_date"
-  echo "==> 已完成日更 6 项上线闭环（含 GitHub Pages 部署等待、verify:web 逐页核验与最终 digest:status）。"
+  echo "==> 已完成网页自动核验、不生图登记和状态查询。请逐页核对完整标题并确认最终报告。"
 else
+  echo "==> 已登记当前发布版本的视觉豁免；继续完成部署与逐页上线核验。"
   echo "==> 还须确认对应提交的 GitHub Pages 构建、部署成功，并逐页核对正式地址、HTTP 200 与标题。"
   echo "==> 登记不生图或后续推送后重新读取: npm run digest:status -- --date ${target_date}"
 fi

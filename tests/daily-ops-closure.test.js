@@ -2,7 +2,7 @@
 
 // Wave 4 Section 5.1 — Daily Ops Closure 单测：
 //   1. scripts/digest-run-report.js 紧凑记分卡回归摘要与告警（300s 断流、Reader 重试率、账号池偏斜、papers.json > 30MB、优雅降级）
-//   2. run-daily-digest.sh --wait-deploy 6 项日更闭环（语法校验、--help、默认行为 100% 不变、--wait-deploy 串联与失败中止）
+//   2. run-daily-digest.sh --wait-deploy 发布后调度（语法校验、--help、默认行为 100% 不变、--wait-deploy 串联与失败中止）
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -261,7 +261,7 @@ describe('run-daily-digest.sh --wait-deploy 闭环', () => {
             fs.writeFileSync(fake, [
                 '#!/bin/sh',
                 `printf '%s %s\\n' '${command}' "$*" >> '${logPath}'`,
-                'case "$*" in *verify-web.js*) exit "${TEST_VERIFY_EXIT:-0}";; esac'
+                'case "$*" in *verify-web.js*) exit "${TEST_VERIFY_EXIT:-0}";; *waive-post-publish-visuals.js*) exit "${TEST_WAIVER_EXIT:-0}";; *digest-run-report.js*) exit "${TEST_STATUS_EXIT:-0}";; esac'
             ].join('\n') + '\n');
             fs.chmodSync(fake, 0o755);
         }
@@ -282,7 +282,7 @@ describe('run-daily-digest.sh --wait-deploy 闭环', () => {
         assert.doesNotMatch(defaultLog, /verify-web\.js/);
         assert.doesNotMatch(defaultLog, /digest-run-report\.js/);
 
-        // 传入 --wait-deploy：顺序串联 push -> waive -> verify-web --wait -> digest-run-report
+        // 传入 --wait-deploy：顺序串联 push -> verify-web --wait -> waive -> digest-run-report
         fs.writeFileSync(logPath, '');
         const waitRun = spawnSync('bash', [scriptPath, '2026-12-09', '--from', 'push', '--wait-deploy'], {
             cwd: ROOT, env, encoding: 'utf8'
@@ -294,10 +294,11 @@ describe('run-daily-digest.sh --wait-deploy 闭环', () => {
             .filter(line => /\bscripts\/(?:push-blog\.py|waive-post-publish-visuals\.js|verify-web\.js|digest-run-report\.js)\b/.test(line));
         assert.equal(stageLines.length, 4);
         assert.match(stageLines[0], /scripts\/push-blog\.py --date 2026-12-09 --require-production-receipt/);
-        assert.match(stageLines[1], /scripts\/waive-post-publish-visuals\.js --date 2026-12-09/);
-        assert.match(stageLines[2], /scripts\/verify-web\.js --date 2026-12-09 --wait/);
+        assert.match(stageLines[1], /scripts\/verify-web\.js --date 2026-12-09 --wait/);
+        assert.match(stageLines[2], /scripts\/waive-post-publish-visuals\.js --date 2026-12-09/);
         assert.match(stageLines[3], /scripts\/digest-run-report\.js --date 2026-12-09/);
-        assert.match(waitRun.stdout, /已完成日更 6 项上线闭环/);
+        assert.match(waitRun.stdout, /逐页核对完整标题/);
+        assert.doesNotMatch(waitRun.stdout, /已完成日更 6 项/);
 
         // verify-web --wait 失败时保留退出码且不执行最终 digest-run-report
         fs.writeFileSync(logPath, '');
@@ -306,6 +307,24 @@ describe('run-daily-digest.sh --wait-deploy 闭环', () => {
         });
         assert.equal(failedVerify.status, 17);
         assert.match(failedVerify.stderr, /阶段失败: 等待 GitHub Pages 部署并逐页核验上线（退出码 17/);
-        assert.doesNotMatch(fs.readFileSync(logPath, 'utf8'), /digest-run-report\.js/);
+        assert.doesNotMatch(fs.readFileSync(logPath, 'utf8'), /waive-post-publish-visuals\.js|digest-run-report\.js/);
+
+        const verify = 'verify-web', waive = 'waive-post-publish-visuals', status = 'digest-run-report';
+        for (const [flags, failure, exit, expected] of [
+            [[], {}, 0, [waive]],
+            [['--wait-deploy'], {}, 0, [verify, waive, status]],
+            [['--wait-deploy'], { TEST_VERIFY_EXIT: '17' }, 17, [verify]],
+            [['--wait-deploy'], { TEST_WAIVER_EXIT: '29' }, 29, [verify, waive]],
+            [['--wait-deploy'], { TEST_STATUS_EXIT: '31' }, 31, [verify, waive, status]]
+        ]) {
+            fs.writeFileSync(logPath, '');
+            const resumed = spawnSync('bash', [scriptPath, '2026-12-09', '--from', 'visual', ...flags], {
+                cwd: ROOT, env: { ...env, ...failure }, encoding: 'utf8'
+            });
+            assert.equal(resumed.status, exit, resumed.stderr);
+            if (exit) assert.doesNotMatch(resumed.stdout, /已完成网页自动核验/);
+            const commands = fs.readFileSync(logPath, 'utf8');
+            assert.deepEqual([...commands.matchAll(/scripts\/([\w-]+)\.(?:js|py)\b/g)].map(m => m[1]), expected);
+        }
     });
 });

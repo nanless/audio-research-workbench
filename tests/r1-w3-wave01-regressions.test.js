@@ -630,7 +630,7 @@ test('R1-W3: verify-web 日更前置凭证绑定、自动解析 deployOid、后�
             };
         }
         if (bin === 'gh' && args[0] === 'run' && args[1] === 'view') {
-            return { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'success' }] }) };
+            return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
         }
         return spawnSync(bin, args, { encoding: 'utf8' });
     };
@@ -774,7 +774,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
                 };
             }
             if (bin === 'gh' && args[0] === 'run' && args[1] === 'view') {
-                return { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'success' }] }) };
+                return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
             }
             return spawnSync(bin, args, { encoding: 'utf8' });
         },
@@ -817,7 +817,7 @@ test('R1-Fix #4: verifyDeployOidBinding 空文件清单拒绝后续提交，且�
                     files: [{ path: indexRel, sha256: sha256(indexBytes) }],
                     mutatedDuringDeployWait: true
                 }));
-                return { status: 0, stdout: JSON.stringify({ jobs: [{ name: 'deploy', conclusion: 'success' }] }) };
+                return { status: 0, stdout: JSON.stringify({ jobs: ['build', 'deploy'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }) };
             }
             return spawnSync(bin, args, { encoding: 'utf8' });
         },

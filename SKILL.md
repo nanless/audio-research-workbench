@@ -34,21 +34,23 @@
 ## 1. 日更
 
 ```bash
-npm run digest:prepare -- YYYY-MM-DD
+npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 # digest:api 等价；日更默认不生图，旧 --no-visuals 仍兼容
 ```
 
 仅北京时间当天允许从抓取开始。默认入口先同步博客远端，仅按已发布独立论文页去重，并向前重叠覆盖旧编号与时间见证后才筛选（[抓取边界](docs/daily-fetch-boundary.md)）。上一已发布批次原输入字节不可重放时先保留失败；更早完整五文件及发布页仍可核验时，用 `npm run fetch:witness:prepare -- --date YYYY-MM-DD --source-date YYYY-MM-DD` 登记恢复，再向同日日更传入 `--fetch-witness-recovery-manifest`（仅扩重叠，不重置去重与费用，[旧检查点恢复](docs/daily-fetch-boundary.md#published-input-drift-recovery)）。
 
-日更持续遵循 2026-11-02 不再生图要求；入口完成抓取、预筛、LLM 筛选、官方 HTML/PDF 四文件封存（`data/runtime/daily-fresh-source-runs/<runId>/sources/<arxivId>/generation-000001/`）、分析、Reader、评分、标签、生成、审查、推送与不生图登记（论文原图获取、核源、展示与审查照常执行）。分析与恢复只读四文件，模型用图仅在系统临时目录准备，来源缺失或 SHA 不符须在请求前停止。
+日更持续遵循 2026-11-02 不再生图要求；入口完成抓取、预筛、LLM 筛选、官方 HTML/PDF 四文件封存（`data/runtime/daily-fresh-source-runs/<runId>/sources/<arxivId>/generation-000001/`）、分析、Reader、评分、标签、生成、审查、推送与不生图登记（论文原图获取、核源、展示与审查照常执行）。筛选后、分析前须[逐篇独立重拉官方 HTML 与 PDF](docs/daily-fetch-boundary.md#脚本怎样处理筛选阶段的官方全文)，禁止用筛选材料代替首次封存。分析与恢复只读四文件，模型用图仅在系统临时目录准备，来源缺失或 SHA 不符须在请求前停止。
+
+上例传入 `--wait-deploy`，脚本推送后先等待 Pages 部署并逐页核验，成功后登记不生图，再重读 `digest:status`。省略该参数时，脚本登记后返回，须另行核验网页并重读状态。两种方式均须按[收尾步骤](docs/onboarding.md#推送后继续核验网页)核对完整标题和最终结果。
 
 ```bash
 npm run deep -- --date YYYY-MM-DD
 npm run batch
 npm run api:reader:refresh -- --all --date YYYY-MM-DD --concurrency 5 --scoring-and-reader
-./run-daily-digest.sh YYYY-MM-DD --from generate
-./run-daily-digest.sh YYYY-MM-DD --from review
-./run-daily-digest.sh YYYY-MM-DD --from push
+npm run digest:prepare -- YYYY-MM-DD --from generate
+npm run digest:prepare -- YYYY-MM-DD --from review
+npm run digest:prepare -- YYYY-MM-DD --from push
 ```
 
 恢复命令不重抓历史日期、不读旧缓存。`api:reader:refresh` 默认并发 5（1–60）、总轮数 3（`--rounds 1–10`），仅续可重试项，遇来源计划、运行级或存储故障即停。显式追加付费清单与已签稿尾修（`--reader-signed-corrections`，绑父稿 CAS 与原 DOM 表证明、不增请求）见[恢复预算](docs/reader-explicit-retry.md)与[签名稿修正](docs/reader-explicit-retry.md#已签稿的事实修正)。`reanalyze` 为显式全量重分析，每篇仅首次准备重置一次，后续轮沿原候选与预算续跑。
@@ -131,12 +133,14 @@ npm run blog:push -- --date YYYY-MM-DD
 
 - **审查与复用**：只读最终页并过 Markdown 与 Hugo 门禁；通过页按“路径 + 内容 SHA”永久复用；内容拒稿仅在新旧协议均合法 SHA 且不同时可同字节重审；普通内容拒稿先留档继续其余页再汇总阻断，服务/存储/字节漂移或凭证损坏即停。
 - **图审与人工审查**：区分送审位置“图片 K”、封存 DOM“论文图 N”与印刷“Figure M”（共用导读段须标双重归属）。独立人工审查用 `gpt-6.1-sol/high`，`files` 与受控 `machineAssets` 分离且并集等于生成清单（[独立审查](manual/README.md)）。
-- **重发布与不生图**：已发布完整日批仅改呈现用 `npm run blog:generate -- --date YYYY-MM-DD --republish UUID` 后正常审查推送（[重发布协议](docs/data-format.md#同来源同分析的日批重发布)）。推送仅提精确差异并核远端 OID，随后自动登记本次不生图豁免（旧 `--from visual` 仅登记；失败见[不生图恢复](docs/troubleshooting.md#11-不生图登记失败)）。
+- **重发布与不生图**：已发布完整日批仅改呈现用 `npm run blog:generate -- --date YYYY-MM-DD --republish UUID` 后正常审查推送（[重发布协议](docs/data-format.md#同来源同分析的日批重发布)）。推送仅提精确差异并核远端 OID。单独运行 `blog:push` 后，若尚未登记，可用 `npm run digest:prepare -- YYYY-MM-DD --from visual --wait-deploy` 从网页核验继续，不重复推送（[登记失败恢复](docs/troubleshooting.md#11-不生图登记失败)）。
+
+若未传 `--wait-deploy` 且脚本已登记，分步执行以下命令。无需再次登记。
 
 ```bash
-npm run verify:web -- --date YYYY-MM-DD --deploy OID
+npm run verify:web -- --date YYYY-MM-DD --deploy OID --wait
+# 网页核验成功后重读状态
 npm run digest:status -- --date YYYY-MM-DD
-npm run verify
 ```
 
 完成判定须全部满足 [AGENTS.md 的六项完成定义](AGENTS.md#日更完成的六项)（数据与来源、审查、远端发布、Pages 部署、逐页 `verify:web` 与完整标题核验、不生图登记与重读状态，见[发布后网页核验与收尾](docs/maintenance.md#发布后网页核验与收尾)）。`npm run verify` 覆盖固定 Hugo、全仓语法、JS 单测、三组 Python 单测、文档一致性与只读数据检查；macOS / Android 客户端测试分别由 `client-macos` / `client-android` 覆盖。整批 Manual 与社交发布已退役，旧记录留[兼容目录](manual/README.md)。
