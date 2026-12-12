@@ -1940,3 +1940,27 @@ test('D1-7: papers.json > 30 MiB triggers advisory warning in digest-status.js a
     assert.equal(ledgerRow.hint, 'npm run papers:compact -- --write');
     assert.equal(bloatedRun.exitCode, 0, 'advisory ledger size warning must not fail doctor exit code');
 });
+
+test('D01 合并缺字段仅在验证器确认正文及来源后恢复，拒绝不改变父稿', t => {
+    const row = require('./fixtures/reader-recovery/merge.json');
+    const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
+    const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+    // 只隔离合同恢复的控制流。完整封签重放仍由上面的实稿测试负责。
+    const verify = t.mock.method(ordinal, 'validateCompletion', paper => {
+        assert.deepEqual(paper.analysisManifest.contracts, row.after);
+        assert.equal(hash(paper.apiReaderArticle), row.articleSha256);
+        assert.equal(hash(paper.source), row.sourceSha256);
+    });
+    for (const delta of [{}, { apiReaderArticle: row.article + '变' }, { source: 'different' }]) {
+        const manifest = { contracts: { ...row.before }, stages: { apiReaderArticle: {
+            status: 'complete', ordinalPatchContract: row.contract, ordinalCompletionProof: { fixture: true }
+        } } };
+        const paper = { apiReaderArticle: row.article, source: row.source, analysisManifest: manifest, ...delta };
+        const before = structuredClone(paper);
+        const ok = !Object.keys(delta).length;
+        assert.equal(deepAnalyzer.restoreDroppedReaderOrdinalContract(paper, manifest), ok);
+        if (ok) assert.deepEqual(manifest.contracts, row.after);
+        else assert.deepEqual(paper, before);
+    }
+    assert.equal(verify.mock.callCount(), 3);
+});

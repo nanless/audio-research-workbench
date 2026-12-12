@@ -1,0 +1,15 @@
+{
+  "article": "离线合成声学示例。",
+  "source": "fixture-only-v1",
+  "contract": "reader-target-ordinal-patch",
+  "before": {},
+  "after": {
+    "readerTargetOrdinalPatch": "reader-target-ordinal-patch"
+  },
+  "dispositions": [
+    "rejected",
+    "accepted"
+  ],
+  "articleSha256": "1a0464250c772748d89d6a83b6c6239428eafac0da706f63597d05fe4dadc017",
+  "sourceSha256": "44cfdb92a1673b41a48fbc0b59c9c55d9a3e2ababbe42518120c70b5dd12afb9"
+}
