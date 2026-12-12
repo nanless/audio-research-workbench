@@ -39,7 +39,7 @@ class IndexImageReviewConcurrencyTests(unittest.TestCase):
             with lock:active+=1;peak=max(peak,active);seen.append(number)
             time.sleep((8-number)*.012)
             with lock:active-=1
-            return json.dumps({'passed':number!=4,'issues':[{'severity':'error' if number==4 else 'info','description':f'image-{number}'}]})
+            return json.dumps({'figureObservation':{'chartType': '结构图', 'axesAndScale': '无坐标轴', 'legendSeries': ['无图例'], 'errorBarsAndUnits': '无误差棒', 'keyVisualFacts': ['左侧为输入节点', '箭头从输入指向输出']},'passed':number!=4,'issues':[{'severity':'error' if number==4 else 'info','description':f'image-{number}'}]})
         env,images=self.patches()
         with env,images,mock.patch.object(blog,'call_llm_api',side_effect=request):
             passed,issues=blog.multimodal_review_images(content(),'汇总页面',required=True,image_concurrency=5)
@@ -50,7 +50,7 @@ class IndexImageReviewConcurrencyTests(unittest.TestCase):
         seen=[]
         def request(prompt,**kwargs):
             seen.append(int(base64.b64decode(kwargs['images'][0]['data'])))
-            return '{"passed":true,"issues":[]}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         env,images=self.patches()
         with env,images,mock.patch.object(blog,'call_llm_api',side_effect=request),mock.patch.object(blog,'run_bounded_llm_tasks') as parallel:
             self.assertEqual(blog.multimodal_review_images(content(),'Paper',required=True),(True,[]))
@@ -62,7 +62,7 @@ class IndexImageReviewConcurrencyTests(unittest.TestCase):
         def request(prompt,**kwargs):
             cache=blog._REVIEW_UNIT_CONTEXT.get();usage=dict(llm_usage._SCOPE.get())
             with lock:scopes.append((cache,usage))
-            return '{"passed":true,"issues":[]}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         env,images=self.patches()
         with tempfile.TemporaryDirectory() as td,env,images,mock.patch.object(blog,'CURRENT_DIR',Path(td)/'current'),mock.patch.object(blog,'review_protocol_fingerprint',return_value='a'*64),mock.patch.object(blog,'call_llm_api',side_effect=request) as api:
             page=Path(td)/'index.md'
@@ -111,7 +111,7 @@ class IndexImageReviewConcurrencyTests(unittest.TestCase):
             self.assertTrue(failure_observed.wait(timeout=10))
             with lock:
                 completed.append(number)
-            return '{"passed":true,"issues":[]}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         env, images = self.patches()
         with (
             tempfile.TemporaryDirectory() as td,

@@ -5,6 +5,7 @@ Audio Research Workbench 发布公共模块 (Python)
 三流程共用的发布请求、来源核验与审查工具
 """
 
+from reader_display_rules import project_layout
 from tag_catalog import tag_catalog_identity, catalog_header, is_catalog_upgrade, is_catalog_identity_upgrade
 from protocol_codec import (is_contract as is_protocol_contract, record_header as protocol_record_header,
                             contract as protocol_contract, historical_contract as protocol_historical_contract,
@@ -3607,7 +3608,7 @@ def validate_digest_index_reader_quality(markdown, required=False):
             return '汇总页中英文论文标题没有指向同一篇独立博客'
         score = re.search(r'^评分：', entry, flags=re.MULTILINE)
         context = re.search(
-            r'^(?:排名：[^|\n]+\s*\|\s*)?'
+            r'^(?:(?:排名|固定评分档)：[^|\n]+\s*\|\s*)?'
             r'(?:文档类型：[^|\n]+\s*\|\s*)?'
             r'\[arXiv 原文\]\(https://arxiv\.org/abs/[^)]+\)\s*$',
             entry, flags=re.MULTILINE,
@@ -6518,11 +6519,7 @@ def sanitize_katex_unsupported_commands(text):
     # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
     for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
         text = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', text)
-    text = re.sub(
-        r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
-        r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
-        ' ', text,
-    )
+    text = project_layout(text, spacing=True)
     return text
 
 
@@ -6543,9 +6540,7 @@ def sanitize_markdown_for_publish(text):
     latex_body = normalize_arxiv_math_double_extraction(latex_body)
     # LaTeXML 把 PDF 目标锚点塞进公式：KaTeX 不支持 \pdfdest，会退回
     # math-fallback。清洗发布正文；公式来源记录与 SHA 保持原字节。
-    latex_body = re.sub(
-        r'\\smash\{\\raise\s+[0-9.]+pt\\hbox\{\\pdfdest\s+name\{[^{}]*\}\s*xyz\}\}',
-        '', latex_body)
+    latex_body = project_layout(latex_body)
     # 表格线命令（\colrule/\toprule/...）是排版记号，不是单元格内容；KaTeX/Hugo
     # 不认，留在表格里会触发“未渲染 TeX”门禁。显示层直接去掉。
     latex_body = re.sub(

@@ -772,6 +772,8 @@ def execute_git_push(
         print(f'  ⏱ remote identity: {time.monotonic() - push_started:.2f}s')
         hooks['_report_push_retry'](local_head, identity_error)
         return False
+    if hooks.get('_verify_push_fact_pins'):
+        hooks['_verify_push_fact_pins'](date_str, receipt)
     github_remote = _hook(hooks, 'GITHUB_REMOTE', None, 'origin')
     result = hooks['_run_git'](
         ['push', github_remote, 'HEAD:main'],

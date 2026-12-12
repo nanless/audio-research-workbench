@@ -25,8 +25,31 @@ def _date_from_argv(argv):
     return None
 
 
+def preview_republication(argv):
+    import argparse
+    import json
+    from daily_republication import load_json, correction_preview
+    parser = argparse.ArgumentParser(allow_abbrev=False, description='仅比较已发布日批与当前正式稿，不能替代发布预检')
+    parser.add_argument('--republish-preview', action='store_true', required=True)
+    parser.add_argument('--date', required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--republish-reanalyzed', action='store_true')
+    mode.add_argument('--republish-completion', action='store_true')
+    args = parser.parse_args(argv)
+    publisher = load_publish_to_blog()
+    date = publisher.validate_publish_date(args.date)
+    manifest = load_json(publisher.generation_manifest_path(date))
+    formal = load_json(Path(publisher.CURRENT_DIR) / 'deep-analysis-result.json')
+    report = correction_preview(publisher, date, manifest, formal,
+                                reanalyzed=args.republish_reanalyzed, completion=args.republish_completion)
+    print(json.dumps(report, ensure_ascii=False))
+
+
 if __name__ == '__main__':
     require_external_runtime('generate-blog.py')
+    if '--republish-preview' in sys.argv[1:]:
+        preview_republication(sys.argv[1:])
+        sys.exit(0)
     from log_setup import setup_script_logging, write_stage_summary
     setup_script_logging(__file__)
     started = time.monotonic()

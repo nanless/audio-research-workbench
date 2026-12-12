@@ -26,7 +26,7 @@ class SharedLeadReviewInputTest(unittest.TestCase):
         captured=[]
         def api(prompt,**kwargs):
             captured.append(prompt)
-            return '{"passed":true,"issues":[]}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         with mock.patch.dict(os.environ,{'PAPER_ANALYZER_MODEL':'fixture-model'}), \
                 mock.patch.object(pub,'_load_review_image',return_value={'media_type':'image/png','data':base64.b64encode(b'explicit offline fixture pixels').decode()}), \
                 mock.patch.object(pub,'call_llm_api',side_effect=api):
@@ -48,7 +48,7 @@ class SharedLeadReviewInputTest(unittest.TestCase):
             if '【相邻过渡段：' in prompt:
                 self.assertIn('如确实无条件声称本张图存在某特征，仍应核对并报告真实冲突',prompt)
                 return json.dumps({'passed':False,'issues':[issue]},ensure_ascii=False)
-            return '{"passed":true,"issues":[]}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         with mock.patch.dict(os.environ,{'PAPER_ANALYZER_MODEL':'fixture-model'}), \
                 mock.patch.object(pub,'_load_review_image',return_value={'media_type':'image/png','data':base64.b64encode(b'fixture pixels').decode()}), \
                 mock.patch.object(pub,'call_llm_api',side_effect=api):

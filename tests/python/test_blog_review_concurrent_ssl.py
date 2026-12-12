@@ -162,7 +162,7 @@ class ConcurrentBlogReviewSslRecoveryTests(unittest.TestCase):
                         active_in_flight -= 1
 
             fake_time = SimpleNamespace(monotonic=lambda: fixed_now, sleep=fake_sleep)
-            llm_calls = mock.Mock(return_value='{"passed":true,"issues":[]}')
+            llm_calls = mock.Mock(return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}')
 
             with mock.patch.dict(os.environ, {
                 'PAPER_ANALYZER_MODEL': 'muse-spark-1.3-contributor',
@@ -223,8 +223,8 @@ class ConcurrentBlogReviewSslRecoveryTests(unittest.TestCase):
                 any(delay >= 3.0 for delay in slept_durations),
                 f'expected Retry-After>=3s or shared cooldown sleep, got {slept_durations}',
             )
-            # Summary index reused cached/clean-passed paper 1 image (12 paper images reviewed, not 13)
-            self.assertEqual(llm_calls.call_count, 12)
+            # The summary has its own title and neighboring text. Review it separately.
+            self.assertEqual(llm_calls.call_count, 13)
 
     def test_shared_arxiv_origin_gate_cooldown_propagates_across_main_and_export_subdomains(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,7 +319,7 @@ class ConcurrentBlogReviewSslRecoveryTests(unittest.TestCase):
                     mock.patch.object(pub, '_validate_public_image_url', side_effect=fake_validate_url), \
                     mock.patch.object(pub, '_read_pinned_review_image', side_effect=fake_read_pinned), \
                     mock.patch.object(pub, 'time', fake_time), \
-                    mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[]}'):
+                    mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'):
                 _fixed, blocking, details = pub.review_all_posts(
                     date_str,
                     {'2611.00010': 'main', '2611.00011': 'export'},
@@ -404,7 +404,7 @@ class ConcurrentBlogReviewSslRecoveryTests(unittest.TestCase):
                     mock.patch.object(pub, '_validate_public_image_url', return_value={'93.184.216.34'}), \
                     mock.patch.object(pub, '_read_pinned_review_image', side_effect=fake_read_pinned), \
                     mock.patch.object(pub, 'time', fake_time), \
-                    mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[]}'):
+                    mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'):
                 _fixed, blocking, details = pub.review_all_posts(
                     date_str,
                     {'2611.00021': 'fail', '2611.00022': 'recover', '2611.00023': 'ok'},

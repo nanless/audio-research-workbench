@@ -183,6 +183,61 @@ def _blob(module, commit, relative):
     return result.stdout if result.returncode == 0 else None
 
 
+def correction_preview(module, date, manifest, formal, *, reanalyzed=False, completion=False):
+    """只读列出稿件和旧受控文件。新文件范围以实际生成清单为准。"""
+    if reanalyzed and completion:
+        raise ValueError('重分析与补全模式互斥')
+    if manifest.get('date') != date or formal.get('batchDate') != date:
+        raise ValueError('原发布与当前输入日期不同')
+
+    def by_id(papers):
+        result = {}
+        if not isinstance(papers, list) or not papers:
+            raise ValueError('日批缺少论文集合')
+        for paper in papers:
+            pid = module.normalize_publish_arxiv_id(paper.get('arxivId'))
+            if not re.fullmatch(r'\d{4}\.\d{4,5}', pid or '') or pid in result:
+                raise ValueError('重新发布论文编号非法或重复')
+            result[pid] = paper
+        return result
+
+    previous = by_id(manifest.get('publishedPapers'))
+    current = by_id(formal.get('papers'))
+    if completion and not previous.keys() < current.keys():
+        raise ValueError('补全模式要求原发布论文为当前论文的严格子集')
+    if not completion and previous.keys() != current.keys():
+        raise ValueError('本次重新发布要求同一论文集合')
+    pins = module._daily_publication_fact_pins(list(current.values()), date)
+    changes = []
+
+    def identity(paper):
+        if not paper:
+            return None
+        proof = paper.get('freshRewriteProvenance') or {}
+        return {'sourceManifestSha256': proof.get('sourceManifestSha256'),
+                'sourceSha256': paper.get('sourceSha256'),
+                'analysisSha256': sha((paper.get('analysis') or '').encode()),
+                'readerSha256': sha((paper.get('apiReaderArticle') or '').strip().encode()),
+                'planSha256': paper.get('apiReaderPlanSha256')}
+
+    for pid, paper in sorted(current.items()):
+        before, after = identity(previous.get(pid)), identity(paper)
+        if before == after and pid not in pins:
+            continue
+        if before != after and not (reanalyzed or completion):
+            raise ValueError('同源呈现重发不允许改变正式稿或来源')
+        if before and any(before[k] != after[k] for k in ('sourceManifestSha256', 'sourceSha256')) \
+                and before['analysisSha256'] == after['analysisSha256'] and before['readerSha256'] == after['readerSha256']:
+            raise ValueError('只变更来源声明不能替代正式重分析')
+        changes.append({'paperId': pid, 'before': before, 'after': after,
+                        'disposition': pins.get(pid), 'previousFiles': [
+                            row['path'] for row in manifest.get('files', [])
+                            if pid in row['path'] or pid.replace('.', '-') in row['path']]})
+    return {'mode': 'completion' if completion else 'reanalyzed' if reanalyzed else 'presentation',
+            'date': date, 'changes': changes, 'factPins': pins,
+            'summary': 'content/posts/' + date + '.md', 'publicationAuthorized': False}
+
+
 def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
                      expected_head=None, allow_reanalyzed=False, allow_completion=False):
     """当前已签来源与原发布证明分别重放，维护提交不能替换原页面或图片。
@@ -305,10 +360,13 @@ def verify_authority(module, date, manifest_raw, receipt_raw, canonical_sha, *,
             raise ValueError('原发布必须是当前封存完整论文集合的严格子集，才能补全重新发布')
     elif ids != published_ids:
         raise ValueError('原发布与当前封存完整论文集合不一致')
+    preview = correction_preview(module, date, manifest, formal, reanalyzed=allow_reanalyzed, completion=allow_completion)
     result = {'blogHead': head, 'publicationCommit': commit, 'remoteIdentitySha256': identity,
               'canonicalSha256': canonical_sha, 'paperIds': ids, 'catalogMaintenance': maintained,
               'catalogAvailability': availability,
               'controlledFiles': [{'path': name, 'sha256': current_files[name]} for name in sorted(current_files)]}
+    if preview['factPins']:
+        result['factPins'] = preview['factPins']
     if allow_reanalyzed:
         result['reanalyzed'] = True
         result['previousInputSourceReference'] = reference
@@ -324,6 +382,9 @@ def validate_cas(module, current, directory, intent, pending):
     if sha(read(current / 'deep-analysis-result.json')) != intent['canonicalSha256']:
         raise ValueError('重新发布期间正式分析 CAS 变化')
     module.validate_daily_fresh_sources_for_publish(str(current / 'deep-analysis-result.json'), intent['date'])
+    current_pins = module._daily_publication_fact_pins(load_json(current / 'deep-analysis-result.json')['papers'], intent['date'])
+    if current_pins != intent.get('factPins', {}):
+        raise ValueError('重新发布期间事实处置代次变化')
     remote, error = module._remote_main_oid(); identity, identity_error = module._remote_identity_sha256()
     if module.validate_git_publish_branch() != intent['blogHead'] or error or identity_error \
             or remote != intent['blogHead'] or identity != intent['remoteIdentitySha256'] \

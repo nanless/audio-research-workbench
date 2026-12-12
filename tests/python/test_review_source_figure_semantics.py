@@ -127,7 +127,7 @@ class ReviewSourceFigureSemanticsTest(unittest.TestCase):
             captured = []
             def api(prompt, **kwargs):
                 captured.append((prompt, kwargs))
-                return '{"passed":true,"issues":[]}'
+                return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
             pixels = {'media_type': 'image/png', 'data': base64.b64encode(b'offline fixture pixels').decode()}
             with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'fixture'}), \
                     mock.patch.object(pub, 'call_llm_api', side_effect=api), \

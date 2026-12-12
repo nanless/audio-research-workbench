@@ -196,7 +196,7 @@ class ConferenceAuditRootCauseGatesTest(unittest.TestCase):
 
         def fake_llm(*args, **kwargs):
             llm_calls.append(args)
-            return json.dumps({'passed': True, 'issues': []})
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"示意图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["图中有填色区域","图像未被截断"]}}'
 
         with patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'unit-test-model'}), \
                 patch.object(mod, 'call_llm_api', side_effect=fake_llm), \

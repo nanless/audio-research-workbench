@@ -776,6 +776,9 @@ def repair_formula_delimiters(markdown):
 
         likely_image_ext_re = re.compile(r'\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico)$')
 
+        from functools import lru_cache
+
+        @lru_cache(maxsize=256)
         def is_likely_image_url(url):
             base = str(url or '').split('?', 1)[0].split('#', 1)[0].lower()
             return bool(
@@ -828,6 +831,8 @@ def repair_formula_delimiters(markdown):
                 pos += 1
             return None
 
+        simple_destination = re.compile(r'[^()\x00-\x20\x7f\\]+(?=\))')
+
         def parse_link_dest(source, open_paren, limit, *, allow_empty_angle=False):
             """Strict CommonMark §6.3 inline destination + optional title parser."""
             if open_paren >= limit or source[open_paren] != '(':
@@ -861,6 +866,10 @@ def repair_formula_delimiters(markdown):
                 url = source[dest_start:pos].strip()
                 pos += 1
             else:
+                # 无空白、转义、嵌套括号和可选标题的地址可以一次扫描完。
+                plain = simple_destination.match(source, pos, limit)
+                if plain:
+                    return plain.end(), plain[0], False
                 dest_start = pos
                 paren_depth = 0
                 escaped = False
@@ -1022,6 +1031,8 @@ def repair_formula_delimiters(markdown):
         unpaired_open_memo = {}
 
         def is_half_open_interval_text(text_span):
+            if ',' not in text_span or ')' not in text_span:
+                return False
             cached = half_open_text_memo.get(text_span)
             if cached is not None:
                 return cached
@@ -1030,6 +1041,8 @@ def repair_formula_delimiters(markdown):
             return result
 
         def has_unpaired_close_paren(segment):
+            if ')' not in segment:
+                return False
             cached = unpaired_close_memo.get(segment)
             if cached is not None:
                 return cached
@@ -1038,6 +1051,8 @@ def repair_formula_delimiters(markdown):
             return result
 
         def has_unpaired_open_paren(segment):
+            if '(' not in segment:
+                return False
             cached = unpaired_open_memo.get(segment)
             if cached is not None:
                 return cached
@@ -1110,7 +1125,7 @@ def repair_formula_delimiters(markdown):
             def mask_seg_spans(start_pos, end_pos, spans, *, already_sorted=False):
                 if start_pos >= end_pos:
                     return ''
-                if not spans:
+                if not spans or (spans is peeled_spans and spans[0][0] >= end_pos):
                     return seg[start_pos:end_pos]
                 use_peeled_cache = spans is peeled_spans
                 cache_key = (start_pos, end_pos)
@@ -1124,18 +1139,11 @@ def repair_formula_delimiters(markdown):
                 # Jump straight to the earliest span that could end after start_pos when sorted.
                 idx_sp = 0
                 if len(ordered) > 8:
-                    lo, hi = 0, len(ordered)
-                    while lo < hi:
-                        mid = (lo + hi) // 2
-                        if ordered[mid][0] < start_pos:
-                            lo = mid + 1
-                        else:
-                            hi = mid
-                    idx_sp = max(0, lo - 1)
+                    idx_sp = max(0, _bisect.bisect_left(ordered, (start_pos,)) - 1)
                     while idx_sp > 0 and ordered[idx_sp - 1][1] > start_pos:
                         idx_sp -= 1
                 n_sp = len(ordered)
-                while idx_sp < n_sp:
+                while idx_sp < n_sp and cur < end_pos:
                     cs, ce = ordered[idx_sp]
                     idx_sp += 1
                     if ce <= cur:
@@ -1162,10 +1170,30 @@ def repair_formula_delimiters(markdown):
                 sim_cache.clear()
                 sim_last = None
                 surplus_clean_memo.clear()
+                paired_runs.clear()
 
             sim_cache = {}
             sim_last = None
             surplus_clean_memo = {}
+            paired_runs = {}
+
+            def paired_run_end(start):
+                # 只有普通链接在此处闭合时，后续连续的独立链接才能整体跳过。
+                # 缓存仅覆盖仍有效的相邻开闭符，剥离跨度后立即失效。
+                end = start
+                while end + 1 < n_tok and active[end] and active[end + 1]:
+                    if end in paired_runs:
+                        end = paired_runs[end]
+                        break
+                    left, right = tokens[end], tokens[end + 1]
+                    if left['type'] != 'OPEN_BRK' or right['type'] != 'CLOSE_LINK' or not right['is_url']:
+                        break
+                    end += 2
+                for index in range(start, end, 2):
+                    if index in paired_runs:
+                        break
+                    paired_runs[index] = end
+                return end
 
             def is_math_interval_close(open_end, tok, open_type=None):
                 if open_type == 'OPEN_BRK':
@@ -1186,6 +1214,9 @@ def repair_formula_delimiters(markdown):
                     if ot['type'] != 'OPEN_BRK':
                         return False
                     end_p = tokens[opens[ei + 1]]['pos'] if ei + 1 < len(opens) else close_pos
+                    # 两个分支都要求区间里含右括号。去掉已识别跨度不会新增右括号。
+                    if seg.find(')', ot['open_end'], end_p) < 0:
+                        return False
                     slice_txt = mask_seg_spans(ot['open_end'], end_p, peeled_spans)
                     if not (is_half_open_interval_text(slice_txt)
                             or has_unpaired_close_paren(slice_txt)):
@@ -1303,8 +1334,21 @@ def repair_formula_delimiters(markdown):
                             elif r != start_idx:
                                 clean_points.append((r, plain_closed_done))
                     rt = tokens[r]
+                    if rt['type'] == 'OPEN_BRK' and saw_closed_non_img_url and not extra_opens:
+                        end = paired_runs.get(r)
+                        if end is None:
+                            end = paired_run_end(r)
+                        if end > r:
+                            r = end
+                            continue
                     if rt['type'] in ('OPEN_BRK', 'OPEN_IMG'):
                         extra_opens.append(r)
+                        r += 1
+                        continue
+                    # 普通方括号内无右括号时不可能是半开区间，也不会吞掉外层图片。
+                    if extra_opens and tokens[extra_opens[-1]]['type'] == 'OPEN_BRK' and (
+                            seg.find(')', tokens[extra_opens[-1]]['open_end'], rt['pos']) < 0):
+                        extra_opens.pop()
                         r += 1
                         continue
                     if extra_opens and is_math_interval_close(
@@ -1778,9 +1822,10 @@ def repair_formula_delimiters(markdown):
                     st = tokens[s]
                     if st['type'] == 'OPEN_BRK' and limit_pos >= 0 and st['pos'] < limit_pos:
                         next_tok_pos = tokens[live_entries[i_s + 1]]['pos'] if i_s + 1 < len(live_entries) else limit_pos
-                        masked_slice = mask_seg_spans(st['open_end'], next_tok_pos, li_closed_spans, already_sorted=True)
-                        if is_half_open_interval_text(masked_slice) or has_unpaired_close_paren(masked_slice):
-                            continue
+                        if seg.find(')', st['open_end'], next_tok_pos) >= 0:
+                            masked_slice = mask_seg_spans(st['open_end'], next_tok_pos, li_closed_spans, already_sorted=True)
+                            if is_half_open_interval_text(masked_slice) or has_unpaired_close_paren(masked_slice):
+                                continue
                     effective_len += 1
                 if return_live:
                     return len(live_img_indices), effective_len, live_entries
@@ -5070,6 +5115,9 @@ def render_packet(packet):
     reader_title = str(plan.get('readerTitle') or '').strip()
     one_sentence = str(plan.get('oneSentenceThesis') or '').strip()
     rank_bucket, document_type = str(parsed.get('rankBucket') or '').strip(), str(parsed.get('documentType') or '').strip()
+    from paper_reader_presentation import public_score_band
+    band = public_score_band(parsed, paper) if rank_bucket else None
+    score_label = f'固定评分档：{band}' if band else f'排名：{rank_bucket}'
     scoring = str(parsed.get('scoringReason') or '').strip()
     complete_score = score_line(parsed)
     publication = packet.get('publication')
@@ -5127,7 +5175,7 @@ def render_packet(packet):
     source_notice_lines = [f'*{" ".join(source_notices)}*', ''] if source_notices else []
     header_shown_metadata = {
         f'评分：{complete_score}',
-        f'排名：{rank_bucket} | 文档类型：{document_type}',
+        f'{score_label} | 文档类型：{document_type}',
         f'会议身份：`{paper_id}`',
         f'会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
         *([f'DOI：`{valid_doi}`'] if valid_doi else []),
@@ -5188,14 +5236,14 @@ def render_packet(packet):
              *header_meta_lines, '',
              *source_notice_lines,
              tag_presentation.rstrip(), '', f'评分：{complete_score}', '',
-             f'排名：{rank_bucket} | 文档类型：{document_type}', '', '## 👥 作者与机构', '']
+             f'{score_label} | 文档类型：{document_type}', '', '## 👥 作者与机构', '']
     lines.extend([presentation['authorBlock']])
     implementation_specs_block = publisher._render_api_reader_implementation_specs(paper.get('apiReaderPlan'))
     specs_lines = (['## ⚙️ 关键实现与复现规格', '', implementation_specs_block, '']
                    if implementation_specs_block else [])
     candidate_metadata_lines = [
         f'- 评分：{complete_score}',
-        f'- 排名：{rank_bucket} | 文档类型：{document_type}',
+        f'- {score_label} | 文档类型：{document_type}',
         f'- 会议身份：`{paper_id}`',
         f'- 会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
         *([f'- DOI：`{valid_doi}`'] if valid_doi else []),

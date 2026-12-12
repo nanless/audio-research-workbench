@@ -1462,6 +1462,15 @@ function validateFilterDecisionsFile(filePath = DEFAULT_FILTER_DECISIONS_FILE) {
     if (stats.complete === true && retryableEntries.length > 0) {
         addIssue(issues, filePath, 'stats.complete=true 时 retryableDecisions 必须为空');
     }
+    if (stats.filterBreakdown !== undefined) {
+        const counts = stats.filterBreakdown;
+        const expected = require('./lib/daily-filter-counts').filterCounts(stats.totalCandidates, data.decisions, counts?.reused).filterBreakdown;
+        if (!require('node:util').isDeepStrictEqual(expected, counts) || expected.pending < 0
+            || (counts?.reused !== null && (!Number.isSafeInteger(counts?.reused) || counts.reused < 0
+                || counts.reused > expected.modelAccept + expected.modelReject + expected.other))) {
+            addIssue(issues, filePath, 'stats.filterBreakdown 与逐篇筛选决定或复用范围不符');
+        }
+    }
     if (stats.keywordRejected !== undefined && stats.keywordRejected !== keywordRejectedCount) {
         addIssue(issues, filePath, `stats.keywordRejected (${stats.keywordRejected}) 必须等于 keyword_prefilter 决定数量 (${keywordRejectedCount})`);
     }

@@ -46,16 +46,32 @@ def ambiguous_header(header):
     return bool((label and count >= 2) or packed or weekly or sum(x.lower() == 'pass' for x in cells) > 1)
 
 
+# String.trim() in reader-contract.js includes BOM but excludes NEL and
+# the ASCII information separators, unlike Python's default str.strip().
+_JS_SPACE = ('\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005'
+             '\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
+_HAN = re.compile(r'[\u3400-\u9fff]')
+_NON_PROSE = re.compile(r'^(?:\||!\[|> \*\*看图路径|\*论文图|\*\*[^*]+ × [^*]+：\*\*)')
+
+
+def count_length(article):
+    if not isinstance(article, str):
+        raise ValueError('Reader 原正文必须是文本')
+    prose = sum(len(_HAN.findall(line)) for line in article.split('\n')
+                if not _NON_PROSE.match(line.lstrip(_JS_SPACE)))
+    return len(_HAN.findall(article)), prose
+
+
 def validate_length(record, article, sections):
     if not isinstance(record, dict) or record.get('policy') != 'structured-prose-floor-v1':
         raise ValueError('Reader 篇幅规则版本无效')
-    count = lambda text: len(re.findall(r'[\u3400-\u9fff]', text))
-    prose = '\n'.join(line for line in article.split('\n')
-                      if not re.match(r'^(?:\||!\[|> \*\*看图路径|\*论文图|\*\*[^*]+ × [^*]+：\*\*)', line.strip()))
-    total, plain = count(article), count(prose)
+    if type(sections) is not int or any(type(record.get(k)) is not int for k in (
+            'total', 'prose', 'sections', 'sourceChars')):
+        raise ValueError('Reader 篇幅计数必须是整数')
+    total, plain = count_length(article)
     if (not 5000 <= total <= 18000 or plain < 4500 or not 5 <= sections <= 9
             or (record.get('total'), record.get('prose'), record.get('sections')) != (total, plain, sections)
-            or type(record.get('sourceChars')) is not int or record['sourceChars'] < 0):
+            or record['sourceChars'] < 0):
         raise ValueError('Reader 原正文总字数、散文字数或分节与保存规则不符')
 
 

@@ -910,6 +910,37 @@ def verify_page_source_audit(record, digest, content, body, verified, proof, *,
     return stage, findings
 
 
+def recurring_source_failure(index, record, content, *, error_cls=SourceAuditError, stable=_default_stable):
+    """核对同路径曾被 PDF 否决的原句或整组表格片段。图片仍按像素和上下文审查。"""
+    compact = lambda text: ''.join(text.split())
+    normalized = None
+    for (relative, digest), entries in index.items():
+        if relative != record['path'] or digest == record['sourceSha256']:
+            continue
+        for failure, filename in entries:
+            audit = failure.get('sourceAudit')
+            if audit is None:
+                continue
+            previous = {'path': relative, 'sourceSha256': digest, 'paperId': record.get('paperId')}
+            saved_source_audit_failure({(relative, digest): [(failure, filename)]}, previous,
+                                       error_cls=error_cls, stable=stable)
+            if failure.get('stage') != 'text':
+                continue
+            if audit.get('contract') != DECLARATIVE_AUDIT_CONTRACT and audit['rule'] == _AUDIT_RULE:
+                context = _AUDIT_SENTENCE + _AUDIT_TABLE
+                if (audit.get('claimText') != _AUDIT_SENTENCE
+                        or audit.get('claimTableContextSha256') != _default_sha_bytes(context.encode())):
+                    raise error_cls('原拒稿未绑定完整评测表格')
+                claims = [context]
+            else:
+                claims = audit['claimTexts']
+            if normalized is None:
+                normalized = compact(content)
+            if all(compact(text) in normalized for text in claims):
+                return failure
+    return None
+
+
 def saved_source_audit_failure(index, record, *, generation_sha256=None, protocol=None,
                                error_cls=SourceAuditError, stable=_default_stable):
     paper_id = record.get('paperId')

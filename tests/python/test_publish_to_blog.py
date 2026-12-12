@@ -2272,7 +2272,7 @@ class PublishToBlogReviewTest(unittest.TestCase):
                     mock.patch.object(publish_to_blog, 'review_protocol_fingerprint', return_value='a' * 64), \
                     mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'test-model'}), \
                     mock.patch.object(publish_to_blog, '_load_review_image', return_value=image_data), \
-                    mock.patch.object(publish_to_blog, 'call_llm_api', return_value='{"passed": true, "issues": []}') as request:
+                    mock.patch.object(publish_to_blog, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}') as request:
                 for _ in range(2):
                     with publish_to_blog.review_unit_cache('2026-07-10', Path(tmp) / 'page.md', required=True):
                         self.assertEqual(publish_to_blog.multimodal_review_images(content, 'Paper', required=True), (True, []))
@@ -6360,7 +6360,7 @@ primary_method_tag: #Transformer
 
     def test_image_review_sends_actual_image_payload(self):
         image = {'media_type': 'image/png', 'data': 'cG5nLWJ5dGVz'}
-        response = '{"passed": true, "issues": []}'
+        response = '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_SECONDARY_MODEL': 'vision-model'}), \
                 mock.patch.object(publish_to_blog, '_load_review_image', return_value=image), \
                 mock.patch.object(publish_to_blog, 'call_llm_api', return_value=response) as call:
@@ -6376,7 +6376,7 @@ primary_method_tag: #Transformer
 
     def test_image_review_prompt_contains_nearby_body_context(self):
         image = {'media_type': 'image/png', 'data': 'cG5n'}
-        response = '{"passed": true, "issues": []}'
+        response = '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         content = '## 实验结果\n前文指标提升 12%。\n![消融曲线](https://example.com/a.png)\n后文解释低频误差。'
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_SECONDARY_MODEL': 'vision-model'}), \
                 mock.patch.object(publish_to_blog, '_load_review_image', return_value=image), \
@@ -6396,7 +6396,7 @@ primary_method_tag: #Transformer
                 mock.patch.object(publish_to_blog, '_load_review_image', return_value=image), \
                 mock.patch.object(
                     publish_to_blog, 'call_llm_api',
-                    return_value='{"passed": true, "issues": []}',
+                    return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}',
                 ) as call:
             publish_to_blog.multimodal_review_images(content, '标题', required=True)
         second_prompt = call.call_args_list[1].args[0]
@@ -6429,7 +6429,7 @@ primary_method_tag: #Transformer
             else:
                 self.assertIn(second, prompt)
                 self.assertNotIn(fixture['clusters'][0][1], prompt)
-            return '{"passed": true, "issues": []}'
+            return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'test-model'}), \
                 mock.patch.object(publish_to_blog, '_load_review_image', return_value=image), \
                 mock.patch.object(publish_to_blog, 'call_llm_api', side_effect=review) as request:
@@ -6503,7 +6503,7 @@ primary_method_tag: #Transformer
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'test-model'}), \
                 mock.patch.object(publish_to_blog, '_load_review_image', side_effect=images), \
                 mock.patch.object(publish_to_blog, 'call_llm_api', side_effect=[
-                    '{"passed": true, "issues": []}',
+                    '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}',
                     json.dumps({'passed': False, 'issues': [conflict]}, ensure_ascii=False),
                 ]) as request:
             passed, issues = publish_to_blog.multimodal_review_images(
@@ -9409,7 +9409,7 @@ paper_digest_tutorial_artifact_plan_sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
                     mock.patch.object(publish_to_blog, 'DIGEST_COVER_MANIFEST_DIR', manifest_dir), \
                     mock.patch.object(
                         publish_to_blog, 'call_llm_api',
-                        return_value='{"passed": true, "issues": []}',
+                        return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"汇总封面","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["封面包含日期","列表显示论文标题"]}}',
                     ) as call:
                 loaded = publish_to_blog._load_review_image(url)
                 passed, issues = publish_to_blog.multimodal_review_images(

@@ -33,6 +33,27 @@ def score_dimensions_for_rubric(rubric_version=None):
     return SCORE_DIMENSIONS
 
 
+def public_score_band(parsed, paper):
+    """Old signed pages retain the original template. Keep machine rankBucket unchanged."""
+    import scoring_rubric as rubric
+    stages = ((paper or {}).get('analysisManifest') or {}).get('stages') or {}
+    resolution = (stages.get('scoringAudit') or {}).get('stabilityResolution') or {}
+    if not resolution.get('history'):
+        return None
+    version = parsed.get('scoringRubricVersion') or paper.get('scoringRubricVersion')
+    if version not in rubric.SUPPORTED_SCORING_RUBRIC_VERSIONS:
+        return '量表未标注'
+    ranges = ([('8.5–10.0', 8.5), ('7.5–8.4', 7.5), ('6.0–7.4', 6), ('0–5.9', 0)]
+              if rubric.is_unified_rubric(version)
+              else [('9.0–10.0', 9), ('7.5–8.9', 7.5), ('5.5–7.4', 5.5), ('0–5.4', 0)])
+    score = float(parsed['score'])
+    if not 0 <= score <= 10 or score * 10 != round(score * 10):
+        raise ValueError('公开评分必须为零至十分的一位小数')
+    if parsed.get('rankBucket') != rubric.rank_bucket_for_rubric(score, version):
+        raise ValueError('固定评分档与总分或原量表不符')
+    return next(label for label, threshold in ranges if score >= threshold)
+
+
 def reader_score_line(parsed):
     """Format the same eight-dimensional scale after workflow qualification."""
     active_dims = score_dimensions_for_rubric((parsed or {}).get('scoringRubricVersion'))

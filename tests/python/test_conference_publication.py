@@ -169,7 +169,7 @@ class GitPublicationTest(unittest.TestCase):
         config.write_text('baseURL = "https://example.com/"\n[markup.goldmark.renderer]\nunsafe = true\n')
         template = self.blog / 'layouts/_default/single.html'
         template.parent.mkdir(parents=True)
-        template.write_text('<!DOCTYPE html><html><head><link rel="canonical" href="{{ .Permalink }}">'
+        template.write_text('<!DOCTYPE html><html><head><title>{{ .Title }}</title><link rel="canonical" href="{{ .Permalink }}">'
                             '</head><body><div class="post-content">{{ .Content }}</div></body></html>')
         self.git(self.blog, 'add', 'hugo.toml', 'layouts')
         self.git(self.blog, 'commit', '-m', '测试 Hugo 模板')
@@ -182,6 +182,7 @@ class GitPublicationTest(unittest.TestCase):
         result = publisher.run_hugo(self.blog, {'baseHead': baseline, 'files': [record], 'imageFiles': []})
         self.assertEqual(result['status'], 'passed')
         self.assertEqual(result['pages'][0]['tableCount'], 1)
+        self.assertEqual(result['pages'][0]['expectedTitle'], 'Test')
         self.assertEqual(result['pages'][0]['url'],
                          'https://example.com/posts/conference-test-paper/')
         self.assertEqual(template.read_text(), '{{ invalid_template_call }}')
@@ -198,7 +199,7 @@ class GitPublicationTest(unittest.TestCase):
         template.write_text('{{ if not (strings.Contains (readFile "content/posts/legacy-proof.md") "original sealed proof") }}'
                             '{{ errorf "physical legacy proof missing" }}{{ end }}'
                             '{{ if ne (len .Site.RegularPages) 1 }}{{ errorf "unrelated pages rendered" }}{{ end }}'
-                            '<html><head><link rel="canonical" href="{{ .Permalink }}"></head>'
+                            '<html><head><title>{{ .Title }}</title><link rel="canonical" href="{{ .Permalink }}"></head>'
                             '<body><div class="post-content">{{ .Content }}</div></body></html>')
         self.git(self.blog, 'add', 'hugo.toml', 'layouts', 'content/posts/legacy-proof.md')
         self.git(self.blog, 'commit', '-m', '保留物理旧证明但只构建本批测试')
@@ -225,7 +226,7 @@ class GitPublicationTest(unittest.TestCase):
         theme = self.repository('theme')
         layout = theme / 'layouts/_default/single.html'
         layout.parent.mkdir(parents=True)
-        layout.write_text('<html><head><link rel="canonical" href="{{ .Permalink }}"></head>'
+        layout.write_text('<html><head><title>{{ .Title }}</title><link rel="canonical" href="{{ .Permalink }}"></head>'
                           '<body><div class="post-content">{{ .Content }}</div></body></html>')
         self.git(theme, 'add', 'layouts')
         self.git(theme, 'commit', '-m', 'fixed theme template')

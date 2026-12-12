@@ -1,5 +1,6 @@
 """Pure review-input/byte-pin tests, zero model requests or source qualification."""
 import ast
+import contextvars
 import base64
 from contextlib import contextmanager
 import hashlib
@@ -22,11 +23,11 @@ filename=O/'proposed/scripts/publish-to-blog.py' if O else ROOT/'scripts/publish
 tree=ast.parse(filename.read_text())
 parser_tree=ast.parse((ROOT/'scripts/publish_common.py').read_text())
 class Rejected(ValueError):pass
-ns={'os':os,'re':re,'Path':Path,'stat':stat,'hashlib':hashlib,'base64':base64,'json':json,'io':io,'math':math,
+ns={'_UNIT_EVIDENCE':contextvars.ContextVar('review',default=None),'os':os,'re':re,'Path':Path,'stat':stat,'hashlib':hashlib,'base64':base64,'json':json,'io':io,'math':math,
     'PublishDataValidationError':Rejected,'REVIEW_IMAGE_MAX_BYTES':8*1024*1024,'REVIEW_IMAGE_MAX_EDGE':4096,
     'REVIEW_IMAGE_MAX_PIXELS':16*1024*1024,'REVIEW_IMAGE_MIME_TYPES':{'image/png'},
     '_IMAGE_REPO_SUFFIX_MIME':{'.png':'image/png'}}
-names={'_publication_figure_review_context_note','_publication_figure_note_for_url','_open_review_image_under_directory','_load_review_image_from_local_repo',
+names={'_stable_json_sha256','_javascript_json_utf8','_validate_image_response','_publication_figure_review_context_note','_publication_figure_note_for_url','_open_review_image_under_directory','_load_review_image_from_local_repo',
        '_load_review_image','_prepare_raster_for_review','_validate_image_signature','parse_markdown_images',
        '_review_image_context_regions','multimodal_review_images'}
 for node in tree.body:
@@ -122,7 +123,7 @@ class PublicationFigureReviewContextTests(unittest.TestCase):
     def test_real_request_input_builder_receives_context_and_exact_pixel_pin_without_api(self):
         requests=[];pins=[]
         def load(url,**kw):pins.append(kw);return {'media_type':'image/png','data':'fixture-only-not-a-real-model-input'}
-        def fake_call(prompt,**kwargs):requests.append((prompt,kwargs));return '{"passed":true,"issues":[]}'
+        def fake_call(prompt,**kwargs):requests.append((prompt,kwargs));return '{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'
         hooks={'plain_title_for_publish':lambda x:x,'_review_source_figure_semantics_note':lambda p,**kwargs:'',
             '_load_review_image':load,'_digest_cover_review_expectation':lambda u:'',
             'call_llm_api':fake_call,'get_blog_review_max_tokens':lambda:4000,'parse_review_json':json.loads,

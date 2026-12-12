@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**512** 个运行时文件（顶层 Node 100 · 顶层 Python 112 · `lib/` 内部库 300）。
+总计：**553** 个运行时文件（顶层 Node 106 · 顶层 Python 120 · `lib/` 内部库 327）。
 
-## 顶层 Node 入口与共享模块（100）
+## 顶层 Node 入口与共享模块（106）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -14,9 +14,12 @@
 | `analysis-engine.js` | Node 流程入口或共享模块 |
 | `analysis-waiver.js` | Node 流程入口或共享模块 |
 | `arxiv-source-authority.js` | Node 流程入口或共享模块 |
+| `audit-filter-scope.js` | Read-only review. No project environment, model access or production writes. |
+| `audit-research-links.js` | Does not grant retrieval, publication, source reuse or billing authority. |
 | `batch-analyze.js` | Node 流程入口或共享模块 |
 | `calibrate-batch-scores.js` | Post-Batch Swiss-Tournament Bradley-Terry Relative Score Calibration CLI. |
 | `compact-papers-ledger.js` | Safe lossless compaction CLI for data/current/papers.json. |
+| `compare-resource-attribution.js` | Input is an explicit JSON array, never search production directories. |
 | `conference-audit-bind.js` | 标准化会议独立来源审查清单绑定器（替代临时 bind/rebind-*-source-audit.py）。 |
 | `conference-directory-register.js` | 标准化会议目录登记器（替代临时 prepare-conference-directory.cjs）。 |
 | `conference-discover.js` | 根据已有本地文件寻找来源候选，匹配结果仍须核验。传入 --apply 时， |
@@ -46,6 +49,8 @@
 | `editorial-quality.js` | 项目规定：scripts/*.js 里每个可直接执行的脚本，都要在沙箱里做任何事之前先失败退出。 |
 | `env-loader.js` | Node 流程入口或共享模块 |
 | `evaluate-keyword-prefilter.js` | Node 流程入口或共享模块 |
+| `evaluate-recommendations.js` | Node 流程入口或共享模块 |
+| `evaluate-scoring-blind.js` | Node 流程入口或共享模块 |
 | `export-review-failure-manifest.js` | 为两种必须手写、没有生成器的 JSON 清单导出只读骨架： |
 | `fact-feedback-new.js` | 根据当前日更分析结果与封存四来源生成经 validateFeedback 校验的受控事实反馈文件（0600 原子写入）。 |
 | `fetch-huggingface-papers.js` | Node 流程入口或共享模块 |
@@ -84,6 +89,7 @@
 | `official-conference-acquire.js` | Node 流程入口或共享模块 |
 | `page-source-crosswalk.js` | Node 流程入口或共享模块 |
 | `prepare-daily-fetch-witness-recovery.js` | Node 流程入口或共享模块 |
+| `publication-fact-status-cli.js` | Node 流程入口或共享模块 |
 | `publish-daily-podcast.js` | Node 流程入口或共享模块 |
 | `publish-finish.js` | push 成功后的收尾清单：提示日更不生图登记与最终核验；不调用图像 API、不自动登记豁免。 |
 | `reader-retry-new.js` | 为已耗尽的日更 Reader 失败候选生成经 assertGrant 校验的新轮重试清单（0600 原子写入）。 |
@@ -110,13 +116,14 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（112）
+## 顶层 Python 入口与共享模块（120）
 
 | 文件 | 职责摘要 |
 |---|---|
 | `analysis_quality_format.py` | Select the original or current quality rules without changing the source record. |
 | `analysis_sections.py` | 识别论文评价的章节标题，兼容旧标题而不改写原文。 |
 | `arxiv_tex_extract.py` | Safe arXiv /e-print/<id> TeX source archive unpacker and AST extractor. |
+| `audit-daily-source-versions.py` | Offline audit of a daily release. Read only the explicitly selected data and Git objects. |
 | `blog_core_summary_verifier.py` | 详细核心摘要（含全景导读）语义、来源数值核对与 Node 只读重放核验模块。 |
 | `blog_entry_loader.py` | 以共享实现模块的方式加载 publish-to-blog.py。 |
 | `blog_formula_tex_display.py` | 展示公式 CommonMark/GFM 切分、Markdown 表格提取与表格单元格 TeX 显示投影。 |
@@ -150,6 +157,7 @@
 | `daily_observed_projection.py` | Derive bounded static observations through the original daily review owner. |
 | `daily_republication.py` | 显式退休已发布日批的活动发布凭证，保留原字节并恢复正常生成/审查。 |
 | `daily_source_format.py` | Select an actual sealed daily source run or reference layout. |
+| `daily_version_evidence.py` | Read document declarations, never infer an edition from dates or figure URLs. |
 | `figure_crop_quality_gate.py` | Shared deterministic figure-crop edge-ink / sliver quality gate & bounded whitespace expansion. |
 | `generate-blog.py` | 只生成博客 Markdown 并保存为文件；不审查、不提交、不推送。 |
 | `git_file_bytes.py` | Read exact file/Git bytes without executing them or granting workflow authority. |
@@ -186,6 +194,8 @@
 | `public_network_policy.py` | 公网 IP / CIDR 与代理 Fake-IP 安全策略（与 Node `lib/public-network-policy.js` 单源同构）。 |
 | `publication_activation.py` | 将旧发布状态文件归档，让新的正式分析结果能重新生成和发布；中断后可恢复。 |
 | `publication_local_replay.py` | Private, invocation-local transport evidence for read-only publication workers. |
+| `publication_review_context.py` | 按原文位置组织送审视图，不生成或替换页面内容。 |
+| `publication_review_trace.py` | 只摘录审查请求与原结果的身份，不记录账号、原文或图片字节。 |
 | `publish_common.py` | Audio Research Workbench 发布公共模块 (Python) |
 | `publish_llm_client.py` | 发布阶段 LLM HTTP/SSE 客户端、账号池调度与分级推理封装（从 publish_common.py 拆出）。 |
 | `publish_manual_legacy.py` | 已退役 Manual v4/v5/v6 历史记录只读核验与兼容校验（从 publish_common.py 拆出）。 |
@@ -197,6 +207,8 @@
 | `reader_authenticated_pdf_hierarchical_table.py` | Complete, uniquely located PDF header hierarchies; no HTML/DOM authority. |
 | `reader_cropped_figure_page_asset.py` | Publication-only whole-page asset for an official Figure raster cut at its edge. |
 | `reader_damaged_raster_pdf_asset.py` | Explicit single-target publication recovery of a structurally truncated PNG. |
+| `reader_display_rules.py` | Pure display checks. No source receipt or editorial decision is issued here. |
+| `reader_figure_correspondence.py` | Resolve figure labels against captions in an already authenticated PDF. |
 | `reader_grouped_vector_column_units.py` | Complete DOM/PDF vector-grid unit coverage, mirrored from the normal Reader. |
 | `reader_inline_svg_pixel_replay.py` | Reproduce saved model pixels using only this checkout's trusted Git renderers. |
 | `reader_inline_svg.py` | 把无外部资源的官方内联 SVG 转成当前调用使用的真实像素。 |
@@ -212,6 +224,7 @@
 | `reader_sealed_pdf_literal_column_units.py` | Independent complete PDF grids for daily column units; no DOM projection. |
 | `reader_sealed_pdf_quote_evidence.py` | Exact continuous PDF quotations, with a separate origin from HTML text. |
 | `reader_sealed_pdf_table_evidence.py` | Generic exact PDF grid evidence; PDF display values retain their own origin. |
+| `resource_publication.py` | Read-only display of the scope of artifact and listening probes. |
 | `review-blog.py` | 严格审查已生成的博客清单，并保存哈希核验记录。 |
 | `run_python_tests.py` | Stdlib-only parallel Python unittest runner with per-module process isolation. |
 | `runtime_guard.py` | 需要宿主机联网的命令共用的运行时前置检查。 |
@@ -226,8 +239,9 @@
 | `tag_stage_record.py` | 识别标签阶段的保存格式，返回原记录及其哈希绑定字段。 |
 | `tutorial_payload_verifier_core.py` | 核验 Manual v5 教程正文及其引用的真实文件；缺少必需记录或检查不一致时拒绝使用。 |
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
+| `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（300）
+## 内部支撑库（`scripts/lib/`）（327）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -248,14 +262,17 @@
 | `lib/arxiv-tex-source.js` | arXiv /e-print/<id> TeX Source Channel Fetcher & Sidecar Manager. |
 | `lib/blog-record-format.js` | Node 内部共享支撑模块 |
 | `lib/bradley-terry-calibration.js` | Post-Batch Swiss-Tournament Bradley-Terry Relative Score Calibration. |
+| `lib/calibration-coverage.js` | Sidecar only. Keep the original calibration fingerprint and raw predictions. |
 | `lib/cancelled-reader-audit-recovery.js` | Node 内部共享支撑模块 |
 | `lib/cancelled-reader-final-checkpoint.js` | Node 内部共享支撑模块 |
 | `lib/cli-arguments.js` | 入口参数白名单。batch/reanalyze 曾静默忽略未知 --flag：例如把 |
+| `lib/comparison-evidence.js` | Compare only explicitly paired measurements. Unknown contexts must not be |
 | `lib/completed-bound-fact-feedback.js` | Node 内部共享支撑模块 |
 | `lib/completed-reader-upstream.js` | Node 内部共享支撑模块 |
+| `lib/conference-activities.js` | Node 内部共享支撑模块 |
 | `lib/conference-analysis-adapter.js` | Node 内部共享支撑模块 |
 | `lib/conference-analysis-context.js` | Node 内部共享支撑模块 |
-| `lib/conference-complete-stage-pool.js` | Pure completed-paper staging only. The caller keeps the process operation |
+| `lib/conference-complete-stage-pool.js` | Node 内部共享支撑模块 |
 | `lib/conference-complete-stage-worker.js` | Private backend for the locked migration's pure completed-page pass. |
 | `lib/conference-discovery.js` | 针对不可变的会议元数据快照和本地 PDF 目录做离线发现。发现阶段只提出来源候选： |
 | `lib/conference-execution.js` | 记录已导入会议计划的执行状态。读取或更新前，核对权限凭证、 |
@@ -267,7 +284,7 @@
 | `lib/conference-plan.js` | 根据已审会议计划和来源账本创建运行记录，逐项核验论文身份与输入文件。 |
 | `lib/conference-postprocess.js` | Node 内部共享支撑模块 |
 | `lib/conference-process-recovery.js` | Node 内部共享支撑模块 |
-| `lib/conference-process.js` | 统一管理新获取的官方会议论文。论文只有完成分析凭证核验、生成页面清单， |
+| `lib/conference-process.js` | Node 内部共享支撑模块 |
 | `lib/conference-publication-author-replay-cli.js` | 仅固定配置根及私有FD的本地来源重放，网络/模型禁用。 |
 | `lib/conference-publication-author-source.js` | 发布只读回放已有来源；不建立新来源、重抽 PDF 或加载模型配置。 |
 | `lib/conference-publication-figure-crop-replay-cli.js` | Normal-publisher private FD bridge, never a model / network entry. |
@@ -297,6 +314,8 @@
 | `lib/conference-source-resource-correction.js` | Explicit zero-request source corrections share one transaction and normal |
 | `lib/conference-source-upgrade.js` | 来源升级另建进程，保留原有证据和已完成正文，不在原记录上重新绑定。 |
 | `lib/conference-staging.js` | 已完成的会议筛选与现有按清单绑定的导入器之间的离线桥接。 |
+| `lib/conference-timing-report.js` | 每次传入一次封存或重放的样本和同一批次的终态。独立运行分别汇总，防止同篇跨批混算。 |
+| `lib/conference-timing.js` | 只在调度进程输出允许字段，不把耗时写入签名材料。计时失败不得改变任务结果。 |
 | `lib/core-summary-format.js` | Node 内部共享支撑模块 |
 | `lib/core-summary-semantic-replay-cli.js` | Local publisher replay of the same semantic contract used during analysis. |
 | `lib/core-symbolic-source-numerals.js` | A formal construction may contain numbered definitions, equation labels and |
@@ -305,10 +324,13 @@
 | `lib/daily-arxiv-announcement-source.js` | RSS is an independent announcement freshness witness, not a replacement for |
 | `lib/daily-arxiv-oai-source.js` | Opt-in recovery only. An OAI datestamp is a metadata modification day, never |
 | `lib/daily-arxiv-prefix-source.js` | Daily-only recovery for a rate-limited date query. Both routes consume the |
+| `lib/daily-fact-dispositions.js` | 只保留摘要与位置。此记录不授予来源、模型、发布或免审资格。 |
 | `lib/daily-fact-review.js` | 只读外部事实反馈；正文始终由正常模型阶段生成，反馈不放入论文临时字段。 |
 | `lib/daily-fetch-boundary.js` | Node 内部共享支撑模块 |
+| `lib/daily-fetch-diagnostics.js` | These observations never participate in candidate selection or coverage approval. |
 | `lib/daily-fetch-format.js` | Node 内部共享支撑模块 |
 | `lib/daily-fetch-witness-recovery.js` | This grants only a wider fetch overlap. The lost latest input remains lost; |
+| `lib/daily-filter-counts.js` | New counts are disjoint. The two legacy llm* fields intentionally include |
 | `lib/daily-filter-prefilter.js` | 日更筛选精准预筛与 0 美元正文音频锚点闸门（Wave 11 Track 11C）。 |
 | `lib/daily-fresh-source-plan.js` | 默认 API 日更先筛选论文，然后在任何一篇进入深度分析之前，把官方 arXiv |
 | `lib/daily-podcast-script.js` | Node 内部共享支撑模块 |
@@ -317,10 +339,12 @@
 | `lib/daily-reader-signed-correction-format.js` | Node 内部共享支撑模块 |
 | `lib/daily-reader-signed-correction.js` | Explicit corrections of a completed daily Reader. A retired paid draft stays |
 | `lib/daily-reader-signed-fact-patch.js` | Pure range authorization. Scientific/source validation stays in the normal Reader parser. |
+| `lib/daily-scope-review.js` | Offline counterfactual only. Never feed a diagnostic result to the production decision cache. |
 | `lib/daily-scoring-refresh-checkpoint-cli.js` | Publication only asks the same recovery helper whether work is pending. |
 | `lib/daily-scoring-refresh-checkpoint.js` | A completed scoring refresh is pending Reader work, never a completed paper. |
 | `lib/daily-source-format.js` | Node 内部共享支撑模块 |
 | `lib/daily-source-skip.js` | 日更入选后，若某篇论文的官方 PDF 在全部候选地址上都返回 404，这篇论文在当前批次 |
+| `lib/daily-version-evidence.js` | Node 内部共享支撑模块 |
 | `lib/daily-xml-file-stdin.js` | Private transport for the daily XML validators. A finite regular-file fd |
 | `lib/deep-arxiv-source-fetch.js` | arXiv 官方 HTML / PDF / 原文抓取、内容限流与响应清理辅助模块（非 Reader 解析路径）。 |
 | `lib/deep-image-pipeline.js` | 图片下载与缓存、候选筛选、清单 HTTPS 净化、官方原图物化、 |
@@ -332,6 +356,7 @@
 | `lib/error_guidance.py` | 错误指引纯函数库：把运行错误翻译成"下一步该做什么"。 |
 | `lib/error-codes.js` | Node 内部共享支撑模块 |
 | `lib/error-guidance.js` | 纯函数错误指引库：把运行错误翻译成"下一步该做什么"。 |
+| `lib/evaluation-statistics.js` | Node 内部共享支撑模块 |
 | `lib/experiment-source-setting-axes.js` | Categorical-axis recognition only. This never validates metric values, |
 | `lib/explicit-reader-retry-round.js` | Node 内部共享支撑模块 |
 | `lib/fetch-scheduler.js` | Node 内部共享支撑模块 |
@@ -351,6 +376,7 @@
 | `lib/historical-conference-crawl-authority.js` | 只读重放旧会议爬虫身份凭据，不再扫描或签发。已保存的标题绑定仍须核对原网页， |
 | `lib/historical-conference-local-sources.js` | 只收集已保留的会议爬取输入，不碰历史页面。这个模块有意不引入对照表、博客、 |
 | `lib/historical-conference-page-projections.js` | 用清单元数据、本地元数据记录里的标题、以及页面 frontmatter 里的标题指纹， |
+| `lib/historical-correction-guard.js` | Node 内部共享支撑模块 |
 | `lib/historical-cover-records.js` | 退役成图的只读核验；不创建任务、不取图、不写资产。原数值仅用于重放旧记录。 |
 | `lib/historical-daily-primary-arxiv-binding.js` | 解析旧版每日汇总页里那个范围很窄的主论文标记。历史正文只作身份证据：调用方 |
 | `lib/historical-direct-aggregate.js` | 根据直接来源重写运行生成每日、会议和会议任务汇总。 |
@@ -382,7 +408,7 @@
 | `lib/llm-usage.js` | 只记元数据。服务商返回的用量与按字符估算的值按设计分开；缓存和推理的小计都不 |
 | `lib/merge-failed-reader-bundle.js` | Node 内部共享支撑模块 |
 | `lib/model-text-sanitization.js` | Node 内部共享支撑模块 |
-| `lib/official-conference-acquisition-extended.js` | 官方会议录获取扩展模块。 |
+| `lib/official-conference-acquisition-extended.js` | Node 内部共享支撑模块 |
 | `lib/official-conference-acquisition.js` | Node 内部共享支撑模块 |
 | `lib/original-file-evidence.js` | Registered original files are data evidence. Never require/evaluate their |
 | `lib/page-source-crosswalk.js` | 来源身份对应表。verified 分配必须引用重新核对过的、已认证的来源或身份授权； |
@@ -408,8 +434,11 @@
 | `lib/protocol-codec.js` | 这里只识别格式，不授予来源、分析、费用或发布资格。 |
 | `lib/public-network-policy.js` | Node 内部共享支撑模块 |
 | `lib/public-resource-probe.js` | Node 内部共享支撑模块 |
+| `lib/publication-fact-status.js` | 只读 D02 的追加记录。未登记从来不是新的一种发布资格。 |
 | `lib/publication-file-primitives.js` | 共享的不可变文件与博客 Git 基线原语。新历史发布不再装载旧发布流程。 |
 | `lib/publication-git-process.js` | Node 内部共享支撑模块 |
+| `lib/publication-score.js` | Node 内部共享支撑模块 |
+| `lib/publication-web-evidence.js` | Read the approved commit, never infer an expected title from the response. |
 | `lib/publish-node-replay-worker.js` | Persistent read-only local replay worker for Python publication gates. |
 | `lib/published-blog-receipt.js` | 只核验已保存的正式出版凭证；线上部署和网页仍由发布流程另行核验。 |
 | `lib/python-json-packet-bridge.js` | Private transport only: each adapter still owns its packet and output checks. |
@@ -419,9 +448,11 @@
 | `lib/reader-author-parser.js` | Node 内部共享支撑模块 |
 | `lib/reader-author-replay-cli.js` | 仅接收调用者继承的私有文件描述符，不读取 env/config，不加载网络或模型模块。 |
 | `lib/reader-author-source.js` | Node 内部共享支撑模块 |
+| `lib/reader-candidate-chain.js` | Diagnostic observations, never release authority. The disposition ledger |
 | `lib/reader-candidate-format.js` | Encoding equivalence only. The normal recovery reader still authenticates |
 | `lib/reader-candidate-normalization.js` | Node 内部共享支撑模块 |
 | `lib/reader-candidate-transactions.js` | 这里只记录内存中结果对象与待保存稿件的对应关系；读取来源或复制结果时， |
+| `lib/reader-column-identity.js` | The flag is an instruction to recheck the original table. Never split a |
 | `lib/reader-compatible-candidate-replay.js` | Node 内部共享支撑模块 |
 | `lib/reader-completed-source-recovery.js` | Private normal recovery of an ordinary completed daily Reader rejected by |
 | `lib/reader-concept-term-display.js` | The prose formatter protects inline code with a token ending in "_". Its |
@@ -429,6 +460,7 @@
 | `lib/reader-contract.js` | Node 内部共享支撑模块 |
 | `lib/reader-derived-parent-replay.js` | Compare authenticated producer outputs. This module creates no parent, stage, |
 | `lib/reader-diagnostic-format.js` | Node 内部共享支撑模块 |
+| `lib/reader-dispatch-audit.js` | Node 内部共享支撑模块 |
 | `lib/reader-dom-span-projection.js` | Node 内部共享支撑模块 |
 | `lib/reader-dom-span-replay-cli.js` | Publisher replay: local sealed source and actual article only, no model/network. |
 | `lib/reader-draft-hash.js` | Strict leaf module for Reader draft/payload/text SHA-256 hashing. |
@@ -462,6 +494,7 @@
 | `lib/reader-prose-normalization.js` | Node 内部共享支撑模块 |
 | `lib/reader-record-format.js` | Recognize the original wire format without rewriting its bytes. A current |
 | `lib/reader-recovery-revision.js` | Node 内部共享支撑模块 |
+| `lib/reader-refresh-options.js` | Node 内部共享支撑模块 |
 | `lib/reader-repair-evidence-slice.js` | Node 内部共享支撑模块 |
 | `lib/reader-repair.js` | Reader 候选只是恢复用的输入，从来不能当作生产凭证。每个合并进来的 |
 | `lib/reader-request-diagnostics.js` | Node 内部共享支撑模块 |
@@ -499,15 +532,21 @@
 | `lib/reader-target-ordinal-patch.js` | Node 内部共享支撑模块 |
 | `lib/reader-transport-continuation.js` | Node 内部共享支撑模块 |
 | `lib/reader-unsent-empty-candidate.js` | Node 内部共享支撑模块 |
+| `lib/reader-visible-evidence.js` | Offsets are UTF-16 code units, like the enclosing prompt budget. Keep the |
 | `lib/reanalysis-helpers.js` | 指定论文重分析时，清理 Reader 状态并更新恢复统计。 |
 | `lib/repo-rename-path.js` | Node 内部共享支撑模块 |
+| `lib/request-timing.js` | 仅保留单行 SSE 的有界临时缓冲；不向日志、账本或错误传递文本。 |
+| `lib/research-links.js` | Read-only research associations. A link never replaces a canonical paper key. |
+| `lib/resource-publication.js` | Node 内部共享支撑模块 |
 | `lib/review-overrides.js` | 误报解释记录的结构检查：页级比对页面 SHA，批次条目无页面 SHA。 |
 | `lib/saved-fact-feedback.js` | Node 内部共享支撑模块 |
 | `lib/saved-scoring-audit-replay.js` | Node 内部共享支撑模块 |
 | `lib/scoring-audit-consensus.js` | Node 内部共享支撑模块 |
 | `lib/scoring-audit-contract.js` | Node 内部共享支撑模块 |
+| `lib/scoring-pass-history.js` | Node 内部共享支撑模块 |
 | `lib/scoring-record-format.js` | Node 内部共享支撑模块 |
 | `lib/scoring-rubric.js` | Shared Node.js engine for the unified type-aware scoring rubric. |
+| `lib/scoring-source-review.js` | A match identifies a candidate counterexample, not an automatic correction. |
 | `lib/scoring-stability.js` | A proof check only: this does not grant requests, alter attempts or repair a |
 | `lib/scoring-third-party-resource-replay.js` | Node 内部共享支撑模块 |
 | `lib/selected-full-stage-reanalysis.js` | 仅本次明确选择的论文全阶段重跑；旧账归档不改签，正常恢复不使用本作用域。 |
@@ -526,6 +565,8 @@
 | `lib/tag-rules.js` | Node 内部共享支撑模块 |
 | `lib/tag-stage-record.js` | Node 内部共享支撑模块 |
 | `lib/test-runner-helpers.js` | Node 内部共享支撑模块 |
+| `lib/usage-cost-breakdown.js` | 价格由报告调用方显式提供，不读取账号或修改原始用量。一个版本覆盖半开日期区间。 |
+| `lib/usage-reconciliation.js` | 一次传输有独立编号。旧处置没有请求编号，仅在关联键唯一时才归给某次响应。 |
 | `lib/workflow-error-policy.js` | Shared classification only; workflow receipts, queues and retry budgets stay with their owners. |
 | `lib/workflow-implementation-files-cli.js` | Read-only bridge for callers that need the same implementation closure the |
 | `lib/workflow-implementation-files.js` | Build a conservative local dependency closure without executing any module. |

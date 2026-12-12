@@ -519,6 +519,15 @@ def save_review_receipt(
             'publicationScope': publication_scope_value,
             'files': files,
         }
+        read_pins = _H.get('_daily_publication_fact_pins')
+        if read_pins:
+            pins = read_pins(generation_payload.get('publishedPapers') or [], date_str)
+            if pins:
+                receipt['factPins'] = pins
+        if generation_source_bound and manual_review_record is None:
+            from publication_review_trace import receipt_details
+            receipt['reviewDetails'] = receipt_details(
+                receipt, reviewed_results, pass_records, repo)
         if manual_review_record is not None:
             receipt['reviewMode'] = _H.MANUAL_REVIEW_MODE
             # 缓存写入前已核验身份和声明；签发前再核对最终文件及最新 Git 基线。
@@ -683,6 +692,10 @@ def _valid_review_pass_record(record, repo, date_str, default_protocol=None, def
         clean_images = _valid_clean_passed_images(record.get('cleanPassedImages'))
         if clean_images:
             result['cleanPassedImages'] = clean_images
+        if 'reviewEvidence' in record:
+            from publication_review_trace import validate_summary
+            validate_summary(record['reviewEvidence'])
+            result['reviewEvidence'] = record['reviewEvidence']
         if 'originalReviewEvidence' in record:
             result['originalReviewEvidence'] = record['originalReviewEvidence']
         if 'reviewIdentity' in record:
@@ -791,6 +804,8 @@ def save_review_page_checkpoint(
                 else _H.current_image_review_mode()
             ),
         }
+        if result.get('reviewEvidence'):
+            normalized_result['reviewEvidence'] = result['reviewEvidence']
         if passed:
             clean_images = _valid_clean_passed_images(result.get('cleanPassedImages'))
             if clean_images:
@@ -1008,6 +1023,11 @@ def save_review_pass_cache(date_str, publish_paths=(), file_results=None, *,
                 record['reviewIdentity'] = {'status': 'recorded',
                     'reviewSubagent': copy.deepcopy(entry['reviewSubagent'])}
             record['originalReviewEvidence'] = _H._original_review_cache_evidence(prior or record)
+            trace = result.get('reviewEvidence') or (prior or {}).get('reviewEvidence')
+            if trace is not None:
+                from publication_review_trace import validate_summary
+                validate_summary(trace)
+                record['reviewEvidence'] = trace
             records[(relative, reviewed_sha)] = record
         if not records:
             return None
@@ -1179,6 +1199,7 @@ def plan_incremental_review(date_str, publish_paths, manifest_path, base_head, *
                         'imageReviewMode': checkpoint.get(
                             'imageReviewMode', 'deterministic_only'
                         ),
+                        'reviewEvidence': checkpoint.get('reviewEvidence'),
                         **(
                             {'cleanPassedImages': _valid_clean_passed_images(checkpoint.get('cleanPassedImages'))}
                             if _valid_clean_passed_images(checkpoint.get('cleanPassedImages'))
@@ -1199,6 +1220,9 @@ def plan_incremental_review(date_str, publish_paths, manifest_path, base_head, *
                     cached_clean_images = _valid_clean_passed_images(cached.get('cleanPassedImages'))
                     if cached_clean_images:
                         prior_entry['cleanPassedImages'] = cached_clean_images
+                    prior_entry['reviewOrigin'] = 'page-cache' if (relative, current['sha256']) in pass_records else 'checkpoint'
+                    if cached.get('reviewEvidence'):
+                        prior_entry['reviewEvidence'] = cached['reviewEvidence']
                     prior_results[key] = prior_entry
                     reused_passed += 1
                     continue
@@ -1299,6 +1323,15 @@ def load_verified_review_receipt(date_str, *, hooks: Mapping | None = None):
             generation_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise _H.PublishDataValidationError('生成清单无法解析。') from exc
+        read_pins = _H.get('_daily_publication_fact_pins')
+        if read_pins and read_pins(generation_manifest.get('publishedPapers') or [], date_str) != receipt.get('factPins', {}):
+            raise _H.PublishDataValidationError('签发后事实处置发生变化，请重新审查')
+        if 'reviewDetails' in receipt:
+            from publication_review_trace import verify_details
+            try:
+                verify_details(receipt, _H._collect_review_pass_records(date_str))
+            except (ValueError, TypeError, KeyError) as error:
+                raise _H.PublishDataValidationError('审查明细与原通过证据不符') from error
         _H.validate_current_generation_template(generation_manifest)
         publication_scope_value = _H._validate_active_publication_scope(generation_manifest)
         _H.validate_generation_visual_contract(generation_manifest, date_str)

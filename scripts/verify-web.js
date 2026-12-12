@@ -16,6 +16,7 @@ const doctor = require('./doctor.js');
 const { buildChildProcessEnv, TRANSPORT_ENV_KEYS } = require('./env-loader.js');
 const publicNetworkPolicy = require('./lib/public-network-policy.js');
 
+const webEvidence = require('./lib/publication-web-evidence');
 const ROOT = path.resolve(__dirname, '..');
 const CURRENT = path.join(ROOT, 'data', 'current');
 const SITE_TITLE_MARKER = '音频研究门户';
@@ -154,7 +155,7 @@ function pageUrls(date, env, manifest, options = {}) {
     assertSafeVerifyUrl(base, options);
     const files = manifest && Array.isArray(manifest.files) ? manifest.files : [];
     return files
-        .filter(file => file && file.deleted !== true)
+        .filter(file => file && file.deleted !== true && file.operation !== 'delete')
         .map(file => String(file.path || ''))
         .filter(file => file.startsWith('content/posts/') && file.endsWith('.md'))
         .filter(file => {
@@ -169,12 +170,16 @@ function pageUrls(date, env, manifest, options = {}) {
 
 function decodeHtmlEntities(value) {
     return String(value || '')
-        .replace(/&amp;/gi, '&')
+        .replace(/&#(?:x([0-9a-f]+)|([0-9]+));/gi, (raw, hex, dec) => {
+            const cp = Number.parseInt(hex || dec, hex ? 16 : 10);
+            return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : raw;
+        })
         .replace(/&lt;/gi, '<')
         .replace(/&gt;/gi, '>')
         .replace(/&quot;/gi, '"')
         .replace(/&#39;|&#x27;/gi, "'")
-        .replace(/&nbsp;/gi, ' ');
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&');
 }
 
 function titleOf(html) {
@@ -500,6 +505,7 @@ async function fetchPageOnce(url, options = {}) {
     return {
         status: response.status,
         title: titleOf(html),
+        ...(options.checkResponse ? { identityCheck: options.checkResponse(html, titleOf(html)) } : {}),
         finalUrl,
         hasMathFallback,
         publishedDate: hasMathFallback ? publishedDateFromHtml(html) : null,
@@ -511,6 +517,7 @@ function formatFetchedPageOutcome(outcome) {
     return {
         status: outcome.status,
         title: outcome.title,
+        ...(outcome.identityCheck ? { identityCheck: outcome.identityCheck } : {}),
         finalUrl: outcome.finalUrl,
         ...(outcome.hasMathFallback ? { hasMathFallback: true } : {}),
         ...(outcome.hasMathFallback && outcome.publishedDate ? { publishedDate: outcome.publishedDate } : {})
@@ -589,6 +596,36 @@ function writeVerificationArtifact(currentDir, date, artifact) {
     return atomicWriteJson(artifactPath(currentDir, date), artifact);
 }
 
+function publicationExpectations(manifest, pages, oid, env, options) {
+    // 无签名的旧诊断输入仍可查询状态，不能凭它构造正式页面身份。
+    if (!oid || !(manifest.contract || manifest.schemaVersion || manifest.version || options.blogRepo || env.PAPER_DIGEST_BLOG_REPO)) return new Map();
+    const repo = options.blogRepo || env.PAPER_DIGEST_BLOG_REPO;
+    if (!repo) throw new Error('缺少博客仓库，无法从发布提交核验完整标题');
+    return webEvidence.committedExpectations(manifest, pages, oid,
+        specs => readGitBlobsBatch(repo, specs, options.spawnSync));
+}
+
+async function checkedPublicationPage(page, expected, marker, options) {
+    if (!expected) return fetchPage(page.url, options);
+    const markers = marker === SITE_TITLE_MARKER ? [marker, ...LEGACY_SITE_TITLE_MARKERS] : [marker];
+    const response = await fetchPage(page.url, {
+        ...options, checkResponse: (html, title) => webEvidence.compareVisiblePage(html, title, expected, markers)
+    });
+    if (!response.identityCheck || response.status !== 200) return { ...response, fullTitleOk: false };
+    const { identityCheck, ...result } = response;
+    const attachments = [];
+    for (const item of expected.attachments || []) {
+        const file = await fetchPage(item.url, {
+            ...options,
+            checkResponse: body => ({ sha256: crypto.createHash('sha256').update(body).digest('hex') })
+        });
+        const ok = file.status === 200 && (!file.finalUrl || file.finalUrl === item.url)
+            && file.identityCheck?.sha256 === item.sha256;
+        attachments.push({ name: item.name, expectedSha256: item.sha256, sha256: file.identityCheck?.sha256, ok });
+    }
+    return { ...result, ...identityCheck, ...(attachments.length ? { attachmentsRequired: true, attachments } : {}) };
+}
+
 async function verify(date, options = {}) {
     const env = options.env || readEnv();
     const currentDir = options.currentDir || CURRENT;
@@ -599,6 +636,7 @@ async function verify(date, options = {}) {
     if (manifest && manifest.date && manifest.date !== date) throw new Error(`生成清单日期 ${manifest.date} 与 --date ${date} 不一致`);
     const generationManifestSha256 = crypto.createHash('sha256').update(manifestBytes).digest('hex');
     const allPages = pageUrls(date, env, manifest, options);
+    const identities = publicationExpectations(manifest, allPages, options.publicationOid, env, options);
     const expected = allPages.length;
     let pages = allPages;
     if (Number.isInteger(options.limit) && options.limit > 0) pages = pages.slice(0, options.limit);
@@ -614,7 +652,7 @@ async function verify(date, options = {}) {
             if (idx >= pages.length) return;
             const page = pages[idx];
             try {
-                const fetched = await fetchPage(page.url, { ...options, env });
+                const fetched = await checkedPublicationPage(page, identities.get(page.file), marker, { ...options, env });
                 const normalize = value => String(value || '').replace(/[?#].*$/, '').replace(/\/+$/, '');
                 const redirectOk = !fetched.finalUrl || normalize(fetched.finalUrl) === normalize(page.url);
                 const slug = path.basename(page.url.replace(/\/$/, ''));
@@ -622,7 +660,7 @@ async function verify(date, options = {}) {
                 const dateInTitle = fetched.title ? fetched.title.includes(date) : false;
                 const topicSummaryTitle = /(?:专题|论文深度解读)/.test(String(fetched.title || ''));
                 const corruptedTitle = titleHasCorruptionArtifacts(fetched.title);
-                const titleOk = fetched.status === 200 && titleMatches(fetched.title, marker)
+                const titleOk = fetched.fullTitleOk !== false && fetched.status === 200 && titleMatches(fetched.title, marker)
                     && !corruptedTitle
                     && (isSummary
                         ? (dateInTitle || topicSummaryTitle)
@@ -634,7 +672,8 @@ async function verify(date, options = {}) {
                     titleOk,
                     redirectOk,
                     ...(mathFallback ? { mathFallback: true, error: `页面 HTML 包含未渲染的公式降级标记 <code class="math-fallback">（自 ${MATH_FALLBACK_ZERO_SINCE} 起禁止）` } : {}),
-                    ok: titleOk && redirectOk && !mathFallback
+                    ok: titleOk && redirectOk && !mathFallback && fetched.versionOk !== false
+                        && !fetched.attachments?.some(file => !file.ok)
                 };
             } catch (error) {
                 results[idx] = { ...page, status: null, title: null, titleOk: false, ok: false, error: error.message };
@@ -651,6 +690,7 @@ async function verify(date, options = {}) {
     const resolvedDeployOid = options.deployOid ? String(options.deployOid).toLowerCase() : null;
     const summary = {
         ...formats.recordHeader(ARTIFACT_FORMAT, ARTIFACT_FORMAT),
+        ...(identities.size ? { pageEvidenceVersion: 1 } : {}),
         createdAt: new Date().toISOString(),
         date,
         partial: failed > 0 || results.length === 0 || results.length < expected,
@@ -1464,6 +1504,7 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
     const env = options.env || readEnv();
     const { txDir, plan, remote } = loadHistoricalPublicationContext(publicationId, options);
     const allPages = pageUrls(null, env, { files: plan.files }, options);
+    const identities = publicationExpectations(plan, allPages, remote?.remoteVerifiedOid, env, options);
     const expected = allPages.length;
     let pages = allPages;
     if (Number.isInteger(options.limit) && options.limit > 0) pages = pages.slice(0, options.limit);
@@ -1479,14 +1520,14 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
             if (idx >= pages.length) return;
             const page = pages[idx];
             try {
-                const fetched = await fetchPage(page.url, { ...options, env });
+                const fetched = await checkedPublicationPage(page, identities.get(page.file), marker, { ...options, env });
                 const normalize = value => String(value || '').replace(/[?#].*$/, '').replace(/\/+$/, '');
                 const redirectOk = !fetched.finalUrl || normalize(fetched.finalUrl) === normalize(page.url);
                 const slug = path.basename(page.url.replace(/\/$/, ''));
                 const dateSlugMatch = /^(\d{4}-\d{2}-\d{2})$/.exec(slug);
                 const corruptedTitle = titleHasCorruptionArtifacts(fetched.title);
                 const stripped = stripSiteTitleMarker(fetched.title, marker);
-                const titleOk = fetched.status === 200
+                const titleOk = fetched.fullTitleOk !== false && fetched.status === 200
                     && titleMatches(fetched.title, marker)
                     && !corruptedTitle
                     && (dateSlugMatch
@@ -1500,7 +1541,8 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
                     titleOk,
                     redirectOk,
                     ...(mathFallback ? { mathFallback: true, error: `页面 HTML 包含未渲染的公式降级标记 <code class="math-fallback">（自 ${MATH_FALLBACK_ZERO_SINCE} 起禁止）` } : {}),
-                    ok: titleOk && redirectOk && !mathFallback
+                    ok: titleOk && redirectOk && !mathFallback && fetched.versionOk !== false
+                        && !fetched.attachments?.some(file => !file.ok)
                 };
             } catch (error) {
                 results[idx] = { ...page, status: null, title: null, titleOk: false, redirectOk: false, ok: false, error: error.message };
@@ -1524,6 +1566,7 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
     const nowIso = new Date().toISOString();
     const summary = {
         ...formats.recordHeader(ARTIFACT_FORMAT, ARTIFACT_FORMAT),
+        ...(identities.size ? { pageEvidenceVersion: 1 } : {}),
         mode: 'historical-publication',
         createdAt: nowIso,
         verifiedAt: nowIso,
@@ -1657,6 +1700,7 @@ async function runVerifyWebCli(argv = [], deps = {}) {
             const { summary, outputFile } = await verifyHistoricalPublication(options.historicalPublicationId, {
                 env,
                 publicationRoot: pubRoot,
+                blogRepo: deps.blogRepo, spawnSync: spawnSyncImpl,
                 fetchImpl,
                 timeoutMs: options.timeoutMs,
                 limit: options.limit,
@@ -1806,7 +1850,7 @@ async function runVerifyWebCli(argv = [], deps = {}) {
         const allowLoopbackHttp = options.allowLoopbackHttp === true
             || (Boolean(process.env.NODE_TEST_CONTEXT) && Boolean(deps.env));
         const summary = await verify(options.date, {
-            env,
+            env, blogRepo: deps.blogRepo, spawnSync: spawnSyncImpl,
             currentDir,
             fetchImpl,
             timeoutMs: options.timeoutMs,
@@ -1899,6 +1943,7 @@ module.exports = {
     pageUrls,
     titleOf,
     titleMatches,
+    checkedPublicationPage,
     fetchPage,
     artifactPath,
     atomicWriteJson,

@@ -46,7 +46,7 @@ function normalizeOid(value) {
     return typeof value === 'string' && OID_RE.test(value) ? value.toLowerCase() : null;
 }
 
-function readVerifiedDailyWebArtifact({ date, currentDir = CURRENT, manifestSha, receiptCommit } = {}) {
+function readVerifiedDailyWebArtifact({ date, currentDir = CURRENT, manifestSha, receiptCommit, requireCoverage = false } = {}) {
     const artifactFile = path.join(currentDir, `web-verification-${date}.json`);
     if (!date || !fs.existsSync(artifactFile)) {
         return { verified: false, artifactPath: artifactFile, reason: 'missing' };
@@ -69,7 +69,9 @@ function readVerifiedDailyWebArtifact({ date, currentDir = CURRENT, manifestSha,
             && deploy?.status === 'completed'
             && deploy?.conclusion === 'success'
             && deploy?.jobVerified !== false
-            && countsValid;
+            && countsValid
+            && (!requireCoverage && web.pageEvidenceVersion === undefined || require('./lib/publication-web-evidence').hasPageCoverage(
+                web, JSON.parse(fs.readFileSync(path.join(currentDir, 'blog-generation-manifest-' + date + '.json'), 'utf8')).files));
         if (!verified) {
             return { verified: false, artifactPath: artifactFile, reason: 'mismatch' };
         }
@@ -112,7 +114,8 @@ function main(argv = process.argv.slice(2), options = {}) {
             const receiptFile = path.join(currentDir, `blog-review-receipt-${date}.json`);
             const receipt = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
             const receiptCommit = receipt && (receipt.publicationCommit || receipt.remoteVerifiedOid) || null;
-            const webCheck = readVerifiedDailyWebArtifact({ date, currentDir, manifestSha, receiptCommit });
+            const webCheck = readVerifiedDailyWebArtifact({ date, currentDir, manifestSha, receiptCommit,
+                requireCoverage: Boolean(receipt?.reviewDetails) });
             const webOk = webCheck.verified;
             const visualSha = shaOf(visualManifestPath(date, currentDir));
             const coverSha = shaOf(coverManifestPath(date, currentDir));

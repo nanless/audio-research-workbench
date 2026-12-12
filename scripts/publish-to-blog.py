@@ -51,6 +51,7 @@ from urllib.parse import quote, unquote, urlparse, urlsplit
 SHARED_SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SHARED_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_SCRIPTS_DIR))
+import publication_review_trace as review_trace
 import blog_core_summary_verifier
 import blog_formula_tex_display
 import blog_git_publication
@@ -919,6 +920,7 @@ def review_unit_cache(date_str, page_path, *, required, paper_id=None, run_id=No
             'protocol': review_protocol_fingerprint(),
             'paperId': paper_id,
             'runId': run_id,
+            'batchDate': date_str,
         }
     token = _REVIEW_UNIT_CONTEXT.set(context)
     try:
@@ -949,12 +951,24 @@ def _read_review_unit_checkpoint(checkpoint):
 
 
 def review_cached_unit(kind, inputs, run):
+    with review_trace.unit(kind, inputs) as trace:
+        return _review_cached_unit(kind, inputs, run, trace)
+
+
+def _review_cached_unit(kind, inputs, run, trace):
     """只复用完全一致的请求成功证据；失败问题保留下来供诊断。"""
     stage = 'publish.figure' if kind == 'image' else 'publish.text'
     context = _REVIEW_UNIT_CONTEXT.get()
     if context is None:
         with with_llm_usage_context({'stage': stage}):
-            return run()
+            evidence = dict(inputs.get('location', {}))
+            token = _UNIT_EVIDENCE.set(evidence)
+            try:
+                result = run()
+                review_trace.finish(trace, *result, evidence)
+                return result
+            finally:
+                _UNIT_EVIDENCE.reset(token)
     family = 'blog-review-request-checkpoint'
     shared = {'kind': kind, 'reviewProtocolFingerprint': context['protocol'],
               'inputSha256': _stable_json_sha256(inputs)}
@@ -986,14 +1000,30 @@ def review_cached_unit(kind, inputs, run):
                     'passed': record.get('passed'), 'issues': record.get('issues'),
                 })
             ):
+                if kind == 'image' and inputs.get('required'):
+                    checked, _ = _validate_image_response({
+                        'passed': True, 'issues': record.get('issues'),
+                        'figureObservation': (record.get('reviewEvidence') or {}).get('figureObservation')
+                    }, required=True, context='cached image')
+                    if not checked:
+                        continue
+                if 'reviewEvidence' in record or 'reviewEvidenceSha256' in record:
+                    if record.get('reviewEvidenceSha256') != _stable_json_sha256({
+                            'key': key, 'passed': record['passed'], 'issues': record['issues'],
+                            'evidence': record.get('reviewEvidence')}):
+                        continue
                 passed, issues = validate_review_payload(record, required=True, context='cached review unit')
                 if passed is True and count_blocking_review_issues(issues) == 0:
+                    review_trace.finish(trace, passed, issues, record.get('reviewEvidence'), cached=True)
                     return passed, issues
         except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
             continue
+    evidence = dict(inputs.get('location', {}))
+    evidence_token = _UNIT_EVIDENCE.set(evidence)
     try:
         with with_llm_usage_context({
             'runId': context.get('runId'),
+            'workflow': 'daily', 'batchDate': context.get('batchDate'),
             'paperId': context.get('paperId'),
             'stage': 'publish.figure' if kind == 'image' else 'publish.text',
             'unitId': key,
@@ -1008,7 +1038,15 @@ def review_cached_unit(kind, inputs, run):
         atomic_write_json(checkpoint, {**identity, **result,
             'resultSha256': _stable_json_sha256(result)}, ensure_ascii=False, indent=2, mode=0o600)
         raise
+    finally:
+        _UNIT_EVIDENCE.reset(evidence_token)
     result = {'passed': passed is True, 'issues': issues}
+    if trace['events']:
+        evidence['events'] = trace['events']
+    review_trace.finish(trace, passed, issues, evidence)
+    if evidence:
+        identity = {**identity, 'reviewEvidence': evidence,
+                    'reviewEvidenceSha256': _stable_json_sha256({'key': key, **result, 'evidence': evidence})}
     atomic_write_json(checkpoint, {**identity, **result,
         'resultSha256': _stable_json_sha256(result)}, ensure_ascii=False, indent=2, mode=0o600)
     return passed, issues
@@ -1081,16 +1119,10 @@ def _split_frontmatter_block(content):
 
 
 def split_review_content(content, limit=4000):
-    """在 Markdown 块边界处切分，不切断围栏、表格和链接。
-
-    已知边界：开头的 YAML frontmatter 始终单独成块、不按行切分。真实博客中
-    曾出现 28 个页面的 frontmatter 超过 6000 字符（最大 13801），这些页面会把
-    整个 frontmatter 作为一块发送，单块长度会超过 limit。代价是审查请求更长、
-    更慢，极端情况下可能触发网关的时长上限；换来的是每个分块都看到完整的
-    frontmatter，模型不会因为只看到半个 frontmatter 而误报“缺少结束分隔符”。
-    要按行二次切分 frontmatter，必须同时修改逐块审查协议，让各块共享同一个
-    frontmatter 上下文；在那之前保持现状，也不要把 frontmatter 并进正文首块。
+    """保留完整页头。上限至少 12000 且可见页头和首块放得下时合并。
+    优先保留完整论文条目，超长表按行拆分，补充信息由 review_chunk_contexts 提供。
     """
+    from publication_review_context import group_blocks, table_parts
     if not content:
         return ['']
     frontmatter, content = _split_frontmatter_block(content)
@@ -1141,14 +1173,14 @@ def split_review_content(content, limit=4000):
 
     chunks = []
     current = ''
-    for block_kind, block in blocks:
+    for block_kind, block in group_blocks(blocks, limit):
         if current and len(current) + len(block) > limit:
             chunks.append(current)
             current = ''
         # 单个语义块可能超过软上限。保留它原样，
         # 比切出一个未闭合的围栏、表格或链接上下文更安全。
         if not current and len(block) > limit and block_kind == 'protected':
-            chunks.append(block)
+            chunks.extend(table_parts(block, limit))
         elif not current and len(block) > limit:
             # 较长的普通段落没有需要保留的 Markdown 块状态。
             # 优先在行边界处切分，避免切断较短的语义片段。
@@ -1277,24 +1309,13 @@ def _has_residual_stray_prose_dollars(content):
 
 
 def markdown_table_shapes_are_valid(content):
-    """检查 Markdown 表格各行的列数是否一致，用于排除模型的误报。"""
-    lines = str(content or '').splitlines()
-    for index, line in enumerate(lines):
-        if not re.match(r'^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$', line):
-            continue
-        expected_columns = len(split_markdown_table_row(line))
-        start = index - 1
-        end = index + 1
-        while start >= 0 and lines[start].lstrip().startswith('|'):
-            start -= 1
-        while end < len(lines) and lines[end].lstrip().startswith('|'):
-            end += 1
-        if any(
-            len(split_markdown_table_row(lines[row_index])) != expected_columns
-            for row_index in range(start + 1, end)
-        ):
-            return False
-    return True
+    """有唯一可核对的表头、分隔行和数据行，才能排除列数误报。"""
+    tables = extract_markdown_tables(content)
+    if len(tables) != 1:
+        return False
+    table = tables[0]
+    return (table['data_rows'] > 0 and not table['invalid_column_counts']
+            and table['separator_columns'] == len(table['header']))
 
 
 def _registered_author_fingerprint_shape_false_positive(content, issue):
@@ -1334,91 +1355,80 @@ def _registered_author_fingerprint_shape_false_positive(content, issue):
         and values[0] == public_protocols.schema_fingerprint('api-reader-author-identity')
 
 
+_UNIT_EVIDENCE = contextvars.ContextVar('review_unit_evidence', default=None)
+
+
+def _review_format_exemption(content, issue):
+    """只匹配单一格式主张，混合结论或额外修改建议保留。"""
+    if _registered_author_fingerprint_shape_false_positive(content, issue):
+        return 'registered-author-fingerprint'
+    if str(issue.get('fix_instruction') or '').strip():
+        return None
+    kind = str(issue.get('type', '')).lower()
+    text = str(issue.get('description', '')).strip().rstrip('。.')
+    if kind == 'markdown':
+        if re.fullmatch(r'(?:模型名称?|技术术语)\s*[A-Za-z0-9_.+-]*\s*(?:未使用|缺少|缺)反引号(?:包裹)?', text):
+            return 'model-name-style'
+        if re.fullmatch(r'(?:表格列数(?:不齐|不一致)|表头有\s*\d+\s*列，但分隔行只有\s*\d+\s*个\s*---，列数不一致)', text):
+            if markdown_table_shapes_are_valid(content):
+                return 'verified-table-width'
+        if text in ('文档末尾存在孤立的代码块开始标记，但没有结束标记', '代码块未闭合'):
+            if _strip_code_for_review_scan(content)[1]:
+                return 'balanced-fences'
+    if kind in ('latex', 'latex_error') and re.fullmatch(
+            r'(?:存在)?未转换的\s*\${1,2}\s*(?:美元符号)?数学公式', text):
+        if not has_unconverted_dollar_math(content):
+            return 'no-dollar-math'
+    if kind in ('html_tag', 'html_error'):
+        tag = re.fullmatch(r'(?:发现未转义 HTML 标签\s*|文本中出现了\s*)\x60?(</?[A-Za-z][A-Za-z0-9_†-]*>)\x60?(?:，未被反引号包裹)?', text)
+        if tag and tag[1] not in _strip_code_for_review_scan(content)[0]:
+            return 'no-visible-tag'
+    if kind == 'yaml':
+        if text == 'YAML frontmatter 缺少闭合分隔符 ---' and _split_frontmatter_block(content)[0]:
+            return 'closed-frontmatter'
+        field = re.fullmatch(r'YAML 字段 (paper_digest_[a-z0-9_]*sha256) 的 SHA 值包含空格', text)
+        if field and re.fullmatch(r'"[0-9a-f]{64}"', _single_review_field(content, field[1])):
+            return 'exact-sha'
+        sidecar = re.fullmatch(r'paper_digest_sidecars\.([a-z.-]+) 的 sha256 长度为 \d+ 位十六进制字符', text)
+        if sidecar:
+            try:
+                files = json.loads(_single_review_field(content, 'paper_digest_sidecars'),
+                                   object_pairs_hook=_unique_review_object)
+                if re.fullmatch(r'[0-9a-f]{64}', files[sidecar[1]]['sha256']):
+                    return 'exact-sidecar-sha'
+            except (KeyError, TypeError, ValueError):
+                pass
+    return None
+
+
+def _single_review_field(content, name):
+    header = _split_frontmatter_block(content)[0] or content
+    values = re.findall(rf'^{re.escape(name)}:[ \t]*(.*)$', header, re.MULTILINE)
+    return values[0].strip() if len(values) == 1 else ''
+
+
 def filter_false_positive_review_issues(content, issues):
-    """过滤可由代码确定为误报的 LLM review 问题。"""
-    if not issues:
-        return issues
-    raw_dollar_math = has_unconverted_dollar_math(content)
-    non_code_content, fences_are_balanced = _strip_code_for_review_scan(content)
-    unescaped_angle_tags = set(
-        m.group(0)
-        for m in re.finditer(r'(?<![a-zA-Z0-9`])<(/?)([A-Za-z][A-Za-z0-9_†-]{0,40})(?![A-Za-z0-9_†-])>', non_code_content)
-    )
-    frontmatter_is_closed = bool(re.match(
-        r'\A---\r?\n[\s\S]*?\r?\n---(?:\r?\n|\Z)',
-        str(content or ''),
-    ))
-    filtered = []
+    kept = []
     for issue in issues:
-        desc = str(issue.get('description', ''))
-        issue_type = str(issue.get('type', '')).lower()
-        if ('反引号' in desc or 'backtick' in desc.lower()) and re.search(r'模型名|模型名称|技术术语|model name|technical term', desc, re.IGNORECASE):
-            continue
-        dollar_delimiter_claim = (
-            bool(re.search(r'\$\$?|\bdollar\b|美元符', desc, re.IGNORECASE))
-            and bool(re.search(
-                r'未转换|未转成|残留.*\$|定界符|分隔符|delimiter|unconverted|raw\s+dollar|'
-                r'行内公式|块级公式|LaTeX\s*公式|\$\.\.\.\$|\$\$\.\.\.\$\$|改为\s*\\[\(\[]|替换为\s*\\[\(\[]',
-                desc, re.IGNORECASE,
-            ))
-            and not re.search(
-                r'成本|价格|费用|售价|预算|花费|算力费|美元\s*\d|'
-                r'\$\s*\d+(?:\.\d+)?\s*(?:美元|万|亿|百万|千|对比|高于|低于|错误|不一致|矛盾)',
-                desc,
-            )
-        )
-        if not raw_dollar_math and dollar_delimiter_claim:
-            continue
-        mentioned_angle_tags = set(re.findall(r'</?[A-Za-z][A-Za-z0-9_†-]{0,40}>', desc))
-        if mentioned_angle_tags and not (mentioned_angle_tags & unescaped_angle_tags):
-            continue
-        if not unescaped_angle_tags and (issue_type == 'html_tag' or 'HTML-like' in desc or 'HTML标签' in desc):
-            continue
-        fence_claim = re.search(
-            r'代码块|code\s*fence|fenced\s+code|backtick',
-            desc,
-            re.IGNORECASE,
-        ) and re.search(
-            r'未闭合|没有.*结束|孤立|unclosed|unterminated|unmatched|isolated',
-            desc,
-            re.IGNORECASE,
-        )
-        if fences_are_balanced and fence_claim:
-            continue
-        frontmatter_closure_claim = re.search(
-            r'frontmatter|YAML', desc, re.IGNORECASE,
-        ) and re.search(
-            r'未闭合|缺少.*闭合|没有.*闭合|没有.*结束|unclosed|unterminated|missing.*(?:closing|delimiter)',
-            desc,
-            re.IGNORECASE,
-        )
-        if frontmatter_is_closed and frontmatter_closure_claim:
-            continue
-        table_shape_claim = re.search(r'表格|表头|table', desc, re.IGNORECASE) \
-            and re.search(r'列数|分隔行|separator|column', desc, re.IGNORECASE)
-        if table_shape_claim and markdown_table_shapes_are_valid(content):
-            continue
-        if _registered_author_fingerprint_shape_false_positive(content, issue):
-            continue
-        sha_fields = set(re.findall(r'\b(paper_digest_[a-z0-9_]*sha256)\b', desc))
-        sha_shape_claim = sha_fields and re.search(
-            r'SHA|哈希|十六进制|空格|长度|hex', desc, re.IGNORECASE,
-        )
-        if sha_shape_claim and all(re.search(
-                rf'^{re.escape(field)}:\s*"[0-9a-f]{{64}}"\s*$',
-                content, flags=re.MULTILINE,
-        ) for field in sha_fields):
-            continue
-        sidecar_sha_claim = re.search(
-            r'paper_digest_sidecars|sidecar', desc, re.IGNORECASE,
-        ) and re.search(r'SHA|哈希|十六进制|空格|长度|hex', desc, re.IGNORECASE)
-        if sidecar_sha_claim:
-            sidecar_hashes = re.findall(r'"sha256"\s*:\s*"([^"]*)"', content)
-            if sidecar_hashes and all(re.fullmatch(r'[0-9a-f]{64}', value)
-                                      for value in sidecar_hashes):
-                continue
-        filtered.append(issue)
-    return filtered
+        reason = _review_format_exemption(content, issue)
+        if not reason:
+            kept.append(issue)
+        elif _UNIT_EVIDENCE.get() is not None:
+            _UNIT_EVIDENCE.get().setdefault('excluded', []).append({'issue': issue, 'reason': reason})
+    return kept
+
+
+class DuplicateReviewField(ValueError):
+    pass
+
+
+def _unique_review_object(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise DuplicateReviewField('审查 JSON 含重复字段')
+        result[name] = value
+    return result
 
 
 def parse_review_json(text):
@@ -1426,12 +1436,12 @@ def parse_review_json(text):
     cleaned = (text or '').strip()
     cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', cleaned, flags=re.IGNORECASE).strip()
     try:
-        return json.loads(cleaned)
+        return json.loads(cleaned, object_pairs_hook=_unique_review_object)
     except json.JSONDecodeError:
         start, end = cleaned.find('{'), cleaned.rfind('}')
         if start < 0 or end <= start:
             raise
-        return json.loads(cleaned[start:end + 1])
+        return json.loads(cleaned[start:end + 1], object_pairs_hook=_unique_review_object)
 
 
 def repair_review_payload(
@@ -1442,11 +1452,14 @@ def repair_review_payload(
     issue_fields=(),
     retry_prompt=None,
     retry_images=None,
+    original_text=None,
 ):
     """把格式错误的审查响应转换一次，使其符合严格的审查 JSON 契约。"""
     raw_response = raw_response or ''
     original_retry_attempted = False
-    if retry_prompt and len(raw_response.strip()) < 32:
+    if len(raw_response) > 12000 and not retry_prompt:
+        return review_protocol_failure(context, '原响应超出格式修复范围，缺少原始证据')
+    if retry_prompt and (len(raw_response.strip()) < 32 or len(raw_response) > 12000 or retry_images):
         original_retry_attempted = True
         try:
             retried = call_llm_api(
@@ -1461,6 +1474,8 @@ def repair_review_payload(
                 structured_output=True,
             )
             review = parse_review_json(retried)
+            if retry_images:
+                return _validate_image_response(review, required=True, context=context)
             return validate_review_payload(
                 review,
                 required=True,
@@ -1470,13 +1485,13 @@ def repair_review_payload(
         except (PublishLLMUnavailable, json.JSONDecodeError, TypeError, ValueError) as exc:
             if getattr(exc, 'scope', None) == 'run':
                 raise
-            raw_response = retried if 'retried' in locals() else raw_response
+            return review_protocol_failure(context, '按原证据重审后仍未取得完整结论')
 
     prompt = f"""你只负责修复审查响应的输出格式，不得新增、删除或改变审查结论。
 
 原始审查响应：
 ```text
-{(raw_response or '')[:12000]}
+{raw_response}
 ```
 
 只输出一个 JSON 对象，不要输出代码围栏或解释：
@@ -1507,6 +1522,12 @@ def repair_review_payload(
                 structured_output=True,
             )
         review = parse_review_json(repaired)
+        if isinstance(review, dict) and review.get('passed') is True:
+            raise ValueError('格式转换不能独立签发通过')
+        if original_text is not None and isinstance(review, dict) and isinstance(review.get('issues'), list):
+            if any(isinstance(issue, dict) and _review_format_exemption(original_text, issue)
+                   for issue in review['issues']):
+                raise ValueError('格式修复后的误报排除须先用原文复审')
         return validate_review_payload(
             review,
             required=True,
@@ -1535,6 +1556,8 @@ def repair_review_payload(
                 structured_output=True,
             )
             review = parse_review_json(retried)
+            if retry_images:
+                return _validate_image_response(review, required=True, context=context)
             return validate_review_payload(
                 review,
                 required=True,
@@ -1577,6 +1600,29 @@ def _review_source_figure_context_quotes(source_text, originals):
 
 
 _PUBLICATION_IMAGE_NOTE_CACHE = {}
+
+
+def _daily_printed_locations(paper, figures):
+    """Only attach PDF numbers to a verified, versioned daily rendering."""
+    manifest = paper.get('analysisManifest') or {}
+    stage = (manifest.get('stages') or {}).get('apiReaderArticle') or {}
+    proof = paper.get('freshRewriteProvenance')
+    if (not figures or not isinstance(proof, dict)
+            or stage.get('evidenceSelectionVersion') != 'complete-source-rows-v2'
+            or not any(str(item.get('url', '')).startswith('https://arxiv.org/html/') for item in figures)):
+        return []
+    run = proof.get('runId')
+    if (not isinstance(run, str) or not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run)
+            or proof != manifest.get('freshRewriteProvenance')):
+        raise PublishDataValidationError('原图编号缺少当前封存身份')
+    identifier = _daily_fresh_normalized_paper_id(paper)
+    directory = DAILY_FRESH_SOURCE_RUNS_DIR / run / 'sources' / identifier / 'generation-000001'
+    raw = _daily_fresh_read_private_file(directory / 'source-manifest.json', '原图编号清单', 4 * 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != proof.get('sourceManifestSha256'):
+        raise PublishDataValidationError('原图编号清单与封存身份不符')
+    from reader_figure_correspondence import sealed_locations
+    pdf = _daily_fresh_read_private_file(directory / 'source.pdf', '原图编号 PDF', 512 * 1024 * 1024)
+    return sealed_locations(figures, pdf, json.loads(raw)['pdf']['responseSha256'])
 
 
 def _review_source_figure_semantics_note(paper, *, include_page_view_targets=True):
@@ -1636,7 +1682,7 @@ def _review_source_figure_semantics_note(paper, *, include_page_view_targets=Tru
             or artifacts.get('payloadSha256') != stage.get('structuredArtifactsSha256')):
         raise PublishDataValidationError('审查原图编号说明与封存来源 SHA 不一致。')
     if artifacts.get('parserVersion') not in {
-        'arxiv-html-dom-v4', 'arxiv-html-dom-v5', 'arxiv-html-dom-v6', 'arxiv-html-dom-v7',
+        'arxiv-html-dom-v4', 'arxiv-html-dom-v5', 'arxiv-html-dom-v6', 'arxiv-html-dom-v7', 'arxiv-html-dom-v8',
         'pdf-layout-dom-v1', 'pdf-layout-dom-v2',
     }:
         return ''  # Conference/unknown inventories do not claim this DOM numbering convention.
@@ -1678,6 +1724,11 @@ def _review_source_figure_semantics_note(paper, *, include_page_view_targets=Tru
         verified_originals.append(original)
     source_quotes = _review_source_figure_context_quotes(text_bytes.decode('utf-8'), verified_originals)
     publication_note = ''
+    locations = _daily_printed_locations(paper, figures)
+    if locations:
+        publication_note = ('\n图号对应记录只核对图注，不证明像素内容。只有唯一匹配才附 PDF 页和印刷号。'
+                            '极值判断须核对子图、曲线、比较条件和单位，无可见像素时不能确认趋势。\n'
+                            + json.dumps(locations, ensure_ascii=False) + '\n')
 
     def _publication_page_note(derived):
         binding = (derived.get('pageAssetBindingRewrite')
@@ -1751,7 +1802,7 @@ def _review_source_figure_semantics_note(paper, *, include_page_view_targets=Tru
     return (
         '【已核验原图的编号与图注归属】审查摘要的“图片 K”及任务位置“图 K/M”只表示文章中的图片位置。'
         '正文“论文图 N”是封存来源最外层 figure DOM 条目序号，不是博客连续自编号；'
-        '所选源条目可以跳号，也可以按讲解顺序重排。“原论文 Figure/Fig. M”才是原文印刷标签。'
+        '所选源条目可以跳号，也可以按讲解顺序重排。HTML 标签与 PDF 印刷号可能不同，未单独核对时不能据网页标签推定印刷号。'
         '不得仅因这三套编号不同、不连续或非递增而判错，不得仅从 URL 文件名推定印刷图号。'
         '同一论文可能有多张都称为流程图的图片，须以当前图片对应的作者图注、像素和直接指向该图的原文一起确认；'
         '不能把另一张图的流程描述或图号套到当前图。声称原文存在具体语句时，必须核对其逐字出现在所给来源中，不得编造引文。'
@@ -1783,6 +1834,24 @@ def _strip_machine_frontmatter_for_llm_review(chunk_text):
 
 
 def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1', *, source_figure_note=''):
+    def review():
+        return _review_chunk_body(content, title, required, chunk_label, source_figure_note=source_figure_note)
+    if _UNIT_EVIDENCE.get() is not None:
+        return review()
+    inputs = {'content': _strip_machine_frontmatter_for_llm_review(content),
+              'title': title, 'chunkLabel': chunk_label, 'sourceFigureNote': source_figure_note}
+    with review_trace.unit('text', inputs) as trace:
+        evidence = {}
+        token = _UNIT_EVIDENCE.set(evidence)
+        try:
+            result = review()
+            review_trace.finish(trace, *result[:2], evidence)
+            return result
+        finally:
+            _UNIT_EVIDENCE.reset(token)
+
+
+def _review_chunk_body(content, title, required, chunk_label, *, source_figure_note):
     """审查一篇文章里一个有长度上限的分块（静态前缀置顶以提升 KV 缓存，聚焦语义自洽与真实渲染错误）。"""
     title = plain_title_for_publish(title) if title else title
     source_note_block = f"{source_figure_note}\n\n" if source_figure_note else ""
@@ -1793,12 +1862,13 @@ def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1',
 
 ### 一、语义自洽与事实逻辑（核心重点）
 1. **表文极值与指标方向自洽**：若正文紧邻 Markdown 表格声称某方法/数值为“最优/最佳/最高/最低/第一/SOTA”，逐格核对该数值与同表同列其他方法行及指标方向（`↑` 越高越好、`↓` 越低越好）是否矛盾；若存在更优值或方向颠倒，报告 `type="content"`, `severity="error"`。
-2. **跨栏目一致性**：若本分块同时包含核心摘要、长文正文、实现规格卡或开源详情，检查是否存在明显自相矛盾：
+2. **比较条件**：逐项核对起点和终点所属原行、模型组件、增量方向、百分点与相对变化分母。区分错误次数、占全部编辑的比例和词错误率。核对“全部”是否有例外，配对差区间跨零不能声称差异显著。缺少原表时不猜测原文，具体列出待核证据。
+3. **跨栏目一致性**：若本分块同时包含核心摘要、长文正文、实现规格卡或开源详情，检查是否存在明显自相矛盾：
    - 同一指标数值/量纲冲突（如小数 `0.85` 与百分制 `85%` 混写、正负号冲突）；
    - 同一指标或术语译名冲突（如同一指标前称精确率后称准确率、`logit` 误译为“对数值”）；
    - 开源状态冲突（如开源详情标明未公开代码却在正文/规格卡宣称已开源完整代码）；
    - 深读导览指向了已退役的旧栏目名（如“毒舌点评”“通俗总结”）或明确指向了文中不存在的具体图号、表号、章节编号。
-3. **内容完整性与中文栏目**：检查是否有乱码、整段重复、段落错位。`论文评价`（兼容旧标题 `毒舌点评`）必须以简体中文为主；若整段主要是英文，报 `error` 并要求按原意改写为中文。
+4. **内容完整性与中文栏目**：检查是否有乱码、整段重复、段落错位。`论文评价`（兼容旧标题 `毒舌点评`）必须以简体中文为主；若整段主要是英文，报 `error` 并要求按原意改写为中文。
 
 ### 二、Hugo 真实渲染阻断错误
 4. **未转义 HTML-like 标签**：检查 `<S>`、`<E>`、`<Sigmoid>`、`<B†>`、`<s>`、`<e>` 等尖括号文本标记是否**未被反引号包裹**而被 Hugo 误解析为 HTML 标签。普通英文名词/数据集名（如 Lakh MIDI、MELD）及已用反引号包裹的 `` `<S>` `` 不是错误。
@@ -1890,6 +1960,8 @@ def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1',
             cleaned = cleaned[:-3]
         cleaned = cleaned.strip()
         review = parse_review_json(cleaned)
+        if isinstance(review, dict) and _UNIT_EVIDENCE.get() is not None:
+            _UNIT_EVIDENCE.get()['originalPassed'] = review.get('passed') is True
         passed, issues = validate_review_payload(
             review,
             required=required,
@@ -1905,6 +1977,8 @@ def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1',
         # 自动应用可修复的问题
         fixed_content = apply_llm_fixes(content, issues)
         return passed, issues, fixed_content
+    except DuplicateReviewField as exc:
+        return (*review_protocol_failure(review_context, str(exc)), content)
     except (json.JSONDecodeError, TypeError, ValueError):
         # 如果 JSON 解析失败，尝试从文本中提取问题
         print(f"  ⚠️  LLM review 返回非 JSON 格式，尝试文本解析")
@@ -1914,6 +1988,7 @@ def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1',
                 f"LLM 文本 review: {title}",
                 issue_fields=('type', 'auto_fixable', 'fix_instruction'),
                 retry_prompt=prompt,
+                original_text=content,
             )
             issues = filter_false_positive_review_issues(content, issues)
             if passed is False and not issues:
@@ -1933,15 +2008,21 @@ def _llm_review_post_chunk(content, title="", required=False, chunk_label='1/1',
         return True, [], content
 
 
+def review_chunk_contexts(chunks, source_note=''):
+    from publication_review_context import contexts
+    return ['\n'.join(filter(None, (source_note, note))) for note in contexts(chunks)]
+
+
 def llm_review_post(content, title="", required=False, *, paper=None):
     """审查文章的所有分块，返回合并后的问题与修正建议。"""
     chunks = split_review_content(content, get_blog_review_chunk_chars())
-    source_figure_note = _review_source_figure_semantics_note(paper)
+    chunk_notes = review_chunk_contexts(chunks, _review_source_figure_semantics_note(paper))
     all_issues = []
     passed = True
     chunk_results = [None] * len(chunks)
 
     def review_chunk(index):
+        source_figure_note = chunk_notes[index]
         label = f'{index + 1}/{len(chunks)}'
         review_view = _strip_machine_frontmatter_for_llm_review(chunks[index])
         passed, issues = review_cached_unit(
@@ -2426,6 +2507,33 @@ def _publication_figure_note_for_url(paper, url):
     return _PUBLICATION_IMAGE_NOTE_CACHE.get((paper_id, url), '')
 
 
+def _validate_image_response(review, *, required, context):
+    passed, issues = validate_review_payload(review, required=required, context=context)
+    # 不抹去既有内容拒稿。不完整的观察不能签发新的通过。
+    if not required or not passed:
+        return passed, issues
+    observation = review.get('figureObservation')
+    fields = ('chartType', 'axesAndScale', 'errorBarsAndUnits')
+    if not isinstance(observation, dict) or not all(
+            isinstance(observation.get(f), str) and observation[f].strip() for f in fields):
+        return review_protocol_failure(context, '缺少图类、坐标刻度或误差与单位观察')
+    legend, facts = observation.get('legendSeries'), observation.get('keyVisualFacts')
+    if (not isinstance(legend, list) or not legend or not isinstance(facts, list)
+            or not 2 <= len(facts) <= 5
+            or any(not isinstance(x, str) or not x.strip() for x in legend + facts)
+            or len({x.strip() for x in facts}) != len(facts)):
+        return review_protocol_failure(context, '须明确图例状态并列出 2–5 条互异的像素事实')
+    readings = [*legend, *facts, *(observation[field] for field in fields)]
+    if any(re.fullmatch(r'(?:图表类型|第一条可见事实|第二条不同的可见事实|未知|null|none|[-?？]+)',
+                        item.strip(), re.I) for item in readings):
+        return review_protocol_failure(context, '图像观察仍含占位符，须按原图确认')
+    if re.search(r'不可辨|无法辨|看不清|难以辨认|无法识别|无法判断', ' '.join(readings)):
+        return review_protocol_failure(context, '像素或图例不可辨，不能据此签发通过')
+    if _UNIT_EVIDENCE.get() is not None:
+        _UNIT_EVIDENCE.get()['figureObservation'] = observation
+    return passed, issues
+
+
 def multimodal_review_images(
     content,
     title="",
@@ -2576,18 +2684,26 @@ def multimodal_review_images(
                             continue
                 except Exception:
                     pass
-            # 仅对“已在同批独立论文页以 0-warning 纯净通过且像素哈希严格一致”的非封面预览图免除汇总页重复 LLM 调用；
+            # 旧缓存仅有像素摘要，不能证明新页面的图注与上下文。
             # 只要论文页出现过任何 warning/error（如 2611.31735 图 3）或像素不一致，仍强制重新审查。
-            if (verified_paper_images and not cover_expectation and payload_sha
-                    and verified_paper_images.get(url) == payload_sha):
+            context_sha = _stable_json_sha256({
+                'kind': 'image-context-v2', 'payload': payload_sha, 'url': url, 'alt': alt,
+                'nearby': nearby, 'table': table_note, 'publication': publication_note,
+                'source': source_figure_note, 'title': title, 'position': match_index + 1,
+            }) if payload_sha else ''
+            if (verified_paper_images and not cover_expectation and context_sha
+                    and verified_paper_images.get(url) == context_sha):
+                with review_trace.unit('image', {'contextSha256': context_sha}) as reused:
+                    review_trace.finish(reused, True, [], {'contextSha256': context_sha,
+                                        'pagePosition': match_index + 1}, cached=True)
                 reused_clean_count += 1
                 continue
             # 让提示词元数据和附带的字节走同一条追加路径。
             # 下载失败不能让后面的图片顶到前面图片的上下文上。
             image_payloads.append(image_payload)
-            image_meta.append((url, payload_sha, bool(cover_expectation)))
+            image_meta.append((url, context_sha, bool(cover_expectation), match_index + 1))
             img_summary.append(
-                f"- 图片 {len(img_summary) + 1} | alt: `{alt}` | 来源: {url[:500]}\n"
+                f"- 图片 {match_index + 1} | alt: `{alt}` | 来源: {url[:500]}\n"
                 f"{publication_note}  正文附近上下文：\n```markdown\n{nearby}\n```{table_note}{cover_expectation}"
             )
 
@@ -2617,7 +2733,7 @@ def multimodal_review_images(
 在做出任何通过/失败判断之前，先客观记录本图实际像素内容：
 1. `chartType`：图类型（架构/流程图、折线图、柱状图、热力图/语谱图、波形图等）。
 2. `axesAndScale`：逐一读取横纵坐标轴名称、刻度区间与单位，**明确核查是否为对数轴（log scale）、双纵轴（dual y-axis）或截断坐标轴**（非坐标系图写“无坐标轴”）。
-3. `legendSeries`：判断曲线或柱形的归属前，逐一核对本图图例的线型、标记、颜色与坐标分组（含实心/斜纹填充含义），不要凭颜色印象互换图例，也不要混淆大小写标签或相邻分组。
+3. `legendSeries`：没有图例时列出“无图例”，图例看不清时列出“图例不可辨”。判断曲线或柱形的归属前，逐一核对本图图例的线型、标记、颜色与坐标分组（含实心/斜纹填充含义），不要凭颜色印象互换图例，也不要混淆大小写标签或相邻分组。
 4. `errorBarsAndUnits`：核查误差棒/置信区间；柱顶数字可能是样本计数，纵轴可能是比例，须按本图实际图注、坐标轴和分组语义区分，不能直接把计数当百分比或假定所有组共用分母。
 5. `keyVisualFacts`：列出 2–5 条从像素直接辨认的客观趋势或结构连接；像素或图例不足以辨认时明确写“像素不可辨认”，读图只能近似判断时不声称精确数值。
 
@@ -2641,7 +2757,7 @@ def multimodal_review_images(
     "axesAndScale": "坐标轴、单位与是否对数/双轴",
     "legendSeries": ["图例项与视觉样式对应"],
     "errorBarsAndUnits": "误差棒/置信区间/计数与比例说明",
-    "keyVisualFacts": ["从像素直接观察到的客观事实"]
+    "keyVisualFacts": ["第一条可见事实", "第二条不同的可见事实"]
   }},
   "passed": true/false,
   "issues": [
@@ -2685,11 +2801,9 @@ def multimodal_review_images(
                 cleaned = cleaned[:-3]
             cleaned = cleaned.strip()
             review = parse_review_json(cleaned)
-            return validate_review_payload(
-                review,
-                required=required,
-                context=context,
-            )
+            return _validate_image_response(review, required=required, context=context)
+        except DuplicateReviewField as exc:
+            return review_protocol_failure(context, str(exc))
         except (json.JSONDecodeError, TypeError, ValueError):
             fallback = cleaned.strip()
             if required:
@@ -2720,10 +2834,12 @@ def multimodal_review_images(
         if image_meta[index - 1][2]:
             batch_prompt = batch_prompt + cover_guidance_suffix
         return review_cached_unit(
-            'image', {'prompt': batch_prompt, 'images': [image_payload], 'required': required},
+            'image', {'prompt': batch_prompt, 'images': [image_payload], 'required': required,
+                      'location': {'pagePosition': image_meta[index - 1][3],
+                                   'contextSha256': image_meta[index - 1][1]}},
             lambda: review_image_batch(
                 batch_prompt, [image_payload],
-                f"多模态图片 review: {title} [图 {index}/{len(image_payloads)}]",
+                f"多模态图片 review: {title} [图 {image_meta[index - 1][3]}/{len(image_matches)}] [请求 {index}/{len(image_payloads)}]",
             ),
         )
     units = list(enumerate(zip(img_summary, image_payloads), 1))
@@ -2735,7 +2851,7 @@ def multimodal_review_images(
         results = [review_one_image(unit) for unit in units]
     passed_all = not crop_issues
     all_issues = list(load_issues) + list(crop_issues)
-    for (passed, issues), (img_url, img_sha, is_cover) in zip(results, image_meta):
+    for (passed, issues), (img_url, img_sha, is_cover, _position) in zip(results, image_meta):
         passed_all = passed_all and passed
         all_issues.extend(issues)
         if (passed_image_registry is not None and passed and not issues
@@ -4289,6 +4405,8 @@ def build_researcher_workbench_bundle(
         'oneSentenceThesis': one_sentence,
         'abstractSha256': abstract_sha,
         'identity': identity,
+        **({'versionManifestSha256': paper['freshRewriteProvenance']['sourceManifestSha256']}
+           if _verified_publication_version(paper) else {}),
         'authors': authors,
         'primaryTask': primary_task,
         'primaryMethod': primary_method,
@@ -4507,6 +4625,8 @@ def _researcher_workbench_frontmatter(bundle):
             f'paper_digest_arxiv_abs_url: {json.dumps(identity["absUrl"], ensure_ascii=False)}\n'
             f'paper_digest_arxiv_pdf_url: {json.dumps(identity["pdfUrl"], ensure_ascii=False)}\n'
         )
+    if 'versionManifestSha256' in bundle:
+        identity_frontmatter += f'paper_digest_version_manifest_sha256: "{bundle["versionManifestSha256"]}"\n'
     tag_metadata = bundle.get('tagMetadata')
     tag_frontmatter = ''
     if tag_metadata:
@@ -4595,6 +4715,8 @@ def _validate_researcher_workbench_frontmatter(frontmatter, paper, date_str):
                           ('contract', 'schema_fingerprint', 'selection_contract', 'registry_version',
                            'registry_sha256', 'concepts', 'scope'))
     if frontmatter.get('paper_digest_workbench_contract') is None:
+        if isinstance(paper, dict) and _verified_publication_version(paper):
+            raise PublishDataValidationError('已核版号缺少引用附件声明')
         return True
     workbench_header={'contract':frontmatter.get('paper_digest_workbench_contract')}
     if 'paper_digest_workbench_schema_fingerprint' in frontmatter:
@@ -4639,6 +4761,10 @@ def _validate_researcher_workbench_frontmatter(frontmatter, paper, date_str):
         'paper_digest_sidecars': bundle['sidecarRecords'],
         'description': bundle['oneSentenceThesis'],
     }
+    if 'versionManifestSha256' in bundle or 'paper_digest_version_manifest_sha256' in frontmatter:
+        if not bundle.get('versionManifestSha256'):
+            raise PublishDataValidationError('页面版本凭证没有对应的已验来源')
+        expected['paper_digest_version_manifest_sha256'] = bundle['versionManifestSha256']
     if 'schemaFingerprint' in bundle:
         expected['paper_digest_workbench_schema_fingerprint'] = bundle['schemaFingerprint']
     requires_reader_sections = (
@@ -5520,10 +5646,8 @@ def render_verified_reader_resources(resources, *, paper=None):
                         )
                         sample_probe = matched_probe.get('sampleProbe') if isinstance(matched_probe.get('sampleProbe'), dict) else {}
                         if sample_count > 0:
-                            if sample_probe.get('audioSamplesReachable') is True:
-                                demo_notes.append(f'含 {sample_count} 条试听样本（已验证可访问）')
-                            else:
-                                demo_notes.append(f'检测到 {sample_count} 条试听样本')
+                            from resource_publication import sample_scope
+                            demo_notes.append(sample_scope(sample_count, sample_probe))
                         if matched_probe.get('hasBaselineComparison') is True:
                             demo_notes.append('含基线对比表')
                         space_statuses = matched_probe.get('spaceStatuses') if isinstance(matched_probe.get('spaceStatuses'), list) else []
@@ -5991,11 +6115,13 @@ def normalize_digest_index_preserving_decision_blocks(markdown):
     return ''.join(output)
 
 
-def build_index_context_line(parsed_analysis, aurl=''):
+def build_index_context_line(parsed_analysis, aurl='', *, paper=None):
     """在评分行下面渲染不重复的排名与来源元数据。"""
     bits = []
     if isinstance(parsed_analysis, dict) and parsed_analysis.get('rankBucket'):
-        bits.append(f'排名：{parsed_analysis["rankBucket"]}')
+        from paper_reader_presentation import public_score_band
+        band = public_score_band(parsed_analysis, paper)
+        bits.append(f'固定评分档：{band}' if band else f'排名：{parsed_analysis["rankBucket"]}')
     if isinstance(parsed_analysis, dict) and parsed_analysis.get('documentType'):
         bits.append(f'文档类型：{parsed_analysis["documentType"]}')
     if aurl:
@@ -6234,6 +6360,13 @@ def _paper_resource_badges(paper, parsed_analysis=None, api_reader=None):
         for item in resources:
             if not isinstance(item, dict) or item.get('availability') != 'available':
                 continue
+            from resource_publication import artifact_status
+            stages = (paper.get('analysisManifest') or {}).get('stages') or {}
+            evidence = artifact_status(item, stages.get('demoLinkScan') or {})
+            if evidence in ('placeholder', 'restricted'):
+                continue
+            if (stages.get('scoringAudit') or {}).get('stabilityResolution', {}).get('history') and evidence == 'unknown':
+                continue
             rtype = item.get('type')
             if rtype == 'code':
                 has_code = True
@@ -6424,7 +6557,9 @@ def _render_daily_spotlight(scored, date_str, paper_slugs):
     slug = paper_slugs.get(p.get('arxivId', ''), '')
     disp_title, _ = _index_paper_display_title(p, parsed, date_str, max_chars=48)
     ref = f'[{disp_title}]({BASE_PATH}/posts/{date_str}-{slug})' if slug else disp_title
-    rank_bucket = parsed.get('rankBucket', '') or ''
+    from paper_reader_presentation import public_score_band
+    band = public_score_band(parsed, p)
+    rank_bucket = f'固定评分档 {band}' if band else parsed.get('rankBucket', '') or ''
     doc_type = parsed.get('documentType', '') or ''
     meta_bits = [bit for bit in (rank_bucket, doc_type) if bit]
     sel = build_flat_tag_compat_metadata(parsed)
@@ -6565,12 +6700,16 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
 ### 📊 论文评分排行榜（{len(scored)} 篇，按分数降序）
 
 """
+    if any((((p.get('analysisManifest') or {}).get('stages') or {}).get('scoringAudit') or {})
+           .get('stabilityResolution', {}).get('history') for _, p, _ in scored):
+        md += '本批按总分排序，同分按论文编号展示。固定评分档不表示样本百分位。阅读分级另按 7 分和 8 分划分。\n\n'
     md += "| 排名 | 论文 | 中文导览 | 总分 | 分档 | 文档类型 | 最上级任务 | 资源 |\n|------|------|----------|------|------|----------|------------|------|\n"
     for i, (score, p, parsed_analysis) in enumerate(scored):
         m = format_medal(i)
         title = p.get('title', 'Unknown')
         slug = paper_slugs.get(p.get('arxivId', ''), '')
-        rank_bucket = parsed_analysis.get('rankBucket', '') or '-'
+        from paper_reader_presentation import public_score_band
+        rank_bucket = public_score_band(parsed_analysis, p) or parsed_analysis.get('rankBucket', '') or '-'
         document_type = parsed_analysis.get('documentType', '') or '-'
         primary_task = parsed_analysis.get('primaryTaskTag', '') or '-'
         selection = build_flat_tag_compat_metadata(parsed_analysis)
@@ -6645,7 +6784,7 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
         if score_line:
             md += f"评分：{score_line}\n\n"
 
-        context_line = build_index_context_line(parsed_analysis, aurl)
+        context_line = build_index_context_line(parsed_analysis, aurl, paper=p)
         if context_line:
             md += f"{context_line}\n\n"
         md += _historical_source_notice(p)
@@ -6709,7 +6848,7 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
             md += f"> 英文题目：*{english_title}*\n\n"
         md += render_paper_tag_hierarchy(parsed_analysis)
         md += '评分：N/A（分析未提供可验证的八维评分）\n\n'
-        context_line = build_index_context_line(parsed_analysis, aurl)
+        context_line = build_index_context_line(parsed_analysis, aurl, paper=p)
         if context_line:
             md += f"{context_line}\n\n"
         md += _historical_source_notice(p)
@@ -7514,9 +7653,7 @@ def _normalize_api_reader_display_artifacts(value, explicit_cells=True):
     """合并数值一致的明确 TeX 显示副本，以及连续重复的加粗说明标题。"""
     value = _normalize_api_reader_explicit_symbol_projection(value) if explicit_cells else str(value or '')
     # LaTeXML 的 PDF 目标锚点不是可排版数学；KaTeX 遇到它会退回 math-fallback。
-    value = re.sub(
-        r'\\smash\{\\raise\s+[0-9.]+pt\\hbox\{\\pdfdest\s+name\{[^{}]*\}\s*xyz\}\}',
-        '', value)
+    value = blog_formula_tex_display.project_layout(value)
     if explicit_cells:
         # 只接受完整表格格值，保留百分比尾注及全部脚注；不猜裸重复或续式。
         def fraction_projection(match):
@@ -8987,6 +9124,10 @@ def _api_reader_payload_uncached(paper):
                 raise PublishDataValidationError('PDF 整页派生图片必须对应唯一正文图片节点。')
             rendered_article = rendered_article.replace(image_line, image_line + '\n\n> **图片来源：** '
                 + asset['derivedAssetProof']['displayLabel'], 1)
+    locations = _daily_printed_locations(paper, figures)
+    if locations:
+        from reader_figure_correspondence import project_direct_labels
+        rendered_article = project_direct_labels(rendered_article, figures, locations)
     rendered_article = _collapse_mathjax_double_write(rendered_article)
     if integrated:
         _assert_rendered_tables_have_no_bare_tex(rendered_article)
@@ -9354,7 +9495,7 @@ paper_digest_arxiv_id: "{normalize_arxiv_id(aid)}"
         if meta:
             metadata_block += f"{meta}\n\n"
         if reader_display_fields is not None:
-            metadata_block = (build_index_context_line(parsed_analysis, aurl) or '') + '\n\n'
+            metadata_block = (build_index_context_line(parsed_analysis, aurl, paper=paper) or '') + '\n\n'
 
         if parsed_analysis.get('authors') and not api_reader_record:
             metadata_block += f"\n### 👥 作者与机构\n\n{parsed_analysis['authors']}\n"
@@ -9915,6 +10056,58 @@ def _daily_source_run_stamp(run_id):
 _SOURCE_REFERENCE_REPLAY_CACHE = {}
 
 
+def _daily_publication_fact_pins(papers, date):
+    """只读分析端处置链，不能用页级通过或旧成功代替事实复核。"""
+    groups = {}
+    for paper in papers:
+        if not isinstance(paper, dict):
+            continue
+        if 'analysisFactReviewObligation' in paper:
+            raise PublishDataValidationError('当前来源绑定的事实反馈尚未完成')
+        proof = paper.get('freshRewriteProvenance')
+        if not isinstance(proof, dict):
+            continue
+        run_id = proof.get('runId')
+        if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', run_id):
+            raise PublishDataValidationError('无法定位事实反馈所属日更运行')
+        directory = DAILY_FRESH_SOURCE_RUNS_DIR / run_id
+        history = directory / 'fact-dispositions'
+        if history.is_symlink():
+            raise PublishDataValidationError('拒绝符号链接处置目录')
+        if not history.exists():
+            continue
+        if not history.is_dir():
+            raise PublishDataValidationError('事实处置目录无效')
+        groups.setdefault(directory, []).append(paper)
+    pins = {}
+    for directory, group in groups.items():
+        try:
+            raw = subprocess.run(
+                ['node', str(SHARED_SCRIPTS_DIR / 'publication-fact-status-cli.js')],
+                input=json.dumps({'runDir': str(directory.resolve()), 'papers': group, 'date': date},
+                                 ensure_ascii=False).encode(), capture_output=True, timeout=60, check=True,
+                env={'PATH': os.environ.get('PATH', '')})
+            rows = json.loads(raw.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            raise PublishDataValidationError('事实处置读取器失败，停止发布') from error
+        if not isinstance(rows, list) or len(rows) != len(group):
+            raise PublishDataValidationError('事实处置未覆盖论文集合')
+        for paper, row in zip(group, rows):
+            pid = _daily_fresh_normalized_paper_id(paper)
+            if (not isinstance(row, dict) or row.get('paperId') != pid or row.get('runId') != directory.name
+                    or row.get('blocked') is not False or row.get('status') not in ('verified', 'unrecorded')):
+                raise PublishDataValidationError(f'{pid} 事实处置尚未完成或与当前稿不一致')
+            if row['status'] == 'verified':
+                pins[pid] = {k: row[k] for k in ('runId', 'generation', 'feedbackSha256', 'sha256')}
+    return pins
+
+
+def _verify_push_fact_pins(date, receipt):
+    manifest = _load_json_object(generation_manifest_path(date), '生成清单')
+    if _daily_publication_fact_pins(manifest.get('publishedPapers') or [], date) != receipt.get('factPins', {}):
+        raise PublishDataValidationError('签发后事实处置发生变化，须重新审查')
+
+
 def validate_generation_input_source_reference(manifest, target_date, *, fresh=False):
     """在审查和推送之前，重放生成清单指定的确切输入文件。
 
@@ -9966,6 +10159,7 @@ def validate_generation_input_source_reference(manifest, target_date, *, fresh=F
         run_id = reference_payload.get('dailyFreshSourceRun', {}).get('runId')
     except (UnicodeError, json.JSONDecodeError, AttributeError):
         run_id = None
+    _daily_publication_fact_pins(manifest.get('publishedPapers') or [], target_date)
     run_stamp = _daily_source_run_stamp(run_id) if isinstance(run_id, str) else None
     if run_stamp is not None:
         replay_key = (str(source), reference['sha256'], int(reference['bytes']),
@@ -10201,10 +10395,63 @@ def _daily_fresh_historical_version(value, paper_id):
     return {**body, 'identitySha256': identity_sha}
 
 
+# 仅从已重放的四文件建立展示索引，不把候选编号改成封存版本。
+# 每次生成、审查、推送仍从输入文件重验，不把此索引当作发布证明。
+_VERIFIED_PUBLICATION_VERSIONS = {}
+
+
+def _publication_version_key(paper):
+    proof = paper.get('freshRewriteProvenance') or {}
+    if not isinstance(proof, dict) or not proof.get('runId'):
+        return None
+    return _stable_json_sha256([paper.get('arxivId'), proof, paper.get('sourceSha256')])
+
+
+def _verified_publication_version(paper):
+    return _VERIFIED_PUBLICATION_VERSIONS.get(_publication_version_key(paper))
+
+
+def _verify_publication_version(paper_id, candidate, runtime, manifest, pdf, paper):
+    if candidate is None and 'versionEvidence' not in runtime:
+        return None
+    if (not candidate or candidate != paper.get('arxivId') or 'versionEvidence' not in runtime):
+        raise PublishDataValidationError(f'{paper_id} 运行候选、分析和封存版号证据未闭合')
+    from daily_version_evidence import verify_bundle_version
+    try:
+        resolved = verify_bundle_version(paper_id, candidate, runtime, manifest, pdf)
+    except ValueError as exc:
+        raise PublishDataValidationError(f'{paper_id} 来源版本核验失败：{exc}') from exc
+    if not isinstance(resolved, str) or not re.fullmatch(re.escape(paper_id) + r'v[1-9][0-9]*', resolved):
+        raise PublishDataValidationError(f'{paper_id} 缺少已核实的来源版本')
+    return resolved
+
+
+def _publication_version_bindings(papers, records, date):
+    """只投影已重放的新版来源。旧格式无投影，不能据候选编号推断版号。"""
+    live = {row['path'] for row in records if not row.get('deleted')}
+    result = {}
+    for paper in papers:
+        resolved = _verified_publication_version(paper)
+        if not resolved:
+            continue
+        base = resolved.split('v')[0]
+        slug = paper_slug(paper.get('title', ''), paper['arxivId'])
+        page = f'content/posts/{date}-{slug}.md'
+        root = _researcher_sidecar_relative_root(date, base)
+        attachments = [str(root / name) for name in sorted(RESEARCHER_SIDECAR_FILENAMES)]
+        if page in result or page not in live or not set(attachments).issubset(live):
+            raise PublishDataValidationError(f'{base} 已核版号未绑定唯一单篇和完整引用附件')
+        result[page] = {'candidateId': paper['arxivId'], 'resolvedId': resolved,
+                        'sourceManifestSha256': paper['freshRewriteProvenance']['sourceManifestSha256'],
+                        'attachments': attachments}
+    return result
+
+
 def _workbench_source_identity(paper):
     identity = parse_publish_arxiv_identity(paper.get('arxivId'))
+    resolved = _verified_publication_version(paper)
     if 'sourceVersion' not in paper:
-        return identity
+        return parse_publish_arxiv_identity(resolved) if resolved else identity
     source_version = _daily_fresh_historical_version(paper['sourceVersion'], identity['baseId'])
     proof = paper.get('freshRewriteProvenance')
     manifest = paper.get('analysisManifest')
@@ -10218,7 +10465,7 @@ def _workbench_source_identity(paper):
 
 
 def _visible_arxiv_source_url(paper):
-    if 'sourceVersion' in paper:
+    if 'sourceVersion' in paper or _verified_publication_version(paper):
         return _workbench_source_identity(paper)['absUrl']
     arxiv_id = paper.get('arxivId', '')
     return f'https://arxiv.org/abs/{arxiv_id}' if arxiv_id else ''
@@ -10244,6 +10491,8 @@ def _daily_fresh_validate_runtime(runtime, manifest, text, paper_id):
     runtime_keys = _DAILY_FRESH_SOURCE_RUNTIME_KEYS | set(header) | (
         {'sourceVersion'} if isinstance(runtime, dict) and 'sourceVersion' in runtime else set()
     )
+    if isinstance(runtime, dict) and 'versionEvidence' in runtime:
+        runtime_keys = runtime_keys | {'versionEvidence'}
     if (
             not isinstance(runtime, dict) or set(runtime) != runtime_keys
             or runtime.get('paperId') != f'arxiv:{paper_id}'
@@ -10393,7 +10642,18 @@ def _daily_fresh_read_bundle_source_identity(run_dir, paper_id, proof, paper):
         paper_id, text_manifest['sourceId'],
     )
     _, pdf_source_id = _daily_fresh_official_url(pdf_manifest.get('url'), 'pdf', paper_id)
-    if pdf_source_id != paper_id:
+    candidate = _RUN_VERSION_EXPECTATIONS.get().get(paper_id)
+    if 'versionEvidence' in runtime and paper_id not in _RUN_VERSION_EXPECTATIONS.get():
+        # 单篇来源重放也须从所属运行取候选，禁止信任 runtime 自报。
+        _, owner = _daily_fresh_read_canonical_json(run_dir / 'run.json', 'run.json', 4 * 1024 * 1024)
+        if not is_daily_source_run(owner) or owner['runId'] != proof.get('runId'):
+            raise PublishDataValidationError(f'{paper_id} 无法确认版号证据所属运行')
+        candidate = owner['sourceExpectations'][paper_id].get('candidateId')
+    resolved = _verify_publication_version(paper_id, candidate, runtime, manifest, pdf, paper)
+    if resolved and 'sourceVersion' not in runtime:
+        if 'sourceVersion' in paper or 'sourceVersionIdentitySha256' in proof:
+            raise PublishDataValidationError(f'{paper_id} 直取指定版不得冒用历史回退证明')
+    elif pdf_source_id != paper_id:
         source_version = _daily_fresh_historical_version(runtime.get('sourceVersion'), paper_id)
         if (source_version['selectedSourceId'] != pdf_source_id
                 or text_manifest['source'] != 'pdf' or text_manifest['sourceId'] != pdf_source_id
@@ -10438,6 +10698,8 @@ def _daily_fresh_read_bundle_source_identity(run_dir, paper_id, proof, paper):
             ('source-runtime.json', runtime_bytes, 64 * 1024 * 1024),
             ('source-manifest.json', manifest_bytes, 1024 * 1024),
         ))}
+    if resolved:
+        _VERIFIED_PUBLICATION_VERSIONS[_publication_version_key(paper)] = resolved
     return files, {**details, 'title': runtime.get('title'), 'sourceVersion': runtime.get('sourceVersion')}
 
 
@@ -10972,6 +11234,9 @@ def _daily_publication_table_source_scope(operation):
             _DAILY_PUBLICATION_SOURCE_OPERATIONS.pop(operation, None)
 
 
+_RUN_VERSION_EXPECTATIONS = contextvars.ContextVar('daily_version_expectations', default={})
+
+
 @_with_reader_author_replay_batch
 def validate_daily_fresh_sources_for_publish(data_file, target_date):
     """在生成、审查和推送之前，重放每一次声称的每日来源生成。
@@ -11026,10 +11291,11 @@ def validate_daily_fresh_sources_for_publish(data_file, target_date):
     expected_ids = sorted(_daily_fresh_normalized_paper_id(paper) for paper in papers)
     if len(expected_ids) != len(set(expected_ids)):
         raise PublishDataValidationError('daily sealed source 发布输入包含重复 arXiv ID')
-    source_expectations = {
-        paper_id: bundle_expectation(1, original='version' in reference)
-        for paper_id in expected_ids
-    }
+    from daily_source_format import expected_bundles
+    try:
+        source_expectations = expected_bundles(run, expected_ids, original='version' in reference)
+    except ValueError as exc:
+        raise PublishDataValidationError('daily sealed source 版本预期无效') from exc
     expected_set_sha = _daily_fresh_sha256(_daily_fresh_compact_json_bytes(
         _daily_fresh_canonical({
             'batchDate': reference['batchDate'], 'batchId': reference['batchId'],
@@ -11049,6 +11315,7 @@ def validate_daily_fresh_sources_for_publish(data_file, target_date):
             or run.get('sourceSetSha256') != expected_set_sha
     ):
         raise PublishDataValidationError('daily sealed source run 未精确覆盖发布输入论文集合')
+    _daily_publication_fact_pins(papers, target_date)
     records = {}
     paper_ids = [_daily_fresh_normalized_paper_id(p) for p in papers]
 
@@ -11064,8 +11331,15 @@ def validate_daily_fresh_sources_for_publish(data_file, target_date):
                 ))
         ):
             raise PublishDataValidationError(f'{paper_id} 缺少精确 daily sealed fresh provenance')
-        return {'paper': copy.deepcopy(paper),
-                'source': _daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)}
+        expectation = source_expectations[paper_id]
+        if 'candidateId' in expectation and paper.get('arxivId') != expectation['candidateId']:
+            raise PublishDataValidationError(f'{paper_id} 正式分析与入选版本不一致')
+        token = _RUN_VERSION_EXPECTATIONS.set({paper_id: expectation.get('candidateId')})
+        try:
+            return {'paper': copy.deepcopy(paper),
+                    'source': _daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)}
+        finally:
+            _RUN_VERSION_EXPECTATIONS.reset(token)
 
     # 每篇一次 Node 冷重放（约 1.3 秒），66 篇串行约 88 秒；这是纯子进程等待，
     # 按 8 路并行跑，结果仍按原顺序写回 records，逐篇校验逻辑一字未改。
@@ -11163,7 +11437,7 @@ def _review_single_paper(args):
                 page_artifact['sha256'], blocking_details)
 
     # 2. LLM 文本审查
-    with review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
+    with review_trace.collect() as text_trace, review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
         llm_passed, llm_issues, llm_fixed_content = llm_review_post(content, title, required=require_llm, paper=paper)
     if llm_passed is False and count_blocking_review_issues(llm_issues) == 0:
         llm_issues = list(llm_issues or []) + [{
@@ -11190,7 +11464,7 @@ def _review_single_paper(args):
 
     # 3. 多模态图片审查
     clean_passed_images = {}
-    with review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
+    with review_trace.collect() as image_trace, review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
         # 单页内图片默认串行，实测每页约 3.9 张、每张 p50 14.3 秒，是论文页审查
         # 的主要耗时。论文页之间已按 PD_BLOG_REVIEW_CONCURRENCY 并行，这里只把
         # 单页内图片提到 2 路，避免页面并发 × 图片并发叠乘后撞限流。
@@ -11227,7 +11501,7 @@ def _review_single_paper(args):
     return (
         os.path.realpath(paper_file), title, fixed_count, blocking_count,
         advisory_count, lines, failure_kind, reviewed_sha256,
-        blocking_details, clean_passed_images,
+        blocking_details, clean_passed_images, review_trace.summary(text_trace + image_trace),
     )
 
 
@@ -11404,6 +11678,8 @@ def review_all_posts(
                     'imageReviewMode': current_image_review_mode(),
                     'issues': result[8] if len(result) > 8 else [],
                 }
+                if len(result) > 10:
+                    entry['reviewEvidence'] = result[10]
                 if blocking_count == 0 and clean_passed_images:
                     entry['cleanPassedImages'] = clean_passed_images
                 file_results[path] = entry
@@ -11459,7 +11735,7 @@ def review_all_posts(
                     return total_fixed, total_blocking_issues, file_results
                 return total_fixed, total_blocking_issues
             try:
-                with review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
+                with review_trace.collect() as text_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
                     llm_passed, llm_issues, llm_fixed_content = llm_review_post(content, "汇总页", required=require_llm)
             except PublishLLMUnavailable as exc:
                 print(f"    ⚠️ 汇总页文本审查不可用（{type(exc).__name__}），保留为可重试失败: {exc}")
@@ -11505,7 +11781,7 @@ def review_all_posts(
             # 汇总页同样可能包含论文图片，必须经过与独立论文页一致的多模态审查；
             # 已在同批独立论文页以 0-warning 纯净通过且像素一致的预览图可复用免重审。
             try:
-                with review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
+                with review_trace.collect() as image_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
                     index_img_kwargs = {
                         'required': require_llm,
                         # 汇总页的图片单元仍沿用 1–5 的上限：论文页已按
@@ -11579,6 +11855,7 @@ def review_all_posts(
                     list(remaining_code_issues) + list(llm_issues) + list(img_issues)
                 ),
                 'reviewedSha256': index_reviewed_sha256,
+                'reviewEvidence': review_trace.summary(text_trace + image_trace),
                 'imageReviewMode': current_image_review_mode(),
                 'issues': list(llm_issues) + list(img_issues),
             }
@@ -11674,11 +11951,7 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             tex = re.sub(r'\{\s+(?=\d)', '{', tex)
             tex = re.sub(r'\{\s+(?=[,;])', '{', tex)
             # KaTeX 丢弃不可见的 \hskip/\vskip，源公式与渲染注解只差这个空位。
-            tex = re.sub(
-                r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
-                r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
-                ' ', tex,
-            )
+            tex = blog_formula_tex_display.project_layout(tex, spacing=True)
             tex = re.sub(r'\s+', ' ', tex).strip()
             return tex
         canonical_rendered_counts = Counter(
@@ -11711,21 +11984,8 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
                 ssr_count = canonical_rendered_counts[
                     _canonical_display_tex(html.unescape(unescaped_shortcode_block[2:-2]))
                 ]
-            # 站点渲染器对 KaTeX 不支持的纯排版命令（`\vskip`/`\hskip`）做显示期
-            # 修复：只在严格渲染失败时去掉这些不可见命令，公式其余字节不变。
-            # 页面上不存在这些命令不算丢公式；但仍要求修复后的同一条 TeX 恰好
-            # 出现一次（两条公式修复后相同仍会被拒绝）。
-            layout_healed_block = re.sub(
-                r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
-                r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
-                ' ', rendered_block,
-            )
-            healed_count = 0
-            if layout_healed_block != rendered_block \
-                    and layout_healed_block.startswith(r'\[') \
-                    and layout_healed_block.endswith(r'\]'):
-                healed_count = rendered_display_counts[layout_healed_block[2:-2]]
-            if raw_count + ssr_count + healed_count != 1:
+            # SSR 规范化已包含布局投影，同一渲染节点只能计数一次。
+            if raw_count + ssr_count != 1:
                 issues.append(
                     f'{label} API reader v4 第 {formula_index} 个展示公式未在 Hugo HTML '
                     '中原样且唯一保留'
@@ -11757,6 +12017,17 @@ def build_final_page_artifact(path, paper=None):
         'apiReaderIssue': _api_reader_page_binding_issue(content, paper),
         'indexQualityIssue': validate_digest_index_reader_quality(content),
     }
+
+
+def _validate_pinned_body_links(body, resolved, filename):
+    links = re.findall(r'\[arXiv 原文\]\(([^)]+)\)', body)
+    if not links or set(links) != {f'https://arxiv.org/abs/{resolved}'}:
+        raise PublishDataValidationError(f'{filename} 正文原文链接与封存版本不一致')
+    base = resolved.split('v')[0]
+    for kind, target in re.findall(
+            r'https://arxiv\.org/(abs|pdf|html)/(' + re.escape(base) + r'(?:v\d+)?)(?![\dv])', body):
+        if target != resolved and (kind != 'html' or target != base):
+            raise PublishDataValidationError(f'{filename} 正文另有与封存版本冲突的 arXiv 地址')
 
 
 def validate_staged_posts(
@@ -11802,6 +12073,9 @@ def validate_staged_posts(
         _validate_researcher_workbench_frontmatter(
             frontmatter, paper, date_str,
         )
+        resolved = _verified_publication_version(paper) if isinstance(paper, dict) else None
+        if resolved:
+            _validate_pinned_body_links(body, resolved, path.name)
         markdown_format_issues = artifact['markdownFormatIssues']
         if markdown_format_issues:
             raise PublishDataValidationError(
@@ -14031,6 +14305,9 @@ def _validate_generation_input_integrity(
         # 先核对来源文件内容，再重算输入 SHA，这样归档或 --data-file 有变化时
         # 会明确报告来源文件变化，而不是笼统的不匹配。
         validate_generation_input_source_reference(manifest, date_str, fresh=fresh)
+    expected_versions = _publication_version_bindings(published_papers, manifest.get('files', []), date_str)
+    if expected_versions != manifest.get('publicationVersions', {}):
+        raise PublishDataValidationError('生成清单中的版本、单篇或引用附件与封存来源不符')
     if empty_marker is not None:
         _validate_empty_daily_batch_input(manifest, date_str, empty_marker)
     expected_input = generation_input_fingerprint(
@@ -14193,6 +14470,8 @@ def generation_template_fingerprint():
         'protocol_codec.py': script_dir / 'protocol_codec.py',
         'blog_record_format.py': script_dir / 'blog_record_format.py',
         'daily_source_format.py': script_dir / 'daily_source_format.py',
+        'daily_version_evidence.py': script_dir / 'daily_version_evidence.py',
+        'publication_review_context.py': script_dir / 'publication_review_context.py',
         'daily-source-format.js': script_dir / 'lib' / 'daily-source-format.js',
         'blog-record-format.js': script_dir / 'lib' / 'blog-record-format.js',
         'scoring_record_format.py': script_dir / 'scoring_record_format.py',
@@ -15017,6 +15296,9 @@ def save_generation_manifest(
             'llmApiBindings': api_bindings,
             'publicationMode': publication_mode,
         })
+        publication_versions = _publication_version_bindings(published_papers, records, validated_date)
+        if publication_versions:
+            manifest['publicationVersions'] = publication_versions
         if input_source_reference is not None:
             manifest['inputSourceReference'] = input_source_reference
         if empty_daily_batch:

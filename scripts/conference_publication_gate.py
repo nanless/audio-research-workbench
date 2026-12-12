@@ -1339,13 +1339,22 @@ def mask_rendered_currency_dollars(text):
     return standalone.sub('CURRENCY_DOLLAR', str(text))
 
 
-def inspect_html(markdown, rendered, image_records, image_base):
+def checked_title(markdown_title, rendered_titles):
+    title = re.sub(r'\s+', ' ', markdown_title).strip() if isinstance(markdown_title, str) else ''
+    if not title or len(rendered_titles) != 1 or not re.fullmatch(
+            re.escape(title) + r'(?: \| [^|]+)?', rendered_titles[0]):
+        raise ValueError('Hugo 的完整网页标题与待审稿不一致')
+    return rendered_titles[0]
+
+
+def inspect_html(markdown, rendered, image_records, image_base, *, require_title=False):
     from markdown_hugo_gate import (math_and_emphasis_issues, mask_rendered_symbolic_table_cells,
                                     mask_source_bound_figure_caption_dollars,
                                     mask_source_bound_literal_asterisks)
 
     page = Page(rendered)
     body = markdown
+    frontmatter = {}
     if markdown.startswith('---\n'):
         from markdown_hugo_gate import parse_frontmatter_content
         frontmatter, body = parse_frontmatter_content('conference-page.md', markdown)
@@ -1474,7 +1483,9 @@ def inspect_html(markdown, rendered, image_records, image_base):
             if any(token not in actual_tokens for token in tokens):
                 raise ValueError(f'HTML 表格数字/单位未在对应单元格保留：Markdown 期望数字 {tokens}，HTML 单元格实际为 {actual!r}')
     visible_content = page.visible_content_fields()
-    return {'url': url, 'htmlSha256': digest(rendered.encode()),
+    title_check = ({'expectedTitle': checked_title(frontmatter.get('title'), page.page_identity_fields()['titles'])}
+                   if require_title else {})
+    return {**title_check, 'url': url, 'htmlSha256': digest(rendered.encode()),
             'projectionSha256': digest(json.dumps(visible_content, ensure_ascii=False, sort_keys=True).encode()),
             'pageIdentityContract': protocols.contract('conference-visible-page-identity'),
             'pageIdentitySchemaFingerprint': protocols.schema_fingerprint('conference-visible-page-identity'),
@@ -1656,7 +1667,14 @@ def verify_publication_urls(pages, image_records, image_base, *, sidecar_records
                     or identity_sha != expected['pageIdentitySha256']:
                 raise ValueError('线上标题、H1或多级研究分类与已审HTML不一致')
 
-        return {'url': expected['url'], 'sha256': digest(result['body'])}
+        title_check = {}
+        if 'expectedTitle' in expected:
+            titles = page.page_identity_fields()['titles']
+            if not expected['expectedTitle'] or titles != [expected['expectedTitle']]:
+                raise ValueError('线上完整标题与 Hugo 审查结果不一致')
+            title_check = {'expectedTitle': expected['expectedTitle'], 'actualTitle': titles[0],
+                           'finalUrl': result['url']}
+        return {**title_check, 'url': expected['url'], 'sha256': digest(result['body'])}
 
     def image_check(record):
         url = public_url(f'{image_base}/{record["path"]}')

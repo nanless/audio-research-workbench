@@ -569,7 +569,11 @@ def checkpoint(root, identity, unit, index, input_sha, protocol, runner, *,
             return saved['result']
     run_error = None
     try:
-        result = runner()
+        import publication_review_trace as review_trace
+        with review_trace.collect() as trace:
+            result = runner()
+        if trace and isinstance(result, dict):
+            result = {**result, 'reviewEvidence': review_trace.summary(trace)}
     except Exception as exc:
         if getattr(exc, 'scope', None) == 'run':
             run_error = exc
@@ -822,19 +826,21 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
     img_accepts_pub_contexts = _fn_accepts_kwarg(img_fn, 'publication_figure_contexts')
     img_accepts_passed_registry = _fn_accepts_kwarg(img_fn, 'passed_image_registry')
     img_accepts_verified_images = _fn_accepts_kwarg(img_fn, 'verified_paper_images')
+    from publication_review_context import contexts, text_identity
     chunks = module.split_review_content(content, chunk_limit)
+    notes = ['\n'.join(filter(None, (source_figure_note, extra))) for extra in contexts(chunks)]
 
     def review_one_chunk(entry):
         index, chunk = entry
-        chunk_sha = hashlib.sha256(chunk.encode()).hexdigest()
+        chunk_sha = text_identity(chunk, title, index, len(chunks), notes[index])
 
         def run_text_chunk():
             chunk_kwargs = {
                 'required': True,
                 'chunk_label': f'{index + 1}/{len(chunks)}',
             }
-            if chunk_accepts_source_note and isinstance(source_figure_note, str) and source_figure_note:
-                chunk_kwargs['source_figure_note'] = source_figure_note
+            if chunk_accepts_source_note and notes[index]:
+                chunk_kwargs['source_figure_note'] = notes[index]
 
             def invoke():
                 with publish_common.with_llm_usage_context({
@@ -948,6 +954,9 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
               ('multimodal' if image_matches else 'not-required'),
               'passed': not blocking(issues) and all(item['passed'] for item in chunk_results)
                         and image_result['passed'], 'issues': issues}
+    traces = [unit.get('reviewEvidence') for unit in [*chunk_results, image_result] if unit.get('reviewEvidence')]
+    if traces:
+        result['reviewEvidence'] = traces
     result['resultSha256'] = stable(result)
     if result['passed']:
         persisted_clean = page_clean_images if (not is_summary and not issues and page_clean_images) else {}

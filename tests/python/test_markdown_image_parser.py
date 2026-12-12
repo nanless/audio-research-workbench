@@ -100,7 +100,7 @@ class MarkdownImageParserTest(unittest.TestCase):
         content = FIGURE + '\n![Other](https://example.org/other.png)'
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'offline-test-model'}), \
                 mock.patch.object(publisher, '_load_review_image', return_value=payload) as load, \
-                mock.patch.object(publisher, 'call_llm_api', return_value='{"passed":true,"issues":[]}') as api:
+                mock.patch.object(publisher, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}') as api:
             passed, issues = publisher.multimodal_review_images(content, 'du26b', required=True)
         self.assertEqual((passed, issues), (True, []))
         self.assertEqual([c.args[0] for c in load.call_args_list], [URL, 'https://example.org/other.png'])

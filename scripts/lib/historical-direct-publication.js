@@ -16,6 +16,7 @@ const aggregateApi = require('./historical-direct-aggregate.js');
 const directPageStagingApi = require('./historical-direct-page-staging.js');
 const freshArxivSourceApi = require('./fresh-arxiv-rewrite-source.js');
 const protocols = require('./protocol-codec');
+const corrections = require('./historical-correction-guard');
 const conferencePageMappingsApi = require('./historical-conference-page-projections.js');
 const { hasPageTagMetadata, PAGE_TAG_FIELDS, LEGACY_PAGE_TAG_FIELDS } = require('./page-tag-metadata.js');
 const { buildChildProcessEnv, VCS_CHILD_ENV_KEYS } = require('../env-loader.js');
@@ -660,6 +661,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         const stagedContext = loadStagedReviewContextForItem({
             item, active, manifest, stagingDirectory: relocatedStagingDirectory, executionRoot
         });
+        corrections.checkPending(stagedContext.analysis);
         for (const page of manifest.pages) {
             absorbArtifact(byPath, { path: page.pagePath, sha256: page.contentSha256,
                 baselineSha256: page.sourcePageContentSha256, producers: [producer],
@@ -1550,6 +1552,19 @@ function loadGeneration(loadedPlan) {
     return { root, manifest: value, fileSha256: loaded.fileSha256 };
 }
 
+function checkCorrectionState(generation) {
+    corrections.checkSourceRejections({
+        directory: path.resolve(require('../config').FILES.conferencePublicationDir, 'page-review-failures'),
+        files: generation.manifest.files, stableHash,
+        readFailure: filename => strictJsonFile(filename, '会议来源拒稿').value,
+        readPage: record => {
+            const data = readRegular(inside(generation.root, path.posix.join('bundle', record.path), '纠错复核页面'));
+            if (data.sha256 !== record.sha256) fail('复核期间页面漂移');
+            return data.bytes.toString('utf8');
+        }
+    });
+}
+
 function reviewProtocolImplementationFiles() {
     const root = path.resolve(__dirname, '../..');
     // These are entry points, not a flat dependency allowlist. Shared validators,
@@ -2024,6 +2039,7 @@ function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol, dep
 }
 function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded);
+    checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
     const state = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '开始审查时的博客状态');
@@ -2050,6 +2066,7 @@ function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', ap
     if (!apply) return { status: 'dry-run', strictReview: false, semanticReviewRequired: true,
         deterministicFiles: files.length, hugoGate };
     const semantic = (dependencies.semanticReview || defaultSemanticReview)({ loadedPlan: loaded, generation, blogRepo, protocol, dependencies });
+    checkCorrectionState(generation);
     if (!semantic?.receipt || semantic.receipt.passed !== true || !SHA_RE.test(semantic.receipt.semanticReviewSha256 || '')) {
         fail('页面文字和图片审查未返回完整的通过凭证');
     }
@@ -2507,6 +2524,7 @@ function withBlogPublicationLock(blogRepo, callback, dependencies = {}) {
 }
 function activate({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded); const reviewReceipt = loadReview(loaded);
+    checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
     if (reviewReceipt.receipt.reviewProtocolFingerprint !== reviewProtocolFingerprint(dependencies)) {
@@ -2694,6 +2712,7 @@ function loadCommit(loadedPlan) {
 }
 function publish({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false, message = null } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded);
+    checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
     const reviewReceipt = loadReview(loaded); const activation = loadActivation(loaded); const delta = loaded.plan.files.filter(item => item.operation !== 'unchanged');
@@ -2783,6 +2802,7 @@ function publish({ outputRoot, publicationId, blogRepo, remoteName = 'origin', a
                 atomicReplace(commitPath, prettyBytes(commitReceipt));
             }
         }
+        checkCorrectionState(generation);
         remote = (dependencies.pushAndVerify || defaultPushAndVerify)({ blogRepo, remoteName, commit });
         if (remote.remoteVerifiedOid !== commit || !SHA_RE.test(remote.remoteIdentitySha256 || '')) fail('推送未返回已实时核验的远端身份和提交 OID');
     }
@@ -3000,7 +3020,8 @@ function status({ outputRoot, publicationId, liveRemote = true, blogRepo = null,
                 );
             if (matchesPublication) {
                 pagesDeployVerified = online.pagesDeployVerified === true;
-                webVerified = online.webVerified === true;
+                webVerified = online.webVerified === true && (online.pageEvidenceVersion === undefined
+                    || require('./publication-web-evidence').hasPageCoverage(online, loaded.plan.files));
                 stages.onlineVerification = {
                     complete: pagesDeployVerified && webVerified,
                     pagesDeployVerified,

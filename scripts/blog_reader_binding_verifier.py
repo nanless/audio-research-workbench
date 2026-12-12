@@ -2519,6 +2519,13 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
         if not reader_formats.validate_bindings(contracts, stage, plan):
             raise _H.PublishDataValidationError('读者文章的表格与公式来源记录未采用 v4 规则。')
 
+        if 'lengthEvidence' in stage:
+            from reader_display_rules import validate_length
+            try:
+                validate_length(stage['lengthEvidence'], paper['apiReaderArticle'], len(plan['sections']))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _H.PublishDataValidationError('读者长文篇幅重验失败：' + str(exc)) from exc
+
         table_bindings = plan.get('tableBindings')
         formula_bindings = plan.get('formulaBindings')
         if not isinstance(table_bindings, list) or not isinstance(formula_bindings, list):
@@ -2632,6 +2639,10 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
                 raise _H.PublishDataValidationError(f'第 {index} 个表格的序号、保存正文中的表格或渲染 SHA 与来源记录不一致。')
             rendered_rows = [rendered['header'], *rendered['rows']]
             if binding.get('sourceType') == 'artifact_table':
+                if stage.get('evidenceSelectionVersion') == 'complete-source-rows-v2':
+                    from reader_display_rules import ambiguous_header
+                    if ambiguous_header(rendered['header']):
+                        raise _H.PublishDataValidationError(f'第 {index} 张表的列名无法区分指标或混入数据，请复核同版原表。')
                 if set(binding) not in (required | {'sourceTableDomSha256'}, required | {'sourceTableDomSha256', 'pdfCellConfirmation'}, required | {'sourceTableDomSha256', 'sealedPdfTableEvidence'}, required | {'sourceTableDomSha256', 'sealedPdfTableEvidence', 'sealedPdfTableSelection'}) \
                         or not isinstance(binding.get('sourceTableOrdinal'), int) \
                         or isinstance(binding.get('sourceTableOrdinal'), bool) \
@@ -2795,13 +2806,8 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
             published_block = sanitize_markdown_for_publish(rendered_block)
             # 生成侧 sanitize_katex_unsupported_commands 会把 KaTeX 不支持的
             # 纯排版命令（\vskip/\hskip <dimen>）从页面 Markdown 投影中去掉；
-            # 与 review 阶段的 Hugo HTML 校验（healed_count 分支）对齐，这里同样
-            # 接受清理后的同一条 TeX，仍要求合计恰好出现一次（丢失/重复仍拒绝）。
-            layout_healed_block = re.sub(
-                r'\\(?:v|h)skip\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*'
-                r'(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|mu)\s*',
-                ' ', rendered_block,
-            )
+            from reader_display_rules import project_layout
+            layout_healed_block = project_layout(rendered_block, spacing=True)
             occurrence_variants = {
                 rendered_block, published_block, sanitize_katex_unsupported_commands(published_block),
             }
@@ -3530,7 +3536,7 @@ def _api_reader_page_binding_issue(content, paper, *, hooks: Mapping | None = No
                     f'## ⚙️ 关键实现与复现规格\n\n{implementation_specs_block}'
                 )
             if parsed_analysis:
-                metadata_line = (_H.build_index_context_line(parsed_analysis, aurl) or '').strip()
+                metadata_line = (_H.build_index_context_line(parsed_analysis, aurl, paper=paper) or '').strip()
                 expected_tail_parts.append(
                     f'<details>\n<summary>📎 论文与评分元数据</summary>\n\n{metadata_line}\n\n</details>'
                 )

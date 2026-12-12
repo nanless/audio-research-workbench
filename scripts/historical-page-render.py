@@ -430,8 +430,12 @@ def render_packet(packet):
             tag_metadata, publisher._PAGE_TAG_CATALOG).rstrip(), ''])
         if score_line:
             frontmatter.extend([f'评分：{score_line}', ''])
+        from paper_reader_presentation import public_score_band
+        band = public_score_band(parsed, projected) if parsed.get('rankBucket') else None
         for label, field in (('分档', 'rankBucket'), ('文档类型', 'documentType')):
             value = str(parsed.get(field) or '').strip()
+            if field == 'rankBucket' and band:
+                label, value = '固定评分档', band
             if value:
                 frontmatter.extend([f'{label}：{value}', ''])
         if presentation['authorBlock']:

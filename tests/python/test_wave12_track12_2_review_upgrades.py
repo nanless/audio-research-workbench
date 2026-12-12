@@ -56,7 +56,7 @@ class Wave12Track122ReviewUpgradeTests(unittest.TestCase):
                 'axesAndScale': '横轴码率 (kbps)，纵轴 ViSQOL（线性轴，非对数轴）',
                 'legendSeries': ['蓝实线：Ours', '橙虚线：EnCodec'],
                 'errorBarsAndUnits': '无误差棒，单位为 MOS-LQO 分值',
-                'keyVisualFacts': ['Ours 在 1.5–6 kbps 全区间高于 EnCodec'],
+                'keyVisualFacts': ['Ours 在 1.5–6 kbps 全区间高于 EnCodec', '蓝色实线随码率上升'],
             },
             'passed': True,
             'issues': [],

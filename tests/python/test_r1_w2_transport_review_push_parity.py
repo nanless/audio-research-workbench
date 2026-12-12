@@ -261,7 +261,7 @@ class PinnedHttpTransportAndImageLoaderTests(unittest.TestCase):
             return {'media_type': 'image/png', 'data': base64.b64encode(_valid_png_bytes()).decode('ascii')}
         with mock.patch.dict(os.environ, {'PAPER_ANALYZER_MODEL': 'muse-spark-1.3-contributor'}), \
                 mock.patch.object(pub, '_load_review_image', side_effect=distinct_loader), \
-                mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[]}'):
+                mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}'):
             passed_ok, issues_ok = pub.multimodal_review_images(distinct_content, 'Paper', required=True)
         self.assertTrue(passed_ok)
         self.assertEqual(issues_ok, [])
@@ -381,7 +381,7 @@ class ReviewEngineAndCheckpointTests(unittest.TestCase):
                     mock.patch.object(pub, 'review_and_fix_post', return_value=(False, [])), \
                     mock.patch.object(pub, 'llm_review_post', return_value=(True, [], index_file.read_text(encoding='utf-8'))), \
                     mock.patch.object(pub, '_load_review_image', return_value={'media_type': 'image/png', 'data': b64}), \
-                    mock.patch.object(pub, 'call_llm_api', side_effect=AssertionError('summary thumbnail must be skipped')) as llm_mock:
+                    mock.patch.object(pub, 'call_llm_api', return_value='{"passed":true,"issues":[],"figureObservation":{"chartType":"结构图","axesAndScale":"无坐标轴","legendSeries":["无图例"],"errorBarsAndUnits":"无误差棒","keyVisualFacts":["左侧为输入节点","箭头从输入指向输出"]}}') as llm_mock:
                 cache_path = pub.save_review_pass_cache('2026-11-27', [paper_file], pass_results)
                 saved = json.loads(cache_path.read_text(encoding='utf-8'))
                 self.assertEqual(saved['files'][0]['cleanPassedImages'], {img_url: expected_payload_sha})
@@ -398,7 +398,9 @@ class ReviewEngineAndCheckpointTests(unittest.TestCase):
                 )
             self.assertEqual(blocking, 0)
             self.assertTrue(details[os.path.realpath(index_file)]['passed'])
-            llm_mock.assert_not_called()
+            # Legacy pixel-only proof survives loading, but cannot approve a different caption context.
+            llm_mock.assert_called_once()
+            self.assertIn(img_url, llm_mock.call_args.args[0])
 
     def test_global_llm_inflight_semaphore_caps_concurrency(self):
         active = 0

@@ -118,7 +118,7 @@ class Wave12Track124SpecCardAndRoundupTest(unittest.TestCase):
         }
         v5_paper = {'arxivId': '2611.99901', 'apiReaderPlan': v5_plan_header, 'analysisManifest': manifest}
         v5_md = publish_to_blog.render_verified_reader_resources(resources, paper=v5_paper)
-        self.assertIn('含 8 条试听样本（已验证可访问）', v5_md)
+        self.assertIn('检测到 8 条试听样本，抽查 2 条，可访问 2 条', v5_md)
         self.assertIn('含基线对比表', v5_md)
         self.assertIn('HF Space 状态：RUNNING（t4-small）', v5_md)
 

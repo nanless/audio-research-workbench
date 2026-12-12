@@ -33,6 +33,18 @@ class VisibleIdentityTests(unittest.TestCase):
             with self.subTest(change=old), self.assertRaisesRegex(ValueError, '标题、H1或多级研究分类'):
                 self.check(self.page().replace(old, new), self.expected())
 
+    def test_complete_title_required_for_new_pages(self):
+        expected = dict(self.expected(), expectedTitle='真实论文标题')
+        result = self.check(self.page(), expected)['checks'][0]
+        self.assertEqual(result['actualTitle'], expected['expectedTitle'])
+        self.assertEqual(result['finalUrl'], self.url)
+        with self.assertRaisesRegex(ValueError, '完整标题'):
+            self.check(self.page(), dict(expected, expectedTitle='同日另一篇'))
+        self.assertEqual(gate.checked_title('新标题', ['新标题 | 站点']), '新标题 | 站点')
+        for wrong in ([], [''], ['标题 | 站点'], ['新标题', '标题']):
+            with self.assertRaises(ValueError):
+                gate.checked_title('新标题', wrong)
+
     def test_old_published_projection_is_readable_without_resigning(self):
         expected = self.expected(); del expected['pageIdentityContract']; del expected['pageIdentitySha256']
         self.assertEqual(self.check(self.page(), expected)['status'], 'passed')

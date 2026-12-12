@@ -2446,7 +2446,7 @@ def run_hugo(repo, generation, *, minify=True):
             markdown = read_bytes(source / record['path']).decode('utf-8')
             try:
                 page = inspect_html(markdown, read_bytes(rendered).decode('utf-8'),
-                                    image_files, IMAGE_BASE_URL)
+                                    image_files, IMAGE_BASE_URL, require_title=True)
             except ValueError as exc:
                 raise ConferencePublicationError(f'{record["path"]}: {exc}') from exc
             pages.append({'path': record['path'], 'sourceSha256': record['sourceSha256'], **page})
@@ -2513,7 +2513,7 @@ def raise_content_review_failure(record, digest, protocol, stage, findings, mess
     raise ConferenceContentReviewFailure(f'{message}；失败原因记录: {target}', result)
 
 
-def text_review_unit_pass(record, page_sha, index, chunk_sha, *, issues=None, protocol=None):
+def text_review_unit_pass(record, page_sha, index, chunk_sha, *, issues=None, protocol=None, trace=None):
     """Keep immutable passing chunks bound to the entire original page."""
     identity = {'path': safe_relative(record['path'], 'review 页面'),
                 'pageSha256': page_sha, 'unit': 'text', 'index': index,
@@ -2532,9 +2532,39 @@ def text_review_unit_pass(record, page_sha, index, chunk_sha, *, issues=None, pr
         return saved
     body = {**current_header('conference-page-review-unit-pass'), **identity,
             'passed': True, 'issues': issues, 'protocol': protocol}
+    if trace:
+        body['reviewEvidence'] = trace
     saved = {**body, 'resultSha256': stable(body)}
     write_exact(target, json_bytes(saved))
     return saved
+
+
+def verify_page_review_details(page):
+    """新记录从页面结果反查原块。旧记录无明细，仍按原协议核验。"""
+    if 'reviewEvidence' not in page:
+        return
+    import publication_review_trace as review_trace
+    body = dict(page)
+    declared = body.pop('resultSha256', None)
+    evidence = body['reviewEvidence']
+    if (declared != stable(body) or not isinstance(evidence, dict)
+            or evidence.get('format') != 'review-evidence-v1'
+            or not isinstance(evidence.get('text'), list) or not evidence['text']):
+        raise ConferencePublicationError('会议审查页或单元明细损坏')
+    try:
+        review_trace.validate_summary(evidence.get('images'))
+        for index, unit in enumerate(evidence['text']):
+            if (not isinstance(unit, dict) or unit.get('origin') not in ('unit-cache', 'review')
+                    or not SHA_RE.fullmatch(str(unit.get('inputSha256') or ''))):
+                raise ValueError('正文单元身份无效')
+            saved = text_review_unit_pass(page, page['sha256'], index, unit['inputSha256'])
+            if (not saved or saved['resultSha256'] != unit.get('resultSha256')
+                    or saved.get('protocol') != unit.get('protocol')):
+                raise ValueError('正文单元与原结果不一致')
+            if 'reviewEvidence' in saved:
+                review_trace.validate_summary(saved['reviewEvidence'])
+    except ValueError as error:
+        raise ConferencePublicationError('会议审查单元明细不闭合') from error
 
 
 def _content_review_failure_index():
@@ -2802,6 +2832,9 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                     and previous_audit['sourceAudit'].get('generationSha256') != generation_sha256):
                 raise ConferencePublicationError(message + '；须以当前发布批次重新复核来源审查清单')
             raise ConferenceContentReviewFailure(message, {**previous_audit, 'message': message})
+        if conference_source_audit.recurring_source_failure(
+                failures_by_page, record, body, error_cls=ConferencePublicationError):
+            raise ConferencePublicationError(f'页面仍含独立 PDF 审查拒绝的原句，须先纠错: {relative}')
         key = stable({'path': relative, 'sha256': digest})
         cache = PUBLICATION_ROOT / 'page-review-passes' / f'{key}.json'
         if cache.exists():
@@ -2812,6 +2845,7 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                     or result.get('sha256') != digest or result.get('passed') is not True \
                     or not protocols.has_valid_header(result, 'conference-page-content-review'):
                 raise ConferencePublicationError(f'页面 review 缓存损坏: {relative}')
+            verify_page_review_details(result)
             return result
         if not os.environ.get('PAPER_ANALYZER_MODEL', '').strip():
             raise ConferencePublicationError('内容和多模态 review 必须配置模型，不能跳过')
@@ -2821,9 +2855,15 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
         if not chunks:
             raise_content_review_failure(record, digest, protocol, 'text', [],
                 f'没有可审查正文: {relative}')
-        saved_units = [text_review_unit_pass(record, digest, index,
-                       sha_bytes(chunk.encode('utf-8')))
-                       for index, chunk in enumerate(chunks)]
+        import publication_review_trace as review_trace
+        from publication_review_context import contexts, text_identity
+        is_aggregate = record.get('kind') == 'aggregate'
+        scopes = _conference_aggregate_text_scopes(chunks) if is_aggregate else [''] * len(chunks)
+        notes = ['\n'.join(filter(None, (source_figure_note, scope, extra)))
+                 for scope, extra in zip(scopes, contexts(chunks))]
+        input_keys = [text_identity(chunk, title, i, len(chunks), notes[i])
+                      for i, chunk in enumerate(chunks)]
+        saved_units = [text_review_unit_pass(record, digest, i, key) for i, key in enumerate(input_keys)]
         for previous, failure_path in failures_by_page.get((relative, digest), []):
             if unchanged_content_rejection_blocks_retry(
                 same_input=True, completed=previous.get('completed', True),
@@ -2833,16 +2873,18 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                 message = ('同一字节的内容拒稿须先修正页面或变更有效审查协议；'
                            f'失败原因记录: {failure_path}')
                 raise ConferenceContentReviewFailure(message, {**previous, 'message': message})
-        is_aggregate = record.get('kind') == 'aggregate'
-        aggregate_scopes = _conference_aggregate_text_scopes(chunks) if is_aggregate else None
         chunk_findings_by_index = {}
         pending_chunks = []
+        review_traces = [None] * len(chunks)
+        image_trace = []
         for index, chunk in enumerate(chunks):
             saved_unit = saved_units[index]
             if saved_unit is not None:
                 chunk_findings_by_index[index] = saved_unit['issues']
+                review_traces[index] = {'origin': 'unit-cache', 'resultSha256': saved_unit['resultSha256'],
+                                        'protocol': saved_unit.get('protocol')}
             else:
-                pending_chunks.append((index, chunk, sha_bytes(chunk.encode('utf-8'))))
+                pending_chunks.append((index, chunk, input_keys[index]))
 
         def _run_text_chunk(entry, cancel_event=None):
             index, chunk, chunk_sha = entry
@@ -2850,11 +2892,10 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                 return None
             chunk_kwargs = {'required': True, 'chunk_label': f'{index + 1}/{len(chunks)}'}
             if chunk_accepts_source_note:
-                scope = aggregate_scopes[index] if aggregate_scopes else ''
-                text_context = '\n'.join(filter(None, (source_figure_note, scope)))
+                text_context = notes[index]
                 if text_context:
                     chunk_kwargs['source_figure_note'] = text_context
-            with with_llm_usage_context({
+            with review_trace.collect() as trace, with_llm_usage_context({
                 'stage': 'publish.text',
                 'paperId': record.get('paperId') or relative,
                 'workflow': 'conference',
@@ -2876,7 +2917,9 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                         'details': {'chunkIndex': index + 1, 'chunkCount': len(chunks)}}
             if sha_bytes(target_bytes(repo, record)) != digest:
                 raise ConferencePublicationError(f'只读 review 期间页面变化: {relative}')
-            text_review_unit_pass(record, digest, index, chunk_sha, issues=findings, protocol=protocol)
+            saved = text_review_unit_pass(record, digest, index, chunk_sha, issues=findings, protocol=protocol,
+                                          trace=review_trace.summary(trace) if trace else None)
+            review_traces[index] = {'origin': 'review', 'resultSha256': saved['resultSha256'], 'protocol': protocol}
             return {'ok': True, 'index': index, 'findings': findings}
 
         if is_aggregate and len(pending_chunks) > 1 and workers > 1:
@@ -2934,7 +2977,7 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                     is_aggregate=is_aggregate,
                     phase_page_count=1 if is_aggregate else paper_phase_count,
                 )
-            with with_llm_usage_context({
+            with review_trace.collect() as image_trace, with_llm_usage_context({
                 'stage': 'publish.figure',
                 'paperId': record.get('paperId') or relative,
                 'workflow': 'conference',
@@ -2954,7 +2997,9 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                 f'内容 review 存在阻断问题: {relative}')
         result = {**current_header('conference-page-content-review'), 'path': relative,
                   'sha256': digest, 'passed': True, 'issues': found,
-                  'imageCount': len(matches), 'protocol': protocol}
+                  'imageCount': len(matches), 'protocol': protocol,
+                  'reviewEvidence': {'format': 'review-evidence-v1', 'images': review_trace.summary(image_trace),
+                                     'text': [dict(row, inputSha256=key) for row, key in zip(review_traces, input_keys)]}}
         result['resultSha256'] = stable(result)
         if sha_bytes(target_bytes(repo, record)) != digest:
             raise ConferencePublicationError(f'只读 review 期间页面变化: {relative}')
@@ -3217,7 +3262,7 @@ def _review_generation_locked(conference_id, process_id, repo, images, *,
     return final_generation, receipt
 
 
-def validate_review(generation, receipt, *, current=True):
+def validate_review(generation, receipt, *, current=True, repo=None):
     body = dict(receipt)
     declared = body.pop('reviewSha256', None)
     gate = receipt.get('hugo') or {}
@@ -3241,6 +3286,18 @@ def validate_review(generation, receipt, *, current=True):
         failures_by_page = _content_review_failure_index()
         if failures_by_page and any(saved_source_audit_failure(failures_by_page, page) for page in page_files):
             raise ConferencePublicationError('当前页面仍有独立 PDF 来源拒稿，须修正文后重新审查')
+        if failures_by_page and repo is not None:
+            rejected_paths = {key[0] for key in failures_by_page}
+            for page in page_files:
+                if page['path'] not in rejected_paths:
+                    continue
+                raw = target_bytes(repo, page)
+                if sha_bytes(raw) != page['sourceSha256']:
+                    raise ConferencePublicationError('复核来源拒稿时页面字节变化')
+                _, text = parse_frontmatter_content(page['path'], raw.decode())
+                if conference_source_audit.recurring_source_failure(
+                        failures_by_page, page, text, error_cls=ConferencePublicationError):
+                    raise ConferencePublicationError('当前页面仍含独立 PDF 来源拒稿原句')
     if legacy:
         return
     content = receipt.get('contentReview')
@@ -3272,6 +3329,8 @@ def validate_review(generation, receipt, *, current=True):
         # 页面与 generation 的绑定仍由上面的逐页核对保证。
         raise ConferencePublicationError('会议页面语义 review 协议字段不闭合')
     for page in reviewed:
+        if current:
+            verify_page_review_details(page)
         if page.get('protocol') == protocol:
             continue  # Preserve the original same-protocol v2 receipt format.
         original = dict(page)
@@ -3794,7 +3853,7 @@ def publication_state(conference_id, process_id, *, verify_urls=False):
         result['nextAction'] = 'review'
         return result
     receipt = load_review(conference_id, process_id)
-    validate_review(generation, receipt)
+    validate_review(generation, receipt, repo=repo)
     if external_image_generation(generation) and (receipt.get('contentReview') or {}).get('status') == 'passed':
         layers['semanticReview'] = 'passed'
     layers['htmlMechanical'] = 'passed'
@@ -3996,7 +4055,7 @@ def push(conference_id, process_id, *, dry_run=False, wait_deploy=True,
         receipt = load_review(conference_id, process_id)
         if closing_review is not None and receipt != closing_review:
             raise ConferencePublicationError('本轮会议 review 凭证在推送前改变')
-        validate_review(generation, receipt)
+        validate_review(generation, receipt, repo=repo)
         if dry_run:
             verify_index(repo, generation['baseHead'], generation['files'])
             verify_index(images, generation['imageBaseHead'], generation['imageFiles'])
