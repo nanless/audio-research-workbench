@@ -34,7 +34,7 @@ function conferenceTimingReport(records, requests = [], prices = []) {
         }
         papers.set(r.paperId, paper);
         const row = { paperId: r.paperId, phase: r.phase, status: r.status, at: r.at,
-            durationMs: r.durationMs, attempt: r.attempt, round: r.round };
+            durationMs: r.durationMs, attempt: r.attempt, round: r.round, operation: r.operation };
         paper.rows.push(row);
         samples.push(row);
     }
@@ -58,11 +58,15 @@ function conferenceTimingReport(records, requests = [], prices = []) {
         const p = papers.get(r.paperId);
         return [r.phase, 'pages'+bucket(p.pages,1,10), 'figures'+bucket(p.figures,0,4), p.cache || 'unknown'].join('/');
     });
-    return { papers: Array.from(papers.values(), p => ({
-        ...p, rows: p.rows.sort((a,b) => Date.parse(a.at)-Date.parse(b.at))
-    })), byPhase: groups(samples, r => r.phase), strata,
-    observedUnionMs: summarize(samples).intervalUnionMs, excludedRequests,
-    transport: timingSummary(usage), cost: usageCostBreakdown(usage, prices) };
+    return {
+        processId: processes.values().next().value ?? null,
+        papers: Array.from(papers.values(), p => ({
+            ...p, rows: p.rows.sort((a,b) => Date.parse(a.at)-Date.parse(b.at))
+        })),
+        byPhase: groups(samples, r => r.phase), strata,
+        observedUnionMs: summarize(samples).intervalUnionMs, excludedRequests,
+        transport: timingSummary(usage), cost: usageCostBreakdown(usage, prices)
+    };
 }
 // 同篇且 PDF、页数、图量相同才配对。失败仍单列，不把缺失样本当作零时长。
 function compareExtractionCache(coldRows, warmRows) {

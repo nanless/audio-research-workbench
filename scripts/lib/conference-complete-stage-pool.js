@@ -369,7 +369,7 @@ async function runStagePool(items, { concurrency, init, shouldStop = () => {}, o
     const queuedAt = timing.clock();
     const identity = entry => ({ paperId: entry.item.paperId, analysisRunId: entry.item.analysisRunId,
         processId: init?.options?.fromProcessId, attempt: entry.retryAt == null ? 1 : 2,
-        sink: dependencies.onConferenceTiming });
+        operation: init?.operation || 'stage', sink: dependencies.onConferenceTiming });
     const deferred = new Map(), delivered = new Set();
     const fail = error => { failure ||= error; };
     const event = (entry, outcome, error = null) => {

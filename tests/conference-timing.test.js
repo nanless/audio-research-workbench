@@ -18,6 +18,9 @@ test('计量按异步作用域区分论文，不泄露原文或掩盖业务异�
     }));
     assert.deepEqual(records.map(r => [r.paperId,r.figures,r.status]).sort(), [['p1',0,'failed'],['p2',1,'failed']]);
     assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
+    const partial = { status: 'partial' };
+    assert.equal(await timing.measure('analysis', () => partial, { paperId:'p1', sink:r => records.push(r) }), partial);
+    assert.equal(records.at(-1).status, 'failed');
     assert.equal(timing.measureSync('stage', () => 7, { sink() { throw Error(); } }), 7);
     assert.equal(timing.downloadIdentity({ id: 'emnlp-2026', year: 2026 }, { id: '2026.emnlp-main.10' }, {}).paperId,
         'conference:emnlp:2026:conference-paper-id:2026.emnlp-main.10');
