@@ -720,6 +720,35 @@ function errorRecord(error, stage) {
         message: String(error?.message || error) };
 }
 
+// 只核对本地凭证。状态查询不调用发布器、不写回 processId、不解除暂停。
+function inspectLocalPublication(deps, entry) {
+    const unresolved = { status: 'unresolved', liveVerified: false };
+    try {
+        const found = publishedCandidates(deps.files, entry, deps.readProcessState || defaultProcessState);
+        if (found.unresolved || found.candidates.length > 1) return unresolved;
+        if (!found.candidates.length) return { status: 'not_found', liveVerified: false };
+        const { processId, publishReceipt } = found.candidates[0];
+        if (publicationFormat(publishReceipt, 'conference-blog-commit')) {
+            validateLegacyPublished(publishReceipt, entry, processId);
+            return { status: 'legacy_needs_verification', processId, liveVerified: false };
+        }
+        const read = stage => validateReceipt(stage,
+            loadPublicationReceipt(deps.files, entry, processId, stage), entry, processId);
+        const generation = read('generate');
+        const review = read('review');
+        const push = validateReceipt('push', publishReceipt, entry, processId);
+        if (review.generationSha256 !== generation.generationSha256
+            || push.generationSha256 !== generation.generationSha256
+            || push.reviewSha256 !== review.reviewSha256
+            || push.publicationCommit !== push.remoteVerifiedOid) return unresolved;
+        return { status: 'matched', processId, publicationCommit: push.publicationCommit,
+            publishSha256: push.publishSha256, liveVerified: false };
+    } catch {
+        // 不把损坏、缺权限、缺少上下游材料解释成可以重新发布。
+        return unresolved;
+    }
+}
+
 function inspectQueue(options, plan, deps, directory, queueId, stateFile) {
     const state = readState(stateFile, plan, queueId);
     const lockTarget = path.join(directory, '.operation');
@@ -728,7 +757,10 @@ function inspectQueue(options, plan, deps, directory, queueId, stateFile) {
     const projected = state || initialState(plan, queueId, (deps.now || nowIso)());
     return { ...currentQueueHeader(), readOnly: true, mode: options.statusOnly ? 'status' : 'dry-run',
         queueId, planSha256: plan.planSha256, status: projected.status, generation: state?.generation ?? null,
-        entries: summary(projected), stateSha256: state?.stateSha256 || null,
+        entries: summary(projected).map((entry, index) => options.statusOnly
+            ? { ...entry, localPublication: inspectLocalPublication(deps, plan.conferences[index]) }
+            : entry),
+        stateSha256: state?.stateSha256 || null,
         stateFile, operationLockTarget: lockTarget, operationLock };
 }
 

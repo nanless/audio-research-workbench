@@ -461,6 +461,8 @@ npm run conference:queue -- --status --plan /absolute/path/plan.json
 npm run conference:queue -- --apply --plan /absolute/path/plan.json
 ```
 
+`--status` 保留原队列状态，另在每项的 `localPublication` 中核对同计划本地发布证据。`matched` 表示进程、生成、审查、推送与当时的远端提交记录相符。`not_found` 表示未找到本地凭证，不能据此认定网站缺页。`unresolved` 表示证据不完整、有歧义或未能通过检查。`legacy_needs_verification` 表示旧提交待复验。查询不联网验站，`liveVerified` 保持为假。即使命中后续发布，也不改写队列、解除暂停或重跑。
+
 队列项 `concurrency` 默认 3，允许范围 `1..maxConcurrency`；上限默认 3，可通过环境变量 `PD_CONFERENCE_QUEUE_CONCURRENCY` 调整为 1–32。独立 process 的默认 1、范围 1–60 是另一层配置，不能互换。队列发现已发布会议也会进入真实 verify，不仅凭旧发布回执跳过当前线上检查。
 
 阶段抛错或 process 存活状态不明时，队列暂停后续会议，并保留已保存的阶段进度、错误和各阶段结果。只有确认故障解除，才在 `--apply` 命令中显式加 `--retry-failed` 释放暂停和重试条件。普通恢复不清空错误依据，不重新分析完成项，也不能为了显示完成手改状态。

@@ -478,3 +478,47 @@ for (const change of ['missing', 'changed', 'none']) {
         }
     });
 }
+
+test('只读状态独立报告后续发布、缺证与异计划，不替队列续跑或签发', async t => {
+    const f = fixture(t, 1);
+    const entry = f.plan.conferences[0];
+    const processId = UUIDS[1], id = 'conference:odyssey:2026:paper-1';
+    const evidence = publisherReceipts(entry, processId, true);
+    const dir = path.join(f.files.conferencePublicationDir,entry.conferenceId,processId);
+    const opts = { plan: f.plan, mode: 'status' };
+    let filter = entry.filterId;
+    const deps = {
+        files: f.files, runCommand: () => assert.fail('不得启动发布器'),
+        readProcessState: () => ({
+            processId, status: 'complete', completionReceiptSha256: evidence.generation.completionReceiptSha256,
+            authority: { ...entry, filterId: filter, selectedMemberSetSha256: sha([id]) },
+            items: { [id]: {} }
+        })
+    };
+    async function inspect() {
+        const report = await queue.runConferenceQueue(opts, deps);
+        assert.equal(report.status, 'pending');
+        assert.equal(report.entries[0].processId, null);
+        assert.equal(fs.existsSync(f.files.conferenceQueueDir),false);
+        return report.entries[0].localPublication;
+    }
+    assert.equal((await inspect()).status,'not_found');
+    fs.mkdirSync(dir,{recursive:true,mode:0o700});
+    const write = (name, value) => fs.writeFileSync(path.join(dir,name+'.json'),JSON.stringify(value),{mode:0o600});
+    write('publish',evidence.publish);
+    assert.equal((await inspect()).status,'unresolved');
+    write('generation',evidence.generation);
+    write('review',evidence.review);
+    assert.deepEqual(await inspect(), {status:'matched',processId, publicationCommit:'a'.repeat(40),
+        publishSha256:evidence.publish.publishSha256, liveVerified:false});
+    const drift = { ...evidence.publish, remoteVerifiedOid: 'b'.repeat(40) };
+    delete drift.publishSha256;
+    write('publish', { ...drift, publishSha256: sha(drift) });
+    assert.equal((await inspect()).status, 'unresolved');
+    write('publish', evidence.publish);
+    filter=UUIDS[2];
+    assert.equal((await inspect()).status,'unresolved');
+    filter=entry.filterId;
+    write('review',{...evidence.review,processId:UUIDS[2]});
+    assert.equal((await inspect()).status,'unresolved');
+});
