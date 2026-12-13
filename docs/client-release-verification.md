@@ -1,6 +1,50 @@
-# 客户端发行核验（最近公开发行 1.5.2）
+# 客户端发行核验（当前公开发行 1.5.3）
 
-当前候选源码为 [1.5.3（构建号 27）](workbench-1.5.3-review.md)。下列 1.5.2 公开记录仅适用于原发行包。
+当前公开发行版本为 [1.5.3（构建号 27）](workbench-1.5.3-review.md)。各版本的安装包只能对照同版本的校验表核对。
+
+## 1.5.3 公开结果
+
+| 项 | 值 |
+|---|---|
+| 标签 | `v1.5.3`（附注标签 `267745f24b13cd1a78534966adb427da5cdc0004`），指向发行提交 `aaf2f0a5e52725b764440578df49b056f68cd3b0`（`aaf2f0a5`） |
+| 发布时间 | 2026-12-13 17:29（北京时间，`2026-12-13T09:29:17Z`） |
+| 发行页 | https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.3（Release ID `480222871`，`draft: false`，`prerelease: false`） |
+| 版本、构建号 | 两端均为 1.5.3、27（Android `versionName` 1.5.3、`versionCode` 27） |
+| 附件 | 12 件：Mac 6 件（ZIP、DMG、`build-info.json`、`RELEASE_NOTES.md`、`release-manifest.json`、`SHA256SUMS`），Android 6 件（APK、`android-build-info.json`、`android-source-inputs.json`、`android-runtime-materials.json`、`android-release-manifest.json`、`ANDROID-SHA256SUMS`） |
+| 匿名访问与摘要核验 | 2026-12-13 公开后经未登录请求（无 Cookie、无 `Authorization` 头）复核：发行页（149,673 字节）与 9 份元数据/校验附件完整 GET 返回 HTTP 200 且字节与 SHA-256 精确一致；3 个安装包（DMG、ZIP、APK）未登录 HEAD 返回 HTTP 200 且 `Content-Length` 精确一致，同时 GitHub 服务端对全部 12 件已上传资产独立计算的 `sha256` 摘要与本地经双端 `verify` 回读核验的产物逐件一致（本地构建已完成 ZIP 解包、DMG 只读挂载回读与 APK `apksigner` 校验；受当时下载链路限速影响，未在本地重跑 `verify-downloaded` 全量重下 3 个大包） |
+| Android 签名 | 沿用 1.4.4–1.5.2 发布签名库（`apksigner` 36.0.0 以 APK Signature Scheme v3 签名并经 `finalize-signed` 封存核验，`signingOrigin: provided-signed-apk`），证书 SHA-256 `6a0c3138…`；1.4.4–1.5.2 用户可直接覆盖升级，1.4.3（`d7c680d9…`）用户仍需备份后卸载重装 |
+| 人工与设备验收 | 未重新执行 84/86 项人工图形与实机验收矩阵，也未采集多机型真机设备证据文件（`mac-device-acceptance-v1` / `android-device-acceptance-v1`）；本版完成双端离线全量自动测试（Mac 62 套件 + Android 主机测试与 Lint 0 错误）、协议/文档一致性校验、本地双端打包回读与签名核验，以及公开后匿名访问与远端摘要复核 |
+
+1.5.3 的改动与验证范围见 [1.5.3 记录](workbench-1.5.3-review.md)。
+
+## 1.5.3 的十二件附件
+
+以下字节与 SHA-256 于 2026-12-13 对本地经双端 `verify` 回读的产物、GitHub 服务端全部 12 件资产摘要及公开 Release 匿名访问核对一致。两份校验表都不包含自身；`SHA256SUMS` 覆盖其余五件 Mac 资产（含 `release-manifest.json`），`ANDROID-SHA256SUMS` 覆盖 APK 与三份 Android 构建记录，不包含 `android-release-manifest.json`，核对时以表内条目为准。
+
+| 平台 | 附件 | 字节 | SHA-256 |
+|---|---|---:|---|
+| Mac | `PaperDigest-macOS-1.5.3-arm64.dmg` | 60383251 | `21f6a8a692a2c7ac8486658dc04b324140e89c754c454b610d06474496a3561e` |
+| Mac | `PaperDigest-macOS-1.5.3-arm64.zip` | 51264869 | `a6b00e3f34baf41b6ceaefa86cb99a4a389eec1657d895c14d57cc28714ff129` |
+| Mac | `RELEASE_NOTES.md` | 2168 | `97170769a47d891ee398ce2554a5ea0fbce6141128f95a642ec2e711aa87bc5d` |
+| Mac | `SHA256SUMS` | 453 | `b558b839421b09d0ea58a17131827d7e959b790ba32c2575ee055cd7c403ffc1` |
+| Mac | `build-info.json` | 1528 | `8b2b77b25a543400526fe2e2d865a7df4737824c7b48768b53fcad1412a05ba4` |
+| Mac | `release-manifest.json` | 687 | `758b3ca014301a60f1ade8d3cc236c76321d5b69f49bb19275011d52a1495666` |
+| Android | `paperdigest-android-1.5.3-27-universal.apk` | 76777030 | `e5dd601f5ef6de4eb70a0e585efbcf88ec60dc67a13ac91da1fd629f94447330` |
+| Android | `ANDROID-SHA256SUMS` | 389 | `b044a7b071b3ca093aeeb15f9502dcbd72eeac43a0121d9efed327d6ba74ae87` |
+| Android | `android-build-info.json` | 346263 | `d8d72247d0f270556c296ddc6124a3f15d5524b03af8d6534bd0164fa3003c8c` |
+| Android | `android-source-inputs.json` | 201682 | `da11c5c1ed8dfa0dcea64cdc476e95bbd54cfd597cb99073ccad420901e1dd0a` |
+| Android | `android-runtime-materials.json` | 31654 | `b22576c093c870d36e4f0d9b95eab83073a0f6a982dc845aa3591f1dd4b8160b` |
+| Android | `android-release-manifest.json` | 591 | `4a50e33b60e4df63818579e895d7a981309ab186f238df2fce0a345818b66ebe` |
+
+## 1.5.3 的签名
+
+Mac 应用使用应用包名 `音频研究工作台.app`、应用标识 `com.nanless.PaperDigest` 与本地 `ad-hoc; not notarized` 签名（未经过 Apple 公证）。应用包经 `codesign -dv --verbose=4` 核对：`Identifier=com.nanless.PaperDigest`，`Format=app bundle with Mach-O thin (arm64)`，`Signature=adhoc`，`TeamIdentifier=not set`，CDHash `59758acc81a34f97e9878742a6922f8150dd6db5`；`build-info.json` 记录 `sourceCommit` 与 `releaseHead` 均为 `aaf2f0a5e52725b764440578df49b056f68cd3b0`，版本 1.5.3 / 构建号 27、`arm64`、最低系统 macOS 15.0、随包 Node `24.19.0`。ad-hoc 签名只证明包在打包后没有被改动，不提供 Apple 开发者身份。
+
+公开 APK 沿用 1.4.4–1.5.2 的发布签名库（使用 `apksigner` 36.0.0 签名并经 `finalize-signed` 封存核验，`signingOrigin: provided-signed-apk`）。经 `apksigner verify --print-certs --verbose` 核对，验证通过（`Verifies`），证书 DN 为 `CN=Paper Digest, OU=Release, O=nanless, L=Shanghai, ST=Shanghai, C=CN`，证书 SHA-256 为 `6a0c3138f9a49b01f868a123490a7e562f6d78d951160afb2ea5b1e44274e5bb`（RSA 4096，SHA-1 `de65bb1ed6ba93137e36e75eab18d4d2ca1da67b`），实际通过 **APK Signature Scheme v3** 验证（`v1/v2/v3.1/v4` 为 `false`）；`android-build-info.json` 记录 `versionName` 1.5.3、`versionCode` 27、`minSdk` 28、`targetSdk` 37，应用标识 `com.nanless.paperdigest`，四种 ABI 齐全且原生库符合 16 KiB ELF 对齐。已安装 1.4.4–1.5.2 的用户可以直接覆盖升级；1.4.3 的证书是 `d7c680d9…`，仍需先导出完整备份、卸载旧版再安装。
+
+# 1.5.2 发行核验（历史存档）
+
+本节记录历史版本 1.5.2 / 构建号 26 的公开结果、附件与签名；当前公开发行版本 1.5.3 的核验结果见上文。各版本的包只能对照同版本的校验表核对。
 
 ## 1.5.2 公开结果
 
