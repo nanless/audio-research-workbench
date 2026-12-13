@@ -5,8 +5,50 @@ process.env.VERIFY_PROJECT_DISABLE_FILE_LOGS = '1';
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { checkMetricScaleDrift } = require('../scripts/lib/cross-stage-consistency.js');
+const { checkMetricScaleDrift, checkOpenSourceConsistency } = require('../scripts/lib/cross-stage-consistency.js');
 const { buildReaderContractNotice, readerRequirements } = require('../scripts/lib/reader-contract.js');
+
+describe('跨阶段开源核对区分声明与声明限制', () => {
+    const analysis = [
+        '## 机器摘要', 'has_code: 否', 'has_model: 否', 'has_dataset: 否',
+        '## 开源详情', '- 代码：论文中未提及代码链接', '- 模型权重：论文中未提及',
+        '- 数据集：论文中未提及训练集之外的新数据集发布，评测用 200 个 YouTube 视频未给列表与获取方式'
+    ].join('\n');
+    const check = text => checkOpenSourceConsistency(analysis, {
+        implementationSpecs: { openSourceArtifacts: text }
+    });
+
+    it('2612.12604 原稿不报警，去掉限定语后仍报告权重冲突', () => {
+        const saved = '本次证据未绑定可验证的作者资源链接，不可声称代码、权重、数据或系统已公开，原文提及补充材料与项目网页但未给出可验证地址';
+        assert.deepEqual(check(saved), []);
+        const issues = check(saved.replace('不可声称', ''));
+        assert.deepEqual(issues.map(i => [i.code, i.stage, i.field]), [
+            ['cross_stage_opensource_contradiction', 'implementationSpecs.openSourceArtifacts', 'has_model']
+        ]);
+    });
+
+    it('两种词序和核心摘要均按声明范围识别否定', () => {
+        for (const text of ['不得声称作者已开源代码', '不能声称完整数据集已公开', '不应声称模型权重可下载']) {
+            assert.deepEqual(check(text), [], text);
+            assert.deepEqual(checkOpenSourceConsistency(analysis + '\n## 核心摘要\n' + text), [], text);
+        }
+        const core = checkOpenSourceConsistency(analysis + '\n## 核心摘要\n作者已开源代码');
+        assert.deepEqual(core.map(i => [i.stage, i.field]), [['coreSummary', 'has_code']]);
+    });
+
+    it('不让限制语掩盖前后独立的肯定声明，也不把前一个发布动词套到受限资源上', () => {
+        for (const [text, field] of [
+            ['不可声称代码已公开，但模型权重已发布', 'has_model'],
+            ['不可声称代码已公开且作者已发布权重', 'has_model'],
+            ['不可声称代码已公开且完整数据集已发布', 'has_dataset'],
+            ['作者已开源代码，不可声称模型权重已公开', 'has_code'],
+            ['代码已开源且不可声称模型权重已公开', 'has_code'],
+            ['模型权重已公开且不可声称可商用', 'has_model']
+        ]) {
+            assert.deepEqual(check(text).map(i => i.field), [field], text);
+        }
+    });
+});
 
 describe('PC-P2-3: cross-stage-consistency checkMetricScaleDrift [1, 10)% vs <0.1 decimal check', () => {
     const analysisOf = summary => `## 核心摘要\n${summary}\n\n## 方法概述和架构\n正文。`;
