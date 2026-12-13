@@ -1603,7 +1603,7 @@ _PUBLICATION_IMAGE_NOTE_CACHE = {}
 
 
 def _daily_printed_locations(paper, figures):
-    """Only attach PDF numbers to a verified, versioned daily rendering."""
+    """按论文身份选择封存来源，不在日更和历史目录之间回退。"""
     manifest = paper.get('analysisManifest') or {}
     stage = (manifest.get('stages') or {}).get('apiReaderArticle') or {}
     proof = paper.get('freshRewriteProvenance')
@@ -1616,11 +1616,18 @@ def _daily_printed_locations(paper, figures):
             or proof != manifest.get('freshRewriteProvenance')):
         raise PublishDataValidationError('原图编号缺少当前封存身份')
     identifier = _daily_fresh_normalized_paper_id(paper)
+    from reader_figure_correspondence import sealed_locations
+    if 'directPaperId' in paper:
+        if paper['directPaperId'] != f'arxiv:{identifier}':
+            raise PublishDataValidationError('历史原图编号与论文身份不符')
+        verifier = _resolve_publisher_submodule('blog_reader_binding_verifier')
+        pdf, expected_sha = verifier._historical_figure_pdf_with_digest(
+            paper, identifier, proof, hooks=globals())
+        return sealed_locations(figures, pdf, expected_sha)
     directory = DAILY_FRESH_SOURCE_RUNS_DIR / run / 'sources' / identifier / 'generation-000001'
     raw = _daily_fresh_read_private_file(directory / 'source-manifest.json', '原图编号清单', 4 * 1024 * 1024)
     if hashlib.sha256(raw).hexdigest() != proof.get('sourceManifestSha256'):
         raise PublishDataValidationError('原图编号清单与封存身份不符')
-    from reader_figure_correspondence import sealed_locations
     pdf = _daily_fresh_read_private_file(directory / 'source.pdf', '原图编号 PDF', 512 * 1024 * 1024)
     return sealed_locations(figures, pdf, json.loads(raw)['pdf']['responseSha256'])
 
@@ -8464,6 +8471,9 @@ def _api_reader_payload_input_identity(paper):
     指纹，因此开销远低于逐字符规范化。
     """
     if not isinstance(paper, dict):
+        return None
+    # 日更目录指纹不覆盖历史原图的封存文件。重新核验，避免复用过期图号。
+    if 'directPaperId' in paper and paper.get('arxivId') and paper.get('apiReaderFigures'):
         return None
     try:
         paper_digest = hashlib.sha256(json.dumps(

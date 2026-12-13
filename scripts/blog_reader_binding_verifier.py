@@ -1380,6 +1380,11 @@ def _reader_pdf_crop_resource(paper, plan, figure, structured_sha, source_sha, *
 
 
 def _read_authenticated_historical_arxiv_pdf_bytes(paper, paper_id, proof, *, hooks: Mapping | None = None):
+    return _historical_figure_pdf_with_digest(paper, paper_id, proof, hooks=hooks)[0]
+
+
+def _historical_figure_pdf_with_digest(paper, paper_id, proof, *, hooks: Mapping | None = None):
+    """Return PDF bytes and their digest from the same authenticated source manifest."""
     with _hooks_scope(hooks):
         gen = proof.get('sourceGeneration')
         manifest_sha = proof.get('sourceManifestSha256')
@@ -1431,7 +1436,7 @@ def _read_authenticated_historical_arxiv_pdf_bytes(paper, paper_id, proof, *, ho
         actual_art_sha = (runtime.get('structuredArtifacts') or {}).get('payloadSha256') if isinstance(runtime, dict) else None
         if expected_art_sha and actual_art_sha != expected_art_sha:
             raise _H.PublishDataValidationError(f'{paper_id} 历史封存结构化来源 SHA 不一致。')
-        return pdf_bytes
+        return pdf_bytes, manifest['pdf']['responseSha256']
 
 
 def _render_reader_pdf_crop_pixels(paper, resource, *, hooks: Mapping | None = None):
