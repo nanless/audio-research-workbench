@@ -27,6 +27,14 @@ describe('跨阶段开源核对区分声明与声明限制', () => {
         ]);
     });
 
+    it('可下载性仍待确认时不宣称已发布，同时保留独立的肯定陈述', () => {
+        const uncertain = '作者代码与权重是否可下载尚不能确认';
+        assert.deepEqual(check(uncertain), []);
+        assert.deepEqual(check('作者代码与权重可下载').map(i => i.field).sort(), ['has_code','has_model']);
+        assert.deepEqual(check(uncertain + '，但完整数据集已公开').map(i => i.field), ['has_dataset']);
+        assert.deepEqual(check('代码已公开，权重是否可下载尚不能确认').map(i => i.field), ['has_code']);
+    });
+
     it('两种词序和核心摘要均按声明范围识别否定', () => {
         for (const text of ['不得声称作者已开源代码', '不能声称完整数据集已公开', '不应声称模型权重可下载']) {
             assert.deepEqual(check(text), [], text);

@@ -95,6 +95,9 @@ function hasPositiveResourceClaim(text, resourcePattern) {
             if (!disclaimerPrefixRe.test(sent.slice(0, match.index))) return sent;
         }
         for (const match of sent.matchAll(posRevRe)) {
+            // “权重是否可下载尚不能确认”不声明可用。限定在本次匹配，避免遮住相邻的资源声明。
+            if (/是否可下载$/u.test(match[0]) && /^(?:尚|还|仍)?(?:不能|无法|未能)确认/u.test(
+                sent.slice(match.index + match[0].length))) continue;
             if (!disclaimerPrefixRe.test(sent.slice(0, match.index))) return sent;
         }
     }
