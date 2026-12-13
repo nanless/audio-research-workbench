@@ -5,21 +5,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ledger = require('./conference-source-ledger');
 
-function reject(message) { throw new Error('历史会议来源台账拒绝：' + message); }
+function reject(message, cause) { throw new Error('历史会议来源台账拒绝：' + message, { cause }); }
 
 function trustedDirectory(dir) {
-    if (!path.isAbsolute(dir) || fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) {
-        reject('会议证明目录不安全');
+    if (typeof dir !== 'string' || !path.isAbsolute(dir)) reject('会议证明目录不安全');
+    try {
+        if (fs.realpathSync(dir) === dir && fs.lstatSync(dir).isDirectory()) return dir;
+    } catch (error) {
+        reject(`无法核验会议证明目录 ${dir}（${error.code || '读取失败'}）`, error);
     }
-    return dir;
+    reject('会议证明目录不安全');
 }
 
 function loadAuthority(root, conferenceId) {
     const files = require('../config').FILES;
     const generation = /^generation-([a-f0-9]{64})$/.exec(path.basename(root))?.[1];
-    if (!generation || path.dirname(root) !== trustedDirectory(files.conferenceSourceCacheDir)) {
+    // 先拒绝范围外路径，干净检出无需预建运行目录。范围内仍须核验真实目录。
+    if (!generation || path.dirname(root) !== files.conferenceSourceCacheDir) {
         reject('来源目录不属于已登记的会议 generation');
     }
+    trustedDirectory(files.conferenceSourceCacheDir);
     const ledgerRoot = trustedDirectory(files.conferenceSourceLedgerDir);
     const suffix = '-' + generation.slice(0, 12) + '-ledger.json';
     const matches = fs.readdirSync(ledgerRoot).filter(name => name.startsWith(conferenceId + '-')

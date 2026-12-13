@@ -659,8 +659,8 @@ test('Wave 9: upgraded writing prompts preserve exact guardrails across Reader a
 
     assert.match(readerArticle, /严禁使用“记住这个顺序”“务必记住”“不要忘记”/);
     assert.match(readerArticle, /贯穿全文的具体输入样本/);
-    assert.match(readerArticle, /并在紧随其后的自然段中有机讲透三个实质问题/);
-    assert.match(readerArticle, /同一原表（相同 `sourceTableOrdinal`）不得重复展示相同完整表或数据格重合 >= 50% 的重叠子集/);
+    assert.match(readerArticle, /紧接公式用一段解释物理或统计直觉、极端取值及输出如何驱动下游变换或梯度更新/);
+    assert.match(readerArticle, /同一 `sourceTableOrdinal` 不重复列整表或数据格重合 >= 50% 的子表/);
     assert.match(readerArticle, /中文与英文或阿拉伯数字之间留一个半角空格/);
     assert.match(readerArticle, /35B-A3B/);
 

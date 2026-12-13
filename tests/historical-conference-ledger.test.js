@@ -20,7 +20,39 @@ test('无独立会议证明的目录不能用相似的 generation 名称进入�
     const dir = temp(t);
     const root = path.join(dir, 'generation-' + 'a'.repeat(64));
     fs.mkdirSync(root);
-    assert.throws(() => authority.loadAuthority(root, 'emnlp-2026'), /台账/);
+    const configured = require('../scripts/config').FILES.conferenceSourceCacheDir;
+    const realpath = fs.realpathSync;
+    const probe = t.mock.method(fs, 'realpathSync', (name, ...args) => {
+        assert.notEqual(name, configured, '范围外来源不能探测配置的来源目录');
+        return realpath(name, ...args);
+    });
+    try {
+        assert.throws(() => authority.loadAuthority(root, 'emnlp-2026'), /台账拒绝：来源目录不属于/);
+    } finally { probe.mock.restore(); }
+});
+
+test('配置范围内缺目录、非目录和符号链接均拒绝，不自动创建来源或台账', t => {
+    const dir = temp(t);
+    const files = require('../scripts/config').FILES;
+    const original = { conferenceSourceCacheDir: files.conferenceSourceCacheDir,
+        conferenceSourceLedgerDir: files.conferenceSourceLedgerDir };
+    t.after(() => Object.assign(files, original));
+    const cache = path.join(dir, 'conference-sources');
+    const ledgers = path.join(dir, 'conference-ledgers');
+    Object.assign(files, { conferenceSourceCacheDir: cache, conferenceSourceLedgerDir: ledgers });
+    const load = () => authority.loadAuthority(path.join(cache, 'generation-' + 'a'.repeat(64)), 'emnlp-2026');
+    const missing = error => /台账拒绝/.test(error.message) && error.cause?.code === 'ENOENT';
+    assert.throws(load, missing);
+    assert.equal(fs.existsSync(cache), false);
+    fs.writeFileSync(cache, 'not a directory');
+    assert.throws(load, /台账拒绝：会议证明目录不安全/);
+    fs.unlinkSync(cache);
+    fs.symlinkSync(dir, cache, 'dir');
+    assert.throws(load, /台账拒绝：会议证明目录不安全/);
+    fs.unlinkSync(cache);
+    fs.mkdirSync(cache);
+    assert.throws(load, missing);
+    assert.equal(fs.existsSync(ledgers), false);
 });
 
 test('首次建清单前把两份合法 PDF 互换，扫描和旧计划重放均拒绝', t => {
