@@ -559,9 +559,10 @@ def _renew(snapshot):
             os.fsync(fd)
         finally:
             os.close(fd)
-        # 原子替换前再次确认现有 owner.json 仍属于本方且未被外部替换
-        named_again = os.stat('owner.json', dir_fd=directory_fd, follow_symlinks=False)
-        if (named_again.st_dev, named_again.st_ino) != current['owner']['identity']:
+        # 删除后 inode 可能立即复用。替换前非阻塞重读，复核普通文件约束和原内容。
+        owner_again = _read_owner_raw_at(directory_fd)
+        if any(owner_again[field] != current['owner'][field]
+               for field in ('identity', 'size', 'mtimeNs', 'bytesSha256')):
             raise BlogRepositoryLockError('续租替换前发现博客锁 owner 已被外部替换')
         os.replace(tmp_name, 'owner.json', src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
         tmp_created = False
