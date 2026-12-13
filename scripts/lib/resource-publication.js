@@ -1,6 +1,43 @@
 'use strict';
-const { compareResourceAttribution } = require('./reader-resource-binding');
+const { compareResourceAttribution, classifyRepositoryHostFacets, hasNotReleasedContext, THIRD_PARTY_RESOURCE } = require('./reader-resource-binding');
 const signals = {code:'hasCodeFiles',model:'hasWeightFiles',dataset:'hasDatasetFiles'};
+
+// A release sentence can precede both URLs, outside either URL's local clause.
+// Keep the continuous source span for review. Never infer ownership from the file list.
+function pairedModelRelease(source, url, mention) {
+    if (!/^https:\/\/huggingface\.co\/[^/]+\/[^/]+$/.test(url)
+        || !classifyRepositoryHostFacets(url)?.includes('model')) return null;
+    const start = Math.max(0, mention.start - 2400);
+    const window = source.slice(start, mention.start + url.length + 400);
+    const links = /https:\/\/huggingface\.co\/([\w.-]+)\/[\w.-]*[\w-](?=[ \t\r\n]|\.(?:\s|$)|$)/g;
+    const candidates = [...window.matchAll(links)];
+    const index = candidates.findIndex(m => start + m.index === mention.start && m[0] === url);
+    if (index < 0) return null;
+    for (const left of [index - 1, index]) {
+        const a = candidates[left], b = candidates[left + 1];
+        if (!a || !b || a[1] !== b[1] || a[0] === b[0]) continue;
+        const other = left === index ? b : a;
+        if (!classifyRepositoryHostFacets(other[0])?.includes('model')) continue;
+        const join = window.slice(a.index + a[0].length, b.index);
+        const lead = window.slice(0, a.index);
+        // Require the complete release sentence. "We use both released models" cites a dependency.
+        const labels = /(?:^|(?<=[.!?\n])\s*)(?:the |our )?model weights\b[^.!?\n]{0,180}\bare (?:publicly )?released\.\s*(offline|streaming) model:\s*$/i.exec(lead);
+        const nextLabel = /^\s*(offline|streaming) model:\s*$/i.exec(join);
+        const footnote = /\b(?:we|our) [^.!?\n]{0,120}\bmodels?\b[^.!?\n]{0,120}\.(\d{1,3})\1?\s+\1\s+$/i.exec(lead);
+        let release;
+        if (labels && nextLabel && labels[1].toLowerCase() !== nextLabel[1].toLowerCase()) release = labels;
+        if (footnote && /\bhugging\s*face\b/i.test(footnote[0]) && /\brepositories\b/i.test(footnote[0])
+            && /^\s+and\s+$/i.test(join)) {
+            release = /(?:^|(?<=[.!?\n])\s*)(?:both|the two) released models\b/i.exec(lead);
+        }
+        if (!release || (release.index === 0 && start > 0)) continue;
+        const quote = window.slice(release.index, b.index + b[0].length).trimStart();
+        if (hasNotReleasedContext(quote) || THIRD_PARTY_RESOURCE.test(quote)
+            || /\b(?:references|bibliography|third party|their|provided by)\b/i.test(quote)) continue;
+        return quote;
+    }
+    return null;
+}
 
 // A repository tree is evidence about one address at one point in time.
 // Never promote a citation or a repository's dependency to an author's artifact.
@@ -16,7 +53,16 @@ function publicationFacts(resource, probes = [], options = {}) {
     const owner = resource.type === 'third_party' ? 'third_party' : 'author';
     const attribution = options.sourceText && resource.origin === 'paper_source'
         ? compareResourceAttribution({ ...options, resource, probe }) : null;
-    const disputed = attribution?.review === 'attribution-change' ||
+    if (owner === 'third_party' && attribution?.review === 'ambiguous' && files.includes('model')
+        && probe.platform === 'huggingface' && probe.resourceKind === 'model'
+        && attribution.observed.includes('model') && attribution.mentions.length === 1 && !attribution.mentions[0].third) {
+        const evidence = pairedModelRelease(options.sourceText, resource.originalUrl, attribution.mentions[0]);
+        if (evidence) {
+            attribution.releaseEvidence = evidence;
+            attribution.review = 'paired-model-release';
+        }
+    }
+    const disputed = attribution?.review === 'paired-model-release' || attribution?.review === 'attribution-change' ||
         attribution?.mentions.some(m => m.deferred || (m.third && owner === 'author'));
     const status = !reachable ? 'unavailable' : disputed ? 'review' : owner === 'third_party' ? 'third_party'
         : gated ? 'restricted' : placeholder ? 'placeholder' : resource.type === 'demo' ? 'demo'

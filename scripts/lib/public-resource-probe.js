@@ -1301,7 +1301,7 @@ async function probeHuggingFaceSpaceStatus(spaceUrl, options = {}) {
 }
 
 const ARTIFACT_SPDX_LICENSE_RE = /^[A-Za-z0-9.+-]{1,64}$/;
-const ARTIFACT_WEIGHT_FILE_RE = /\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf)$/i;
+const ARTIFACT_WEIGHT_FILE_RE = /\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf|nemo)$/i;
 const ARTIFACT_CODE_FILE_RE = /(?:^|\/)(?:Makefile|CMakeLists\.txt|Dockerfile)$|\.(?:py|ipynb|cpp|cc|c|cu|h|hpp|hxx|m|jl|java|r|swift|kt|scala|lua|rs|go|ts|js|sh|yaml|yml|toml)$/i;
 const ARTIFACT_DATASET_FILE_RE = /\.(?:wav|flac|mp3|ogg|opus|m4a|parquet|jsonl|csv|tsv|tar|gz|tgz|zip|7z|hdf5|h5|arrow|npy|npz|scp|ark)$/i;
 const ARTIFACT_URL_UNSAFE_CHARS_RE = /[\\\s\u0000-\u001f\u007f]/;
@@ -1309,7 +1309,7 @@ const ALLOWED_ARTIFACT_PLATFORMS = new Set(['github', 'huggingface', 'zenodo']);
 const ALLOWED_HF_RESOURCE_KINDS = new Set(['model', 'dataset']);
 const ARTIFACT_ERROR_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
 const ARTIFACT_MODE_ALLOW_RE = /^[a-z0-9_-]{1,32}$/i;
-const ARTIFACT_WEIGHT_EXT_ALLOW_RE = /^\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf)$/i;
+const ARTIFACT_WEIGHT_EXT_ALLOW_RE = new RegExp('^' + ARTIFACT_WEIGHT_FILE_RE.source, 'i');
 const ARTIFACT_PROBE_TIMEOUT_MS = 10000;
 const ARTIFACT_PROBE_MAX_BYTES = 256 * 1024;
 
