@@ -27,7 +27,7 @@ function deriveBundle(expectation, requestedHeader = proofFormat.header(FAMILY))
     const declaredHeader = proofFormat.readHeader(requestedHeader, FAMILY);
     if (!isDeepStrictEqual(declaredHeader, requestedHeader)) throw new Error('PDF metadata header contains non-format fields');
     require('../env-loader').requireExternalRuntime('reader-sealed-pdf-table-evidence');
-    require('../workspace-role').requireWorkspaceRole('daily', root);
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     const fresh = require('./fresh-analysis-context');
     fresh.assertSealedFourFileArxivRoot(expectation.rootDir, 'Expected current daily sealed source root');
     return fresh.withVerifiedBundleReaderAuthorFiles(expectation, source => {

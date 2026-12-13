@@ -132,7 +132,13 @@ def required_workspace_role_for_command(command_name):
 
 
 def require_workspace_role(required_role, project_root=PROJECT_ROOT):
-    if required_role not in {'daily', 'history'}:
+    if isinstance(required_role, str):
+        allowed_roles = (required_role,)
+    elif isinstance(required_role, (tuple, list, set, frozenset)) and required_role:
+        allowed_roles = tuple(required_role)
+    else:
+        raise ExternalRuntimeRequired(f'未知的工作区角色要求: {required_role}')
+    if any(r not in {'daily', 'history'} for r in allowed_roles):
         raise ExternalRuntimeRequired(f'未知的工作区角色要求: {required_role}')
     root = Path(project_root).resolve(strict=True)
     if not root.is_dir() or Path(project_root).is_symlink():
@@ -185,19 +191,20 @@ def require_workspace_role(required_role, project_root=PROJECT_ROOT):
             or value.get('role') not in ('daily', 'history')
             or value.get('workspaceRealpath') != str(root)):
         raise ExternalRuntimeRequired('工作区角色标记的字段、协议、角色或 workspaceRealpath 路径与当前工作区不符。')
-    if value['role'] != required_role:
+    if value['role'] not in allowed_roles:
+        expected_label = allowed_roles[0] if len(allowed_roles) == 1 else '|'.join(allowed_roles)
         # realpath 校验在上面已完成；开关不碰它。
-        if not _allows_cross_role(value['role'], required_role, root):
+        if len(allowed_roles) != 1 or not _allows_cross_role(value['role'], allowed_roles[0], root):
             reversed_hint = ''
-            if (value['role'] == 'history' and required_role == 'daily'
+            if (value['role'] == 'history' and len(allowed_roles) == 1 and allowed_roles[0] == 'daily'
                     and _cross_role_switch(root) == CROSS_ROLE_VALUE):
                 reversed_hint = (f'（{CROSS_ROLE_ENV}=1 只放行 daily 工作区执行 history 命令，'
                                  '反向不放行）')
             raise ExternalRuntimeRequired(
-                f'当前工作区 role={value["role"]}，该命令只允许 role={required_role}{reversed_hint}')
+                f'当前工作区 role={value["role"]}，该命令只允许 role={expected_label}{reversed_hint}')
         if os.environ.get(CROSS_ROLE_WARNED_ENV, '').strip() != '1':
             print(f'[workspace-role] 跨角色放行：当前工作区 role={value["role"]}，'
-                  f'命令要求 role={required_role}（{CROSS_ROLE_ENV}={CROSS_ROLE_VALUE}）。'
+                  f'命令要求 role={expected_label}（{CROSS_ROLE_ENV}={CROSS_ROLE_VALUE}）。'
                   '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。',
                   file=sys.stderr)
             os.environ[CROSS_ROLE_WARNED_ENV] = '1'

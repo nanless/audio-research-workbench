@@ -111,7 +111,7 @@ def validate_published_tag_catalog(blog_repo, registry_sha, registry_version):
 def main():
     from runtime_guard import require_external_runtime, require_workspace_role
     require_external_runtime('tag_catalog_publication.py')
-    require_workspace_role('daily')
+    require_workspace_role(('daily', 'history'))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--blog-repo', required=True)
     parser.add_argument('--registry-sha', required=True)

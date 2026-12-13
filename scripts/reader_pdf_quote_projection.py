@@ -96,7 +96,7 @@ def extract_pdf_scientific_quantities(raw, quotes, header=None):
 
 def main():
     from runtime_guard import require_workspace_role
-    require_workspace_role('daily')
+    require_workspace_role(('daily', 'history'))
     original.need(len(sys.argv) == 2 and sys.argv[1].isdigit() and int(sys.argv[1]) >= 3,
                   'private_descriptor_required')
     fd = int(sys.argv[1])

@@ -152,6 +152,41 @@ test('实际会议暂存Worker继承生产daily wrapper进入完整性门，hist
     if (envBefore) assert.deepEqual(fs.readFileSync(envFile), envBefore);
 });
 
+test('共享只读辅助入口支持显式多角色白名单，同时保留单角色隔离与非法角色拒绝', () => {
+    const dailyRoot = root();
+    const historyRoot = root();
+    role.writeWorkspaceRole('daily', { root: dailyRoot });
+    role.writeWorkspaceRole('history', { root: historyRoot });
+    assert.equal(role.requireWorkspaceRole(['daily', 'history'], dailyRoot).role, 'daily');
+    assert.equal(role.requireWorkspaceRole(['daily', 'history'], historyRoot).role, 'history');
+    assert.throws(() => role.requireWorkspaceRole([], dailyRoot), /未知的工作区角色要求/);
+    assert.throws(() => role.requireWorkspaceRole(['daily', 'invalid'], dailyRoot), /未知的工作区角色要求/);
+    // 单角色 daily 依然拒绝 history 工作区
+    assert.throws(() => role.requireWorkspaceRole('daily', historyRoot), /只允许 role=daily/);
+    // Python runtime_guard 同样支持多角色白名单并拒绝非法角色
+    const repoRoot = path.resolve(__dirname, '..');
+    const pyCheck = require('node:child_process').spawnSync('bash', [
+        path.join(repoRoot, 'scripts', 'python-runtime.sh'), '-c',
+        `import sys; sys.path.insert(0, 'scripts'); from runtime_guard import require_workspace_role, ExternalRuntimeRequired
+assert require_workspace_role(('daily', 'history'), sys.argv[1])['role'] == 'daily'
+assert require_workspace_role(('daily', 'history'), sys.argv[2])['role'] == 'history'
+for bad in [(), ('daily', 'invalid')]:
+    try:
+        require_workspace_role(bad, sys.argv[1])
+        raise AssertionError('expected failure')
+    except ExternalRuntimeRequired:
+        pass
+try:
+    require_workspace_role('daily', sys.argv[2])
+    raise AssertionError('history must not pass daily-only guard')
+except ExternalRuntimeRequired:
+    pass
+print('OK')`, dailyRoot, historyRoot
+    ], { cwd: repoRoot, encoding: 'utf8' });
+    assert.equal(pyCheck.status, 0, pyCheck.stderr || pyCheck.stdout);
+    assert.match(pyCheck.stdout, /OK/);
+});
+
 test('daily 和 history 的直接入口拒绝在另一角色的工作区运行', () => {
     const dailyRoot = root();
     const historyRoot = root();

@@ -232,7 +232,7 @@ function runAuthenticatedPdfExtractor(filename, fd) {
 }
 function executePdfExtractor(program, fd, dependencies, env, cacheEnvironmentKnown) {
     require('../env-loader').requireExternalRuntime('reader-pdf-extraction-scope');
-    require('../workspace-role').requireWorkspaceRole('daily', root);
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     const wrapper = path.join(root, 'scripts/python-runtime.sh');
     const run = () => child.execFileSync('bash', [wrapper, program, '3'], {
         cwd: root, timeout: 60000, maxBuffer: MAX_BYTES, stdio: ['ignore', 'pipe', 'pipe', fd], env
@@ -276,7 +276,7 @@ function executePdfExtractor(program, fd, dependencies, env, cacheEnvironmentKno
 }
 function runPdfExtractorJson(program, { pdfBuffer, pdfSha256, meta, tmpPrefix = 'sealed-pdf-extractor-' }, dependencies = []) {
     require('../env-loader').requireExternalRuntime('reader-pdf-extraction-scope');
-    require('../workspace-role').requireWorkspaceRole('daily', root);
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     if (!Buffer.isBuffer(pdfBuffer) || typeof pdfSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(pdfSha256)
         || sha(pdfBuffer) !== pdfSha256) {
         throw new Error('PDF extractor binary payload SHA mismatch');

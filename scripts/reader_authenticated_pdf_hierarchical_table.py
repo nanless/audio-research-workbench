@@ -1067,7 +1067,7 @@ def prove_pdf_bytes(raw, table, quotes):
 def main():
     from runtime_guard import require_external_runtime, require_workspace_role
     require_external_runtime('reader-authenticated-pdf-hierarchical-table')
-    require_workspace_role('daily')
+    require_workspace_role(('daily', 'history'))
     need(len(sys.argv) == 2 and sys.argv[1].isdigit() and int(sys.argv[1]) >= 3, 'private_descriptor_required')
     fd = int(sys.argv[1])
     info = os.fstat(fd)

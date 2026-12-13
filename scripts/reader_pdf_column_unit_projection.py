@@ -46,7 +46,7 @@ def project_pdf_bytes(pdf_bytes, tables, view, quotes):
 def main():
     from runtime_guard import require_external_runtime, require_workspace_role
     require_external_runtime(FAMILY)
-    require_workspace_role('daily')
+    require_workspace_role(('daily', 'history'))
     if len(sys.argv) != 2 or not sys.argv[1].isdigit() or int(sys.argv[1]) < 3:
         raise ValueError('private_descriptor_required')
     fd = int(sys.argv[1])

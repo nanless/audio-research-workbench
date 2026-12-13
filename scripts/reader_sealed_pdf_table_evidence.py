@@ -128,7 +128,7 @@ def prove_pdf_bytes(pdf_bytes,tables,proof_header=None):
 
 def main():
  from runtime_guard import require_external_runtime,require_workspace_role
- require_external_runtime('reader_sealed_pdf_table_evidence.py');require_workspace_role('daily')
+ require_external_runtime('reader_sealed_pdf_table_evidence.py');require_workspace_role(('daily', 'history'))
  need(len(sys.argv)==2 and sys.argv[1].isdigit() and int(sys.argv[1])>=3,'private_descriptor_required');fd=int(sys.argv[1]);st=os.fstat(fd)
  need(stat.S_ISREG(st.st_mode) and st.st_mode&0o077==0 and 2<=st.st_size<=96*1024*1024,'private_bounded_descriptor_required')
  data=json.loads(os.read(fd,st.st_size));need(set(data) in ({'pdfBase64','pdfSha256','tables'},{'pdfBase64','pdfSha256','tables','proofHeader'}),'descriptor_fields_invalid');raw=base64.b64decode(data['pdfBase64'],validate=True);need(hashlib.sha256(raw).hexdigest()==data['pdfSha256'],'pdf_sha_changed')

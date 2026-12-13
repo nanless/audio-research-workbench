@@ -41,7 +41,7 @@ function deriveBundle(expectation, quotes = [], operation = null, requested = fo
     const responseHeader = !operation ? header : current ? currentHeader(SCIENTIFIC_CONTRACT)
         : originalHeader(SCIENTIFIC_CONTRACT, 'font-and-position-authenticated-atoms');
     require('../env-loader').requireExternalRuntime('reader-sealed-pdf-quote-evidence');
-    require('../workspace-role').requireWorkspaceRole('daily', root);
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     require('./fresh-analysis-context').assertSealedFourFileArxivRoot(expectation.rootDir, 'Expected current daily sealed source root');
     if (!Array.isArray(quotes) || quotes.length > 64 || quotes.some(q => typeof q !== 'string')) throw new Error('Expected bounded PDF quote requests');
     return require('./fresh-analysis-context').withVerifiedBundleReaderAuthorFiles(expectation, source => {

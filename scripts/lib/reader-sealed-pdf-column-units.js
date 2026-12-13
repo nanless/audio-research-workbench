@@ -25,7 +25,7 @@ function literalUnitColumnAllowed(proof, view, item) {
 }
 function deriveBundle(expectation, view, quotes) {
     require('../env-loader').requireExternalRuntime('reader-sealed-pdf-column-units');
-    require('../workspace-role').requireWorkspaceRole('daily', root);
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     require('./fresh-analysis-context').assertSealedFourFileArxivRoot(expectation.rootDir, 'Column units require the actual daily sealed source root');
     return require('./fresh-analysis-context').withVerifiedBundleReaderAuthorFiles(expectation, source => {
         const api = require('./fresh-arxiv-rewrite-source'), before = api.readFreshArxivRewriteSource(expectation);

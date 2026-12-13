@@ -150,7 +150,7 @@ def prove_pdf_bytes(pdf_bytes,tables,view,quotes):
 
 def main():
     from runtime_guard import require_external_runtime,require_workspace_role
-    require_external_runtime('reader-sealed-pdf-column-units');require_workspace_role('daily')
+    require_external_runtime('reader-sealed-pdf-column-units');require_workspace_role(('daily', 'history'))
     need(len(sys.argv)==2 and sys.argv[1].isdigit() and int(sys.argv[1])>=3,'private_descriptor_required');fd=int(sys.argv[1]);st=os.fstat(fd)
     need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_mode&0o077==0 and 2<=st.st_size<=96*1024*1024,'private_bounded_descriptor_required')
     data=json.loads(os.read(fd,st.st_size));need(set(data)=={'pdfBase64','pdfSha256','tables','view','quotes'},'descriptor_fields_invalid');raw=base64.b64decode(data['pdfBase64'],validate=True);need(sha(raw)==data['pdfSha256'],'pdf_sha_changed')

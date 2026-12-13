@@ -28,7 +28,9 @@ const program = path.resolve(__dirname, '../reader_authenticated_pdf_footnote_ev
 // Pre-45472b00 exact script SHA: commit 45472b00 only added fitz.TOOLS.mupdf_display_errors/warnings(False)
 // with zero change to PDF footnote extraction logic or coordinates.
 const COMPAT_LOG_SILENCING_EXTRACTOR_SHAS = new Set([
-    'f27bfd4d5a026bb0e10fbcce3085b8db846430a08f0a5ad856d0ff90ed340e1a'
+    'f27bfd4d5a026bb0e10fbcce3085b8db846430a08f0a5ad856d0ff90ed340e1a',
+    // Pre-history-workspace role-guard fix exact script SHA (only changed require_workspace_role('daily') -> ('daily', 'history'))
+    '0841160591e75fabb626b2b10dd63434b068109e9fe725dc3fc1d25ef0ca8476'
 ]);
 
 function sourceFailure(cause) {

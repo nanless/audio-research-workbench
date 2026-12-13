@@ -198,11 +198,15 @@ test('缓存命中之前仍实时检查sandbox及角色文件权限、硬链接�
         try { assert.throws(() => run({ same: true }), /必须在沙箱外运行/); }
         finally { if (sandbox === undefined) delete process.env.CODEX_SANDBOX; else process.env.CODEX_SANDBOX = sandbox; }
         fs.chmodSync(roleFile, 0o644); assert.throws(() => run({ same: true }), /0600/); fs.chmodSync(roleFile, 0o600);
-        const original = fs.readFileSync(roleFile); fs.writeFileSync(roleFile, JSON.stringify({ ...JSON.parse(original), role: 'history' }));
-        assert.throws(() => run({ same: true }), /工作区|daily/); fs.writeFileSync(roleFile, original);
+        const original = fs.readFileSync(roleFile);
+        fs.writeFileSync(roleFile, JSON.stringify({ ...JSON.parse(original), role: 'invalid-role' }));
+        assert.throws(() => run({ same: true }), /工作区/);
+        fs.writeFileSync(roleFile, JSON.stringify({ ...JSON.parse(original), role: 'history' }));
+        run({ same: true }); assert.equal(calls, 2, 'history role is allowed and busts cache via role file SHA');
+        fs.writeFileSync(roleFile, original);
         const link = path.join(dir, 'role-link'); fs.linkSync(roleFile, link);
         assert.throws(() => run({ same: true }), /硬链接/); fs.unlinkSync(link);
-        run({ same: true }); assert.equal(calls, 1, 'all guard failures occurred before any subprocess');
+        run({ same: true }); assert.equal(calls, 2, 'all guard failures occurred before any subprocess');
     });
 });
 test('未知startup hook或非隔离venv不缓存；唯一标准distutils及其真实模块变化入key', t => {

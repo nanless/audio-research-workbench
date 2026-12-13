@@ -206,19 +206,23 @@ function allowsCrossRole(actualRole, requiredRole, root) {
 }
 
 function requireWorkspaceRole(requiredRole, root = path.resolve(__dirname, '..')) {
-    if (!ROLES.includes(requiredRole)) throw new Error(`未知的工作区角色要求: ${requiredRole}`);
+    const allowedRoles = Array.isArray(requiredRole) ? requiredRole : [requiredRole];
+    if (!allowedRoles.length || allowedRoles.some(role => !ROLES.includes(role))) {
+        throw new Error(`未知的工作区角色要求: ${Array.isArray(requiredRole) ? requiredRole.join(',') : requiredRole}`);
+    }
     const marker = readWorkspaceRole(root);
-    if (marker.role !== requiredRole) {
+    if (!allowedRoles.includes(marker.role)) {
+        const expectedLabel = allowedRoles.length === 1 ? allowedRoles[0] : allowedRoles.join('|');
         // realpath 校验已经在 readWorkspaceRole 里做完；开关不碰它。
-        if (!allowsCrossRole(marker.role, requiredRole, root)) {
-            const reversed = marker.role === 'history' && requiredRole === 'daily'
+        if (allowedRoles.length !== 1 || !allowsCrossRole(marker.role, allowedRoles[0], root)) {
+            const reversed = marker.role === 'history' && allowedRoles.length === 1 && allowedRoles[0] === 'daily'
                 && crossRoleSwitchValue(root) === CROSS_ROLE_VALUE;
-            throw new Error(`当前工作区 role=${marker.role}，该命令只允许 role=${requiredRole}`
+            throw new Error(`当前工作区 role=${marker.role}，该命令只允许 role=${expectedLabel}`
                 + (reversed ? `（${CROSS_ROLE_ENV}=1 只放行 daily 工作区执行 history 命令，反向不放行）` : ''));
         }
         if (String(process.env[CROSS_ROLE_WARNED_ENV] || '').trim() !== '1') {
             console.warn(`[workspace-role] 跨角色放行：当前工作区 role=${marker.role}，`
-                + `命令要求 role=${requiredRole}（${CROSS_ROLE_ENV}=${CROSS_ROLE_VALUE}）。`
+                + `命令要求 role=${expectedLabel}（${CROSS_ROLE_ENV}=${CROSS_ROLE_VALUE}）。`
                 + '日更、会议和历史任务的生成、审查和推送必须错峰，不得同时发布；旧历史工作区已废弃。');
             process.env[CROSS_ROLE_WARNED_ENV] = '1';
         }
