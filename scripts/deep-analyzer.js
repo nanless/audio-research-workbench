@@ -2818,6 +2818,11 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
         }
         return { ...bridge, explanation: paragraph };
     });
+    // 数字规范化、删重和证据重绑都可能改变字数。须在候选被接受前检查实际返回的正文，
+    // 这样不足的候选仍走原有局部修复，并沿用已消耗的次数与费用。
+    if (requirements.lengthPolicy) {
+        require('./lib/reader-contract').validateNewReaderLength(article, normalizedSections.length, options.sourceText);
+    }
     return {
         plan: {
             ...readerFormat.compiledPlanHeader(format, options),

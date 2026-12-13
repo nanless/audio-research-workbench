@@ -947,3 +947,22 @@ test('coalescing excess sections never produces an invalid merged heading and no
     assert.equal(merged.includes('但是。'), false);
     assert.equal(merged.includes('[[CONCEPT_BRIDGE_5]]'), false);
 });
+
+test('发布前数字规范化不能使不足下限的新稿成为已接受候选', () => {
+    const { draft, options } = buildCohesiveV4DraftFixture();
+    Object.assign(draft, codec.recordHeader('reader-draft', 'reader-draft'));
+    for (const section of draft.sections) section.heading = section.heading.split('：').at(-1);
+    draft.sections[0].body += '\n\n序列长度缩至输入的四分之一，编码器提供三路输出。';
+    const topics = ['采样分布','编码步幅','训练损失','通道融合','识别精度','部署成本'];
+    draft.sections.forEach((section, i) => {
+        section.body += '\n\n#### ' + topics[i] + '的核对范围\n\n'
+            + topics.slice(0, i < 5 ? 4 : 5).map((detail,j) => `核验${topics[i]}时，也要观察${detail}对第${j+1}组样本的影响。`).join('');
+    });
+    // 同一草稿在旧解析时通过首道计数，数字规范化后只剩 4993 个汉字。
+    const compile = () => deep.parseApiReaderArticleResult(JSON.stringify(draft), { ...options, newWriting: true });
+    assert.throws(compile, /中文字数必须为 5000-18000，当前 4993/);
+    draft.sections[0].body += '比较时固定输入的采样率与信号时长。';
+    const { article } = compile();
+    assert.ok(contract.countReaderLength(article).total >= 5000);
+    assert.match(article, /1\/4/);
+});
