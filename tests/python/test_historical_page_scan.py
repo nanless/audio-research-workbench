@@ -352,6 +352,19 @@ class HistoricalPageScanTest(unittest.TestCase):
         run_git(self.repo, "checkout", "--", ".")
 
     def test_identity_urls_never_truncate_an_illegal_identifier(self):
+        for route in ("document", "abstract/document"):
+            base = "https://ieeexplore.ieee.org/" + route + "/"
+            inline = page_scan._identity_hints(Path("plain.md"), {}, "`" + base + "9376342`")
+            self.assertEqual(inline["candidates"][0]["value"], "9376342")
+            for tail in ("8411476/", "8411476/?ref=x", "8411476/#abstract", "8411476."):
+                with self.subTest(route=route, tail=tail):
+                    hints = page_scan._identity_hints(Path("plain.md"), {}, "<" + base + tail + ">")
+                    self.assertEqual(hints, {"status": "single", "candidates": [
+                        {"scheme": "icassp-arnumber", "value": "8411476", "sources": ["body:ieee-link"]}]})
+            for tail in ("08411476", "0", "8411476x", "8411476.evil", "8411476%2F", "8411476//",
+                         "8411476/extra", "8411476/123", "8411476/.evil", "8411476/%2F", "8411476/.", "8411476/;", "8411476/;x", "8411476/中文"):
+                with self.subTest(route=route, tail=tail):
+                    self.assertEqual(page_scan._identity_hints(Path("plain.md"), {}, base + tail)["status"], "none")
         for url in ("https://arxiv.org/abs/2601.123456", "https://arxiv.org/pdf/2601.12345v0",
                     "https://arxiv.org/abs/2601.12345/extra", "https://arxiv.org/abs/2601.12345.evil",
                     "https://arxiv.org/pdf/2601.12345.pdf123", "https://arxiv.org/abs/2601.12345garbage",

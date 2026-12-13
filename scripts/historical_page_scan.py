@@ -44,7 +44,10 @@ SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 GIT_OID_RE = re.compile(r"^[a-f0-9]{40,64}$")
 ARXIV_RE = re.compile(r"(?<!\d)(\d{4}\.\d{4,5})(?:v([1-9]\d*))?(?!\d)", re.I)
 OPENREVIEW_RE = re.compile(r"https://openreview\.net/(?:forum|pdf)\?id=([A-Za-z0-9_-]{6,128})(?![A-Za-z0-9_/%+-]|\.[A-Za-z0-9_./%+-])", re.I)
-IEEE_RE = re.compile(r"https://ieeexplore\.ieee\.org/(?:document|abstract/document)/(\d+)", re.I)
+# 与 historical-daily-primary-arxiv-binding.js 同步。编号后只允许路径结束，不能截取子路径的前缀。
+IEEE_RE = re.compile(
+    r"https://ieeexplore\.ieee\.org/(?:document|abstract/document)/([1-9][0-9]*)"
+    r"(?:/(?=[?#]|$|[\s>)\x60\]\"'])|(?=[?#]|[.,;:!。，；：！？]?(?:$|[\s>)\x60\]\"'])))", re.I)
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 MARKDOWN_DESTINATION_RE = re.compile(
     r"^\((?:<([^>\n]+)>|([^\s)]+))(?:\s+[\"'][^\n]*[\"'])?\)"

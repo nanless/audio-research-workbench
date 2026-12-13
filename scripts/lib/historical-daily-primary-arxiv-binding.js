@@ -104,7 +104,8 @@ function verifyBodyOnlyIdentityHints({ inventory, blogRoot } = {}) {
         const expressions = {
             arxiv: /https:\/\/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(?:v[1-9]\d*)?(?:\.pdf)?(?![A-Za-z0-9_/%+-]|\.[A-Za-z0-9_./%+-])/gi,
             'openreview-forum-id': /https:\/\/openreview\.net\/(?:forum|pdf)\?id=([A-Za-z0-9_-]{6,128})(?![A-Za-z0-9_/%+-]|\.[A-Za-z0-9_./%+-])/gi,
-            'icassp-arnumber': /https:\/\/ieeexplore\.ieee\.org\/(?:document|abstract\/document)\/([1-9]\d*)(?![A-Za-z0-9_/%+-]|\.[A-Za-z0-9_./%+-])/gi
+            // 与 historical_page_scan.py 的 IEEE_RE 同步。只接受路径末尾的单个斜杠。
+            'icassp-arnumber': /https:\/\/ieeexplore\.ieee\.org\/(?:document|abstract\/document)\/([1-9]\d*)(?:\/(?=[?#]|$|[\s>)\x60\]"'])|(?=[?#]|[.,;:!。，；：！？]?(?:$|[\s>)\x60\]"'])))/gi
         };
         const expression = expressions[hint.scheme];
         const values = expression ? [...body.matchAll(expression)].map(match => match[1]) : [];

@@ -183,6 +183,29 @@ test('正文单一身份重核拒绝过长 OpenReview ID，保留完整旧链接
     assert.throws(() => api.verifyBodyOnlyIdentityHints({ inventory: missing, blogRoot: root }), /cannot read/);
 });
 
+test('IEEE 正文提示只接受完整编号及可选的结尾斜杠，仍核对冻结页面', t => {
+    const root = fixture(t), relative = 'content/posts/eusipco.md';
+    const build = (suffix, id = '8411476', route = 'document', close = '>') => {
+        const raw = `---\ntitle: EUSIPCO\n---\n第三方资源：${close === '>' ? '<' : close}https://ieeexplore.ieee.org/${route}/${id}${suffix}${close}\n`;
+        writePage(root, relative, raw);
+        return { pages: [{ kind: 'paper', path: relative, contentSha256: hash(raw),
+            scope: { type: 'conference', key: 'eusipco-2026' },
+            identityHints: { status: 'single', candidates: [{ scheme: 'icassp-arnumber',
+                value: '8411476', sources: ['body:ieee-link'] }] } }] };
+    };
+    const check = inventory => api.verifyBodyOnlyIdentityHints({ inventory, blogRoot: root });
+    for (const suffix of ['', '/', '/?ref=x', '/#abstract', '.']) check(build(suffix));
+    check(build('/', '8411476', 'abstract/document'));
+    check(build('', '8411476', 'abstract/document', '`'));
+    for (const suffix of ['0/', 'x', '.evil', '%2F', '//', '/extra', '/123', '/.evil', '/%2F', '/.', '/;', '/;x', '/中文']) {
+        assert.throws(() => check(build(suffix)), /旧截断提示/, suffix);
+    }
+    for (const id of ['08411476', '8411477']) assert.throws(() => check(build('/', id)), /旧截断提示/);
+    const frozen = build('/');
+    build('');
+    assert.throws(() => check(frozen), /SHA 已变化/);
+});
+
 test('正文 arXiv 链接容许句末句点，不能把扩展后缀当作句末', t => {
     const root = fixture(t), relative = 'content/posts/old-arxiv.md';
     for (const [suffix, accepted] of [['.', true], ['v2.pdf.', true], ['.evil', false], ['.pdf123', false]]) {
