@@ -149,3 +149,8 @@ def verify_snapshot(root, commit):
     _shards(snapshot['tombstoneShards'], 'tombstones', tombstones, snapshot_schema)
     _tags(snapshot['tagCatalogs'])
     return manifest_sha, sid
+
+
+if __name__ == '__main__':
+    from runtime_guard import require_external_runtime
+    require_external_runtime('pages_snapshot.py')

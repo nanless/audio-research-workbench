@@ -245,14 +245,14 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
 ### 还原最近两次 Pages 部署
 
-在工作台运行 `npm run -s audit:pages-artifacts`。命令通过已登录的 GitHub CLI 查询门户最近两次部署。它核对工作流文件、作业、环境、提交和产物身份，依次列出当前版与前版的运行编号、产物编号、大小和 SHA-256。遇到重跑、缺件、产物过期、部署失败或无法确认前版已停用时，先查明原因。不要用更早的成功构建补位。
+在工作台运行 `npm run audit:pages-artifacts`。命令通过已登录的 GitHub CLI 查询门户最近两次部署。它核对工作流文件、作业、环境、提交和产物身份，依次列出当前版与前版的运行编号、产物编号、大小和 SHA-256。遇到重跑、缺件、产物过期、部署失败或无法确认前版已停用时，先查明原因。不要用更早的成功构建补位。
 
 按输出中的两个产物编号下载原始 ZIP，各自以对应的运行编号命名。以下命令中的 `ARTIFACT`、`RUN` 分别代表一对产物编号和运行编号。下载目录和临时目录均须提前建好，临时目录须在仓库外。为两份 ZIP 和解包文件预留空间。
 
 ```bash
 gh api --hostname github.com "repos/nanless/audio-research-portal/actions/artifacts/$ARTIFACT/zip" > "$ARCHIVES/$RUN.zip"
 # 两份 ZIP 都下载后执行一次
-npm run -s audit:pages-artifacts -- --archives "$ARCHIVES" --output "$TEMP_ROOT"
+npm run audit:pages-artifacts -- --archives "$ARCHIVES" --output "$TEMP_ROOT"
 ```
 
 还原程序只在新建的私有子目录写入文件。它校验两份 ZIP 的长度和摘要，拒绝越界路径、链接和同名文件，核对客户端清单、快照及来源提交，最后再次查询部署与产物。成功后返回目录和核验结果。失败时清理本次创建的子目录。
