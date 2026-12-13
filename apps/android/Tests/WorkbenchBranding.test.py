@@ -99,11 +99,23 @@ class WorkbenchBranding(unittest.TestCase):
             with patch.object(m, 'check_source'):
                 self.reject('application_label', lambda: m.verify(folder, REPO, sdk, '0' * 64))
 
+    def test_release_manifest_requires_matching_version_and_build(self):
+        for version, code in [('1.5.2', 26), ('1.5.3', 27)]:
+            with self.subTest(version=version, code=code):
+                xml = manifest(version=version, code=code)
+                facts = m.manifest_facts(xml, version, code)
+                self.assertEqual((facts['versionName'], facts['versionCode']), (version, code))
+        for version, code in [('1.5.2', 27), ('1.5.3', 26)]:
+            with self.subTest(version=version, code=code):
+                self.reject('apk_identity', lambda: m.manifest_facts(
+                    manifest(version=version, code=code), '1.5.3', 27))
+
     def test_source_release_version_and_stable_identity_and_provider_authorities(self):
         config = (ROOT / 'app/build.gradle.kts').read_text()
         info = plistlib.loads((REPO / 'apps/macos/Info.plist').read_bytes())
         mac_version = info['CFBundleShortVersionString']
         mac_build = info['CFBundleVersion']
+        self.assertEqual((mac_version, mac_build), ('1.5.3', '27'))
         self.assertIn(f'versionCode = {mac_build}; versionName = "{mac_version}"', config)
         self.assertIn('applicationId = "com.nanless.paperdigest"', config)
         self.assertIn('namespace = "com.nanless.paperdigest"', config)

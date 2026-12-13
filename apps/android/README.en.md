@@ -10,7 +10,7 @@ Quoted interface labels below refer to the application's Chinese interface. Deta
 
 | Item | Supported configuration |
 |---|---|
-| Version | Current published release 1.5.2 (build 26; `versionCode` 26, 27 November 2026, 23:05 Beijing time, commit `63fa298f`) |
+| Version | Source 1.5.3 (build 27). Latest public release 1.5.2, commit `63fa298f`. |
 | OS & architectures | Android 9 (API 28) or later; `armeabi-v7a`, `arm64-v8a`, `x86`, and `x86_64` ABIs (16 KiB ELF aligned) |
 | Application ID | `com.nanless.paperdigest` |
 | Release signing | Shared 1.4.4–1.5.2 signing key, certificate SHA-256 `6a0c3138f9a49b01f868a123490a7e562f6d78d951160afb2ea5b1e44274e5bb` (APK Signature Scheme v3) |

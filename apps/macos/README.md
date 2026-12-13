@@ -10,7 +10,7 @@
 
 | 项目 | 支持范围 |
 |---|---|
-| 版本 | 当前公开发行版本 1.5.2（构建号 26）（2026-11-27 23:05 北京时间公开发布，来源提交 `63fa298f`） |
+| 版本 | 源码 1.5.3（构建号 27）。最近公开版为 1.5.2，发行提交为 `63fa298f`。 |
 | 系统 | macOS 15 及以上 |
 | 处理器 | Apple Silicon（arm64）；当前发行包不同时包含 Intel 与 Apple Silicon 两种架构 |
 | 签名 | 本地临时签名（ad-hoc），未通过 Apple 公证 |
@@ -18,7 +18,7 @@
 
 Mac 与 Android 的安装包和校验值在同一 [GitHub 发行页](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2)提供。1.5.0 起应用更名为“音频研究工作台.app”，安装时将解压后的应用包或 DMG 中的应用拖入“应用程序”。首次打开若被系统拦截，先核对下载来源与发布校验值，再按 macOS 的“隐私与安全性”提示允许打开该应用。
 
-**1.5.2（构建号 26）**为当前公开发行版本，对齐了六端 58 键会议简称显示，加固了 `LibraryImageTransport` 大响应边界与 `PodcastPlayerService` 并发下载/播放竞态，并随服务端第 1–4 轮架构收敛同步发布。改动与验证范围见 [1.5.2 记录](../../docs/workbench-1.5.2-review.md)，12 件附件与签名核验见[客户端发行核验](../../docs/client-release-verification.md)。
+**1.5.2**为当前公开发行版本，对齐了六端 58 键会议简称显示，加固了 `LibraryImageTransport` 大响应边界与 `PodcastPlayerService` 并发下载/播放竞态，并随服务端第 1–4 轮架构收敛同步发布。改动与验证范围见 [1.5.2 记录](../../docs/workbench-1.5.2-review.md)，12 件附件与签名核验见[客户端发行核验](../../docs/client-release-verification.md)。
 
 较早的关键里程碑包括 [1.3.0 全站多级分类浏览](../../docs/workbench-1.3.0-review.md)与 [1.4.3 后台目录载入和紧凑投影](../../docs/workbench-1.4.3-review.md#发行状态)（性能实测见[客户端性能](../../docs/client-performance.md)）；1.5.1 至 1.3.0 的历次发版摘要与审改记录集中列在[文档索引](../../docs/README.md#阅读论文与使用工作台)。
 

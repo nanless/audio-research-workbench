@@ -92,7 +92,7 @@ Production, publishing, and personal reading stay isolated: this repository push
 | Zotero Archiving (metadata + guide + PDF + notes) | BibTeX / RIS / Obsidian | Local Zotero Desktop API | Official Zotero Web API v3 |
 | Nutstore WebDAV sync & full-space backups | — | One-click bidirectional sync + lossless merge / snapshots | One-click bidirectional sync + lossless merge / snapshots |
 
-- **Current published release**: Both macOS and Android are publicly released at **1.5.2 (build 26)** (published 27 Nov 2026, 23:05 Beijing time, annotated tag `v1.5.2`, commit `63fa298f`); see [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2), [1.5.2 release record](docs/workbench-1.5.2-review.md), and [client release verification](docs/client-release-verification.md).
+- Source version **1.5.3 (build 27)** is in [release preparation](docs/workbench-1.5.3-review.md). The latest public release for macOS and Android is **1.5.2** (published 27 Nov 2026, 23:05 Beijing time, annotated tag `v1.5.2`, commit `63fa298f`); see [GitHub Release v1.5.2](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2), [1.5.2 release record](docs/workbench-1.5.2-review.md), and [client release verification](docs/client-release-verification.md).
 - **Upgrade notes**: Upgrading macOS from 1.4.x renames the bundle to `音频研究工作台.app` while keeping `com.nanless.PaperDigest`, data directories, and Keychain entries (local ad-hoc signature, macOS 15+ Apple silicon)—quit and remove the old bundle after installing. Android keeps the 1.4.4+ signing certificate so 1.4.4–1.5.1 users upgrade in place to 1.5.2; 1.4.3 requires backing up and uninstalling first.
 
 ---

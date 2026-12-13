@@ -12,7 +12,7 @@ The interface labels quoted below are Chinese labels in the application. Linked 
 
 | Item | Supported configuration |
 |---|---|
-| Version | Current published release 1.5.2 (build 26) (27 November 2026, 23:05 Beijing time, commit `63fa298f`) |
+| Version | Source 1.5.3 (build 27). Latest public release 1.5.2, commit `63fa298f`. |
 | Operating system | macOS 15 or later |
 | Processor | Apple Silicon, arm64; the current package does not contain both Intel and Apple Silicon architectures |
 | Signing | Local ad-hoc signing; not notarized by Apple |
@@ -20,7 +20,7 @@ The interface labels quoted below are Chinese labels in the application. Linked 
 
 Mac and Android packages and checksums are available on the same [GitHub Releases page](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2). Starting with 1.5.0, the app bundle is named `音频研究工作台.app`; drag the extracted app bundle, or the application inside the DMG, into Applications. If macOS blocks the first launch, verify the download source and published checksum, then use the appropriate Privacy & Security action to allow the application to open.
 
-**1.5.2 (build 26)** is the current published release. It aligns 58 canonical conference venue display names across all six surfaces, hardens `LibraryImageTransport` response-size limits and `PodcastPlayerService` download/playback concurrency, and ships alongside server Rounds 1–4 convergence. See the [1.5.2 record (Chinese)](../../docs/workbench-1.5.2-review.md) for changes and tested scope, and [client release verification](../../docs/client-release-verification.md) for all 12 assets and signatures.
+**1.5.2** is the current published release. It aligns 58 canonical conference venue display names across all six surfaces, hardens `LibraryImageTransport` response-size limits and `PodcastPlayerService` download/playback concurrency, and ships alongside server Rounds 1–4 convergence. See the [1.5.2 record (Chinese)](../../docs/workbench-1.5.2-review.md) for changes and tested scope, and [client release verification](../../docs/client-release-verification.md) for all 12 assets and signatures.
 
 Key earlier milestones include [1.3.0 site-wide hierarchical classification (Chinese)](../../docs/workbench-1.3.0-review.md) and [1.4.3 background catalog loading and compact projection (Chinese)](../../docs/workbench-1.4.3-review.md#发行状态) (measured results in [client performance](../../docs/client-performance.md)). Earlier release summaries and review records (1.5.1 through 1.3.0) are listed in the [documentation index](../../docs/README.en.md#read-papers-and-use-the-applications).
 

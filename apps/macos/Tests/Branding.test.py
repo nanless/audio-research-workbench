@@ -23,15 +23,24 @@ class Branding(unittest.TestCase):
         check_app_branding(info, '音频研究工作台.app')
         self.assertEqual(info['CFBundleIdentifier'], 'com.nanless.PaperDigest')
         self.assertEqual(info['CFBundleExecutable'], 'PaperDigest')
-        self.assertEqual(info['CFBundleShortVersionString'], '1.5.2')
-        self.assertEqual(info['CFBundleVersion'], '26')
+        self.assertEqual(info['CFBundleShortVersionString'], '1.5.3')
+        self.assertEqual(info['CFBundleVersion'], '27')
+
+    def test_mac_package_and_diagnostics_match_plist(self):
+        version = plistlib.loads((APP / 'Info.plist').read_bytes())['CFBundleShortVersionString']
+        package = json.loads((APP / 'package.json').read_text())
+        lock = json.loads((APP / 'package-lock.json').read_text())
+        for entry in (package, lock, lock['packages']['']):
+            self.assertEqual(entry['version'], version)
+        source = (APP / 'Sources/AppDocuments.swift').read_text()
+        self.assertIn(f'forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "{version}"', source)
 
     def test_bundled_license_manifest_matches_current_version(self):
         info = plistlib.loads((APP / 'Info.plist').read_bytes())
         manifest = json.loads((APP / 'Resources/licenses/manifest.json').read_text())
         own = next(row for row in manifest['components'] if row['id'] == 'paper-digest')
         self.assertEqual(own['version'], info['CFBundleShortVersionString'])
-        self.assertEqual(own['version'], '1.5.2')
+        self.assertEqual(own['version'], '1.5.3')
 
     def test_actual_plist_missing_or_old_branding_is_rejected(self):
         original = plistlib.loads((APP / 'Info.plist').read_bytes())
@@ -110,7 +119,7 @@ class Branding(unittest.TestCase):
             after = check_licenses(web)
             expected = copy.deepcopy(before)
             own = next(row for row in expected['components'] if row['id'] == 'paper-digest')
-            own.update(title='音频研究工作台', version='1.5.2')
+            own.update(title='音频研究工作台', version='1.5.3')
             self.assertEqual(after, expected)
             for path, raw in originals.items():
                 self.assertEqual((web / 'licenses' / path).read_bytes(), raw)

@@ -1,6 +1,8 @@
 # 音频研究工作台 Mac 版：构建与发行
 
-当前公开发行版本为 **1.5.2（构建号 26）**，已于 2026-11-27 23:05（北京时间）公开发布：附注标签 `v1.5.2`（`37d11f7d…`）指向冻结发行提交 `63fa298f`，12 件附件见[发行页](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2)，签名、附件与匿名下载核验见[客户端发行核验](client-release-verification.md)，改动与验证见 [1.5.2 记录](workbench-1.5.2-review.md)。
+当前候选源码为 [1.5.3（构建号 27）](workbench-1.5.3-review.md)。下列 1.5.2 公开记录仅适用于原发行包。
+
+当前公开发行版本为 **1.5.2**，已于 2026-11-27 23:05（北京时间）公开发布：附注标签 `v1.5.2`（`37d11f7d…`）指向冻结发行提交 `63fa298f`，12 件附件见[发行页](https://github.com/nanless/audio-research-workbench/releases/tag/v1.5.2)，签名、附件与匿名下载核验见[客户端发行核验](client-release-verification.md)，改动与验证见 [1.5.2 记录](workbench-1.5.2-review.md)。
 
 本页面向维护者，说明双端本地构建、签名打包与联合发行流程。更早版本（`1.5.1 / 25` 至 `1.4.3`）的改动摘要与发行档案集中收录于[文档索引的历史版本表](README.md#阅读论文与使用工作台)和[客户端发行核验](client-release-verification.md)。
 
@@ -10,7 +12,7 @@
 
 - 在 macOS Swift、macOS WebView JS、Android Kotlin 与音频研究门户间对齐 58 组会议显示名、三步分隔符归一化与 ASCII 年份校验规则。
 - 加固 Android `StudyCoordinator` 恢复防死锁对账、macOS 图片 `responseTooLarge` 与 `PodcastPlayerService` 竞态、Gradle `verifyClientProtocols` 全量监听 12 份 `clients*.json` 及双端测试完整性守卫。
-- 两端已同步公开发布 1.5.2（构建号 26）；正式包继续沿用 1.4.4–1.5.1 的 Android 发布签名库，已安装 1.4.4–1.5.1 的用户可直接覆盖升级。1.4.3 用户须先导出完整备份并确认可恢复，再卸载旧版并安装。
+- 两端已同步公开发布 1.5.2；正式包继续沿用 1.4.4–1.5.1 的 Android 发布签名库，已安装 1.4.4–1.5.1 的用户可直接覆盖升级。1.4.3 用户须先导出完整备份并确认可恢复，再卸载旧版并安装。
 
 | 项目 | 1.5.2 公开发行配置 |
 |---|---|
@@ -47,17 +49,17 @@ npm --prefix apps/macos run install:app
 apps/macos/release.sh inspect \
   --app 'apps/macos/.build/音频研究工作台.app' \
   --build-record "$BUILD_RECORD" \
-  --version 1.5.2
+  --version 1.5.3
 
 apps/macos/release.sh prepare \
   --app 'apps/macos/.build/音频研究工作台.app' \
   --build-record "$BUILD_RECORD" \
-  --version 1.5.2 \
-  --output 'apps/macos/.build/releases/1.5.2-arm64' \
+  --version 1.5.3 \
+  --output 'apps/macos/.build/releases/1.5.3-arm64' \
   --dmg
 
 apps/macos/release.sh verify \
-  --prepared 'apps/macos/.build/releases/1.5.2-arm64'
+  --prepared 'apps/macos/.build/releases/1.5.3-arm64'
 ```
 
 `inspect` 只读核对干净工作区、来源、实际输入、版本、签名、架构与最低系统。输出目录必须尚不存在，失败不覆盖原产物。`--dmg` 可省略；要求生成 DMG 时，失败不会自动改交 ZIP。
@@ -86,11 +88,11 @@ apps/macos/release.sh verify \
 
 **1.4.3 迁移前先保护原件。** 将完整备份导出到应用目录外，在隔离环境恢复并核对资料，确认能取回原件后再卸载旧版。不要用合成资料测试结果代替自己的备份验证。
 
-以下用 1.5.2 的版本号和构建号说明参数，实际操作须匹配本轮来源。先用 `prepare` 准备未签名输入，再选择 `sign` 或 `finalize-signed`，最后核验新生成的签名产物目录 `ANDROID_SIGNED`。
+以下用 1.5.3 的版本号和构建号说明参数，实际操作须匹配本轮来源。先用 `prepare` 准备未签名输入，再选择 `sign` 或 `finalize-signed`，最后核验新生成的签名产物目录 `ANDROID_SIGNED`。
 
 ```sh
 python3 apps/android/release_tools.py --repo "$PWD" prepare \
-  --output "$ANDROID_PREPARED" --version 1.5.2 --code 26
+  --output "$ANDROID_PREPARED" --version 1.5.3 --code 27
 
 python3 apps/android/release_tools.py --repo "$PWD" sign \
   --prepared "$ANDROID_PREPARED" --output "$ANDROID_SIGNED" \
