@@ -3718,17 +3718,17 @@ extension LibraryService {
     /// `.documentTidyHTML` always observe the exact same byte stream.
     static func stripHTMLControlBytesForTidy(_ raw: String) -> String {
         let bytes = Array(raw.utf8)
-        var needsStrip = false
-        for b in bytes {
-            if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
-                needsStrip = true
-                break
-            }
+        var first = 0
+        while first < bytes.count {
+            let b = bytes[first]
+            if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { break }
+            first += 1
         }
-        guard needsStrip else { return raw }
+        guard first < bytes.count else { return raw }
         var out = Data()
         out.reserveCapacity(bytes.count)
-        for b in bytes {
+        out.append(contentsOf: bytes[..<first])
+        for b in bytes[(first + 1)...] {
             if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { continue }
             out.append(b)
         }
@@ -4090,8 +4090,7 @@ extension LibraryService {
     }
 
     /// Scans for the matching raw-text/RCDATA closing tag `</rawName...>` starting at `bodyStart`.
-    /// Recognizes any non-`IsNamechar` delimiter after `</rawName` (matching libtidy on `</script!>`, `</script中>`),
-    /// Scans for the matching closing tag of a raw-text/RCDATA element using `scanHTML5ByteTag`,
+    /// Checks HTML whitespace, slash or '>' before accepting a closing tag via `scanHTML5ByteTag`,
     /// mirroring WHATWG HTML5 §13.2.5.17–31 script escaped/double-escaped state for `<script>`
     /// and propagating fail-closed `.unsafe` on libtidy 8-bit truncation characters (e.g. `</textarea\u{013E}`, `</textarea\u{FEFF}>`).
     static func scanRawTextElementEnd(
@@ -4104,9 +4103,6 @@ extension LibraryService {
         let needle = Array(("</" + rawName).utf8)
         let needleLen = needle.count
         let isScript = rawName == "script"
-        func isTagNameCont(_ b: UInt8) -> Bool {
-            (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 45 || b == 58 || b == 95 || b == 46
-        }
         func isScriptDelimByte(_ b: UInt8) -> Bool {
             b == 9 || b == 10 || b == 12 || b == 13 || b == 32 || b == 47 || b == 62
         }
@@ -4128,6 +4124,11 @@ extension LibraryService {
         var scriptState: ScriptState = .normal
         var pos = bodyStart
         while pos < n {
+            // In escaped script states, "-->" can also change the state.
+            if scriptState == .normal {
+                while pos < n && bytes[pos] != 60 { pos += 1 }
+                if pos == n { break }
+            }
             if isScript {
                 if scriptState == .normal {
                     if pos + 3 < n && bytes[pos] == 60 && bytes[pos + 1] == 33 && bytes[pos + 2] == 45 && bytes[pos + 3] == 45 {
@@ -4163,15 +4164,15 @@ extension LibraryService {
                 }
             }
             if bytes[pos] == 60, (!isScript || scriptState != .doubleEscaped), pos + needleLen < n {
-                var matched = true
-                for k in 0..<needleLen {
-                    let b = bytes[pos + k]
-                    let lc = (65...90).contains(b) ? b + 32 : b
-                    if lc != needle[k] { matched = false; break }
+                // Reject false prefixes like </scriptx before comparing the name.
+                // A removed form feed or a non-ASCII byte still needs the full checks below.
+                let after = bytes[pos + needleLen]
+                if after < 128 && !isScriptDelimByte(after) && formFeedAfterCleanPos.isEmpty {
+                    pos += 1
+                    continue
                 }
-                if matched {
+                if matchesCI(needle, at: pos) {
                     let ffAfterName = formFeedAfterCleanPos.contains(pos + needleLen - 1)
-                    let after = bytes[pos + needleLen]
                     if ffAfterName {
                         // Form-feed (`0x0C`) immediately after `</rawName` is valid WHATWG whitespace delimiter.
                         var k = pos + needleLen

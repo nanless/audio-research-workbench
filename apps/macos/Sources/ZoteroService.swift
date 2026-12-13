@@ -518,13 +518,20 @@ actor ZoteroService {
     }
 
     private static func validateZoteroCSS(_ css: String) throws {
-        if css.contains("\\") || css.contains("/*") || css.contains("*/")
-            || css.contains("<") || hasResidualHTMLEntity(css) {
+        func compactCSS(_ text: String) -> String {
+            String(text.unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7F }).lowercased()
+        }
+        let ascii = css.canBeConverted(to: .ascii)
+        func containsToken(_ text: String, _ token: String) -> Bool {
+            ascii ? text.range(of: token, options: .literal) != nil : text.contains(token)
+        }
+        if containsToken(css, "\\") || containsToken(css, "/*") || containsToken(css, "*/")
+            || containsToken(css, "<") || hasResidualHTMLEntity(css) {
             throw ServiceError.invalid("HTML 含脚本或非自包含资源")
         }
-        let compact = String(css.unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7F }).lowercased()
+        let compact = compactCSS(css)
         for bad in ["@import", "expression(", "javascript:", "vbscript:", "image-set(", "-moz-binding", "behavior:"] {
-            if compact.contains(bad) { throw ServiceError.invalid("HTML 含脚本或非自包含资源") }
+            if containsToken(compact, bad) { throw ServiceError.invalid("HTML 含脚本或非自包含资源") }
         }
         guard let urlRegex = try? NSRegularExpression(
             pattern: #"(?i)url\([ \t\r\n\f]*+(?:"([^"]*+)"[ \t\r\n\f]*+|'([^']*+)'[ \t\r\n\f]*+|([^ \t\r\n\f"'()][^()]*+))\)"#
@@ -535,21 +542,26 @@ actor ZoteroService {
         let matches = urlRegex.matches(in: css, range: NSRange(location: 0, length: ns.length))
         let stripped = NSMutableString()
         var cursor = 0
+        var lastValidated: String?
         for match in matches {
             if match.range.location > cursor {
                 stripped.append(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
             }
             let range = (1..<match.numberOfRanges).map { match.range(at: $0) }.first { $0.location != NSNotFound }!
-            let target = trimASCIIWhitespace(ns.substring(with: range))
-            try validateZoteroDataURI(target, allowFonts: true)
+            // Compare exact bytes, including whitespace. Swift String equality normalizes Unicode.
+            let target = ns.substring(with: range)
+            if lastValidated?.utf8.elementsEqual(target.utf8) != true {
+                try validateZoteroDataURI(target, allowFonts: true)
+                lastValidated = target
+            }
             stripped.append("none")
             cursor = match.range.location + match.range.length
         }
         if cursor < ns.length {
             stripped.append(ns.substring(from: cursor))
         }
-        let remainingCompact = String((stripped as String).unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7F }).lowercased()
-        if remainingCompact.contains("url(") {
+        let remainingCompact = compactCSS(stripped as String)
+        if containsToken(remainingCompact, "url(") {
             throw ServiceError.invalid("HTML 含脚本或非自包含资源")
         }
     }

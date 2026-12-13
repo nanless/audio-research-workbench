@@ -207,6 +207,25 @@ private final class MockZotero: @unchecked Sendable {
 
 @main struct ZoteroTests {
     static func require(_ value: Bool, _ message: String) throws { if !value { throw NSError(domain: "ZoteroTest", code: 1, userInfo: [NSLocalizedDescriptionKey:message]) } }
+    private static func checkRawTextBoundaries() throws {
+        for (body, closing, formFeed) in [
+            ("前文</scriptx </script!>", "</ScRiPt >", false),
+            ("<!--<script>inner</script>-->", "</script>", false),
+            ("正文", "</scriptx>", true)
+        ] {
+            let bytes = Array((body + closing + "tail").utf8)
+            let start = body.utf8.count
+            let result = LibraryService.scanRawTextElementEnd(bytes, rawName: "script", from: 0,
+                formFeedAfterCleanPos: formFeed ? [start + 7] : [])
+            guard case .closed(let end, let next) = result else {
+                throw NSError(domain: "ZoteroTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing closing tag \(closing)"])
+            }
+            try require(end == start && next == start + closing.utf8.count, "Wrong raw-text boundary for \(closing)")
+        }
+        for raw in ["\0前😀\u{7f}", "前😀\u{0c}", "前😀"] {
+            try require(LibraryService.stripHTMLControlBytesForTidy(raw) == "前😀", "Control byte removal must preserve adjacent UTF-8")
+        }
+    }
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("zotero-service-tests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -943,6 +962,9 @@ private final class MockZotero: @unchecked Sendable {
                 "<!doctype html><html><head><meta charset=\"csISO2022JP\"></head><body>ok</body></html>",
                 "<!doctype html><html><head><meta charset=\"iso-2022-&#x6a;p\"></head><body>ok</body></html>",
                 "<!doctype html><html><body><div a=\"\u{001B}$B!\"a='!\u{001B}(B\">x</div></body></html>",
+                // U+212A is canonically equivalent to K but is not a Base64 byte.
+                "<!doctype html><html><head><style>.x{background:url(data:image/png;base64,KA==),url(data:image/png;base64,KA==),url(data:image/png;base64,KA==)}</style></head><body>ok</body></html>",
+                "<!doctype html><html><head><style>.x{background:url(data:image/png;base64,AA==),url(https://evil.invalid/x)}</style></head><body>ok</body></html>",
                 "<!doctype html><html><body><img src=\"data:image/png;base64,AA==\" attributionsrc=\"https://evil.invalid/leak\"></body></html>",
                 "<!doctype html><html><body><a href=\"https://example.com\" attributionsrc=\"https://evil.invalid/leak\">x</a></body></html>"
             ].enumerated() {
@@ -992,7 +1014,8 @@ private final class MockZotero: @unchecked Sendable {
             manyUrlsInput.guideHTMLPath = manyUrlsFile.path
             let manyUrlsStart = Date()
             _ = try await service.archive(manyUrlsInput)
-            try require(Date().timeIntervalSince(manyUrlsStart) < 2.0, "E-H4: validateZoteroCSS must remain linear for many valid url() entries")
+            let dtCSS = Date().timeIntervalSince(manyUrlsStart)
+            try require(dtCSS < 2.0, "E-H4: validateZoteroCSS must remain linear for many valid url() entries")
             let entityHeavySVG = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>\(String(repeating: "&#x41;&#66;&amp;", count: 8_000))</text></svg>"
             let entityHeavyFile = root.appendingPathComponent("e-h4-entity-svg-linear.html")
             let entityHeavyB64 = Data(entityHeavySVG.utf8).base64EncodedString()
@@ -1041,9 +1064,12 @@ private final class MockZotero: @unchecked Sendable {
             let mathChunk = "<script>" + String(repeating: "</scriptx ", count: 5_000) + "</script>"
             let mathRawTextHTML = "<!doctype html><html><body>" + String(repeating: mathChunk, count: 16) + "<p>ok</p></body></html>"
             let tMath = Date()
-            _ = try LibraryService.htmlDocumentPreservingMath(mathRawTextHTML)
+            let mathDoc = try LibraryService.htmlDocumentPreservingMath(mathRawTextHTML)
             let dtMath = Date().timeIntervalSince(tMath)
             try require(dtMath < 1.0, "Wave 6 R8: htmlDocumentPreservingMath raw-text scan must be O(n) (elapsed=\(dtMath)s)")
+            try require(try mathDoc.nodes(forXPath: "//body").first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) == "ok", "False script endings must stay inert and leave the following paragraph intact")
+            try checkRawTextBoundaries()
+            print("BENCH Zotero archive CSS 4000 urls=\(dtCSS)s, raw-text 80000 false prefixes=\(dtMath)s")
             // Wave 6 R9: HTML5 attribute/end-tag/bogus-PI/bogus-end/self-closing rawtext parity & anti-breakout regressions
             for (label, prefix) in [
                 ("unquoted-attr-quote", "<div a=1\"></div>"),
