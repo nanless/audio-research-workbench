@@ -6,6 +6,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.Configurator
 import com.nanless.paperdigest.MainActivity
@@ -18,6 +21,7 @@ import com.nanless.paperdigest.data.AggregateLinkRouting
 import com.nanless.paperdigest.data.AggregateBrowser
 import com.nanless.paperdigest.data.AggregateBrowsePort
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -26,6 +30,8 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
+import org.junit.runners.model.Statement
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -35,7 +41,37 @@ private typealias NativeClaim = suspend (()->Boolean)->Boolean
 private typealias NativeCommit = suspend (()->Boolean,()->Boolean)->Boolean
 
 class PublishedWorkbenchTimingInstrumentedTest {
- @get:Rule val compose=createAndroidComposeRule<MainActivity>()
+ private val compose=createAndroidComposeRule<MainActivity>()
+ private val controllerFromProcess = AtomicLong()
+ private val catalogFromProcess = AtomicLong()
+
+ // The Compose rule may wait for idle long after startup. Observe the same
+ // application-owned initialization before it launches the activity.
+ @get:Rule val measuredActivity = TestRule { base, description ->
+  val activity = compose.apply(base, description)
+  object : Statement() {
+   override fun evaluate() {
+    if (InstrumentationRegistry.getArguments().getString("publishedWorkbenchTiming") != "true") {
+     activity.evaluate()
+     return
+    }
+    val processStart = android.os.Process.getStartElapsedRealtime()
+    val observer = CoroutineScope(Dispatchers.Default)
+    try {
+     observer.launch {
+      val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PaperDigestApplication
+      val controller = app.awaitController()
+      controllerFromProcess.set(SystemClock.elapsedRealtime() - processStart)
+      controller.state.first { it.catalogSummary.optInt("recordCount") > 1000 && it.aggregate.catalog != null }
+      catalogFromProcess.set(SystemClock.elapsedRealtime() - processStart)
+     }
+     activity.evaluate()
+    } finally {
+     observer.cancel()
+    }
+   }
+  }
+ }
  private val root get()=(compose.activity.application as PaperDigestApplication).controller
  private fun views(view:View):List<View> = listOf(view)+(if(view is ViewGroup)(0 until view.childCount).flatMap{views(view.getChildAt(it))}else emptyList())
  private fun waitNative(timeout:Long=60000,condition:()->Boolean){
@@ -53,10 +89,12 @@ class PublishedWorkbenchTimingInstrumentedTest {
   require(device.executeShellCommand("getprop ro.boot.qemu.avd_name").trim()=="PaperDigest_QA_API35")
   // Controller creation runs on Dispatchers.IO. Include it in the original
   // readiness budget before reading the application's lateinit property.
-  val deadline=SystemClock.elapsedRealtime()+60000
+  val started=SystemClock.elapsedRealtime()
+  val deadline=started+60000
   runBlocking { kotlinx.coroutines.withTimeout(60000L) {
    (instrumentation.targetContext.applicationContext as PaperDigestApplication).awaitController()
   } }
+  val controllerMs=SystemClock.elapsedRealtime()-started
   compose.waitUntil((deadline-SystemClock.elapsedRealtime()).coerceAtLeast(1L)){
    root.state.value.catalogSummary.optInt("recordCount")>1000&&root.state.value.aggregate.catalog!=null
   }
@@ -65,7 +103,14 @@ class PublishedWorkbenchTimingInstrumentedTest {
   val results=JSONObject().put("contract","published-workbench-native-timing-v1").put("manifestSHA256",catalog.snapshotSHA256)
    .put("records",root.state.value.catalogSummary.optInt("recordCount")).put("aggregatePages",catalog.records.size).put("pageID",daily.id)
   val phaseOnly=InstrumentationRegistry.getArguments().getString("publishedWorkbenchPhaseOnly")=="true"
-  results.put("controllerAndCatalogReadyMs",60000L+SystemClock.elapsedRealtime()-deadline)
+  results.put("controllerReadyMs",controllerMs)
+  val firstOnly=InstrumentationRegistry.getArguments().getString("publishedWorkbenchFirstOnly")=="true"
+  require(!firstOnly||!phaseOnly)
+  results.put("controllerAndCatalogReadyMs",SystemClock.elapsedRealtime()-started)
+  waitNative { catalogFromProcess.get() > 0 }
+  check(controllerFromProcess.get() in 1..catalogFromProcess.get())
+  results.put("processToControllerMs", controllerFromProcess.get())
+  results.put("processToCatalogMs", catalogFromProcess.get())
   val samples=JSONArray();results.put("samples",samples)
   val oldIdle=Configurator.getInstance().waitForIdleTimeout
   val oldOffline=root.state.value.settings.optBoolean("offlineMode")
@@ -160,7 +205,52 @@ class PublishedWorkbenchTimingInstrumentedTest {
      compose.waitUntil(15000){painted.get()>0}
      runBlocking{operation.cancelAndJoin()}
      samples.put(JSONObject().put("offline",offline).put("round",round+1).put("firstDocumentMs",documentReady-began).put("visualFrameMs",painted.get()-began).put("previewReadyMs",if(previewReady.get()>0)previewReady.get()-began else JSONObject.NULL).put("previewVisualMs",if(previewPainted.get()>0)previewPainted.get()-began else JSONObject.NULL).put("stages",JSONObject(stages.toMap())))
-     save();capture("workbench-native-${if(offline)"offline"else"online"}-${round+1}")
+     save()
+     if(firstOnly){
+      if(InstrumentationRegistry.getArguments().getString("publishedWorkbenchLibrary")=="true"){
+       // The same matcher runs on old APKs. Require a unique catalog title
+       // inside an enabled paper card, not a count label or loading placeholder.
+       val papers = root.state.value.papers
+       val byTitle = papers.filter { it.titleZh.isNotBlank() && it.id.isNotBlank() }
+        .groupBy { it.titleZh }.filterValues { it.size == 1 }
+       val card = hasAnyAncestor(hasTestTag("library-results")) and hasClickAction() and isEnabled()
+       val knownCard = card and SemanticsMatcher("unique catalog title") { node ->
+        node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text in byTitle }
+       }
+       val start=SystemClock.elapsedRealtime()
+       compose.onNodeWithText("论文库").performClick()
+       var title: String? = null
+       compose.waitUntil(120000){
+        title = compose.onAllNodes(knownCard).fetchSemanticsNodes()
+         .firstOrNull { !it.boundsInWindow.isEmpty }?.config?.get(SemanticsProperties.Text)
+         ?.firstOrNull { it.text in byTitle }?.text
+        title != null
+       }
+       val shown = requireNotNull(title)
+       val paper = byTitle.getValue(shown).single()
+       val result = compose.onNode(card and hasText(shown))
+       result.assertIsEnabled().assertIsDisplayed()
+       val committed = AtomicLong()
+       instrumentation.runOnMainSync {
+        val decor = compose.activity.window.decorView
+        check(decor.hasWindowFocus() && decor.isHardwareAccelerated)
+        decor.viewTreeObserver.registerFrameCommitCallback { committed.set(SystemClock.elapsedRealtime()) }
+        decor.invalidate()
+       }
+       waitNative(15000) { committed.get() > 0 }
+       result.assertIsDisplayed().assertIsEnabled()
+       compose.onAllNodesWithText("篇匹配",substring=true).fetchSemanticsNodes().forEach { node ->
+        check(node.config[SemanticsProperties.Text].any { it.text == "${papers.size} 篇匹配" })
+       }
+       check(root.state.value.papers.any { it.id == paper.id && it.titleZh == shown })
+       results.put("libraryResultsMs",committed.get()-start)
+        .put("libraryPaperID", paper.id).put("libraryTitle", shown).put("libraryPaperCount", papers.size)
+        .put("libraryEndpoint", "enabled-catalog-card-frame-v2")
+       save()
+      }
+      return
+     }
+     capture("workbench-native-${if(offline)"offline"else"online"}-${round+1}")
     }
    }
    // Read-only CPU diagnostic against the same Application-owned repository and maintenance mutex.

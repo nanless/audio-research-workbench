@@ -15,6 +15,9 @@ import org.junit.Rule
 import org.junit.Test
 import java.nio.file.Files
 import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Reads and selects a synthetic list through actual controls, without network or personal workspace access. */
 class LibraryContextInstrumentedTest {
@@ -55,6 +58,63 @@ class LibraryContextInstrumentedTest {
         compose.waitUntil(5000){compose.onAllNodes(ready).fetchSemanticsNodes().isNotEmpty()}
         compose.waitForIdle()
     }
+    @Test fun returningToEqualScoreWhileIntermediateFilterIsStillRunningPublishesOnlyLatestCards() {
+        val controller = Controller()
+        val arm = AtomicBoolean(false)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        // Block only the next background traversal of the catalog. The UI
+        // and the reselected eight-point projection continue independently.
+        val papers = object : AbstractList<Paper>() {
+            override val size = controller.papers.size
+            override fun get(index: Int) = controller.papers[index]
+            override fun iterator(): Iterator<Paper> {
+                val rows = controller.papers.iterator()
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper() ||
+                    !arm.compareAndSet(true, false)) return rows
+                started.countDown()
+                check(release.await(45, TimeUnit.SECONDS))
+                return object : Iterator<Paper> by rows {
+                    override fun hasNext() = rows.hasNext().also { if (!it) finished.countDown() }
+                }
+            }
+        }
+        val state = controller.state.value.copy(papers = papers)
+        val index = WebsiteLibraryIndex(null, papers).apply { warmDefaultView() }
+        compose.setContent { LibraryPane(state, controller, { _, _ -> }, {}, index, true) }
+        fun choose(label: String) = compose.onNode(inLibrary and hasText(label) and hasClickAction()).performClick()
+        fun assertFeatured() {
+            compose.waitUntil(10000) { compose.onAllNodes(inLibrary and hasText("24 篇匹配")).fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText("正在更新结果…").assertDoesNotExist()
+            compose.onNodeWithText("36 篇匹配").assertDoesNotExist()
+            val first = readyCard and hasText("上下文论文 119")
+            libraryList().performScrollToNode(first)
+            compose.onNode(first).assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+        }
+        try {
+            awaitLibraryResults()
+            choose("精选 ≥ 8.0")
+            assertFeatured()
+            libraryList().performScrollToIndex(0)
+            compose.waitForIdle()
+            arm.set(true)
+            choose("高分 ≥ 7.0")
+            compose.waitUntil(10000) { started.count == 0L }
+            compose.onNodeWithText("正在更新结果…").assertExists()
+            choose("精选 ≥ 8.0")
+            assertFeatured()
+            assertEquals(1L, finished.count)
+            release.countDown()
+            compose.waitUntil(10000) { finished.count == 0L }
+            compose.waitForIdle()
+            libraryList().performScrollToIndex(0)
+            assertFeatured()
+        } finally {
+            release.countDown()
+        }
+    }
+
     @Test fun readingAndReturningKeepsTheExactLibraryListAnchor(){
         val controller=open()
         awaitLibraryResults()

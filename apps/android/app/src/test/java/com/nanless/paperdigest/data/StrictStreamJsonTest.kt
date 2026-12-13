@@ -74,6 +74,66 @@ class StrictStreamJsonTest {
         assertEquals("目录JSON数值过长", assertThrows(IllegalArgumentException::class.java) { parse("1".repeat(65)) }.message)
     }
 
+    @Test fun descriptorStringSlicesStillValidateEveryEscapeAndSurrogate() {
+        fun field(body: String) = DesktopDetailsRepository.StrictJson
+            .parseObjectText("{\"title\":\"" + body + "\"}", "state").getString("title")
+        for (prefix in listOf("", "论文".repeat(4096))) {
+            assertEquals(prefix, field(prefix))
+            assertEquals(prefix + "🎵\n尾", field(prefix + "\\uD83C\\uDFB5\\n尾"))
+            assertEquals(prefix + "🎵尾", field(prefix + "🎵尾"))
+            for (bad in listOf("\n", "\uD800", "\uDC00", "\\uD800a", "\\u000x")) {
+                assertThrows(IllegalArgumentException::class.java) { field(prefix + bad) }
+            }
+        }
+    }
+
+    @Test fun missingDetailDirectoryDoesNotAllowDanglingLink() {
+        val root = Files.createTempDirectory("detail-dir-").toRealPath().toFile()
+        try {
+            val repo = DesktopDetailsRepository(root, root, { _, _ -> error("network") }, { _, _ -> error("network") })
+            val state = DesktopDetailsRepository.ActiveDesktopState("snapshot", "commit", "epoch", emptyMap(), emptyMap())
+            val papers = listOf(Paper.fromJson(JSONObject().put("id", "one").put("title", "one")))
+            assertSame(papers, repo.enrichFromCachedDetails(papers, state))
+            Files.createSymbolicLink(File(root, "desktop-details/papers").toPath(), File(root, "absent").toPath())
+            assertThrows(IllegalArgumentException::class.java) { repo.enrichFromCachedDetails(papers, state) }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun sparseDetailDirectoryRejectsLinkedFilesAndDirectoryReplacement() {
+        val root = Files.createTempDirectory("sparse-details-").toRealPath().toFile()
+        try {
+            val repo = DesktopDetailsRepository(root, root, { _, _ -> error("network") }, { _, _ -> error("network") })
+            val paper = Paper.fromJson(JSONObject().put("id", "one").put("title", "one"))
+            val sha = "a".repeat(64)
+            val binding = DesktopDetailsRepository.AppearanceBinding(
+                "posts/one/", "one", "one", paper.id, null, "verified", null, null,
+                "paper", "active", null, null, "one", DesktopDetailsRepository.FileDescriptor("one", 1, sha)
+            )
+            val state = DesktopDetailsRepository.ActiveDesktopState("snapshot", "commit", "epoch", emptyMap(), mapOf(paper.id to binding))
+            val directory = Files.createDirectory(File(root, "desktop-details/papers").toPath())
+            val leaf = directory.resolve("$sha.json")
+            assertSame(paper, repo.enrichFromCachedDetails(listOf(paper), state).single())
+            Files.createSymbolicLink(leaf, directory.resolve("missing"))
+            assertThrows(IllegalArgumentException::class.java) { repo.enrichFromCachedDetails(listOf(paper), state) }
+            Files.delete(leaf)
+            Files.write(leaf, byteArrayOf(1))
+            assertThrows(IllegalArgumentException::class.java) { repo.enrichFromCachedDetails(listOf(paper), state) }
+            val switching = object : AbstractList<Paper>() {
+                override val size = 1
+                override fun get(index: Int): Paper {
+                    Files.move(directory, directory.resolveSibling("old"))
+                    Files.createDirectory(directory)
+                    return paper
+                }
+            }
+            assertThrows(IllegalArgumentException::class.java) { repo.enrichFromCachedDetails(switching, state) }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun oversizedCachedCatalogIsRejectedBeforeParsingAndLeftIntact() {
         val root = Files.createTempDirectory("strict-stream-cache-").toRealPath().toFile()
         try {

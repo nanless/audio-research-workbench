@@ -74,9 +74,9 @@ internal fun JSONObject.ids(key:String):List<String> = optJSONArray(key)?.let { 
         catch (_: Exception) { draftLoadError = true }
     }
     val librarySearchMemo=remember(controller){CachedGuideSearchMemo()}
-    val websiteIndex=rememberWebsiteLibraryIndex(state.papers,state.websiteTaxonomy)
     var libraryDirectoryRequest by rememberSaveable{mutableIntStateOf(0)}
     var route by rememberSaveable { mutableStateOf("aggregates") }
+    val websiteIndex = rememberWebsiteLibraryIndex(state.papers, state.websiteTaxonomy)
     var aggregateSection by rememberSaveable { mutableStateOf("daily") }
     var aggregateSectionRequest by rememberSaveable { mutableIntStateOf(0) }
     var readerReturnID by rememberSaveable { mutableStateOf<String?>(null) }

@@ -16,7 +16,50 @@ import java.util.UUID
 data class AggregateCachedRevision(val rawHTMLSHA256:String,val fetchedAt:String)
 
 /** Original manifest + per-shard witness required. Scattered legacy caches never grant a retroactive manifest. */
-class PublishedAggregateStore(private val directory:File) {
+class PublishedAggregateStore internal constructor(private val directory:File, private val decoder: BaseDecoder?) {
+    constructor(directory: File) : this(directory, null)
+
+    /** Owned by one CatalogState. Only the pure manifest + shard decoding is
+     * reusable. Activation, sidecar, supplemental pages and file proofs never
+     * enter this memo. All mutable lists and byte arrays stay private. */
+    internal class BaseDecoder {
+        private class Decoded(val base: PublishedAggregateCatalog, val rows: Map<AggregateSource, ByteArray>)
+        @Volatile private var decoded: Decoded? = null
+
+        private fun detached(base: PublishedAggregateCatalog) = base.copy(records = base.records.map {
+            it.copy(categories = it.categories.toList(), tags = it.tags.toList())
+        })
+
+        fun read(raw: ByteArray, check: () -> Unit, remember: (AggregateSource, ByteArray) -> Unit,
+                 readShard: (PublishedAggregateReader.Shard) -> ByteArray): PublishedAggregateCatalog {
+            val prior = decoded
+            if (prior != null && prior.base.snapshotSHA256 == PublishedAggregateReader.sha(raw)) {
+                for (shard in PublishedAggregateReader.manifest(raw).shards) {
+                    check()
+                    val bytes = readShard(shard)
+                    require(bytes.size == shard.bytes && PublishedAggregateReader.sha(bytes) == shard.sha256) {
+                        "分片与原清单不符"
+                    }
+                }
+                check()
+                prior.rows.forEach { (key, bytes) -> remember(key, bytes.copyOf()) }
+                return detached(prior.base)
+            }
+
+            val rows = HashMap<AggregateSource, ByteArray>()
+            var remaining = 2 * 1024 * 1024
+            val base = PublishedAggregateReader.readWithRows(raw, check, { key, bytes ->
+                if (rows.size < 2048 && bytes.size <= remaining) {
+                    rows[key] = bytes.copyOf()
+                    remaining -= bytes.size
+                }
+                remember(key, bytes)
+            }, readShard)
+            if (rows.size == base.records.size) decoded = Decoded(detached(base), rows)
+            return base
+        }
+    }
+
     companion object {
         private val immutablePublishLock=Any();private const val activationFamily="published-aggregate-activation";private const val catalogFamily="published-aggregate-index"
         /**
@@ -67,7 +110,16 @@ class PublishedAggregateStore(private val directory:File) {
     private class SourceReadScope {
         val owner=Thread.currentThread()
         val files=linkedMapOf<String,SourceFile>()
+        val absentRefs = mutableSetOf<File>()
         val catalogs=linkedMapOf<String,ParsedSource>()
+        private val rows = HashMap<AggregateSource, ByteArray>()
+        private var remaining = 2 * 1024 * 1024
+        fun rememberRow(source: AggregateSource, bytes: ByteArray) {
+            if (bytes.size <= remaining && rows.size < 2048 && rows.putIfAbsent(source, bytes) == null) {
+                remaining -= bytes.size
+            }
+        }
+        fun row(source: AggregateSource) = rows[source]?.copyOf()
         val plans=linkedMapOf<String,ParsedImagePlan>()
         val renderedImages=java.util.IdentityHashMap<AggregateImagePlan,MutableMap<String,String>>()
     }
@@ -83,6 +135,10 @@ class PublishedAggregateStore(private val directory:File) {
             scope.catalogs.values.forEach{saved->require(PublishedAggregateReader.sha(OfflineFoundationJSON.encode(saved.catalog.json()))==saved.shapeSHA256){"读取期间原生目录对象变化"}}
             scope.plans.values.forEach{saved->require(canonical(saved.plan.json())==saved.canonical){"读取期间原生图片计划变化"}}
             scope.files.values.forEach{saved->require(PublishedAggregateReader.sha(readRaw(saved.file,saved.limit))==saved.sha256){"读取期间汇总原来源字节变化"}}
+            for (ref in scope.absentRefs) {
+                noLinks(ref)
+                require(Files.notExists(ref.toPath(), NOFOLLOW_LINKS)) { "读取期间增加了汇总补充页面，请重新读取" }
+            }
             return result
         }finally{sourceReadScope=null}
     }
@@ -126,17 +182,18 @@ class PublishedAggregateStore(private val directory:File) {
                     noLinks(directory);noLinks(lock);noLinks(file)
                     require(attrs(directory).fileKey()==rootIdentity.fileKey()&&attrs(lock).fileKey()==lockIdentity.fileKey()){"汇总发布目录或锁身份变化"}
                 }
-                pinned();Files.createDirectories(file.parentFile.toPath());noLinks(file.parentFile)
-                val parentIdentity=attrs(file.parentFile);require(parentIdentity.isDirectory&&parentIdentity.fileKey()!=null)
+                val parent = requireNotNull(file.parentFile)
+                pinned();Files.createDirectories(parent.toPath());noLinks(parent)
+                val parentIdentity=attrs(parent);require(parentIdentity.isDirectory&&parentIdentity.fileKey()!=null)
                 if(Files.exists(file.toPath(),NOFOLLOW_LINKS))require(read(file,maxOf(1,bytes.size)).contentEquals(bytes)){"原汇总缓存冲突，未覆盖"}
                 else{
-                    val temporary=File(file.parentFile,".aggregate-${UUID.randomUUID()}");var owned:Any?=null
+                    val temporary=File(parent,".aggregate-${UUID.randomUUID()}");var owned:Any?=null
                     try{
                         FileChannel.open(temporary.toPath(),WRITE,CREATE_NEW,NOFOLLOW_LINKS).use{out->
                             owned=attrs(temporary).fileKey();require(owned!=null)
                             val buffer=ByteBuffer.wrap(bytes);while(buffer.hasRemaining())out.write(buffer);out.force(true)
                         }
-                        pinned();require(attrs(file.parentFile).fileKey()==parentIdentity.fileKey()&&attrs(temporary).fileKey()==owned)
+                        pinned();require(attrs(parent).fileKey()==parentIdentity.fileKey()&&attrs(temporary).fileKey()==owned)
                         // This private owned file is renamed below; guard the committed pathname, never a retired temporary name.
                         require(readRaw(temporary,maxOf(1,bytes.size)).contentEquals(bytes))
                         // ATOMIC_MOVE supplies complete visibility, not no-replace. The trusted OS lock
@@ -147,8 +204,8 @@ class PublishedAggregateStore(private val directory:File) {
                         if(owned!=null&&Files.exists(temporary.toPath(),NOFOLLOW_LINKS)&&!Files.isSymbolicLink(temporary.toPath())&&attrs(temporary).fileKey()==owned)Files.delete(temporary.toPath())
                     }
                 }
-                pinned();require(attrs(file.parentFile).fileKey()==parentIdentity.fileKey())
-                FileChannel.open(file.parentFile.toPath(),READ,NOFOLLOW_LINKS).use{it.force(true)}
+                pinned();require(attrs(parent).fileKey()==parentIdentity.fileKey())
+                FileChannel.open(parent.toPath(),READ,NOFOLLOW_LINKS).use{it.force(true)}
                 require(read(file,maxOf(1,bytes.size)).contentEquals(bytes))
             }
         }
@@ -157,7 +214,7 @@ class PublishedAggregateStore(private val directory:File) {
     private fun catalogRecord(catalog:PublishedAggregateCatalog, original:ByteArray?=null):ByteArray {
         val body=catalog.json()
         if(original==null)return OfflineFoundationJSON.encode(ClientProtocols.record(catalogFamily,body))
-        val saved=JSONObject(PublishedUtf8.decode(original))
+        val saved=DesktopDetailsRepository.StrictJson.parseObject(original, "汇总目录侧录")
         require(ClientProtocols.hasValidHeader(saved,catalogFamily)){"汇总目录格式无效"}
         val expected=ClientProtocols.recordHeader(saved.get("contract"),catalogFamily,saved.opt("schemaFingerprint") as? String)
         body.keys().forEach{key->expected.put(key,body.get(key))}
@@ -165,7 +222,7 @@ class PublishedAggregateStore(private val directory:File) {
         return original
     }
     private fun checkActivation(raw:ByteArray, snapshot:String, epoch:String, catalogSHA:String) {
-        val value=JSONObject(PublishedUtf8.decode(raw))
+        val value=DesktopDetailsRepository.StrictJson.parseObject(raw, "汇总激活标记")
         val body=mapOf("snapshotSHA256" to snapshot,"validationEpoch" to epoch,"catalogSHA256" to catalogSHA)
         require(ClientProtocols.hasValidHeader(value,activationFamily)&&
             value.keys().asSequence().toSet()==ClientProtocols.recordKeys(value.get("contract"),activationFamily,body.keys,value.opt("schemaFingerprint") as? String)&&
@@ -178,7 +235,7 @@ class PublishedAggregateStore(private val directory:File) {
     }
 
     private fun mergeSupplementalPages(base:PublishedAggregateCatalog,refFile:File,readFile:(File,Int)->ByteArray):PublishedAggregateCatalog {
-        val ref=JSONObject(PublishedUtf8.decode(readFile(refFile,64*1024)))
+        val ref=DesktopDetailsRepository.StrictJson.parseObject(readFile(refFile,64*1024), "补充页面引用")
         require(ref.getString("snapshotSHA256")==base.snapshotSHA256){"补充页面索引与目录快照不符"}
         val shardURL=ref.getString("shardURL");val shardSHA=ref.getString("shardSHA256");val shardBytes=ref.getInt("shardBytes")
         val rawShard=readFile(shardFile(shardURL,shardSHA),shardBytes)
@@ -274,9 +331,16 @@ class PublishedAggregateStore(private val directory:File) {
         require(PublishedAggregateReader.validSHA(snapshot));check()
         ownedSourceReadScope()?.catalogs?.get(snapshot)?.let{return it}
         val raw=sourceBytes(child("aggregate-manifests","$snapshot.json"),2*1024*1024);require(PublishedAggregateReader.sha(raw)==snapshot)
-        val base=PublishedAggregateReader.read(raw,check){sourceBytes(shardFile(it.url,it.sha256),it.bytes)}
+        val scope = ownedSourceReadScope()
+        fun remember(key: AggregateSource, bytes: ByteArray) { scope?.rememberRow(key, bytes) }
+        fun shard(item: PublishedAggregateReader.Shard) = sourceBytes(shardFile(item.url, item.sha256), item.bytes)
+        val base = decoder?.read(raw, check, ::remember, ::shard)
+            ?: PublishedAggregateReader.readWithRows(raw, check, ::remember, ::shard)
         val refFile=child("aggregate-pages-refs","$snapshot.json")
-        val mergedFromRef=if(refFile.exists())mergeSupplementalPages(base,refFile,::sourceBytes) else null
+        val mergedFromRef = if (Files.notExists(refFile.toPath(), NOFOLLOW_LINKS)) {
+            scope?.absentRefs?.add(refFile)
+            null
+        } else mergeSupplementalPages(base, refFile, ::sourceBytes)
         val catalog=mergedFromRef?:PublishedAggregateReader.supplementCanonicalDesktopPages(base,raw)
         val parsed=ParsedSource(base,mergedFromRef,catalog,PublishedAggregateReader.sha(OfflineFoundationJSON.encode(catalog.json())))
         ownedSourceReadScope()?.catalogs?.put(snapshot,parsed)
@@ -291,7 +355,13 @@ class PublishedAggregateStore(private val directory:File) {
             return PublishedAggregateReader.normalizedRow(row).also{require(PublishedAggregateReader.sha(it)==descriptor.source.normalizedRowSHA256)}
         }
         val raw=read(shardFile(descriptor.source.shardURL,descriptor.source.shardSHA256),descriptor.source.shardBytes);require(PublishedAggregateReader.sha(raw)==descriptor.source.shardSHA256)
-        val rows=JSONArray(PublishedUtf8.decode(raw));require(descriptor.source.rowIndex in 0 until rows.length())
+        // Only skip JSON decoding. The original shard above and the scope's
+        // final read must still agree with the manifest on every hit.
+        ownedSourceReadScope()?.row(descriptor.source)?.let { bytes ->
+            require(PublishedAggregateReader.sha(bytes) == descriptor.source.normalizedRowSHA256)
+            return bytes
+        }
+        val rows=DesktopDetailsRepository.StrictJson.parseArray(raw, "汇总原分片");require(descriptor.source.rowIndex in 0 until rows.length())
         return PublishedAggregateReader.normalizedRow(rows.getJSONObject(descriptor.source.rowIndex)).also{require(PublishedAggregateReader.sha(it)==descriptor.source.normalizedRowSHA256)}
     }
     /** Only the enclosing batch owns the catalog proof. Every member has its own

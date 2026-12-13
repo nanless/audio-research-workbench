@@ -3,6 +3,7 @@ package com.nanless.paperdigest.data
 import android.content.Context
 import com.nanless.paperdigest.protocols.ClientProtocols
 import android.net.Uri
+import androidx.core.net.toUri
 import com.nanless.paperdigest.cloud.BackupCodec
 import com.nanless.paperdigest.model.StudyService
 import com.nanless.paperdigest.ui.ResearchRenderer
@@ -211,7 +212,7 @@ class ExportService(private val context: Context, private val store: PersonalSto
             val parsed = java.net.URI(raw)
             require(raw.length <= 8192 && parsed.scheme == "content" && !parsed.authority.isNullOrBlank() && parsed.userInfo == null && parsed.fragment == null) { "请通过系统文件选择器选择导出位置" }
             require(!parsed.authority.equals(context.packageName + ".files", ignoreCase = true)) { "请选择外部文档位置，不能把导出副本写回应用的临时缓存" }
-            return Uri.parse(raw)
+            return raw.toUri()
         }
         fun citationPaper(paper: Paper, article: Article?): Paper {
             ReadingSourceBinding.requireArticle(paper, article)

@@ -5,7 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.layout.*
@@ -39,16 +39,25 @@ import kotlinx.coroutines.withContext
 import java.text.Normalizer
 import java.util.Locale
 
-@Composable internal fun rememberWebsiteLibraryIndex(papers:List<Paper>,taxonomy:WebsiteTaxonomy?):WebsiteLibraryIndex? {
-    var memo by remember {mutableStateOf<WebsiteLibraryIndex?>(null)}
-    val current by produceState<WebsiteLibraryIndex?>(memo,papers,taxonomy) {
-        val cached=memo
-        value=if(cached?.hasSameSource(papers,taxonomy)==true)cached else withContext(Dispatchers.Default){
-            val context=kotlin.coroutines.coroutineContext
-            WebsiteLibraryIndex(taxonomy,papers){context.ensureActive()}
-        }.also{memo=it}
+@Composable internal fun rememberWebsiteLibraryIndex(
+    papers: List<Paper>, taxonomy: WebsiteTaxonomy?,
+): WebsiteLibraryIndex? {
+    var memo by remember { mutableStateOf<WebsiteLibraryIndex?>(null) }
+    // Start after the first composition. Changing tabs must neither cancel
+    // an in-flight build nor launch a second one for the same source.
+    LaunchedEffect(papers, taxonomy) {
+        if (memo?.hasSameSource(papers, taxonomy) == true) return@LaunchedEffect
+        memo = null
+        withFrameNanos { }
+        memo = withContext(Dispatchers.Default) {
+            val context = kotlin.coroutines.coroutineContext
+            val index = WebsiteLibraryIndex(taxonomy, papers) { context.ensureActive() }
+            context.ensureActive()
+            index.warmDefaultView { context.ensureActive() }
+            index
+        }
     }
-    return current?.takeIf{it.hasSameSource(papers,taxonomy)}
+    return memo?.takeIf { it.hasSameSource(papers, taxonomy) }
 }
 
 internal fun websiteDirectoryNodes(taxonomy:WebsiteTaxonomy,facet:String,parent:String,query:String):List<WebsiteTaxonomy.Node> {
@@ -112,7 +121,7 @@ internal fun websiteDirectoryNodes(taxonomy:WebsiteTaxonomy,facet:String,parent:
             item("unclassified"){TextButton({onChange(direction.copy(ids=emptySet(),unclassified=!direction.unclassified))}){Text("分类资料待就绪 · ${view?.unclassified?:0}")}}
         }
     }
-    details?.let{id->taxonomy?.nodes?.get(id)?.let{node->AlertDialog(onDismissRequest={details=null},title={Text(node.label)},text={androidx.compose.foundation.text.selection.SelectionContainer{Column(Modifier.heightIn(max=LocalConfiguration.current.screenHeightDp.dp*0.52f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){Text((node.ancestors+node.id).joinToString(" › "){taxonomy.nodes.getValue(it).label});if(node.english.isNotBlank())Text(node.english);if(node.aliases.isNotEmpty())Text("别名："+node.aliases.joinToString("、"));Text(websiteNodeDescription(node.description));Text(node.id,style=MaterialTheme.typography.labelSmall)}}},confirmButton={TextButton({details=null}){Text("关闭")}})}}
+    details?.let{id->taxonomy?.nodes?.get(id)?.let{node->AlertDialog(onDismissRequest={details=null},title={Text(node.label)},text={androidx.compose.foundation.text.selection.SelectionContainer{Column(Modifier.heightIn(max=with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }*0.52f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){Text((node.ancestors+node.id).joinToString(" › "){taxonomy.nodes.getValue(it).label});if(node.english.isNotBlank())Text(node.english);if(node.aliases.isNotEmpty())Text("别名："+node.aliases.joinToString("、"));Text(websiteNodeDescription(node.description));Text(node.id,style=MaterialTheme.typography.labelSmall)}}},confirmButton={TextButton({details=null}){Text("关闭")}})}}
 }
 @Composable private fun DirectionChoice(label:String,values:Map<String,String>,value:String,change:(String)->Unit){var open by remember{mutableStateOf(false)};Box{OutlinedButton({open=true},Modifier.fillMaxWidth()){Text("$label · ${values[value].orEmpty()}",Modifier.weight(1f));Icon(Icons.Outlined.ExpandMore,null)};DropdownMenu(open,{open=false}){values.forEach{(key,text)->DropdownMenuItem({Text(text)},{change(key);open=false})}}}}
 

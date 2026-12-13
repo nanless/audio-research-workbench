@@ -56,4 +56,62 @@ class WebsiteLibraryIndexTest {
         assertEquals("older",view.displayGuide(a)?.url)
         assertEquals(7.5,a.score)
     }
+
+    @Test fun warmedResultsRequireTheExactListAndUnfilteredDefaultSort() {
+        val p = Paper("one", "Original", date = "2026-12-01")
+        val other = Paper("two", "Other", date = "2026-11-01", score = 9.0)
+        val papers = listOf(other, p)
+        val index = WebsiteLibraryIndex(null, papers)
+        val defaults = WebsiteLibraryCriteria()
+        val direction = WebsiteDirection()
+        assertNull(index.preparedView(papers, defaults, direction, "最新"))
+        index.warmDefaultView()
+        val initial = requireNotNull(index.preparedView(papers, defaults, direction, "最新"))
+        assertSame(initial, index.preparedView(papers, defaults.copy(cachedDemoIds = setOf("one")), direction, "最新"))
+        assertEquals(listOf(p, other), initial.papers)
+        assertNull(index.preparedView(papers, defaults, direction, "评分"))
+        assertNull(index.preparedView(papers, defaults.copy(minimum = "8"), direction, "最新"))
+        assertNull(index.preparedView(listOf(p.copy(title = "Updated")), defaults, direction, "最新"))
+        assertNull(index.preparedView(papers, defaults, direction.copy(ids = setOf("task.a")), "最新"))
+    }
+
+    @Test fun guideLinksAndSourceKindCannotSurviveSourceChangesWithSharedRecords() {
+        val a = CatalogRepository.SITE + "posts/a/"
+        val b = CatalogRepository.SITE + "posts/b/"
+        val p = paper("one", JSONObject().put("permalink", a).put("title", "A")).copy(blogURL = a, appearances = listOf(a))
+        val index = WebsiteLibraryIndex(null, listOf(p))
+        assertTrue(index.hasSameSource(listOf(p.copy()), null))
+        assertFalse(index.hasSameSource(listOf(p.copy(sourceKind = "conference")), null))
+        assertFalse(index.hasSameSource(listOf(p.copy(blogURL = b)), null))
+        assertFalse(index.hasSameSource(listOf(p.copy(appearances = listOf(b))), null))
+        val changed = listOf(p.copy(blogURL = b, appearances = listOf(b)))
+        val rebuilt = WebsiteLibraryIndex(null, changed)
+        assertTrue(rebuilt.select(changed, WebsiteLibraryCriteria(), WebsiteDirection()).matchingGuides["one"].isNullOrEmpty())
+    }
+
+    @Test fun repeatedHeadersDoNotAuthorizeChangedFingerprintsOrWithheldRows() {
+        val f = fixture()
+        val graph = WebsiteTaxonomy.parse(f.getJSONObject("display"))
+        val row = f.getJSONArray("cases").getJSONObject(0).getJSONObject("record")
+        val prefix = if (row.has("tagContract")) "tag" else "taxonomy"
+        assertEquals("verified", graph.classify(row).status)
+        for (bad in listOf("not-a-fingerprint", JSONObject.NULL, 3)) {
+            assertEquals("legacy", graph.classify(row.copy().put(prefix + "SchemaFingerprint", bad)).status)
+        }
+        assertEquals("withheld", graph.classify(row.copy().put(prefix + "PublicationStatus", "withheld")).status)
+        assertEquals("verified", graph.classify(row).status)
+    }
+
+    @Test fun cancelledWarmupCannotPublishPartialDefaultResults() {
+        val papers = List(20) { Paper("id-$it", "Title $it") }
+        val index = WebsiteLibraryIndex(null, papers)
+        var checks = 0
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            index.warmDefaultView { if (++checks == 6) throw java.util.concurrent.CancellationException() }
+        }
+        assertEquals(6, checks)
+        assertNull(index.preparedView(papers, WebsiteLibraryCriteria(), WebsiteDirection(), "最新"))
+        index.warmDefaultView()
+        assertEquals(20, index.preparedView(papers, WebsiteLibraryCriteria(), WebsiteDirection(), "最新")!!.papers.size)
+    }
 }

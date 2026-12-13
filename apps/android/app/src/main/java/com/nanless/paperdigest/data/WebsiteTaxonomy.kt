@@ -9,14 +9,27 @@ class WebsiteTaxonomy private constructor(val nodes: Map<String, Node>, private 
     data class Node(val id:String,val facet:String,val label:String,val ancestors:List<String>,val active:Boolean,val english:String="",val aliases:List<String> = emptyList(),val description:String="")
     data class Classification(val status:String,val concepts:List<Node>,val issuedConcepts:List<Node> = emptyList())
     fun json():JSONObject=raw.copy()
+    // The protocol registry is immutable. Cache only the last exact successful
+    // header, never a row's classification, evidence, version or role checks.
+    private data class Header(val contract: String, val fingerprint: String?)
+    @Volatile private var verifiedHeader: Header? = null
+    private fun validTagHeader(contract: String, fingerprint: Any?): Boolean {
+        val key = if (fingerprint == null || fingerprint is String) Header(contract, fingerprint as String?) else null
+        if (key != null && key == verifiedHeader) return true
+        val header = JSONObject().put("contract", contract)
+        if (fingerprint != null) header.put("schemaFingerprint", fingerprint)
+        if (!ClientProtocols.hasValidHeader(header, "paper-tag-flat-tags")) return false
+        verifiedHeader = key
+        return true
+    }
+
     fun classify(record:JSONObject):Classification {
         val current=fields.any { record.has(it.first) };val legacy=fields.any { record.has(it.second) }
         if(current&&legacy)return Classification("invalid",emptyList())
-        fun field(name:String):Any? { val pair=fields.single {it.first==name};return record.opt(if(current)pair.first else pair.second) }
+        fun field(name:String):Any? { return record.opt(if(current)name else legacyNames.getValue(name)) }
         fun text(name:String)=field(name) as? String ?: ""
         if(text("tagPublicationStatus")=="withheld")return Classification("withheld",emptyList())
-        val header=JSONObject().put("contract",text("tagContract")).also{if(field("tagSchemaFingerprint")!=null)it.put("schemaFingerprint",field("tagSchemaFingerprint"))}
-        if(!ClientProtocols.hasValidHeader(header,"paper-tag-flat-tags"))return Classification("legacy",emptyList())
+        if (!validTagHeader(text("tagContract"), field("tagSchemaFingerprint"))) return Classification("legacy",emptyList())
         val selected=field("tagConcepts") as? JSONArray?:return Classification("legacy",emptyList())
         val source=versions[text("tagCatalogSha256")]?:return Classification(if(text("tagCatalogSha256").isEmpty())"unbound-version"else"unknown-version",emptyList())
         val issued=ArrayList<Node>()
@@ -59,6 +72,7 @@ class WebsiteTaxonomy private constructor(val nodes: Map<String, Node>, private 
         val facets=linkedMapOf("task" to "任务","method" to "方法","setting" to "条件","signal" to "信号","application" to "应用","research_focus" to "研究重点","artifact" to "研究产物","scientific_topic" to "科学主题","model_family" to "模型家族")
         private val roleFacets=mapOf("engineering" to setOf("task"),"science" to setOf("scientific_topic"),"analysis" to setOf("scientific_topic","research_focus"),"evaluation" to setOf("research_focus"),"resource" to setOf("artifact"),"review" to setOf("task","scientific_topic","research_focus"),"experience" to setOf("task","scientific_topic","research_focus","artifact"),"position" to setOf("scientific_topic","research_focus"))
         private val fields=listOf("Contract","SchemaFingerprint","Concepts","CatalogSha256","PublicationStatus","EvidenceContract","EvidenceType","ProofSha256","PageSha256","ClassificationContract").map { suffix -> "tag$suffix" to "taxonomy${if(suffix=="CatalogSha256")"RegistrySha256"else suffix}" }
+        private val legacyNames = fields.toMap()
         private val additional=setOf("permalink","arxivId","identityStatus","sourceKind","pageType","title","titleZh","originalTitle","summary","date","score","tags","citation","paperId","primaryTaskId","primaryMethodId","task","method","researchType","domainScope","primaryResearchRole","primaryScientificTopicId","primaryScientificTopicLabel","methodNotApplicable","methodNotApplicableReason")
         fun record(row:JSONObject)=JSONObject().also {out->(fields.flatMap{listOf(it.first,it.second)}+additional).forEach {if(row.has(it))out.put(it,row.get(it))} }.copy()
         fun records(paper:Paper):List<JSONObject> = paper.original?.optJSONArray("websiteTagRecords")?.objects().orEmpty()

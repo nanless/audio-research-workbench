@@ -141,6 +141,7 @@ internal fun scoreTierInfo(score: Double?): ScoreTierInfo? {
 
 internal fun normalizeLibrarySearchText(value: String): String {
     if (value.isEmpty()) return ""
+    if (value.all { it.code < 128 }) return value.lowercase(Locale.ROOT)
     val nfkc = Normalizer.normalize(value, Normalizer.Form.NFKC)
     val stripped = COMBINING_MARKS_REGEX.replace(Normalizer.normalize(nfkc, Normalizer.Form.NFD), "")
     return stripped.lowercase(Locale.ROOT)
@@ -294,25 +295,116 @@ internal class WebsiteLibraryIndex(val taxonomy:WebsiteTaxonomy?,private val sou
     private data class Guide(val nodes:List<WebsiteTaxonomy.Node>,val primary:Map<String,Set<String>>,val domain:String,val research:String,
         val source:String,val task:String,val method:String,val score:Double?,val search:List<String>,val status:String,val link:PublishedGuideLink?,val date:String,val permalink:String)
     private val recordArrays=sourcePapers.map{it.original?.optJSONArray("websiteTagRecords")}
-    private val guides=sourcePapers.associate {paper->check();val venueLabel=parseConferenceVenue(paper.id)?.label.orEmpty();paper.id to WebsiteTaxonomy.records(paper).map {row->
-        check();val classification=taxonomy?.classify(row);val nodes=classification?.concepts.orEmpty();val direct=nodes.map{it.id}.toSet()
-        val primary=linkedMapOf<String,Set<String>>()
-        listOf("task" to "primaryTaskId","method" to "primaryMethodId").forEach{(facet,key)->row.optString(key).takeIf{it in direct&&taxonomy?.nodes?.get(it)?.facet==facet}?.let{primary[facet]=setOf(it)}}
-        val role=row.optJSONObject("primaryResearchRole")
-        val classified=(row.optString("tagClassificationContract").isNotEmpty()||row.optString("taxonomyClassificationContract").isNotEmpty())&&classification?.status=="verified"&&row.optString("researchType").isNotEmpty()&&role!=null&&role.optString("conceptId") in direct
-        if(classified)primary[role!!.optString("kind")]=setOf(role.optString("conceptId"))
-        val search=listOf(paper.id,venueLabel)+listOf("title","titleZh","originalTitle","summary","task","method","date","sourceKind","permalink","arxivId").map{row.optString(it)}+
-            row.optJSONArray("tags")?.let{(0 until it.length()).map(it::optString)}.orEmpty()+row.optJSONObject("citation")?.optJSONArray("authors")?.let{(0 until it.length()).map(it::optString)}.orEmpty()+
-            nodes.flatMap{(it.ancestors+it.id).map{node->taxonomy!!.nodes.getValue(node).label}}
-        Guide(nodes,primary,if(classified)row.optString("domainScope")else"",if(classified)row.optString("researchType")else"",
-            row.optString("sourceKind",row.optJSONObject("citation")?.optString("sourceKind",paper.sourceKind)?:paper.sourceKind),row.optString("task"),row.optString("method"),Paper.score(row.opt("score")),search.filter{it.isNotEmpty()}.map{normalizeLibrarySearchText(it)},classification?.status?:"missing",runCatching{com.nanless.paperdigest.data.CatalogRepository.sameSite(row.getString("permalink"))}.getOrNull()?.takeIf{it in paper.appearances||it==paper.blogURL}?.let{PublishedGuideLink(it,row.optString("titleZh",row.optString("title")),row.optString("date"),Paper.score(row.opt("score")),row.optJSONObject("citation")?.optJSONArray("authors")?.let{a->(0 until a.length()).map(a::optString)}.orEmpty(),nodes.map{n->(n.ancestors+n.id).joinToString(" › "){id->taxonomy!!.nodes.getValue(id).label}},row.optString("sourceKind"))},row.optString("date"),row.optString("permalink"))
-    } }
-    val tasks=guides.values.flatten().map{it.task}.filter{it.isNotBlank()}.distinct().sorted()
-    val methods=guides.values.flatten().map{it.method}.filter{it.isNotBlank()}.distinct().sorted()
-    val paths=guides.mapValues {(_,rows)->rows.flatMap{it.nodes}.distinctBy{it.id}.map{node->(node.ancestors+node.id).map{taxonomy!!.nodes.getValue(it)}}}
-    val counts=paths.values.fold(linkedMapOf<String,Int>()){out,paths->paths.flatten().map{it.id}.toSet().forEach{out[it]=(out[it]?:0)+1};out}
-    val unclassified=sourcePapers.count{paths[it.id].isNullOrEmpty()}
-    fun hasSameSource(papers:List<Paper>,graph:WebsiteTaxonomy?):Boolean=taxonomy===graph&&(papers===sourcePapers||papers.size==sourcePapers.size&&papers.indices.all{papers[it].id==sourcePapers[it].id&&papers[it].original?.optJSONArray("websiteTagRecords")===recordArrays[it]})
+    private val guides = buildGuides(check)
+    private fun buildGuides(check: () -> Unit): Map<String, List<Guide>> {
+        // Share repeated author names and taxonomy labels for this build only.
+        val normalized = HashMap<String, String>()
+        fun normalize(text: String): String {
+            if (text.length > 80) return normalizeLibrarySearchText(text)
+            return normalized[text] ?: normalizeLibrarySearchText(text).also {
+                if (normalized.size < 4096) normalized[text] = it
+            }
+        }
+        val pathLabels = HashMap<String, String>()
+        val fields = listOf("title", "titleZh", "originalTitle", "summary", "task", "method", "date", "sourceKind", "permalink", "arxivId")
+        val primaryFields = listOf("task" to "primaryTaskId", "method" to "primaryMethodId")
+        return sourcePapers.associate { paper ->
+            check()
+            val venue = parseConferenceVenue(paper.id)?.label.orEmpty()
+            paper.id to WebsiteTaxonomy.records(paper).map { row ->
+                check()
+                val classification = taxonomy?.classify(row)
+                val nodes = classification?.concepts.orEmpty()
+                val primary = linkedMapOf<String, Set<String>>()
+                for ((facet, key) in primaryFields) {
+                    val id = row.optString(key)
+                    if (nodes.any { it.id == id && it.facet == facet }) primary[facet] = setOf(id)
+                }
+                val role = row.optJSONObject("primaryResearchRole")
+                val classified = (row.optString("tagClassificationContract").isNotEmpty() ||
+                    row.optString("taxonomyClassificationContract").isNotEmpty()) &&
+                    classification?.status == "verified" && row.optString("researchType").isNotEmpty() &&
+                    role != null && nodes.any { it.id == role.optString("conceptId") }
+                if (classified) primary[role.optString("kind")] = setOf(role.optString("conceptId"))
+
+                val citation = row.optJSONObject("citation")
+                val authors = citation?.optJSONArray("authors")?.let { a -> List(a.length()) { a.optString(it) } }.orEmpty()
+                val search = ArrayList<String>()
+                fun add(text: String) { if (text.isNotEmpty()) search.add(normalize(text)) }
+                add(paper.id)
+                add(venue)
+                for (key in fields) add(row.optString(key))
+                row.optJSONArray("tags")?.let { tags -> for (i in 0 until tags.length()) add(tags.optString(i)) }
+                for (author in authors) add(author)
+                for (node in nodes) {
+                    for (ancestor in node.ancestors) add(taxonomy!!.nodes.getValue(ancestor).label)
+                    add(node.label)
+                }
+
+                val date = row.optString("date")
+                val score = Paper.score(row.opt("score"))
+                val permalink = row.optString("permalink")
+                val link = runCatching { com.nanless.paperdigest.data.CatalogRepository.sameSite(row.getString("permalink")) }
+                    .getOrNull()?.takeIf { it == paper.blogURL || it in paper.appearances }?.let { url ->
+                        val labels = nodes.map { node ->
+                            pathLabels.getOrPut(node.id) {
+                                (node.ancestors + node.id).joinToString(" › ") { taxonomy!!.nodes.getValue(it).label }
+                            }
+                        }
+                        PublishedGuideLink(url, row.optString("titleZh", row.optString("title")), date,
+                            score, authors, labels, row.optString("sourceKind"))
+                    }
+                Guide(nodes, primary, if (classified) row.optString("domainScope") else "",
+                    if (classified) row.optString("researchType") else "",
+                    row.optString("sourceKind", citation?.optString("sourceKind", paper.sourceKind) ?: paper.sourceKind),
+                    row.optString("task"), row.optString("method"), score, search,
+                    classification?.status ?: "missing", link, date, permalink)
+            }
+        }
+    }
+    val tasks by lazy { guides.values.flatten().map{it.task}.filter{it.isNotBlank()}.distinct().sorted() }
+    val methods by lazy { guides.values.flatten().map{it.method}.filter{it.isNotBlank()}.distinct().sorted() }
+    val paths = run {
+        val byNode = HashMap<String, List<WebsiteTaxonomy.Node>>()
+        guides.mapValues { (_, rows) ->
+            rows.flatMap { it.nodes }.distinctBy { it.id }.map { node ->
+                byNode.getOrPut(node.id) { (node.ancestors + node.id).map { taxonomy!!.nodes.getValue(it) } }
+            }
+        }
+    }
+    val counts by lazy { paths.values.fold(linkedMapOf<String,Int>()){out,paths->paths.flatten().map{it.id}.toSet().forEach{out[it]=(out[it]?:0)+1};out} }
+    val unclassified by lazy { sourcePapers.count{paths[it.id].isNullOrEmpty()} }
+
+    private val initialCriteria = WebsiteLibraryCriteria()
+    private val initialDirection = WebsiteDirection()
+    private var initialView: WebsiteLibraryView? = null
+    private val allVenues by lazy { collectConferenceVenues(sourcePapers) }
+    fun venues(papers: List<Paper>) = if (papers === sourcePapers) allVenues else collectConferenceVenues(papers)
+    fun preparedView(papers: List<Paper>, criteria: WebsiteLibraryCriteria, direction: WebsiteDirection, sort: String): WebsiteLibraryView? {
+        // An unchanged tag array permits index reuse, but never reuse Paper
+        // objects from another list, even when every ID still matches.
+        if (papers !== sourcePapers || sort != "最新" || direction != initialDirection) return null
+        if (criteria.copy(resourceBadges = emptyMap(), cachedDemoIds = emptySet()) != initialCriteria) return null
+        return initialView
+    }
+    // Called on the constructing worker before publishing the index to Compose.
+    fun warmDefaultView(check: () -> Unit = {}) {
+        check()
+        allVenues
+        val filtered = select(sourcePapers, initialCriteria, initialDirection, check = check)
+        check()
+        val sorted = filtered.sortedForDisplay(this, "最新", "")
+        check()
+        initialView = sorted
+    }
+    fun hasSameSource(papers: List<Paper>, graph: WebsiteTaxonomy?): Boolean =
+        taxonomy === graph && (papers === sourcePapers || papers.size == sourcePapers.size && papers.indices.all { i ->
+            val old = sourcePapers[i]
+            val next = papers[i]
+            next.id == old.id && next.sourceKind == old.sourceKind && next.blogURL == old.blogURL &&
+                next.appearances == old.appearances && next.original?.optJSONArray("websiteTagRecords") === recordArrays[i]
+        })
+
     private fun ids(guide:Guide,facet:String,primary:Boolean):Set<String> = when {
         primary&&guide.primary.containsKey(facet)->guide.primary.getValue(facet)
         primary&&facet in setOf("task","method","scientific_topic","research_focus","artifact")->emptySet()
@@ -321,6 +413,7 @@ internal class WebsiteLibraryIndex(val taxonomy:WebsiteTaxonomy?,private val sou
     private fun directionMatches(guide:Guide,direction:WebsiteDirection):Boolean {
         if(direction.domain!="all"&&(if(direction.domain=="unclassified")guide.domain.isNotEmpty()else guide.domain!=direction.domain))return false
         if(direction.research!="all"&&(if(direction.research=="unclassified")guide.research.isNotEmpty()else guide.research!=direction.research))return false
+        if (direction.ids.isEmpty()) return true
         return direction.ids.groupBy{taxonomy?.nodes?.get(it)?.facet}.all{(facet,selected)->facet!=null&&selected.any{target->
             taxonomy?.nodes?.get(target)?.active==true&&ids(guide,facet,direction.primary).any{id->id==target||direction.subtree&&target in taxonomy.nodes.getValue(id).ancestors}
         }}
@@ -340,10 +433,14 @@ internal class WebsiteLibraryIndex(val taxonomy:WebsiteTaxonomy?,private val sou
         return libraryRelevanceScore(paper, query, tokens, labels)
     }
 
-    fun select(papers:List<Paper>,criteria:WebsiteLibraryCriteria,direction:WebsiteDirection,countFiltered:Boolean=false,countSubtree:Boolean=direction.subtree):WebsiteLibraryView {
+    fun select(papers:List<Paper>,criteria:WebsiteLibraryCriteria,direction:WebsiteDirection,countFiltered:Boolean=false,countSubtree:Boolean=direction.subtree,check:()->Unit={}):WebsiteLibraryView {
         val tokens=tokenizeLibraryQuery(criteria.query)
         val counts=linkedMapOf<String,Int>();val facetCounts=linkedMapOf<String,Int>();val links=linkedMapOf<String,List<PublishedGuideLink>>();val results=ArrayList<Paper>();var unclassified=0;var countTotal=0
+        val countDirection = if (countFiltered) direction else direction.copy(ids = emptySet(), unclassified = false)
+        val countedNodes = HashSet<String>()
+        val countedFacets = HashSet<String>()
         for(paper in papers) {
+            check()
             val rows=guides[paper.id].orEmpty()
             if(rows.isEmpty()) {
                 val eligible=websiteDateMatches(paper.date,criteria.from,criteria.until)&&
@@ -359,11 +456,22 @@ internal class WebsiteLibraryIndex(val taxonomy:WebsiteTaxonomy?,private val sou
             val eligible=rows.filter{ordinary(it,paper,criteria,tokens)}
             if(eligible.isEmpty())continue
             // Counts respond to ordinary conditions and scope/role, not the selected nodes.
-            val counted=eligible.filter{directionMatches(it,if(countFiltered)direction else direction.copy(ids=emptySet(),unclassified=false))}
-            if(counted.isNotEmpty())countTotal++
-            counted.flatMap{guide->WebsiteTaxonomy.facets.keys.flatMap{facet->ids(guide,facet,direction.primary).flatMap{id->listOf(id)+if(countSubtree)taxonomy!!.nodes.getValue(id).ancestors else emptyList()}}}.toSet().forEach{counts[it]=(counts[it]?:0)+1}
-
-            counted.flatMap{guide->WebsiteTaxonomy.facets.keys.filter{ids(guide,it,direction.primary).isNotEmpty()}}.toSet().forEach{facetCounts[it]=(facetCounts[it]?:0)+1}
+            countedNodes.clear()
+            countedFacets.clear()
+            var counted = false
+            for (guide in eligible) {
+                if (!directionMatches(guide, countDirection)) continue
+                counted = true
+                for (node in guide.nodes) {
+                    if (direction.primary && node.id !in ids(guide, node.facet, true)) continue
+                    countedFacets.add(node.facet)
+                    countedNodes.add(node.id)
+                    if (countSubtree) countedNodes.addAll(node.ancestors)
+                }
+            }
+            if (counted) countTotal++
+            for (id in countedNodes) counts[id] = (counts[id] ?: 0) + 1
+            for (facet in countedFacets) facetCounts[facet] = (facetCounts[facet] ?: 0) + 1
             val missing=eligible.all{it.nodes.isEmpty()};if(missing)unclassified++
             val matched=eligible.filter{directionMatches(it,direction)}
             if((!direction.unclassified||missing)&&matched.isNotEmpty()){results+=paper;links[paper.id]=matched.mapNotNull{it.link}.distinctBy{it.url}}

@@ -15,7 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -26,7 +26,7 @@ import com.nanless.paperdigest.R
 import java.io.ByteArrayInputStream
 
 @Composable internal fun AboutContent(openLicenses: () -> Unit) {
-    val resources = LocalContext.current.resources
+    val resources = LocalResources.current
     val icon = remember(resources) { BitmapFactory.decodeResource(resources, R.drawable.pd_icon, BitmapFactory.Options().apply { inSampleSize = 4; inScaled = false }) }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         icon?.let { Image(it.asImageBitmap(), null, Modifier.size(76.dp).clip(RoundedCornerShape(18.dp))) }

@@ -12,7 +12,17 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 
-fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+fun sha256(bytes: ByteArray): String {
+    val digits = "0123456789abcdef"
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    return buildString(64) {
+        for (byte in digest) {
+            val value = byte.toInt() and 255
+            append(digits[value ushr 4])
+            append(digits[value and 15])
+        }
+    }
+}
 fun now(): String = Instant.now().toString()
 fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }

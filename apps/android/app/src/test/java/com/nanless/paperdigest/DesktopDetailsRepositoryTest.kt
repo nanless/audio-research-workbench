@@ -2249,4 +2249,46 @@ class DesktopDetailsRepositoryTest {
         assertFalse(frag.html().contains("onclick"))
         assertTrue(frag.html().contains("<del>保留</del>"))
     }
+
+    @Test fun refreshedDetailProofCannotSurviveRemovalOrInPlaceChange() = runBlocking {
+        withWorkspace { dir, personal ->
+            val mock = MockSite()
+            val item = buildPaperFixture("posts/2026-11-17-speech-llm-2611-19844/", "arxiv:2611.19844")
+            publishSnapshotToMock(mock, listOf(item))
+            val repo = CatalogRepository(null, personal) { url, limit -> mock.fetch(url, limit) }
+            repo.sync()
+            val library = File(dir, "PublishedLibrary")
+            val details = DesktopDetailsRepository(library, dir, { _, _ -> error("network") }, { _, _ -> error("network") })
+            val state = details.loadActiveStateRequired(repo.summary().getString("snapshotID"), repo.epoch())
+            val paper = repo.papers().single()
+            val file = File(library, "desktop-details/papers/${item.detailDescriptor.getString("sha256")}.json")
+            file.parentFile!!.mkdirs()
+            file.writeBytes(item.detailBytes)
+            val verified = details.enrichFromCachedDetails(listOf(paper),state).single()
+            assertTrue(verified.original!!.optBoolean("desktopDetailVerified"))
+            val replaced = object : AbstractList<Paper>() {
+                override val size = 2
+                override fun get(index: Int): Paper {
+                    if (index == 1) {
+                        file.writeBytes(item.detailBytes.copyOf().apply { this[0] = 32 })
+                        return Paper("other", "Other")
+                    }
+                    return paper
+                }
+            }
+            assertThrows(IllegalArgumentException::class.java) { details.enrichFromCachedDetails(replaced,state) }
+            assertTrue(file.delete())
+            repeat(2) {
+                val missing = details.enrichFromCachedDetails(listOf(verified), state).single()
+                assertFalse(missing.original!!.optBoolean("desktopDetailVerified"))
+                assertTrue(verified.original!!.optBoolean("desktopDetailVerified"))
+                if (it == 0) assertTrue(file.parentFile!!.delete())
+            }
+            val current = File(library, "current.json")
+            val catalog = JSONObject(current.readText())
+            catalog.put("retiredPapers", JSONArray().put(catalog.getJSONArray("papers").getJSONObject(0)))
+            current.writeText(catalog.toString())
+            assertThrows(IllegalArgumentException::class.java) { repo.reload() }
+        }
+    }
 }

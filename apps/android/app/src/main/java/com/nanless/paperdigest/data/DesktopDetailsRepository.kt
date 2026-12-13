@@ -18,6 +18,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
 import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.time.OffsetDateTime
 import java.util.IdentityHashMap
@@ -662,18 +663,48 @@ class DesktopDetailsRepository(
 
     fun enrichFromCachedDetails(papers: List<Paper>, state: ActiveDesktopState?): List<Paper> {
         if (state == null) return papers
-        return papers.map { paper ->
-            val binding = state.resolve(paper) ?: return@map paper
-            val detailFile = checkedChild(root, "papers", "${binding.detail.sha256}.json")
-            if (!Files.exists(detailFile.toPath(), NOFOLLOW_LINKS)) return@map paper
-            require(Files.isRegularFile(detailFile.toPath(), NOFOLLOW_LINKS)) { "本地详情缓存文件不是普通文件" }
-            val raw = JsonFiles.read(detailFile, MAX_DETAIL_BYTES.toLong())
-            require(raw.size == binding.detail.bytes && sha256(raw) == binding.detail.sha256) {
-                "本地详情缓存长度或 SHA-256 已损坏：${binding.detail.url}"
+        fun unverified(paper: Paper): Paper {
+            val metadata = paper.original ?: return paper
+            if (!metadata.optBoolean("desktopDetailVerified")) return paper
+            return paper.copy(original = metadata.copy().apply { remove("desktopDetailVerified") })
+        }
+        val directory = checkedChild(root, "papers")
+        if (Files.notExists(directory.toPath(), NOFOLLOW_LINKS)) {
+            return if (papers.any { it.original?.optBoolean("desktopDetailVerified") == true }) papers.map(::unverified) else papers
+        }
+        fun attributes() = Files.readAttributes(directory.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        val before = attributes()
+        require(before.isDirectory) { "本地详情缓存目录无效" }
+        val hits = ArrayList<FileDescriptor>()
+        fun readDetail(file: File, descriptor: FileDescriptor): ByteArray {
+            require(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) { "本地详情缓存文件不是普通文件" }
+            val raw = JsonFiles.read(file, MAX_DETAIL_BYTES.toLong())
+            require(raw.size == descriptor.bytes && sha256(raw) == descriptor.sha256) {
+                "本地详情缓存长度或 SHA-256 已损坏：${descriptor.url}"
             }
-            val detail = parseAndValidateDetail(raw, binding)
+            return raw
+        }
+        val hydrated = papers.map { paper ->
+            val binding = state.resolve(paper) ?: return@map unverified(paper)
+            val name = "${binding.detail.sha256}.json"
+            // Probe every bound file. Only a definite miss under a pinned
+            // directory can skip the full ancestor walk. Never follow a leaf link.
+            requireSegment(name)
+            if (before.fileKey() != null && Files.notExists(File(directory, name).toPath(), NOFOLLOW_LINKS)) return@map unverified(paper)
+            val detailFile = checkedChild(root, "papers", name)
+            if (Files.notExists(detailFile.toPath(), NOFOLLOW_LINKS)) return@map unverified(paper)
+            val detail = parseAndValidateDetail(readDetail(detailFile, binding.detail), binding)
+            hits.add(binding.detail)
             applyDetailToPaper(paper, detail, binding)
         }
+        // Directory timestamps alone cannot detect in-place changes.
+        for (hit in hits) readDetail(checkedChild(root, "papers", "${hit.sha256}.json"), hit)
+        checkedChild(root, "papers")
+        val after = attributes()
+        require(after.isDirectory && before.fileKey() == after.fileKey() && before.lastModifiedTime() == after.lastModifiedTime()) {
+            "读取期间本地详情缓存目录变化，请重试"
+        }
+        return hydrated
     }
 
     suspend fun syncFromManifest(
@@ -2651,6 +2682,12 @@ class DesktopDetailsRepository(
             if (URI(resolved).host == "nanless.github.io") CatalogRepository.sameSite(resolved) else cleanHttps(resolved)
         }.getOrNull()
 
+        private fun requireSegment(seg: String) {
+            require(seg.isNotEmpty() && seg != "." && seg != ".." && '/' !in seg && '\\' !in seg && '\u0000' !in seg) {
+                "本地路径段非法：$seg"
+            }
+        }
+
         internal fun checkedChild(parent: File, vararg segments: String): File {
             var ancestor: File? = parent.absoluteFile
             while (ancestor != null) {
@@ -2659,9 +2696,7 @@ class DesktopDetailsRepository(
             }
             var cur = parent
             for (seg in segments) {
-                require(seg.isNotEmpty() && seg != "." && seg != ".." && '/' !in seg && '\\' !in seg && '\u0000' !in seg) {
-                    "本地路径段非法：$seg"
-                }
+                requireSegment(seg)
                 cur = File(cur, seg)
                 require(!Files.isSymbolicLink(cur.toPath())) { "桌面缓存路径禁止符号链接" }
             }
@@ -2675,7 +2710,12 @@ class DesktopDetailsRepository(
         private var nodes = 0
 
         private fun ws() {
-            while (i < text.length && text[i] in " \t\r\n") i++
+            while (i < text.length) {
+                when (text[i]) {
+                    ' ', '\t', '\r', '\n' -> i++
+                    else -> return
+                }
+            }
         }
 
         private fun expect(c: Char) {
@@ -2685,19 +2725,28 @@ class DesktopDetailsRepository(
 
         private fun string(): String {
             expect('"')
-            val out = StringBuilder()
+            // Scan ordinary spans after escapes too. Only escaped values
+            // need a builder, even when they contain raw surrogate pairs.
+            var pending: StringBuilder? = null
             while (i < text.length) {
-                val c = text[i++]
-                if (c == '"') return out.toString()
-                require(c >= ' ') { "$label JSON 字符串含未转义控制字符" }
-                if (c != '\\') {
-                    require(!c.isSurrogate() || (c.isHighSurrogate() && i < text.length && text[i].isLowSurrogate())) {
-                        "$label JSON 字符串含非法代理对"
+                val start = i
+                while (i < text.length) {
+                    val c = text[i]
+                    if (c == '"' || c == '\\') break
+                    require(c >= ' ') { "$label JSON 字符串含未转义控制字符" }
+                    if (c.isSurrogate()) {
+                        require(c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+                            "$label JSON 字符串含非法代理对"
+                        }
+                        i++
                     }
-                    out.append(c)
-                    if (c.isHighSurrogate()) out.append(text[i++])
-                    continue
+                    i++
                 }
+                if (i == text.length) break
+                val end = i
+                if (text[i++] == '"') return pending?.append(text, start, end)?.toString() ?: text.substring(start, end)
+                val out = pending ?: StringBuilder().also { pending = it }
+                out.append(text, start, end)
                 require(i < text.length) { "$label JSON 转义未结束" }
                 when (val esc = text[i++]) {
                     '"', '\\', '/' -> out.append(esc)

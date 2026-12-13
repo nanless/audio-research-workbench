@@ -74,6 +74,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         val taxonomy: WebsiteTaxonomy? = null,
         val desktopState: DesktopDetailsRepository.ActiveDesktopState? = null,
     ) {
+        val aggregateDecoder = PublishedAggregateStore.BaseDecoder()
         val all = (published + retired).distinctBy { it.id }
     }
     @Volatile private var citationCache: PublishedCitationRepository? = null
@@ -129,6 +130,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
                 val header = JSONObject(); var epoch = ""; var summary: JSONObject? = null
                 var published: List<Paper>? = null; var retired = emptyList<Paper>(); var taxonomy: WebsiteTaxonomy? = null
                 val seen = mutableSetOf<String>()
+                val ids = HashSet<String>()
                 reader.beginObject()
                 while (reader.hasNext()) {
                     val key = reader.nextName(); require(seen.add(key)) { "目录字段重复" }
@@ -138,10 +140,15 @@ class CatalogRepository(private val context: Context?, private val personal: Per
                         "summary" -> summary = reader.readValue(0) as? JSONObject ?: error("目录摘要无效")
                         "websiteTaxonomy" -> { val value = reader.readValue(0); taxonomy = if (value is JSONObject) runCatching { WebsiteTaxonomy.parse(value) }.getOrNull() else null }
                         "papers", "retiredPapers" -> {
-                            val entries = ArrayList<Paper>(); reader.beginArray()
-                            while (reader.hasNext()) { require(entries.size < 100000); entries += Paper.fromOwnedCatalogJson(reader.readValue(0) as? JSONObject ?: error("目录论文无效")) }
+                            val entries = ArrayList<Paper>()
+                            reader.beginArray()
+                            while (reader.hasNext()) {
+                                require(entries.size < 100000)
+                                val paper = Paper.fromOwnedCatalogJson(reader.readValue(0) as? JSONObject ?: error("目录论文无效"))
+                                require(ids.add(paper.id)) { "目录论文身份重复" }
+                                entries += paper
+                            }
                             reader.endArray()
-                            require(entries.map { it.id }.toSet().size == entries.size) { "目录论文身份重复" }
                             if (key == "papers") published = entries else retired = entries
                         }
                         else -> reader.skipValue(0)
@@ -221,14 +228,14 @@ class CatalogRepository(private val context: Context?, private val personal: Per
     /** Current epoch, not a coincidentally equal old manifest SHA, activates aggregate metadata. */
     fun aggregateCatalog():PublishedAggregateCatalog? {
         val current=snapshot
-        val result=PublishedAggregateStore(directory).load(current.summary.optString("snapshotID"),current.epoch)
+        val result=PublishedAggregateStore(directory, current.aggregateDecoder).load(current.summary.optString("snapshotID"),current.epoch)
         require(snapshot.epoch==current.epoch){"读取期间目录验证代变化，请重新读取汇总"}
         return result
     }
     /** Current catalog, original row, saved HTML and cache-only images share one synchronous cold proof.
      * No network/model operation can enter the source scope; the full original bytes are guarded on return. */
     internal fun aggregateSavedSelection(id:String):AggregateSavedSelection? {
-        val before=snapshot;val store=PublishedAggregateStore(directory)
+        val before=snapshot;val store=PublishedAggregateStore(directory, before.aggregateDecoder)
         val selection=store.withSourceReadScope {
             val catalog=store.load(before.summary.optString("snapshotID"),before.epoch)?:return@withSourceReadScope null
             val descriptor=catalog.records.firstOrNull{it.id==id}?:return@withSourceReadScope null
@@ -265,7 +272,7 @@ class CatalogRepository(private val context: Context?, private val personal: Per
         fun current() = snapshot === before && aggregateStamp() == expected && !personal.settings().optBoolean("offlineMode")
         operation.ensureActive()
         if (!current()) return null
-        val store = PublishedAggregateStore(directory)
+        val store = PublishedAggregateStore(directory, before.aggregateDecoder)
         var complete = true
         val missing = store.withSourceReadScope {
             val catalog = store.load(expected.snapshotSHA256, expected.validationEpoch) { operation.ensureActive() }
@@ -1565,10 +1572,13 @@ internal class StrictStreamJson(private val input: Reader) {
         return true
     }
 
+    // Share common field names only within this input, with bounded retention.
+    private val names = HashMap<String, String>()
     fun nextName(): String {
         val name = readStringLiteral()
         expectChar(':')
-        return name
+        if (name.length > 64) return name
+        return names[name] ?: name.also { if (names.size < 512) names[it] = it }
     }
 
     fun nextString(): String = readStringLiteral()

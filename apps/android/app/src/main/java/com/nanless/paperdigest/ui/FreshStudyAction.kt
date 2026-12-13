@@ -6,7 +6,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.nanless.paperdigest.data.canonical
@@ -84,10 +85,10 @@ private data class FreshStudyUiStamp(val check: Boolean, val owner: String?, val
     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     preview?.let { value ->
-        val viewport = LocalConfiguration.current.screenHeightDp
+        val viewport = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
         Dialog(onDismissRequest = { if (!committing) retire() }) {
             Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
-                Column(Modifier.fillMaxWidth().heightIn(max = (viewport * .90f).dp).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.fillMaxWidth().heightIn(max = viewport * .90f).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(if (connectionCheck) "检查当前模型连接" else "另建一次研究", style = MaterialTheme.typography.headlineSmall)
                     Text(value.optString("question")); Text(value.optString("scope")); Text("请求模型：${value.optString("model")}")
                     Text(value.optString("notice")); Text("保存或删除模型密钥后须重新确认；本次不会覆盖旧记录。", style = MaterialTheme.typography.bodySmall)

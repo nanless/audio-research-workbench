@@ -1,5 +1,7 @@
 package com.nanless.paperdigest.ui
 
+import androidx.core.net.toUri
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -119,7 +121,7 @@ import org.json.JSONObject
       DropdownMenuItem({Text(if(paper.id in favoriteIDs)"取消收藏" else "收藏这篇论文")},{export=false;toggleList("favorites")},enabled=!favoriteView.readOnly)
       if(favoriteView.readOnly)DropdownMenuItem({Text("收藏编辑需要更新版本")},{},enabled=false)
       DropdownMenuItem({Text(if(paper.id in state.personal.ids("reading"))"移出待读" else "加入待读")},{export=false;toggleList("reading")})
-      DropdownMenuItem({Text("打开原来源页面")},{export=false;val u=android.net.Uri.parse(paper.sourceURL?:paper.blogURL);if(u.scheme=="https"&&u.host!=null&&u.userInfo==null)runCatching{readerContext.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,u))}})
+      DropdownMenuItem({Text("打开原来源页面")},{export=false;val u=(paper.sourceURL?:paper.blogURL).toUri();if(u.scheme=="https"&&u.host!=null&&u.userInfo==null)runCatching{readerContext.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,u))}})
       DropdownMenuItem({Text("刷新已发布导读")},{export=false;action("paper.open",obj("paperID" to paper.id,"refresh" to true))})
       if(canSplit)DropdownMenuItem({Text("阅读布局与分栏…")},{export=false;showLayout=true})
       HorizontalDivider()
@@ -229,7 +231,7 @@ import org.json.JSONObject
      PaperMetadataBadgesRow(venue=infoVenue,resources=infoResources,rankBucket=infoRankBucket,documentType=infoDocType)
     }
     paper.score?.let{Text("目录原评分：$it / 10（完整量表见原导读）")};paper.citation.optString("doi").takeIf{it.isNotBlank()}?.let{Text("DOI：$it")}
-    if(paper.appearances.size>1){Text("全部已发布导读",style=MaterialTheme.typography.titleSmall);paper.appearances.forEach{address->val safe=runCatching{com.nanless.paperdigest.data.CatalogRepository.sameSite(address)}.getOrNull();if(safe!=null)TextButton({try{readerContext.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(safe)))}catch(_:Exception){pdfError="此设备没有可打开网站的应用。"}}){Text(safe,maxLines=2,overflow=TextOverflow.Ellipsis)}}}
+    if(paper.appearances.size>1){Text("全部已发布导读",style=MaterialTheme.typography.titleSmall);paper.appearances.forEach{address->val safe=runCatching{com.nanless.paperdigest.data.CatalogRepository.sameSite(address)}.getOrNull();if(safe!=null)TextButton({try{readerContext.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,safe.toUri()))}catch(_:Exception){pdfError="此设备没有可打开网站的应用。"}}){Text(safe,maxLines=2,overflow=TextOverflow.Ellipsis)}}}
     Text("当前导读版本：${state.article?.sourceVersion?:"未标注"}\n导读修订 SHA：${state.article?.revisionSHA256?:"未标注"}")
     if(state.pdfMode)Text("当前PDF原版本：${state.pdfReceipt.optString("version").ifBlank{"未标注"}}\nPDF SHA：${document?.sha256?:"原件尚未载入"}")
     sourceNotices.forEach{notice->Surface(color=when(notice.tone){"error"->MaterialTheme.colorScheme.errorContainer;"warning"->MaterialTheme.colorScheme.tertiaryContainer;else->MaterialTheme.colorScheme.primaryContainer},modifier=Modifier.fillMaxWidth()){

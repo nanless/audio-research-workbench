@@ -1,7 +1,7 @@
 package com.nanless.paperdigest.ui
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,7 +43,9 @@ import java.time.ZoneId
     val index=if(indexProvided)providedIndex else rememberWebsiteLibraryIndex(state.papers,state.websiteTaxonomy)
     scopes.SaveableStateProvider(contentScope){LibraryScopePane(state,controller,action,importPDF,contentScope,{contentScope=it},index,pendingDirectory,{pendingDirectory=false},searchMemo)}
 }
-private data class LibraryProjectionRequest(val index:WebsiteLibraryIndex?,val papers:List<Paper>,val criteria:WebsiteLibraryCriteria,val direction:WebsiteDirection,val sort:String,val epoch:String?,val snapshot:String)
+// Every remembered request is a distinct generation. If A → B → A cancels
+// B before publication, Compose must still publish the second equal A view.
+private class LibraryProjectionRequest(val index:WebsiteLibraryIndex?,val papers:List<Paper>,val criteria:WebsiteLibraryCriteria,val direction:WebsiteDirection,val sort:String,val epoch:String?,val snapshot:String)
 private data class LibraryProjection(val request:LibraryProjectionRequest,val view:WebsiteLibraryView)
 
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalLayoutApi::class)
@@ -66,7 +68,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
     val changeDirectoryQuery:(String)->Unit={if(it!=directoryQuery){directoryQuery=it;directoryScroll.requestScrollToItem(0)}}
     val favoriteIDs=remember(state.personal){state.personal.ids("favorites").toSet()};val readingIDs=remember(state.personal){state.personal.ids("reading").toSet()}
     val favoriteView=remember(state.personal){FavoriteCollections.view(state.personal)}
-    val scoped=remember(state.papers,filter,favoriteIDs,readingIDs,state.offlinePaperIDs){state.papers.filter{when(filter){"收藏"->it.id in favoriteIDs;"待读"->it.id in readingIDs;"离线"->it.id in state.offlinePaperIDs;else->true}}}
+    val scoped=remember(state.papers,filter,favoriteIDs,readingIDs,state.offlinePaperIDs){if (filter == "全部") state.papers else state.papers.filter{when(filter){"收藏"->it.id in favoriteIDs;"待读"->it.id in readingIDs;"离线"->it.id in state.offlinePaperIDs;else->true}}}
     var retry by remember{mutableIntStateOf(0)}
     fun retrySearch(){searchMemo.forget(query);retry++}
     val cachedSearch=rememberCachedGuideSearch(controller,query,retry,Triple(state.catalogSyncedAt to state.offlinePaperIDs,state.papers,state.article?.revisionSHA256),searchMemo)
@@ -81,22 +83,28 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
             venue=venue,resource=resource,resourceBadges=state.resourceBadges,cachedDemoIds=state.cachedDemoIds
         )
     }
-    val venueOptions=remember(scoped){collectConferenceVenues(scoped)}
-    LaunchedEffect(venueOptions){if(venue.isNotBlank()&&venueOptions.none{it.first.key==venue})venue=""}
+    val venueOptions = remember(index, scoped) { index?.venues(scoped).orEmpty() }
+    LaunchedEffect(index, venueOptions){if(index != null && venue.isNotBlank()&&venueOptions.none{it.first.key==venue})venue=""}
     val snapshot=state.catalogSummary.optString("snapshotID")
     val request=remember(index,scoped,criteria,direction,sort,state.workspaceEpoch,snapshot){
         LibraryProjectionRequest(index,scoped,criteria,direction,sort,state.workspaceEpoch,snapshot)
     }
-    val projection by produceState<LibraryProjection?>(null,request) {
-        val current=request.index ?: return@produceState
-        value=withContext(Dispatchers.Default) {
-            val filtered=current.select(request.papers,request.criteria,request.direction)
-            LibraryProjection(request,filtered.sortedForDisplay(current,request.sort,request.criteria.query))
+    val prepared = remember(request) { index?.preparedView(scoped, criteria, direction, sort) }
+    val projection by produceState<LibraryProjection?>(null, request) {
+        val current = request.index ?: return@produceState
+        if (prepared != null) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            val filtered = current.select(request.papers, request.criteria, request.direction)
+            LibraryProjection(request, filtered.sortedForDisplay(current, request.sort, request.criteria.query))
         }
     }
-    val ready=projection?.request===request
+    val completed = prepared ?: projection?.takeIf { it.request === request }?.view
+    val ready = completed != null
     val fallback=query.isBlank()&&source.isBlank()&&minimum.isBlank()&&venue.isBlank()&&resource.isBlank()&&from.isBlank()&&until.isBlank()&&direction==WebsiteDirection()
-    val view=if(ready)projection!!.view else WebsiteLibraryView(if(fallback)scoped else emptyList(),emptyMap(),0)
+    val view=completed ?: WebsiteLibraryView(if(fallback)scoped else emptyList(),emptyMap(),0)
     val papers=view.papers
     val zone=ZoneId.systemDefault();val today=LocalDate.now(zone)
     val sections=remember(papers,favoriteView,monthly,sort,zone,today){if(filter=="收藏"&&sort=="收藏时间")favoriteLibrarySections(papers,favoriteView,monthly,zone,today)else listOf(FavoriteLibrarySection("all","",papers))}
@@ -168,7 +176,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
                     if(filter=="收藏")item("favorite-time"){Row(verticalAlignment=Alignment.CenterVertically){if(sort=="收藏时间"){FilterChip(!monthly,{monthly=false},label={Text("按近期分区")});Spacer(Modifier.width(6.dp));FilterChip(monthly,{monthly=true},label={Text("按月份分区")})}}}
                     if(choosing)item("selection"){Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
                         Text("已选 ${picked.size} 篇"+if(!ready)"，正在更新结果"else if(hiddenPicked>0)"，其中 $hiddenPicked 篇不在当前结果中"else"",style=MaterialTheme.typography.labelMedium)
-                        FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp)){TextButton({picked=(picked+papers.map{it.id}).distinct()},enabled=ready){Text("加选匹配 ${papers.size} 篇")};TextButton({picked=emptyList()},enabled=picked.isNotEmpty()){Text("清空选择")};if(hiddenPicked>0)TextButton({val visible=papers.map{it.id}.toSet();picked=picked.filter{it in visible}},enabled=ready){Text("仅保留当前结果内已选")};TextButton({action("personal.list.edit",obj("key" to "favorites","action" to "add","ids" to JSONArray(picked)))},enabled=picked.isNotEmpty()&&!favoriteView.readOnly){Text("收藏 ${picked.size} 篇")};TextButton({action("personal.list.edit",obj("key" to "reading","action" to "add","ids" to JSONArray(picked)))},enabled=picked.isNotEmpty()){Text("加入待读")};if(filter=="收藏")TextButton({action("personal.list.edit",obj("key" to "favorites","action" to "remove","ids" to JSONArray(picked)))},enabled=picked.isNotEmpty()&&!favoriteView.readOnly){Text("取消所选收藏")}}
+                        FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp)){TextButton({picked=(picked+papers.map{it.id}).distinct()},enabled=ready){Text("加选匹配 ${papers.size} 篇")};TextButton({picked=emptyList()},enabled=ready&&picked.isNotEmpty()){Text("清空选择")};if(hiddenPicked>0)TextButton({val visible=papers.map{it.id}.toSet();picked=picked.filter{it in visible}},enabled=ready){Text("仅保留当前结果内已选")};TextButton({action("personal.list.edit",obj("key" to "favorites","action" to "add","ids" to JSONArray(picked)))},enabled=ready&&picked.isNotEmpty()&&!favoriteView.readOnly){Text("收藏 ${picked.size} 篇")};TextButton({action("personal.list.edit",obj("key" to "reading","action" to "add","ids" to JSONArray(picked)))},enabled=ready&&picked.isNotEmpty()){Text("加入待读")};if(filter=="收藏")TextButton({action("personal.list.edit",obj("key" to "favorites","action" to "remove","ids" to JSONArray(picked)))},enabled=ready&&picked.isNotEmpty()&&!favoriteView.readOnly){Text("取消所选收藏")}}
                     }}
                     if(ready&&papers.isEmpty())item("empty"){
                         EmptyPane(if(scoped.isEmpty()&&filter=="收藏")"还没有收藏"else if(scoped.isEmpty()&&filter=="待读")"待读清单为空"else"当前搜索或筛选没有匹配",if(scoped.isEmpty())"收藏、待读和本机资料保留独立入口；同步网站或导入 PDF 即可开始。"else"所选方向与已有资料仍保留。可以调整条件，或清除搜索和筛选。")
@@ -189,7 +197,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
                             ){
                                 // Layer 1: Eyebrow date/venue + score tier badge
                                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                                    if(choosing)Checkbox(paper.id in picked,{checked->picked=if(checked)(picked+paper.id).distinct()else picked-paper.id})
+                                    if(choosing)Checkbox(paper.id in picked,{checked->picked=if(checked)(picked+paper.id).distinct()else picked-paper.id}, enabled = ready)
                                     Text((matchedGuide?.date?:paper.date).ifBlank{"日期未标注"},style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                                     cardVenue?.let{VenuePill(it.label)}
                                     Spacer(Modifier.weight(1f))
@@ -219,7 +227,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
                                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.45f))
                                 Row(verticalAlignment=Alignment.CenterVertically){
                                     Text(if(otherGuide)"筛选命中了另一份已发布导读"else paperSourceLabel(paper),Modifier.weight(1f),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                    IconButton({infoPaperID=paper.id},Modifier.size(34.dp)){Icon(Icons.Outlined.MoreHoriz,"论文信息与全部已发布导读",Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)}
+                                    IconButton({infoPaperID=paper.id},Modifier.size(34.dp), enabled=ready){Icon(Icons.Outlined.MoreHoriz,"论文信息与全部已发布导读",Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)}
                                 }
                             }
                         }
@@ -281,7 +289,7 @@ private data class LibraryProjection(val request:LibraryProjectionRequest,val vi
         if(matches.isNotEmpty()&&matches.none{it.url==paper.blogURL})Text("当前筛选命中了这篇论文的其他导读。可在网站打开对应页面；本机默认导读仍单独保留。",style=MaterialTheme.typography.bodySmall)
         (matches.map{it.url}+paper.blogURL+paper.appearances).filter{it.isNotBlank()}.distinct().forEach{address->val safe=runCatching{CatalogRepository.sameSite(address)}.getOrNull();if(safe!=null){
             val record=WebsiteTaxonomy.records(paper).firstOrNull{runCatching{CatalogRepository.sameSite(it.optString("permalink"))}.getOrNull()==safe}
-            OutlinedButton({try{context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(safe)))}catch(_:Exception){error="此设备没有可打开网站的应用。"}},Modifier.fillMaxWidth()){
+            OutlinedButton({try{context.startActivity(Intent(Intent.ACTION_VIEW,safe.toUri()))}catch(_:Exception){error="此设备没有可打开网站的应用。"}},Modifier.fillMaxWidth()){
                 Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(3.dp)){Text(record?.optString("titleZh")?.ifBlank{null}?:record?.optString("title")?.ifBlank{null}?:"已发布导读",maxLines=2,overflow=TextOverflow.Ellipsis);Text(record?.optString("date").orEmpty()+" · "+(Paper.score(record?.opt("score"))?.toString()?:"未评分")+(if(safe==paper.blogURL)" · 本机默认" else "")+(if(matches.any{it.url==safe})" · 当前条件匹配"else""),style=MaterialTheme.typography.labelSmall);Text(safe,style=MaterialTheme.typography.labelSmall,maxLines=2,overflow=TextOverflow.Ellipsis)}
             }
         }}

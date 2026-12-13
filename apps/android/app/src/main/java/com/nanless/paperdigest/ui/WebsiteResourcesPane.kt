@@ -1,7 +1,7 @@
 package com.nanless.paperdigest.ui
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,7 +46,7 @@ internal val websiteDestinations=listOf(
         item("website") {Column(Modifier.padding(top=10.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){Text("完整网站",style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary);Text("以下入口在浏览器打开官网，包含专题导航、网页搜索、归档与订阅。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}}
         items(websiteDestinations,key={it.first}){(label,path)->
             OutlinedCard(
-                onClick={try{val url=CatalogRepository.sameSite(CatalogRepository.SITE+path);context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}catch(_:Exception){error="此设备没有可打开网站的应用。"}},
+                onClick={try{val url=CatalogRepository.sameSite(CatalogRepository.SITE+path);context.startActivity(Intent(Intent.ACTION_VIEW,url.toUri()))}catch(_:Exception){error="此设备没有可打开网站的应用。"}},
                 colors=CardDefaults.outlinedCardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLowest),
                 border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.72f)),
                 shape=MaterialTheme.shapes.small,

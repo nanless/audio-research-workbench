@@ -67,12 +67,12 @@ data class Paper(
             }
         }
         fun fromJson(o: JSONObject): Paper { val owned = o.copy(); return decode(owned, owned) }
+        private val replaced = setOf("id", "title", "titleZh", "authors", "date", "score", "task", "method", "tags", "sourceKind", "identityStatus", "blogURL", "sourceURL", "pageType", "pdfURL", "sourceVersion", "citation", "pdfSHA256", "appearances", "localPDFPath")
         // The catalog owns this freshly decoded tree and exposes it as an immutable view.
         // Public imports still copy; exports always copy before modifying fields.
         internal fun fromOwnedCatalogJson(o: JSONObject): Paper {
             // json() regenerates these exact fields from the typed values. Retain only
             // the extension tree here instead of also keeping all known containers.
-            val replaced = setOf("id", "title", "titleZh", "authors", "date", "score", "task", "method", "tags", "sourceKind", "identityStatus", "blogURL", "sourceURL", "pageType", "pdfURL", "sourceVersion", "citation", "pdfSHA256", "appearances", "localPDFPath")
             val extensions = JSONObject()
             o.keys().forEach { key -> if (key !in replaced && !(key == "pdfSHA" && o.optString("sourceKind") == "local")) extensions.put(key, o.get(key)) }
             return decode(o, extensions)

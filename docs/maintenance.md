@@ -349,6 +349,12 @@ CI 下载 [Hugo 官方固定版本](https://github.com/gohugoio/hugo/releases/ta
 
 JavaScript 文件集从权威 `npm test` 命令推导，由 `scripts/run-js-tests.js` 按文件顺序确定性分片，再分为默认并发 4 的并行组和独占运行的串行组。作者机构及多逗号编辑校验的紧耗时断言归入串行组；全部 JavaScript、Python、语法、数据和真实 Hugo 要求保留。全部验证任务成功后，`test (20.x)`、`test (22.x)`、`test (24.x)` 才报告完整通过；分支保护应把三者都设为必需；缺片、失败或取消都不能冒充通过。每片保存日志。同分支被后续验收替代的旧纯 CI 可取消，此规则不用于 Pages 发布。本地默认 `verify` 仍完整串行，本地入口仅检查已安装版本，不自动下载或升级。
 
+### 怎样解读客户端耗时
+
+[Mac 测试入口](../apps/macos/test.sh)先预编译共享 Swift 模块，最多并行链接 8 个测试程序。图片读取范围测试 `AggregateImageReadScope` 在独立的临时主目录和临时目录中运行，与其余工作重叠。脚本等待这个进程退出并检查结果，再核对套件总数。比较优化前后的耗时，应使用相同阶段的起止点。原版中途失败时，只比较双方都完成的阶段。
+
+[Android 计时测试](../apps/android/app/src/androidTest/java/com/nanless/paperdigest/ui/PublishedWorkbenchTimingInstrumentedTest.kt)须在隔离的测试模拟器中显式启用。记录快照、目录条数、汇总页数、是否预先同步、窗口焦点和联网状态。用同一份缓存交替运行对照版与候选版，分别比较控制器、目录、正文、首帧和首次显示论文库结果的用时。启动和切库均须检查，避免延迟建索引让首次搜索更慢。测试方法内部的计时不含系统启动进程的全部时间，不能作为真机冷启动数据。
+
 ### 邮件通知来自哪里
 
 仓库工作流没有发送邮件的步骤。GitHub Actions 通知由账户的 [Actions 通知偏好](https://docs.github.com/en/subscriptions-and-notifications/how-tos/managing-github-actions-notifications)控制；手动验收或 PR 检查仍可能按该偏好发送邮件。取消普通 push 触发后，中间提交不再产生这类运行通知。账户级偏好会影响其他仓库，维护本项目时不自动修改它。
