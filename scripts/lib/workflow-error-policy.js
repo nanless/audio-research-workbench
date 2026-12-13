@@ -2,6 +2,14 @@
 
 // Shared classification only; workflow receipts, queues and retry budgets stay with their owners.
 const STORAGE_FAILURE_CODES = new Set(['EIO', 'ENOSPC', 'EDQUOT', 'EROFS', 'EMFILE', 'ENFILE', 'EACCES', 'EPERM']);
+const EXPLICIT_CONTENT_CODE_RE = /^(?:READER_|ANALYSIS_|CONTRACT_|SCORING_|TAG_|CORE_SUMMARY_)(?!.*_INTEGRITY$).+/;
+
+function isExplicitContentFailure(error, code) {
+    if (error?.scope === 'run') return false;
+    if (error?.category && error.category !== 'content') return false;
+    if (error?.category === 'content') return true;
+    return Boolean(code && EXPLICIT_CONTENT_CODE_RE.test(code));
+}
 
 function findStorageFailure(error) {
     const seen = new Set();
@@ -36,13 +44,20 @@ function classifyFailure(error, now) {
     else if (['CONFERENCE_POSTPROCESS_INTEGRITY', 'CONFERENCE_SOURCE_CONTEXT_INTEGRITY',
         'CONFERENCE_EXTRACTION_RECEIPT_INTEGRITY', 'ARXIV_SOURCE_AUTHORITY_INTEGRITY',
         'FRESH_ANALYSIS_INTEGRITY', 'READER_IMAGE_SOURCE_INTEGRITY'].includes(code)) category = 'integrity';
-    else if (/insufficient.balance|GoUsageLimitError|quota.*exhaust|billing|ACCOUNT_POOL.*EXHAUST/i.test(`${code} ${message}`)) category = 'quota';
+    // 明确携带内容/校验错误码或 category=content 的单篇拒稿，短路跳过后续传输/鉴权词法匹配，
+    // 防止论文原文中的 speaker authentication / proxy metric / speech integrity 等术语误停整批。
+    else if (isExplicitContentFailure(error, code)) category = 'paper';
+    // 保留对上游真实 billing 错误与历史记录的兼容，仅排除学术语境（billing dataset/records/clinical billing）。
+    else if (/insufficient.balance|GoUsageLimitError|quota.*exhaust|(?<!clinical\s)(?<!medical\s)\bbilling\b(?!\s+(?:dataset|datasets|record|records|code|codes|note|notes|document|documents)\b)|ACCOUNT_POOL.*EXHAUST/i.test(`${code} ${message}`)) category = 'quota';
     // 认证失败同样必须同时认中英文：旧记录存英文，当前消息已汉化。
     // 前半段英文词逐字保持原样，后半段只加「authentication」的对应中文说法「认证失败」。
     // 有意不加「未授权」（unauthorized 的直译）：它出现在 deep-analyzer 的修复指引正文里，
     // 那段正文会被拼进「上一次输出被代码拒绝」这条错误消息，加进去会把单篇拒稿误判成
     // 整批停止的认证失败。
-    else if (/HTTP\s*(401|403)\b|authentication|invalid.api.key|unauthorized|认证失败/i.test(message)) category = 'authentication';
+    // 同时精准排除语音/声纹论文正文短语（speaker/voice/biometric authentication、unauthorized voice/speech/audio/speaker/cloning/synthesis/deepfake），
+    // 保留对 Failed authentication / API request unauthorized 等真实上游报错与旧记录复算兼容。
+    else if (code === 'LLM_ACCOUNT_AUTH_ERROR'
+        || /HTTP\s*(401|403)\b|invalid.api.key|认证失败|(?<!speaker\s)(?<!voice\s)(?<!biometric\s)(?<!user\s)\bauthentication\b|\bunauthorized\b(?!\s+(?:voice|speech|audio|speaker|cloning|synthesis|deepfake|recording|recordings)\b)/i.test(message)) category = 'authentication';
     else if (/HTTP\s*429\b|rate.limit/i.test(message)) category = 'rate_limit';
     // Demo 或资源链接检查属于单篇论文的可选依据。某个 Demo 网站无法连接时，
     // 这篇论文要能重试，但不能让整个会议批次停下来，
@@ -57,8 +72,9 @@ function classifyFailure(error, now) {
     // 失败分类必须同时认英文和中文消息：旧失败记录里存的是英文，当前消息已汉化。
     // 前半段英文词必须逐字保持原样，否则旧记录的复算结果会变；
     // 后半段是英文词的对应中文说法（代理＝proxy，隧道＝CONNECT tunnel）。
-    // 「代理」不能裸写：中文「代理项」指 Unicode surrogate，与 proxy 无关，故用 (?!项) 排除。
-    else if (/HTTP\s*5\d\d\b|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|proxy|CONNECT tunnel|代理(?!项)|隧道/i.test(`${code} ${message}`)) category = 'transport';
+    // 「代理」不能裸写：中文「代理项」指 Unicode surrogate，与 proxy 无关，故用 (?!项) 排除；
+    // 英文 proxy 使用 (?<![A-Za-z0-9]) 允许 HTTPS_PROXY/HTTP_PROXY/proxy_error，同时排除学术短语 "proxy metric/loss/task..."。
+    else if (/HTTP\s*5\d\d\b|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|(?<![A-Za-z0-9])proxy(?![A-Za-z0-9])(?!\s+(?:metric|metrics|loss|losses|task|tasks|model|models|objective|objectives|label|labels|target|targets|reward|rewards|signal|signals|feature|features|score|scores|measure|measures|benchmark|benchmarks)\b)|CONNECT tunnel|代理(?!项)|隧道/i.test(`${code} ${message}`)) category = 'transport';
     else if (/LLM_ACCOUNT_POOL_|model.*not.found|unsupported.model|missing.*API.key|implementation drifted|deep execution config drifted/i.test(`${code} ${message}`)) category = 'configuration';
     else if (code === 'CONFERENCE_SOURCE_UPGRADE_REBIND_REQUIRED') category = 'source_upgrade';
     // 失败分类必须同时认英文和中文消息：旧失败记录里存的是英文，当前消息已汉化。

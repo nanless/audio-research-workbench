@@ -6,6 +6,7 @@ const ENTRIES = Object.freeze([
     { id: 'arxiv-rate-limit', label: 'arXiv 限流（429）', retryable: true, command: 'npm run source:probe -- --date <DATE>', doc: 'docs/troubleshooting.md' },
     { id: 'upstream-rate-limit', label: '上游/模型服务限流（429）', retryable: true, command: 'npm run deep -- --date <DATE>', doc: 'docs/troubleshooting.md' },
     { id: 'official-oai-rss-stale', label: '官方 OAI/RSS 公告未生成', retryable: true, command: 'npm run source:probe -- --date <DATE>', doc: 'docs/daily-fetch-boundary.md' },
+    { id: 'llm-account-auth', label: '模型账号认证失败（401）', retryable: false, command: 'npm run llm:accounts', doc: 'docs/setup.md' },
     { id: 'llm-account-pool', label: '模型账号池耗尽/余额不足', retryable: true, command: 'npm run llm:accounts', doc: 'docs/setup.md' },
     { id: 'reader-repair-no-progress', label: 'Reader 同组问题无进展', retryable: false, command: 'npm run api:reader:refresh -- --all --date <DATE> --concurrency 5 --scoring-and-reader', doc: 'docs/reader-explicit-retry.md' },
     { id: 'reader-operator-correction-rejected', label: 'Reader 人工修正被拒', retryable: false, command: 'npm run manifest:new -- --spec SPEC.json', doc: 'docs/reader-explicit-retry.md' },
@@ -14,6 +15,7 @@ const ENTRIES = Object.freeze([
     { id: 'reader-table-ablation-missing', label: '缺少消融/组件对照', retryable: false, command: 'npm run api:reader:refresh -- --all --date <DATE> --concurrency 5 --scoring-and-reader', doc: 'docs/reader-explicit-retry.md' },
     { id: 'blog-repository-dirty', label: '博客仓库有清单外改动', retryable: false, command: 'git -C "$PAPER_DIGEST_BLOG_REPO" status --porcelain', doc: 'docs/maintenance.md' },
     { id: 'blog-review-receipt-missing', label: '缺少当前页面的审查凭证', retryable: false, command: 'npm run blog:review -- --date <DATE>', doc: 'docs/three-workflows.md' },
+    { id: 'blog-review-blocking-issues', label: '博客审查存在阻断问题', retryable: false, command: 'npm run digest:status -- --date <DATE>', doc: 'docs/maintenance.md' },
     { id: 'blog-lock-busy', label: '共享博客仓库锁被占用', retryable: true, command: 'npm run locks', doc: 'docs/troubleshooting.md' },
     { id: 'paper-lock-busy', label: '论文/运行锁被占用', retryable: true, command: 'npm run locks', doc: 'docs/troubleshooting.md' },
     { id: 'source-sha-mismatch', label: '封存来源 SHA 不一致', retryable: false, command: 'npm run validate:data', doc: 'docs/data-format.md#日更来源的保存与核验' },
@@ -28,12 +30,16 @@ const BY_ID = new Map(ENTRIES.map(entry => [entry.id, entry]));
 const PATTERNS = [
     // 显式全大写机器配置错误码优先匹配，避免被下方包含“账号池/oai/rss”的宽泛文本规则截胡。
     { id: 'config-invalid', regex: /\b[A-Z0-9_]+_CONFIG_ERROR\b|\bENV_MISSING\b/ },
-    { id: 'llm-account-pool', regex: /invalid api key|认证失败|鉴权失败|unauthorized|LLM_ACCOUNT_AUTH_ERROR|gousagelimiterror|insufficient[ _-]?balance|余额不足|账号池/i },
+    // 明确配额/余额不足（含 HTTP 401 Unauthorized: Insufficient balance）优先于普通 401 鉴权失败，允许换号冷却。
+    { id: 'llm-account-pool', regex: /gousagelimiterror|insufficient[ _-]?balance|余额不足|LLM_ACCOUNT_POOL_EXHAUSTED/i },
+    // 普通 401/鉴权失败不可自动重试，与配额/余额不足分离；排除论文正文短语（unauthorized voice/speech/cloning）。
+    { id: 'llm-account-auth', regex: /LLM_ACCOUNT_AUTH_ERROR|invalid api key|incorrect api key|认证失败|鉴权失败|\bunauthorized\b(?!\s+(?:voice|speech|audio|speaker|cloning|synthesis|deepfake|recording|recordings)\b)/i },
+    { id: 'llm-account-pool', regex: /账号池|account[_\s-]?pool/i },
     { id: 'source-sha-mismatch', regex: /sha-?256.*(?:mismatch|不一致)|来源.*(?:sha|哈希).*不一致/i },
     { id: 'blog-repository-dirty', regex: /uncommitted|未提交|清单外.*改动|dirty/i },
     { id: 'reader-table-adhesion', regex: /(?:table|cell|表格|单元格).*(?:粘连|复写|duplicate)|(?:粘连|复写).*(?:table|cell|表格|单元格)/i },
     { id: 'reader-table-header-units', regex: /列头单位|header unit|单位缺少.*证据/i },
-    { id: 'reader-table-ablation-missing', regex: /消融|ablation/i },
+    { id: 'reader-table-ablation-missing', regex: /消融.*(?:缺少|没有保留|缺失|未保留)|缺少.*消融|ablation.*(?:missing|absent)/i },
     { id: 'reader-operator-correction-rejected', regex: /操作员|operator|人工修正.*拒绝/i },
     { id: 'reader-repair-no-progress', regex: /无进展|no.?progress/i },
     // An explicit source rate limit must not be hidden by a URL's rss/oai token.
@@ -41,6 +47,7 @@ const PATTERNS = [
     { id: 'arxiv-rate-limit', regex: new RegExp(`^(?=[\\s\\S]*(?:${ARXIV_SIGNAL_PATTERN.source}))(?=[\\s\\S]*(?:${RATE_LIMIT_PATTERN.source}))`, 'iu') },
     { id: 'upstream-rate-limit', regex: RATE_LIMIT_PATTERN },
     { id: 'official-oai-rss-stale', regex: /oai|rss|公告未生成|pubdate/i },
+    { id: 'blog-review-blocking-issues', regex: /审查仍有\s*\d+\s*个(?:未解决阻断问题|页面阻断|关联资产阻断)/ },
     { id: 'blog-review-receipt-missing', regex: /审查凭证|review receipt|缺少凭证/i },
     { id: 'blog-lock-busy', regex: /共享博客.*锁|blog.*lock|博客仓库.*锁/i },
     { id: 'paper-lock-busy', regex: /\block\b|锁.*(?:占用|超时)|lock timeout|paper lock/i },

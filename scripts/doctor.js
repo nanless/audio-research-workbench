@@ -1726,6 +1726,7 @@ function createDefaultDeps(projectRoot, nowMs) {
         measureDiskSpace: () => measureDiskSpace(projectRoot),
         measurePapersLedger: () => measurePapersLedgerSize(projectRoot),
         measureSkillsSync: () => measureSkillsSync(projectRoot),
+        measureTmpEnvBackups: () => measureTmpEnvBackups(projectRoot),
         inspectBlog: (env) => inspectBlogRepo(resolveBlogRepoPath(env).path),
         readAccountPool: () => readAccountPoolState(path.join(projectRoot, 'data', 'runtime', 'llm-account-pool.json'), nowMs),
         probeNetwork: (context) => probeNetwork(context)
@@ -2017,6 +2018,93 @@ function evaluateSkillsSync(info) {
     );
 }
 
+const TMP_ENV_BACKUP_MAX_DEPTH = 2;
+const TMP_ENV_BACKUP_MAX_ENTRIES = 2000;
+const TMP_ENV_BACKUP_NAME_RE = /^(?:\.env(?:[._-].+)?|.+\.env(?:[._-](?:bak|backup|before|orig|tmp|old).*)?)$/i;
+
+function measureTmpEnvBackups(projectRoot = PROJECT_ROOT, options = {}) {
+    const fsImpl = options.fs || fs;
+    const tmpRoot = path.join(projectRoot, 'tmp');
+    const result = { exists: false, files: [], truncated: false, error: null };
+    let rootStat;
+    try {
+        rootStat = fsImpl.lstatSync(tmpRoot);
+    } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return result;
+        result.error = error?.code || error?.message || String(error);
+        return result;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return result;
+    result.exists = true;
+    let scanned = 0;
+    const queue = [{ dir: tmpRoot, rel: '', depth: 0 }];
+    while (queue.length > 0) {
+        const current = queue.shift();
+        let entries;
+        try {
+            entries = fsImpl.readdirSync(current.dir, { withFileTypes: true });
+        } catch (error) {
+            result.error = result.error || (error?.code || error?.message || String(error));
+            continue;
+        }
+        for (const entry of entries) {
+            scanned += 1;
+            if (scanned > TMP_ENV_BACKUP_MAX_ENTRIES) {
+                result.truncated = true;
+                result.files.sort();
+                return result;
+            }
+            const name = entry.name;
+            const rel = current.rel ? `${current.rel}/${name}` : name;
+            const fullPath = path.join(current.dir, name);
+            if (entry.isSymbolicLink()) continue;
+            if (entry.isDirectory()) {
+                if (current.depth < TMP_ENV_BACKUP_MAX_DEPTH) {
+                    queue.push({ dir: fullPath, rel, depth: current.depth + 1 });
+                }
+                continue;
+            }
+            if (entry.isFile() && TMP_ENV_BACKUP_NAME_RE.test(name)) {
+                result.files.push(rel);
+            }
+        }
+    }
+    result.files.sort();
+    return result;
+}
+
+function evaluateTmpEnvBackups(info) {
+    const state = info || {};
+    if (state.error) {
+        return makeCheck(
+            'warn',
+            '临时目录凭据备份',
+            `无法完整检查 tmp/ 凭据残留: ${truncatedText(maskTextPaths(state.error), 120)}`,
+            '请手工检查 tmp/ 下是否存在明文 .env 备份并按需清理'
+        );
+    }
+    const files = Array.isArray(state.files) ? state.files : [];
+    const truncatedNote = state.truncated ? '（扫描达条目上限已截断）' : '';
+    if (files.length === 0) {
+        if (state.truncated) {
+            return makeCheck(
+                'warn',
+                '临时目录凭据备份',
+                `tmp/ 条目数超过上限（${TMP_ENV_BACKUP_MAX_ENTRIES}）未完整扫描，无法确认不存在明文 .env 备份`,
+                '请清理 tmp/ 历史残留并手工确认不存在明文 .env 备份'
+            );
+        }
+        return makeCheck('ok', '临时目录凭据备份', '未在 tmp/ 发现明文 .env 备份文件');
+    }
+    const sample = files.slice(0, 3).join('、') + (files.length > 3 ? ` 等 ${files.length} 个` : '');
+    return makeCheck(
+        'warn',
+        '临时目录凭据备份',
+        `在 tmp/ 检测到 ${files.length} 个疑似明文 .env 备份文件：${sample}${truncatedNote}（本命令只读，未读取内容也未删除）`,
+        '确认不再需要后请及时移出或安全删除，避免密钥明文长期滞留 tmp/'
+    );
+}
+
 // ═══════════════════════════════════════════════════════
 // 聚合与输出
 // ═══════════════════════════════════════════════════════
@@ -2088,6 +2176,11 @@ async function runDoctor(options = {}) {
     checks.push(...safeCollect('技能副本同步', () => {
         const sync = evaluateSkillsSync(deps.measureSkillsSync());
         return sync.ok === 'ok' ? [] : [sync];
+    }));
+    // 只在 tmp/ 发现疑似明文 .env 备份文件时增加一行提醒；健康配置的体检项数量保持原样。
+    checks.push(...safeCollect('临时目录凭据备份', () => {
+        const backups = evaluateTmpEnvBackups(deps.measureTmpEnvBackups());
+        return backups.ok === 'ok' ? [] : [backups];
     }));
     checks.push(...safeCollect('博客仓库', () => evaluateBlogRepo({
         ...deps.inspectBlog(env),
@@ -2233,6 +2326,8 @@ module.exports = {
     evaluatePapersLedgerSize,
     measureSkillsSync,
     evaluateSkillsSync,
+    measureTmpEnvBackups,
+    evaluateTmpEnvBackups,
     resolveBlogRepoPath,
     pathKind,
     unquoteGitPath,

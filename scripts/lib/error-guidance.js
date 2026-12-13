@@ -199,7 +199,9 @@ const RULES = [
         id: 'llm-account-pool',
         docRef: DOC_TROUBLESHOOTING,
         match: ({ text, codes, status }) => codes.includes('INSUFFICIENT_BALANCE')
-            || /gousagelimiterror|insufficient[_\s-]?balance|insufficient[_\s-]?quota|账号池|account[_\s-]?pool|incorrect api key|invalid api key|认证失败|鉴权失败|余额不足/i.test(text)
+            || codes.includes('LLM_ACCOUNT_AUTH_ERROR')
+            || codes.includes('LLM_ACCOUNT_POOL_EXHAUSTED')
+            || /gousagelimiterror|insufficient[_\s-]?balance|insufficient[_\s-]?quota|llm_account_auth_error|llm_account_pool_exhausted|账号池|account[_\s-]?pool|incorrect api key|invalid api key|认证失败|鉴权失败|余额不足/i.test(text)
             || (status === 401 && /api|llm|model|token|auth|key|密钥/i.test(text)),
         cause: '模型账号池不可用：额度耗尽或鉴权失败，本次运行已停止派发新请求。',
         nextSteps: [

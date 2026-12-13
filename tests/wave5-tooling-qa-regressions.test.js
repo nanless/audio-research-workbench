@@ -107,7 +107,7 @@ test('F-P1-11: table-check 对普通粘连/混合单元格/括号复写按 error
 
 test('F-P2-12: error-codes 精准分类配置错误且不被泛泛“配置/未配置/config”劫持领域与推送错误', () => {
     const codes = require('../scripts/lib/error-codes');
-    assert.equal(codes.classify('API key 认证失败，请检查配置').id, 'llm-account-pool');
+    assert.equal(codes.classify('API key 认证失败，请检查配置').id, 'llm-account-auth');
     assert.equal(codes.classify('当前模型配置下出现表格单元格粘连复写').id, 'reader-table-adhesion');
     assert.equal(codes.classify('消融实验配置缺少对照').id, 'reader-table-ablation-missing');
     assert.equal(codes.classify('HTTP 429 Too Many Requests from arxiv config').id, 'arxiv-rate-limit');
@@ -133,7 +133,7 @@ test('F-P2-12: error-codes 精准分类配置错误且不被泛泛“配置/未�
     assert.equal(codes.classify('LLM_ACCOUNT_POOL_CONFIG_ERROR 同一 OpenCode Go 账号池内的 API key 不能相同或重复').id, 'config-invalid');
     assert.equal(codes.classify('LLM_ACCOUNT_POOL_CONFIG_ERROR OpenCode Go 账号池没有可用 API key').id, 'config-invalid');
     assert.equal(codes.classify('ENV_MISSING 缺少 .env').id, 'config-invalid');
-    assert.equal(codes.classify('LLM_ACCOUNT_AUTH_ERROR 账号池认证失败').id, 'llm-account-pool');
+    assert.equal(codes.classify('LLM_ACCOUNT_AUTH_ERROR 账号池认证失败').id, 'llm-account-auth');
     assert.equal(codes.classify('deep execution Responses config is invalid').id, 'config-invalid');
     assert.equal(codes.classify('missing project proxy for HuggingFace').id, 'config-invalid');
     assert.equal(codes.classify('博客审查 的 LLM endpoint 配置不安全: http://evil.invalid').id, 'config-invalid');

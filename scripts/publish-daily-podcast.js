@@ -69,6 +69,20 @@ const GH_ALLOWED_ENV_KEYS = Object.freeze([
 
 const CHECK_ENV_TIMEOUT_MS = 30000;
 const DEFAULT_SYNTH_TIMEOUT_MS = 1800000; // 30 min for long local GPU/CPU TTS runs
+const BLOG_LOCK_HELPER_TIMEOUT_MS = 120000;
+// 与 macOS PodcastPlayerService.swift / Android PodcastRepository.kt 客户端 URL 白名单严格对齐。
+const CLIENT_ALLOWED_PODCAST_REPOS = Object.freeze([
+    'nanless/audio-paper-digest',
+    'nanless/audio-paper-digest-blog',
+    'nanless/audio-research-workbench',
+    'nanless/audio-research-portal'
+]);
+
+function isClientAllowedPodcastRepo(repo) {
+    // macOS PodcastPlayerService.swift 与 Android PodcastRepository.kt 的正则均大小写敏感，这里严格对齐。
+    const trimmed = String(repo || '').trim();
+    return CLIENT_ALLOWED_PODCAST_REPOS.includes(trimmed);
+}
 
 /**
  * Construct a strictly allowlisted child process environment.
@@ -453,27 +467,117 @@ function assertNotSymlinkPath(targetPath) {
     }
 }
 
-function syncPodcastToPortalRepo({ portalRepo, rssXml, clientFeed }) {
+function isGitRepositoryDir(dirPath) {
+    try {
+        return fs.existsSync(path.join(dirPath, '.git'));
+    } catch {
+        return false;
+    }
+}
+
+function assertSafePortalSubpath(portalRoot, targetPath) {
+    const resolvedRoot = fs.realpathSync(portalRoot);
+    const relative = path.relative(portalRoot, targetPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        throw new Error(`Refusing to write outside portal repository: ${targetPath}`);
+    }
+    let cursor = portalRoot;
+    for (const part of relative.split(path.sep)) {
+        cursor = path.join(cursor, part);
+        assertNotSymlinkPath(cursor);
+    }
+    const parentReal = fs.existsSync(path.dirname(targetPath))
+        ? fs.realpathSync(path.dirname(targetPath))
+        : null;
+    if (parentReal && parentReal !== resolvedRoot && !parentReal.startsWith(`${resolvedRoot}${path.sep}`)) {
+        throw new Error(`Refusing to write through symlink ancestor outside portal repository: ${targetPath}`);
+    }
+}
+
+function syncPodcastToPortalRepo({ portalRepo, rssXml, clientFeed, skipBlogLock = false, execFileSyncFn = childProcess.execFileSync, env = process.env }) {
     const resolvedPortal = path.resolve(String(portalRepo || ''));
     if (!fs.existsSync(resolvedPortal) || !fs.statSync(resolvedPortal).isDirectory()) {
         throw new Error(`Portal repository directory does not exist: ${resolvedPortal}`);
+    }
+    if (fs.lstatSync(resolvedPortal).isSymbolicLink()) {
+        throw new Error(`Refusing to write through symlink portal repository: ${resolvedPortal}`);
     }
     const rssTarget = path.join(resolvedPortal, 'static', 'feeds', 'podcast.xml');
     const dataEpisodesTarget = path.join(resolvedPortal, 'data', 'podcast-episodes.json');
     const clientFeedTarget = path.join(resolvedPortal, 'static', 'client', 'podcast', 'feed.json');
     const feedJsonText = `${JSON.stringify(clientFeed, null, 2)}\n`;
-    for (const target of [rssTarget, dataEpisodesTarget, clientFeedTarget]) {
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        assertNotSymlinkPath(target);
+    const writeTargets = () => {
+        for (const target of [rssTarget, dataEpisodesTarget, clientFeedTarget]) {
+            assertSafePortalSubpath(resolvedPortal, target);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            assertSafePortalSubpath(resolvedPortal, target);
+        }
+        writeFileAtomic(rssTarget, rssXml);
+        writeFileAtomic(dataEpisodesTarget, feedJsonText);
+        writeFileAtomic(clientFeedTarget, feedJsonText);
+    };
+
+    let blogLockAcquired = false;
+    if (!skipBlogLock && isGitRepositoryDir(resolvedPortal)) {
+        // 真实 Git 门户仓写盘必须持有跨流程共享博客仓库锁，防与日更/会议/历史发布并发写冲突。
+        const payload = JSON.stringify({
+            portalRepo: resolvedPortal,
+            files: [
+                { path: rssTarget, content: rssXml },
+                { path: dataEpisodesTarget, content: feedJsonText },
+                { path: clientFeedTarget, content: feedJsonText }
+            ]
+        });
+        const lockScript = [
+            'import json, pathlib, sys',
+            'sys.path.insert(0, sys.argv[1])',
+            'from blog_repository_lock import shared_blog_repository_lock',
+            'from path_config import atomic_write_bytes',
+            'data = json.loads(sys.stdin.read())',
+            'repo = pathlib.Path(data["portalRepo"])',
+            'if repo.is_symlink():',
+            '    raise RuntimeError(f"Refusing to write through symlink repo: {repo}")',
+            'repo_real = repo.resolve(strict=True)',
+            'def check_safe_subpath(target):',
+            '    rel = target.relative_to(repo)',
+            '    cur = repo',
+            '    for part in rel.parts:',
+            '        cur = cur / part',
+            '        if cur.is_symlink():',
+            '            raise RuntimeError(f"Refusing to write through symlink: {cur}")',
+            'with shared_blog_repository_lock(repo, owner="podcast-portal-sync"):',
+            '    for entry in data["files"]:',
+            '        target = pathlib.Path(entry["path"])',
+            '        check_safe_subpath(target)',
+            '        target.parent.mkdir(parents=True, exist_ok=True)',
+            '        check_safe_subpath(target)',
+            '        parent_real = target.parent.resolve(strict=True)',
+            '        if parent_real != repo_real and repo_real not in parent_real.parents:',
+            '            raise RuntimeError(f"Refusing to write outside portal repo: {target}")',
+            '        atomic_write_bytes(target, entry["content"].encode("utf-8"), mode=0o644)',
+            'print(json.dumps({"locked": True}))'
+        ].join('\n');
+        const childEnv = pickAllowedChildEnv(env, ['PD_PYTHON_RUNTIME_VERIFIED_BIN']);
+        execFileSyncFn('bash', [PYTHON_RUNTIME_SH, '-B', '-c', lockScript, __dirname], {
+            cwd: PROJECT_ROOT,
+            encoding: 'utf8',
+            input: payload,
+            shell: false,
+            timeout: BLOG_LOCK_HELPER_TIMEOUT_MS,
+            env: childEnv,
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+        blogLockAcquired = true;
+    } else {
+        writeTargets();
     }
-    writeFileAtomic(rssTarget, rssXml);
-    writeFileAtomic(dataEpisodesTarget, feedJsonText);
-    writeFileAtomic(clientFeedTarget, feedJsonText);
+
     return {
         portalRepo: resolvedPortal,
         rssPath: rssTarget,
         dataEpisodesPath: dataEpisodesTarget,
-        clientFeedPath: clientFeedTarget
+        clientFeedPath: clientFeedTarget,
+        blogLockAcquired
     };
 }
 
@@ -588,6 +692,12 @@ function runDailyPodcastPipeline(options = {}, deps = {}) {
     const effectiveEpisodesDir = options.episodesDir === undefined ? DEFAULT_EPISODES_DIR : options.episodesDir;
     const priorEpisodes = loadExistingEpisodes(effectiveEpisodesDir, dateStr);
     const previewRepo = resolvePodcastGitHubRepo({ repo: requestedRepo, env });
+    const clientRepoCompatibilityWarning = (!options.localOnly && !isClientAllowedPodcastRepo(previewRepo))
+        ? `Podcast release repository "${previewRepo}" is outside macOS/Android client allowlist (${CLIENT_ALLOWED_PODCAST_REPOS.join(', ')}); client apps will reject audio downloads from this repo.`
+        : null;
+    if (clientRepoCompatibilityWarning && !options.quiet) {
+        console.warn(`[publish-daily-podcast] WARN: ${clientRepoCompatibilityWarning}`);
+    }
     const previewTag = buildReleaseTag(dateStr, { tagPrefix, tagGrouping, env });
     const previewAssetName = validateAssetFileName(
         audioManifest.audioPath ? path.basename(path.resolve(String(audioManifest.audioPath))) : '',
@@ -749,7 +859,7 @@ function runDailyPodcastPipeline(options = {}, deps = {}) {
     writeFileAtomic(clientFeedPath, `${JSON.stringify(clientFeed, null, 2)}\n`);
 
     const portalSync = (options.portalRepo && !options.dryRun && !options.localOnly)
-        ? syncPodcastToPortalRepo({ portalRepo: options.portalRepo, rssXml, clientFeed })
+        ? syncPodcastToPortalRepo({ portalRepo: options.portalRepo, rssXml, clientFeed, execFileSyncFn, env })
         : null;
 
     return {
@@ -762,6 +872,7 @@ function runDailyPodcastPipeline(options = {}, deps = {}) {
         metadataPath,
         rssPath,
         clientFeedPath,
+        ...(clientRepoCompatibilityWarning ? { clientRepoCompatibilityWarning } : {}),
         ...(portalSync ? { portalSync } : {}),
         script,
         audioManifest,
@@ -820,6 +931,8 @@ if (require.main === module) {
 module.exports = {
     SYNTH_ALLOWED_ENV_KEYS,
     GH_ALLOWED_ENV_KEYS,
+    CLIENT_ALLOWED_PODCAST_REPOS,
+    isClientAllowedPodcastRepo,
     pickAllowedChildEnv,
     parseCliArgs,
     formatUsage,

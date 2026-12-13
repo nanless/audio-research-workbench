@@ -28,7 +28,17 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const optionalString = value => value === undefined || value === null || typeof value === 'string';
 function savedPaperId(paper) {
     // 与 utils.normalizedId 的已保存标识优先级和规范化一致；不为廉价诊断导入分析器。
-    return (paper.paper_id || paper.arxivId || paper.id || '').replace(/v\d+$/, '').trim().toLowerCase();
+    const raw = paper.paper_id || paper.arxivId || paper.id || '';
+    return String(raw)
+        .trim()
+        .replace(/^https?:\/\/(?:www\.|export\.)?arxiv\.org\/(?:abs|pdf|html)\//i, '')
+        .replace(/[?#].*$/, '')
+        .replace(/\/+$/, '')
+        .replace(/^arxiv:/i, '')
+        .replace(/\.pdf$/i, '')
+        .replace(/v\d+$/i, '')
+        .trim()
+        .toLowerCase();
 }
 function issueShapeValid(issue) {
     return isObject(issue) && ['severity', 'level', 'description', 'message', 'issue', 'file', 'path']

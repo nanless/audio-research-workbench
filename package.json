@@ -109,6 +109,7 @@
     "storage:pdf-dedupe": "node scripts/runtime-storage.js pdf-dedupe",
     "storage:verify-restores": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh -B scripts/verify_conference_restores.py",
     "storage:staged-images": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh scripts/staged_image_dedupe.py",
+    "storage:lifecycle-gc": "node scripts/runtime-storage.js lifecycle-gc",
     "storage:prune": "node scripts/runtime-storage.js prune",
     "locks": "node scripts/locks.js",
     "llm:accounts": "node scripts/llm-accounts-report.js",

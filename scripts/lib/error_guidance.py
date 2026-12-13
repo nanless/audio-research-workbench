@@ -183,16 +183,22 @@ def _codes_of(chain):
         if isinstance(item, BaseException):
             for key in ('code', 'errno'):
                 value = getattr(item, key, None)
-                if isinstance(value, (str, int)) and value not in codes:
-                    codes.append(str(value).upper())
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    normalized = str(value).upper()
+                    if normalized and normalized not in codes:
+                        codes.append(normalized)
             name = type(item).__name__
-            if isinstance(name, str) and name not in codes:
-                codes.append(name.upper())
+            if isinstance(name, str):
+                normalized_name = name.upper()
+                if normalized_name and normalized_name not in codes:
+                    codes.append(normalized_name)
         elif isinstance(item, dict):
             for key in ('code', 'errno', 'name'):
                 value = item.get(key)
-                if isinstance(value, (str, int)) and value not in codes:
-                    codes.append(str(value).upper())
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    normalized = str(value).upper()
+                    if normalized and normalized not in codes:
+                        codes.append(normalized)
     return codes
 
 
@@ -328,8 +334,11 @@ def _match_llm_account_pool(context):
     text = context['text']
     return (
         'INSUFFICIENT_BALANCE' in context['codes']
+        or 'LLM_ACCOUNT_AUTH_ERROR' in context['codes']
+        or 'LLM_ACCOUNT_POOL_EXHAUSTED' in context['codes']
         or re.search(
             r'gousagelimiterror|insufficient[_\s-]?balance|insufficient[_\s-]?quota|账号池|'
+            r'llm_account_auth_error|llm_account_pool_exhausted|'
             r'account[_\s-]?pool|incorrect api key|invalid api key|认证失败|鉴权失败|余额不足',
             text,
             re.IGNORECASE,
@@ -402,8 +411,8 @@ def _match_table_ablation_missing(context):
 
 def _match_blog_repository_dirty(context):
     return re.search(
-        r'未提交改动|未提交|工作区.*(?:不干净|脏|污染|漂移)|工作树.*漂移|dirty\s+(?:worktree|repo)|'
-        r'not\s+clean|uncommitted|相对当前 HEAD.*漂移|没有未提交改动',
+        r'未提交改动|未提交|工作区.*(?:不干净|脏|污染|漂移)|工作树.*漂移|HEAD\s*/?\s*工作区.*漂移|'
+        r'dirty\s+(?:worktree|repo)|not\s+clean|uncommitted|相对当前 HEAD.*漂移|没有未提交改动',
         context['text'],
         re.IGNORECASE,
     )
@@ -471,7 +480,7 @@ _RULES = (
         'cause': '模型账号池不可用：额度耗尽或鉴权失败，本次运行已停止派发新请求。',
         'next_steps': (
             '先核对项目根 .env 的同一账号池（PAPER_ANALYZER_API_KEY、PAPER_ANALYZER_FALLBACK_API_KEYS 等）和模型配置，不要在论文请求里循环重试。',
-            '只有 HTTP 429 GoUsageLimitError 或 HTTP 401 Insufficient balance 才允许在同一逻辑请求内按等权轮转切换账号（每个账号至多一次）；普通 401、5xx、网络错误和输出截断都不切换。',
+            '只有 HTTP 429 GoUsageLimitError 或 HTTP 401 Insufficient balance 才允许在同一逻辑请求内按当前账号池策略切换账号（默认按到期优先，每个账号至多一次）；普通 401 须即停产保存在途稿并逐号独立探测全池，5xx、网络错误和输出截断都不切换。',
             '修复或确认账号后，从失败记录/检查点继续当前批次，已成功的论文不重跑。',
             '密钥、认证头和凭据指纹只做本地核对，不要写进日志或提交。',
         ),

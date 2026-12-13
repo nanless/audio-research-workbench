@@ -48,7 +48,7 @@ const HISTORY_PROTECTED_KEYS = ['historical-page-inventories', 'page-source-cros
     'historical-arxiv-publication-metadata', 'blog-republication-archives', 'canonical-maintenance',
     'daily-fetch-refresh-backups', 'daily-scoring-refresh-recovery', 'daily-render-observations',
     'daily-deployment-observations', 'daily-republications', 'analysis-repair-attempts', 'analysis-batch-reports',
-    'fresh-rewrites', 'fresh-source-diagnostics', 'llm-usage', 'llm-response-recovery',
+    'fresh-rewrites', 'fresh-source-diagnostics', 'llm-usage', 'llm-usage-daily', 'llm-response-recovery', 'daily-podcast',
     'publication-amendments', 'reader-attempts', 'reader-efficiency-evaluations', 'stale-locks',
     'tag-taxonomy-audit', 'taxonomy-preview', 'tag-preview', 'taxonomy-reseal-reports', 'tag-record-update-reports',
     'direct-local-inputs', 'historical-conference-local-sources', 'historical-conference-page-projections',

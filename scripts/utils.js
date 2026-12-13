@@ -251,11 +251,19 @@ function getRecordDate(data) {
 
 function normalizedId(paperOrId) {
     if (paperOrId == null) return '';
-    if (typeof paperOrId === 'string') {
-        return paperOrId.replace(/v\d+$/, '').trim().toLowerCase();
-    }
-    const id = paperOrId.paper_id || paperOrId.arxivId || paperOrId.id || '';
-    return id.replace(/v\d+$/, '').trim().toLowerCase();
+    const raw = typeof paperOrId === 'string'
+        ? paperOrId
+        : (paperOrId.paper_id || paperOrId.arxivId || paperOrId.id || '');
+    return String(raw)
+        .trim()
+        .replace(/^https?:\/\/(?:www\.|export\.)?arxiv\.org\/(?:abs|pdf|html)\//i, '')
+        .replace(/[?#].*$/, '')
+        .replace(/\/+$/, '')
+        .replace(/^arxiv:/i, '')
+        .replace(/\.pdf$/i, '')
+        .replace(/v\d+$/i, '')
+        .trim()
+        .toLowerCase();
 }
 
 // ═══════════════════════════════════════════════════════
