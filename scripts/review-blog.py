@@ -167,6 +167,122 @@ def validate_reused_pages(
             )
 
 
+_WHOLE_PDF_PAGE_SOURCE_NOTE_RE = re.compile(
+    r'原论文 PDF 第 [1-9][0-9]* 页(?:（含图|，本文讨论 Figure [1-9][0-9]*（完整原页)'
+)
+
+
+def _is_whole_pdf_page_image_in_markdown(content, url):
+    """依据相邻生成来源注识别日更完整 PDF 原页（非裁切图），避免整页页眉/页脚触发残切误报。"""
+    if not content or not url:
+        return False
+    lines = content.splitlines()
+    for idx, line in enumerate(lines):
+        if url not in line:
+            continue
+        window = '\n'.join(lines[idx + 1: idx + 6])
+        if '出版显示裁切' in window:
+            continue
+        if _WHOLE_PDF_PAGE_SOURCE_NOTE_RE.search(window):
+            return True
+    return False
+
+
+def _is_locally_cached_official_arxiv_html_figure(filename, paper, is_official_fn):
+    """本地缓存的官方 arXiv HTML 原图（未本地 PDF 裁切/SVG 渲染）豁免残切门禁。"""
+    if not filename or not isinstance(paper, dict):
+        return False
+    figures = paper.get('apiReaderFigures')
+    if not isinstance(figures, list):
+        return False
+    for fig in figures:
+        if not isinstance(fig, dict):
+            continue
+        if str(fig.get('assetFilename') or '').strip() != filename:
+            continue
+        source_url = str(fig.get('url') or '').strip()
+        if source_url and is_official_fn(source_url, paper=paper):
+            return True
+    return False
+
+
+def _preflight_local_figure_crop_issues(module, blog_repo, page, content, paper):
+    """在发起付费审查前对本地已暂存的论文裁切图执行 $0 像素边缘残缺检查（零网络请求）。"""
+    if content is None and page is not None and Path(page).is_file():
+        try:
+            content = Path(page).read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            return []
+    if not content or not blog_repo:
+        return []
+    parse_images = getattr(module, 'parse_markdown_images', None)
+    if not callable(parse_images):
+        return []
+    try:
+        matches = parse_images(content)
+    except module.PublishDataValidationError as exc:
+        return [f'{Path(page).name}: {exc}']
+    if not matches:
+        return []
+    try:
+        from figure_crop_quality_gate import (
+            assess_figure_crop_edge_quality,
+            is_official_arxiv_html_figure_url,
+        )
+    except Exception:
+        return []
+    resolve_base = getattr(module, 'resolve_blog_base_path', None)
+    raw_base = getattr(module, 'BASE_PATH', None)
+    if raw_base is None:
+        raw_base = getattr(module, 'BLOG_BASE_PATH', '/audio-research-portal')
+    base_raw = resolve_base(raw_base) if callable(resolve_base) else raw_base
+    base = ('' if base_raw == '' else str(base_raw or '/audio-research-portal')).rstrip('/')
+    papers_prefix = f'{base}/images/papers/'
+    repo = Path(blog_repo).expanduser().resolve()
+    crop_issues = []
+    for idx, match in enumerate(matches):
+        url = str(match.get('url') or '').strip()
+        if not url.startswith(papers_prefix) or 'source-page-view' in url:
+            continue
+        if _is_whole_pdf_page_image_in_markdown(content, url):
+            continue
+        rel_public = url[len(base) + 1:]
+        if not rel_public.lower().endswith('.png') or '\\' in rel_public or any(
+            part in ('', '.', '..') for part in rel_public.split('/')
+        ):
+            continue
+        if _is_locally_cached_official_arxiv_html_figure(
+            Path(rel_public).name, paper, is_official_arxiv_html_figure_url
+        ):
+            continue
+        raw_target = repo / 'static' / rel_public
+        try:
+            target = raw_target.resolve()
+            target.relative_to(repo)
+        except ValueError:
+            continue
+        node = raw_target
+        is_symlink = False
+        while node != repo:
+            if node.is_symlink():
+                is_symlink = True
+                break
+            node = node.parent
+        if is_symlink or not target.is_file():
+            continue
+        try:
+            raw_bytes = target.read_bytes()
+            assessment = assess_figure_crop_edge_quality(raw_bytes, check_horizontal=False)
+        except Exception:
+            continue
+        if not assessment.get('ok', True):
+            crop_issues.append(
+                f"{Path(page).name}: 本地论文图 {idx + 1}（{url[:160]}）疑似裁切残缺："
+                + '；'.join(assessment.get('reasons') or [])
+            )
+    return crop_issues
+
+
 def preflight_generated_pages(
     module, date_str, blog_repo, content_dir, paths, page_artifacts,
     authoritative_by_filename, manifest_path,
@@ -190,6 +306,7 @@ def preflight_generated_pages(
                     issues.append(f'{page.name}: 页面内容需要按程序检查结果修正')
             except module.PublishDataValidationError as exc:
                 issues.append(f'{page.name}: {exc}')
+        issues.extend(_preflight_local_figure_crop_issues(module, blog_repo, page, content, paper))
         try:
             module.validate_staged_posts(
                 Path(content_dir), date_str, date_only=True, publish_paths=[page],

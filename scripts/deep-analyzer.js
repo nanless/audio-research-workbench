@@ -5623,9 +5623,12 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                     : ordinalCapability ? null : repair.parseReaderPatchJson(extractJsonObjectText(raw));
                 if (patch && !metadataOperation && !ordinalCapability && !conceptTermsContext
                     && options.readerFactLocalRevision !== true && !repairContext.sectionGroupPlanContract) {
-                    const checkedPatch = repair.normalizeLiveModelNodePatchHeader(patch, repairContext.draftSha256);
+                    const checkedPatch = repair.normalizeLiveModelNodePatchHeader(patch, repairContext.draftSha256, candidate);
                     if (checkedPatch.typoFixed) {
-                        console.log(`    [deep] 自动纠正当前 reader-node-patch schemaFingerprint 抄写偏差 (${checkedPatch.originalFingerprint?.length || 0} chars)`);
+                        const reason = checkedPatch.injected
+                            ? '省略缺失字段'
+                            : `抄写偏差 (${checkedPatch.originalFingerprint?.length || 0} chars)`;
+                        console.log(`    [deep] 自动纠正当前 reader-node-patch schemaFingerprint ${reason}`);
                         patch = checkedPatch.patch;
                     }
                 }

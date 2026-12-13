@@ -7,14 +7,7 @@ const codec = require('./protocol-codec');
 // reader-source-display.js（projectReaderCellTexDisplay /
 // normalizeReaderSourceDisplayArtifacts），这里的 READER_TABLE_SYMBOLS 和
 // projectReaderMathSymbols 不再生成正文；未知命令保持原样并继续阻断表格。
-const READER_TABLE_SYMBOLS = {
-    uparrow: '↑', downarrow: '↓', Uparrow: '⇑', Downarrow: '⇓',
-    dagger: '†', ddagger: '‡', times: '×', pm: '±', mp: '∓',
-    leq: '≤', geq: '≥', le: '≤', ge: '≥', approx: '≈', sim: '∼',
-    infty: '∞', checkmark: '✓', cdot: '·', ldots: '…', dots: '…',
-    Delta: 'Δ', alpha: 'α', beta: 'β', gamma: 'γ', tau: 'τ',
-    lambda: 'λ', omega: 'ω', mu: 'μ', sigma: 'σ', theta: 'θ'
-};
+const READER_TABLE_SYMBOLS = Object.freeze({ ...require('../../config/reader-tex-symbols.json').tableSymbols });
 // A source cell may carry a visible abbreviation next to its full TeX rewrite
 // (for example `mIoUS↑\mathrm{mIoU}_{\mathrm{S}}`). The table stays readable and
 // the numbers/units are untouched, so such mixed cells are accepted as-is.

@@ -6330,6 +6330,106 @@ def normalize_bold_label_prefix_spacing(text):
     return ''.join(output)
 
 
+def normalize_inline_bold_inner_spacing(text):
+    """清理行内成对加粗标记内侧误插空白（如 `** 关键发现 **` → `**关键发现**`），避免 CommonMark 无法闭合而残留原始 `**`。
+
+    仅在单行内未转义 `**` 计数为偶数时按从左到右配对 `(0,1), (2,3), ...` 处理，绝不跨对误配或改动未配平的孤立 `**`；
+    严格跳过围栏代码块、缩进代码块、行内代码、数学公式（`\\(...\\)`/`\\[...\\]`/`$...$`）、链接与 Markdown 表格行。
+    """
+    if not text or '**' not in text:
+        return text
+    protected = list(markdown_inline_code_ranges(text))
+    protected.extend((m.start(), m.end()) for m in re.finditer(
+        r'(?<!\\)\\\([\s\S]*?\\\)|(?<!\\)\\\[[\s\S]*?\\\]|'
+        r'(?<!\\)\$\$[\s\S]*?\$\$|(?<!\\)\$(?!\s)[^$\r\n]+?(?<!\s)\$|'
+        r'!?\[(?:\\.|[^\]\\])*\]\((?:\\.|[^)\\])*\)',
+        text,
+    ))
+    protected.sort()
+    marker_re = re.compile(r'(?<!\*)\*\*(?!\*)')
+    output = []
+    fence = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        marker = re.match(r'^ {0,3}(?:> ?)?(`{3,}|~{3,})([^\r\n]*)', line)
+        if marker:
+            token = marker.group(1)
+            rest = marker.group(2)
+            if fence is None:
+                if not (token[0] == '`' and '`' in rest):
+                    fence = (token[0], len(token))
+                    output.append(line)
+                    continue
+            elif token[0] == fence[0] and len(token) >= fence[1] and not rest.strip():
+                fence = None
+                output.append(line)
+                continue
+        if (
+            fence is not None
+            or re.match(r'^(?: {4}|\t)', line)
+            or line.lstrip().startswith('|')
+            or '**' not in line
+        ):
+            output.append(line)
+            continue
+        # 收集该行不在受保护区间内且未被反斜杠转义的 ** 标记；奇数个表示未配平，保持原样。
+        spans = []
+        for m in marker_re.finditer(line):
+            pos = m.start()
+            bs_count = 0
+            while pos - 1 - bs_count >= 0 and line[pos - 1 - bs_count] == '\\':
+                bs_count += 1
+            if bs_count % 2 == 1:
+                continue
+            abs_s = line_start + m.start()
+            abs_e = line_start + m.end()
+            if any(p_start < abs_e and p_end > abs_s for p_start, p_end in protected):
+                continue
+            spans.append((m.start(), m.end()))
+        if len(spans) < 2 or len(spans) % 2 != 0:
+            output.append(line)
+            continue
+        rebuilt = []
+        cursor = 0
+        for idx in range(0, len(spans), 2):
+            open_s, open_e = spans[idx]
+            close_s, close_e = spans[idx + 1]
+            inner = line[open_e:close_s]
+            pair_abs_s = line_start + open_s
+            pair_abs_e = line_start + close_e
+            stripped_inner = inner.strip(' \t')
+            prev_char = line[open_s - 1] if open_s > 0 else ''
+            next_char = line[close_e] if close_e < len(line) else ''
+            leading_ws_after_ascii_word = bool(
+                inner[:1] in (' ', '\t') and prev_char.isascii() and prev_char.isalnum()
+            )
+            trailing_ws_before_ascii_word = bool(
+                inner[-1:] in (' ', '\t') and next_char.isascii() and next_char.isalnum()
+            )
+            if (
+                '`' not in inner
+                and '*' not in inner
+                and '\n' not in inner
+                and '\r' not in inner
+                and inner != stripped_inner
+                and stripped_inner
+                and not leading_ws_after_ascii_word
+                and not trailing_ws_before_ascii_word
+                and not any(p_start < pair_abs_e and p_end > pair_abs_s for p_start, p_end in protected)
+            ):
+                rebuilt.append(line[cursor:open_s])
+                rebuilt.append('**' + stripped_inner + '**')
+                cursor = close_e
+        if cursor == 0:
+            output.append(line)
+        else:
+            rebuilt.append(line[cursor:])
+            output.append(''.join(rebuilt))
+    return ''.join(output)
+
+
 def escape_literal_source_figure_caption_dollars(text, *, _literal_pairs=None):
     r"""Make literal PDF caption dollars Markdown-safe, without guessing metrics.
 
@@ -6506,25 +6606,76 @@ def normalize_cjk_latin_spacing(text):
         out.append(line)
     return ''.join(out)
 
+def _replace_katex_unsupported_segment(segment):
+    for _greek in ('alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta',
+                   'theta', 'iota', 'kappa', 'lambda', 'mu', 'nu', 'xi',
+                   'omicron', 'pi', 'rho', 'sigma', 'tau', 'upsilon', 'phi',
+                   'chi', 'psi', 'omega'):
+        segment = segment.replace('\\up' + _greek, '\\' + _greek)
+    segment = re.sub(r'\\sg(?![A-Za-z])', r'\\operatorname{sg}', segment)
+    # LaTeXML 会把论文导言区自定义算子宏留在 TeX 注解里，KaTeX 未加载 \newcommand
+    # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
+    for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
+        segment = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', segment)
+    return segment
+
+
 def sanitize_katex_unsupported_commands(text):
     """Replace KaTeX-unsupported upright Greek and stop-gradient macros.
 
     This is a display-only projection: the source formula bytes and their
     provenance SHA remain untouched. KaTeX 0.19.1 rejects \\upphi/\\uptheta
     and \\sg, which would otherwise leave the whole page as math-fallback.
+    Preserves YAML frontmatter, fenced code blocks, and inline code spans.
     """
-    for _greek in ('alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta',
-                   'theta', 'iota', 'kappa', 'lambda', 'mu', 'nu', 'xi',
-                   'omicron', 'pi', 'rho', 'sigma', 'tau', 'upsilon', 'phi',
-                   'chi', 'psi', 'omega'):
-        text = text.replace('\\up' + _greek, '\\' + _greek)
-    text = re.sub(r'\\sg(?![A-Za-z])', r'\\operatorname{sg}', text)
-    # LaTeXML 会把论文导言区自定义算子宏留在 TeX 注解里，KaTeX 未加载 \newcommand
-    # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
-    for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
-        text = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', text)
-    text = project_layout(text, spacing=True)
-    return text
+    if not text:
+        return text
+    opening, frontmatter, sep, closing, body = _split_starting_frontmatter(text)
+    prefix = opening + frontmatter + sep + closing
+    protected = list(markdown_inline_code_ranges(body))
+    out_lines = []
+    fence = None
+    offset = 0
+    for line in body.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        marker = re.match(r'^ {0,3}(?:> ?)?(`{3,}|~{3,})([^\r\n]*)', line)
+        if marker:
+            token = marker.group(1)
+            rest = marker.group(2)
+            if fence is None:
+                if not (token[0] == '`' and '`' in rest):
+                    fence = (token[0], len(token))
+                    out_lines.append(line)
+                    continue
+            elif token[0] == fence[0] and len(token) >= fence[1] and not rest.strip():
+                fence = None
+                out_lines.append(line)
+                continue
+        if fence is not None or '\\' not in line:
+            out_lines.append(line)
+            continue
+        line_end = line_start + len(line)
+        line_spans = [
+            (max(p_start, line_start) - line_start, min(p_end, line_end) - line_start)
+            for p_start, p_end in protected
+            if p_start < line_end and p_end > line_start
+        ]
+        if not line_spans:
+            out_lines.append(_replace_katex_unsupported_segment(line))
+            continue
+        parts = []
+        cursor = 0
+        for s_start, s_end in line_spans:
+            if s_start > cursor:
+                parts.append(_replace_katex_unsupported_segment(line[cursor:s_start]))
+            parts.append(line[s_start:s_end])
+            cursor = max(cursor, s_end)
+        if cursor < len(line):
+            parts.append(_replace_katex_unsupported_segment(line[cursor:]))
+        out_lines.append(''.join(parts))
+    projected_body = project_layout(''.join(out_lines), spacing=True)
+    return prefix + projected_body
 
 
 def sanitize_markdown_for_publish(text):
@@ -6629,6 +6780,10 @@ def sanitize_markdown_for_publish(text):
     text = escape_symbolic_markdown_table_cells(text)
     text = escape_technical_notation_asterisks(text)
     text = escape_statistical_significance_stars(text)
+    # 句中粗体标记内侧空白清理必须在技术记号（如 **kern）与统计显著性星号（如 p = 0.009**）
+    # 转义之后执行，避免将未转义星号误配为粗体对；同时跳过 frontmatter。
+    _post_o, _post_fm, _post_sep, _post_c, _post_body = _split_starting_frontmatter(text)
+    text = _post_o + _post_fm + _post_sep + _post_c + normalize_inline_bold_inner_spacing(_post_body)
     # 评分审计和 manual evidence ledger 需要这些锚点来约束上游事实，
     # 但它们是内部 provenance，不应泄漏到面向读者的博客正文。这里只
     # 清理派生的发布视图，不修改 analysis / parsed canonical 数据。

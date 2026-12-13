@@ -14555,6 +14555,7 @@ def generation_template_fingerprint():
         'blog_core_summary_verifier.py': script_dir / 'blog_core_summary_verifier.py',
         'blog_tag_catalog.py': script_dir / 'blog_tag_catalog.py',
         'blog_formula_tex_display.py': script_dir / 'blog_formula_tex_display.py',
+        'config/reader-tex-symbols.json': script_dir.parent / 'config' / 'reader-tex-symbols.json',
         'blog_reader_binding_verifier.py': script_dir / 'blog_reader_binding_verifier.py',
         'blog_review_state.py': script_dir / 'blog_review_state.py',
         'publish_common.py': script_dir / 'publish_common.py',

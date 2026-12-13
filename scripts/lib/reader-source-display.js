@@ -114,14 +114,7 @@ function normalizeExplicitReaderSymbolProjection(value) {
 // 表格单元格里 LaTeXML 会把同一个值输出两遍：一次可见副本、一次同义 TeX 注解。
 // 只按“可见值 == TeX 纯文本投影”折叠完整重复；未知命令或数值不同时保持原样，
 // 交给调用方的 unresolved_source_tex 检查拒绝，不能静默删值。
-const READER_TEX_SYMBOLS = Object.freeze({
-    uparrow: '↑', downarrow: '↓', rightarrow: '→', leftarrow: '←', leftrightarrow: '↔',
-    times: '×', pm: '±', cdot: '·', approx: '≈', geq: '≥', leq: '≤', neq: '≠', sim: '∼',
-    sigma: 'σ', lambda: 'λ', tau: 'τ', beta: 'β', alpha: 'α', mu: 'μ', pi: 'π',
-    delta: 'δ', eta: 'η', theta: 'θ', kappa: 'κ', rho: 'ρ', phi: 'φ', chi: 'χ', psi: 'ψ', zeta: 'ζ', nu: 'ν', xi: 'ξ', epsilon: 'ε', varepsilon: 'ε',
-    Delta: 'Δ', omega: 'ω', gamma: 'γ', checkmark: '✓', infty: '∞', ell: 'ℓ', dagger: '†', ddagger: '‡',
-    varnothing: '∅', emptyset: '∅', circ: '∘', star: '⋆', bullet: '•', prime: '′',
-});
+const READER_TEX_SYMBOLS = Object.freeze({ ...require('../../config/reader-tex-symbols.json').symbols });
 const READER_TEX_STYLE_NAMES = /\\(?:textnormal|textbf|text|mathrm|mathbf|mathit|mathcal|boldsymbol|mbox|operatorname|widehat|overline|underline|tilde|hat|bar)/g;
 function readerTexCellCanonical(value) {
     return String(value ?? '').normalize('NFKC')

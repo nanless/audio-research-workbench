@@ -1839,20 +1839,19 @@ function normalizeReaderStructuralLineBreaks(body, declaredMarker) {
     const escaped = declaredMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const parts = original.split(/(\r?\n)/); let fence = null; let changed = false;
     for (let index = 0; index < parts.length; index += 2) {
-        const line = parts[index]; const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
-        if (marker) {
-            if (!fence) fence = marker[1];
-            else if (marker[1][0] === fence[0] && marker[1].length >= fence.length
-                && line.slice(marker[0].length).trim() === '') fence = null;
-            continue;
-        }
-        if (fence || line.includes('`')) continue;
+        const line = parts[index];
+        const next = advanceMarkdownFenceState(line, fence);
+        fence = next.fence;
+        if (next.isFenceLine || fence || line.includes('`')) continue;
         const normalized = line.replace(new RegExp(`\\\\n[ \\t]*(${escaped})[ \\t]*\\\\n`, 'g'), '\n$1\n');
         let isolated = normalized;
         if (isolated.includes(declaredMarker) && isolated.trim() !== declaredMarker) {
-            const [before, after] = isolated.split(declaredMarker);
-            isolated = [before.trimEnd(), declaredMarker, after.trimStart()]
-                .filter(Boolean).join('\n\n');
+            const pos = isolated.indexOf(declaredMarker);
+            if (!isProtectedInlineMarkerContext(isolated, pos, declaredMarker.length)) {
+                const [before, after] = isolated.split(declaredMarker);
+                isolated = [before.trimEnd(), declaredMarker, after.trimStart()]
+                    .filter(Boolean).join('\n\n');
+            }
         }
         if (isolated !== line) { parts[index] = isolated; changed = true; }
     }
@@ -1914,6 +1913,128 @@ function readerConceptMarkerIsProtected(body, marker) {
             || line.includes('`') || line.includes(`\\${marker}`));
     }
     return false;
+}
+
+function advanceMarkdownFenceState(line, fence) {
+    const fm = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!fm) return { fence, isFenceLine: false };
+    if (!fence) {
+        if (fm[1][0] === '`' && fm[2].includes('`')) return { fence: null, isFenceLine: false };
+        return { fence: { ch: fm[1][0], len: fm[1].length }, isFenceLine: true };
+    }
+    if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) {
+        return { fence: null, isFenceLine: true };
+    }
+    return { fence, isFenceLine: false };
+}
+
+function isPositionInsideInlineCodeSpan(line, pos) {
+    let i = 0;
+    while (i < line.length) {
+        if (line[i] !== '`') {
+            i += 1;
+            continue;
+        }
+        let openEnd = i;
+        while (openEnd < line.length && line[openEnd] === '`') openEnd += 1;
+        const tickLen = openEnd - i;
+        let closeStart = openEnd;
+        let foundClose = -1;
+        while (closeStart < line.length) {
+            if (line[closeStart] !== '`') {
+                closeStart += 1;
+                continue;
+            }
+            let closeEnd = closeStart;
+            while (closeEnd < line.length && line[closeEnd] === '`') closeEnd += 1;
+            if (closeEnd - closeStart === tickLen) {
+                foundClose = closeEnd;
+                break;
+            }
+            closeStart = closeEnd;
+        }
+        if (foundClose !== -1) {
+            if (pos >= i && pos < foundClose) return true;
+            i = foundClose;
+        } else {
+            i = openEnd;
+        }
+    }
+    return false;
+}
+
+function isProtectedInlineMarkerContext(line, pos, markerLength) {
+    if (/^(?: {4}|\t)/.test(line)) return true;
+    if (/^\s*\|/.test(line)) return true;
+    if (/^ {0,3}>/.test(line)) return true;
+    if (isPositionInsideInlineCodeSpan(line, pos)) return true;
+    const end = pos + markerLength;
+    for (const pattern of [/<!--[\s\S]*?-->/g, /!?\[(?:\\.|[^\]\\])*\]\((?:\\.|[^)\\])*\)/g]) {
+        let m;
+        while ((m = pattern.exec(line)) !== null) {
+            if (m.index < end && m.index + m[0].length > pos) return true;
+        }
+    }
+    return false;
+}
+
+function findUnfencedMarkerLineIndex(bodyText, markerText) {
+    const lines = String(bodyText || '').replace(/\r\n?/g, '\n').split('\n');
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const next = advanceMarkdownFenceState(line, fence);
+        fence = next.fence;
+        if (next.isFenceLine || fence) continue;
+        if (/^(?: {4}|\t)/.test(line)) continue;
+        if (line.trim() === markerText) return i;
+    }
+    return -1;
+}
+
+function promoteUniqueInlineMarker(bodyText, markerText) {
+    const raw = String(bodyText || '');
+    if (raw.split(markerText).length - 1 !== 1) return raw;
+    const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const next = advanceMarkdownFenceState(line, fence);
+        fence = next.fence;
+        if (next.isFenceLine || fence || !line.includes(markerText)) continue;
+        if (line.trim() === markerText) return raw;
+        const pos = line.indexOf(markerText);
+        if (isProtectedInlineMarkerContext(line, pos, markerText.length)) return raw;
+        const left = line.slice(0, pos).trimEnd();
+        const right = line.slice(pos + markerText.length).trimStart();
+        const beforeLines = lines.slice(0, i);
+        const afterLines = lines.slice(i + 1);
+        const inserted = [];
+        if (left) {
+            inserted.push(left, '');
+        } else if (beforeLines.length > 0 && beforeLines[beforeLines.length - 1].trim() !== '') {
+            inserted.push('');
+        }
+        inserted.push(markerText);
+        if (right) {
+            inserted.push('', right);
+        } else if (afterLines.length > 0 && afterLines[0].trim() !== '') {
+            inserted.push('');
+        }
+        return [...beforeLines, ...inserted, ...afterLines].join('\n');
+    }
+    return raw;
+}
+
+function isolateUnfencedStandaloneMarker(bodyText, markerText) {
+    const raw = String(bodyText || '');
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    const lines = normalized.split('\n');
+    const markerLine = findUnfencedMarkerLineIndex(normalized, markerText);
+    if (markerLine < 0) return raw;
+    const before = lines.slice(0, markerLine).join('\n').trimEnd();
+    const after = lines.slice(markerLine + 1).join('\n').trimStart();
+    return [before, markerText, after].filter(Boolean).join('\n\n');
 }
 
 function normalizeDeclaredReaderMarkerParagraphs(value) {
@@ -1991,23 +2112,26 @@ function normalizeDeclaredReaderMarkerParagraphs(value) {
             count + String(section?.body || '').split(marker).length - 1, 0);
         if (occurrences !== 1) continue;
         if (declaration.type === 'table' && markerSections.length === 1) {
-            const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            markerSections[0].body = markerSections[0].body
-                .replace(new RegExp(`(?<!\\n)${escaped}(?!\\n)`, 'g'),
-                    `\n\n${marker}\n\n`)
-                .replace(new RegExp(`(?<!\\n)\\n${escaped}\\n(?!\\n)`, 'g'),
-                    `\n\n${marker}\n\n`);
+            markerSections[0].body = promoteUniqueInlineMarker(markerSections[0].body, marker);
+            if (!String(markerSections[0].body).split(/\n\s*\n/).some(block => block.trim() === marker)
+                && findUnfencedMarkerLineIndex(markerSections[0].body, marker) >= 0) {
+                markerSections[0].body = isolateUnfencedStandaloneMarker(markerSections[0].body, marker);
+            }
             continue;
         }
+        if (['figure', 'formula', 'concept'].includes(declaration.type) && markerSections.length === 1
+            && (!kindBound || markerSections[0].kind === declaration.kind)) {
+            markerSections[0].body = promoteUniqueInlineMarker(markerSections[0].body, marker);
+        }
         let target = value.sections.find(section => (!kindBound || section?.kind === declaration.kind)
-            && String(section.body || '').split(/\r?\n/).some(line => line.trim() === marker));
+            && findUnfencedMarkerLineIndex(section.body, marker) >= 0);
         // 有时图的绑定保住了合法的 targetKind，模型却把这个唯一、叙述完整的标记放进了
         // 另一个同样合法的小节。把元数据对齐到那个已经写好的位置，比搬动正文或新编一段
         // 引导和解释更稳妥。只有标记唯一、精确匹配且前后相邻内容完整时
         // 才调整对应的位置记录，概念和公式的语义不动。
         if (!target && declaration.type === 'figure') {
             const located = value.sections.filter(section => API_READER_KINDS.includes(section?.kind)
-                && String(section.body || '').split(/\r?\n/).some(line => line.trim() === marker));
+                && findUnfencedMarkerLineIndex(section.body, marker) >= 0);
             if (located.length === 1) {
                 located[0].body = normalizeReaderStructuralLineBreaks(located[0].body, marker);
                 const locatedBlocks = String(located[0].body || '').split(/\n\s*\n/)
@@ -2026,7 +2150,7 @@ function normalizeDeclaredReaderMarkerParagraphs(value) {
             && typeof declaration.binding?.explanation === 'string'
             && declaration.binding.explanation.trim().length >= 45) {
             const located = value.sections.filter(section => API_READER_KINDS.includes(section?.kind)
-                && String(section.body || '').split(/\r?\n/).some(line => line.trim() === marker));
+                && findUnfencedMarkerLineIndex(section.body, marker) >= 0);
             if (located.length === 1) {
                 located[0].body = normalizeReaderStructuralLineBreaks(located[0].body, marker);
                 if (countSafeStandaloneReaderMarkers(located[0].body, marker) === 1) {
@@ -2038,7 +2162,8 @@ function normalizeDeclaredReaderMarkerParagraphs(value) {
         }
         if (!target || String(target.body).split(/\n\s*\n/).some(block => block.trim() === marker)) continue;
         const lines = String(target.body).replace(/\r\n?/g, '\n').split('\n');
-        const markerLine = lines.findIndex(line => line.trim() === marker);
+        const markerLine = findUnfencedMarkerLineIndex(target.body, marker);
+        if (markerLine < 0) continue;
         const before = lines.slice(0, markerLine).join('\n').trimEnd();
         const after = lines.slice(markerLine + 1).join('\n').trimStart();
         target.body = [before, marker, after].filter(Boolean).join('\n\n');

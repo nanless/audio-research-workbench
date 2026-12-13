@@ -1,0 +1,221 @@
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / 'scripts'
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import blog_formula_tex_display
+import conference_publication_gate as conf_gate
+import publish_common
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Round4SanitizerAndPreflightTests(unittest.TestCase):
+    def test_python_tex_symbols_loaded_from_shared_config(self):
+        cfg = json.loads((REPO_ROOT / 'config' / 'reader-tex-symbols.json').read_text(encoding='utf-8'))
+        self.assertEqual(blog_formula_tex_display._READER_TEX_SYMBOLS, cfg['symbols'])
+
+    def test_normalize_inline_bold_inner_spacing_fixes_prose_and_preserves_code_math_tables_and_escapes(self):
+        sample = (
+            '结论显示 ** 关键提升 ** 与 ** 鲁棒性** 在噪声下成立。\n'
+            '行内代码 `** keep **` 与公式 \\(** x **\\) 不变。\n'
+            '```code``` 同行内三反引号不应开启未闭合围栏，下一行必须仍生效：\n'
+            '后续 ** 仍然修复 ** 生效。\n'
+            '转义标记 \\** foo ** 保持原样，纯空白 **   ** 保持原样，***粗斜体*** 与 **** 不变。\n'
+            '    ** indented code **\n'
+            '| 方法 | ** 指标 ** |\n'
+            '| --- | --- |\n'
+            '```markdown\n'
+            '** fenced **\n'
+            '```\n'
+        )
+        out = publish_common.normalize_inline_bold_inner_spacing(sample)
+        self.assertIn('结论显示 **关键提升** 与 **鲁棒性** 在噪声下成立。', out)
+        self.assertIn('后续 **仍然修复** 生效。', out)
+        self.assertIn('转义标记 \\** foo ** 保持原样，纯空白 **   ** 保持原样，***粗斜体*** 与 **** 不变。', out)
+        self.assertIn('    ** indented code **', out)
+        self.assertIn('`** keep **`', out)
+        self.assertIn('\\(** x **\\)', out)
+        self.assertIn('| 方法 | ** 指标 ** |', out)
+        self.assertIn('```markdown\n** fenced **\n```', out)
+        # Idempotent
+        self.assertEqual(publish_common.normalize_inline_bold_inner_spacing(out), out)
+
+    def test_sanitize_markdown_preserves_significance_stars_and_kern_before_inline_bold_cleanup(self):
+        sample = (
+            '---\n'
+            'title: "** keep frontmatter **"\n'
+            '---\n\n'
+            '实验一 p = 0.009** 显著优于基线，实验二 p = 0.004** 亦然。\n'
+            '显著性检验 p = 0.009**，对照 p = 0.004**。\n'
+            '数据集采用 **kern 编码与 **kern 衍生格式，同时 ** 关键结论 ** 应清理空格。\n'
+        )
+        out = publish_common.sanitize_markdown_for_publish(sample)
+        self.assertIn('title: "** keep frontmatter **"', out)
+        # Unescaped significance stars followed by prose text must NOT be merged into bogus bold
+        self.assertIn('p = 0.009** 显著优于基线，实验二 p = 0.004** 亦然。', out)
+        # Punctuation-terminated p-values are escaped by escape_statistical_significance_stars
+        self.assertIn(r'p = 0.009\*\*，对照 p = 0.004\*\*。', out)
+        self.assertIn(r'\*\*kern 编码与 \*\*kern 衍生格式', out)
+        self.assertIn('**关键结论**', out)
+
+    def test_sanitize_katex_unsupported_commands_preserves_frontmatter_and_code_blocks(self):
+        sample = (
+            '---\n'
+            'title: "\\\\upphi and \\\\sg in frontmatter"\n'
+            '---\n\n'
+            '正文公式 \\(\\upphi + \\sg(x) + \\CrossAttn(Q,K)\\)。\n'
+            '行内代码 `\\upphi \\sg \\Softmax` 不可改。\n'
+            '```latex\n'
+            '\\uptheta + \\GELU(x)\n'
+            '```\n'
+        )
+        out = publish_common.sanitize_katex_unsupported_commands(sample)
+        self.assertIn('title: "\\\\upphi and \\\\sg in frontmatter"', out)
+        self.assertIn('\\(\\phi + \\operatorname{sg}(x) + \\operatorname{CrossAttn}(Q,K)\\)', out)
+        self.assertIn('`\\upphi \\sg \\Softmax`', out)
+        self.assertIn('```latex\n\\uptheta + \\GELU(x)\n```', out)
+
+    def test_conference_inspect_html_enforces_math_fallback_for_new_dates_and_masks_non_currency_dollars(self):
+        import protocol_codec as protocols
+        author_contract = protocols.contract('api-reader-author-identity')
+        author_fp = protocols.schema_fingerprint('api-reader-author-identity')
+        md = (
+            '---\n'
+            'title: "Shell $PATH Audio Tool"\n'
+            'date: 2026-12-10\n'
+            f'paper_digest_api_reader_author_identity_contract: "{author_contract}"\n'
+            f'paper_digest_api_reader_author_identity_schema_fingerprint: "{author_fp}"\n'
+            f'paper_digest_api_reader_author_identity_sha256: "{"a" * 64}"\n'
+            'paper_digest_api_reader_author_count: 1\n'
+            'paper_digest_authors: [{"name": "Alice", "affiliations": ["$Lab"]}]\n'
+            '---\n\n'
+            '# 📄 Shell \\$PATH Audio Tool\n\n'
+            '## 👥 作者与机构\n\n'
+            '- Alice：\\$Lab\n\n'
+            '## 🧭 深度解读\n\n'
+            '正文引用了环境变量 \\$FOO 的配置，以及公式 \\(x + y\\)。\n'
+        )
+        html_ok = (
+            '<html><head><title>Shell PATH Audio Tool</title>'
+            '<link rel="canonical" href="https://nanless.github.io/audio-research-portal/posts/test/">'
+            '<link rel="stylesheet" href="/katex.min.css"></head>'
+            '<body><div class="post-content">'
+            '<h1>📄 Shell $PATH Audio Tool</h1>'
+            '<h2>👥 作者与机构</h2><ul><li>Alice：$Lab</li></ul>'
+            '<h2>🧭 深度解读</h2>'
+            '<p>正文引用了环境变量 $FOO 的配置，以及公式 <span class="katex">x + y</span>。</p>'
+            '</div></body></html>'
+        )
+        # Non-currency $PATH / $Lab / $FOO MUST pass via source-bound title/author/prose dollar masks
+        conf_gate.inspect_html(md, html_ok, [], 'https://img.example.com')
+
+        # With math-fallback on a post dated >= 2026-11-26, inspect_html MUST reject!
+        html_fallback = html_ok.replace(
+            '<span class="katex">x + y</span>',
+            '<code class="math-fallback">x + y</code>',
+        )
+        with self.assertRaises(ValueError):
+            conf_gate.inspect_html(md, html_fallback, [], 'https://img.example.com')
+
+    def test_review_blog_preflight_crop_gate_blocks_bad_crop_and_exempts_whole_pdf_and_official_html_and_catches_parse_error(self):
+        review_blog = _load_module('review_blog_r4', SCRIPTS_DIR / 'review-blog.py')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / 'blog'
+            papers_dir = repo / 'static' / 'images' / 'papers' / '2612.00001'
+            papers_dir.mkdir(parents=True, exist_ok=True)
+            cropped_img = papers_dir / 'figure-1-0123456789abcdef.png'
+            whole_pdf_img = papers_dir / 'figure-2-fedcba9876543210.png'
+            official_html_img = papers_dir / 'figure-3-1111222233334444.png'
+            for p in (cropped_img, whole_pdf_img, official_html_img):
+                p.write_bytes(b'\x89PNG\r\n\x1a\nfake')
+
+            page = repo / 'content' / 'posts' / '2026-12-13-paper.md'
+            page.parent.mkdir(parents=True, exist_ok=True)
+            content = (
+                '![图 1](/audio-research-portal/images/papers/2612.00001/figure-1-0123456789abcdef.png)\n\n'
+                '> **图片来源：** 原论文 PDF 第 3 页 Figure 1（出版显示裁切）\n\n'
+                '![图 2](/audio-research-portal/images/papers/2612.00001/figure-2-fedcba9876543210.png)\n\n'
+                '> **图片来源：** 原论文 PDF 第 4 页，本文讨论 Figure 2（完整原页）\n\n'
+                '![图 3](/audio-research-portal/images/papers/2612.00001/figure-3-1111222233334444.png)\n'
+            )
+            page.write_text(content, encoding='utf-8')
+
+            class FakeValidationError(Exception):
+                pass
+
+            class FakeModule:
+                BASE_PATH = '/audio-research-portal'
+                PublishDataValidationError = FakeValidationError
+
+                @staticmethod
+                def parse_markdown_images(text):
+                    return [
+                        {'alt': '图 1', 'url': '/audio-research-portal/images/papers/2612.00001/figure-1-0123456789abcdef.png'},
+                        {'alt': '图 2', 'url': '/audio-research-portal/images/papers/2612.00001/figure-2-fedcba9876543210.png'},
+                        {'alt': '图 3', 'url': '/audio-research-portal/images/papers/2612.00001/figure-3-1111222233334444.png'},
+                    ]
+
+            paper = {
+                'arxivId': '2612.00001',
+                'apiReaderFigures': [
+                    {
+                        'ordinal': 1,
+                        'assetFilename': 'figure-1-0123456789abcdef.png',
+                        'kind': 'pdf_crop',
+                        'url': 'https://arxiv.org/pdf/2612.00001#pd-pdf-figure-1',
+                    },
+                    {
+                        'ordinal': 3,
+                        'assetFilename': 'figure-3-1111222233334444.png',
+                        'url': 'https://arxiv.org/html/2612.00001v1/x3.png',
+                    },
+                ],
+            }
+
+            import figure_crop_quality_gate
+            with mock.patch.object(
+                figure_crop_quality_gate,
+                'assess_figure_crop_edge_quality',
+                return_value={'ok': False, 'reasons': ['顶部边缘疑似截断']},
+            ) as mock_assess:
+                issues = review_blog._preflight_local_figure_crop_issues(
+                    FakeModule, repo, page, None, paper
+                )
+            # Only figure-1 (cropped) should be assessed and flagged; figure-2 (whole PDF page)
+            # and figure-3 (locally cached official arXiv HTML figure) MUST be skipped!
+            self.assertEqual(mock_assess.call_count, 1)
+            self.assertEqual(len(issues), 1)
+            self.assertIn('figure-1-0123456789abcdef.png', issues[0])
+
+            # Malformed image markdown raising PublishDataValidationError must be collected as an issue, not crash
+            class BadImageModule(FakeModule):
+                @staticmethod
+                def parse_markdown_images(text):
+                    raise FakeValidationError('图片语法损坏')
+
+            err_issues = review_blog._preflight_local_figure_crop_issues(
+                BadImageModule, repo, page, content, paper
+            )
+            self.assertEqual(err_issues, ['2026-12-13-paper.md: 图片语法损坏'])
+
+    def test_generation_template_fingerprint_tracks_reader_tex_symbols_json(self):
+        src = (SCRIPTS_DIR / 'publish-to-blog.py').read_text(encoding='utf-8')
+        self.assertIn("'config/reader-tex-symbols.json'", src)
+
+
+if __name__ == '__main__':
+    unittest.main()

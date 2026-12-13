@@ -72,6 +72,7 @@ const PARSER_CORE_FILES = Object.freeze([
     'lib/reader-fact-table-claim-location.js',
     'lib/reader-table-narrative-labels.js',
     'lib/reader-source-display.js',
+    '../config/reader-tex-symbols.json',
     'lib/source-cell-math-display.js',
     'lib/reader-scientific-quote-coverage.js',
     'lib/reader-source-metric-units.js',

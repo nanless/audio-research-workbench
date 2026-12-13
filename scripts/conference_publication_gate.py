@@ -1348,14 +1348,21 @@ def checked_title(markdown_title, rendered_titles):
 
 
 def inspect_html(markdown, rendered, image_records, image_base, *, require_title=False):
-    from markdown_hugo_gate import (math_and_emphasis_issues, mask_rendered_symbolic_table_cells,
-                                    mask_source_bound_figure_caption_dollars,
-                                    mask_source_bound_literal_asterisks)
+    from markdown_hugo_gate import (
+        math_and_emphasis_issues,
+        math_fallback_forbidden_for_page,
+        mask_rendered_symbolic_table_cells,
+        mask_source_bound_author_dollars,
+        mask_source_bound_escaped_prose_dollars,
+        mask_source_bound_figure_caption_dollars,
+        mask_source_bound_literal_asterisks,
+        mask_source_bound_title_dollars,
+    )
 
     page = Page(rendered)
     body = markdown
     frontmatter = {}
-    if markdown.startswith('---\n'):
+    if markdown.startswith(('---\n', '---\r\n')):
         from markdown_hugo_gate import parse_frontmatter_content
         frontmatter, body = parse_frontmatter_content('conference-page.md', markdown)
         tag_prefixes = [prefix for prefix in ('paper_digest_tags_', 'paper_digest_taxonomy_')
@@ -1392,14 +1399,28 @@ def inspect_html(markdown, rendered, image_records, image_base, *, require_title
     # 走共用的确定性数学检查，这里不会真正执行 MathJax。
     text = ''.join(page.text)
     issues = math_and_emphasis_issues(body_for_format, 'Markdown')
-    # 用可见文本核对 TeX 是否保留；表内字面量交给共用的 HTML 遮罩处理。
+    # 用可见文本核对 TeX 是否保留；表内与来源绑定的字面美元/星号交给与日更一致的共用 HTML 遮罩处理。
+    artifact_ctx = {'body': body, 'frontmatter': frontmatter}
     rendered_body = mask_rendered_symbolic_table_cells(
         mask_source_bound_literal_asterisks(
-            mask_source_bound_figure_caption_dollars(''.join(page.body_html), {'body': body}),
-            {'body': body}))
+            mask_source_bound_escaped_prose_dollars(
+                mask_source_bound_author_dollars(
+                    mask_source_bound_title_dollars(
+                        mask_source_bound_figure_caption_dollars(''.join(page.body_html), artifact_ctx),
+                        artifact_ctx,
+                    ),
+                    artifact_ctx,
+                ),
+                artifact_ctx,
+            ),
+            artifact_ctx,
+        )
+    )
     rendered_body = mask_rendered_currency_dollars(rendered_body)
-    issues += math_and_emphasis_issues(rendered_body,
-                                      'HTML', rendered_html=True)
+    reject_fallback = math_fallback_forbidden_for_page(frontmatter=frontmatter, rendered_html=rendered)
+    issues += math_and_emphasis_issues(
+        rendered_body, 'HTML', rendered_html=True, reject_math_fallback=reject_fallback,
+    )
     if issues:
         raise ValueError('; '.join(issues))
     formulas = re.findall(r'\\\[(.*?)\\\]|\\\((.*?)\\\)', body_for_format, re.S)

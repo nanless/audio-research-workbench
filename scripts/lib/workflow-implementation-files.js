@@ -157,6 +157,11 @@ function collectWorkflowImplementationFiles({ root, entryFiles }) {
             || filename === 'scripts/scoring_rubric' + '.py') {
             add('config/scoring-rubric.json', true);
         }
+        if (filename === 'scripts/blog_formula_tex_display' + '.py'
+            || filename === 'scripts/lib/reader-source-display' + '.js'
+            || filename === 'scripts/lib/reader-tables' + '.js') {
+            add('config/reader-tex-symbols.json', true);
+        }
         if (filename === 'scripts/publish-to-blog' + '.py') {
             add('config/tag-display-policy.json', true);
             add('config/publish-image-exclusions.json', true);

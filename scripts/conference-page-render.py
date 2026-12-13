@@ -5262,16 +5262,25 @@ def render_packet(packet):
         '</details>',
         '',
     ] if metadata_lines else [])
+    rendered_article = article.strip()
+    rendered_formula_lines = list(formula_lines)
+    if hasattr(publisher, 'sanitize_katex_unsupported_commands'):
+        rendered_article = publisher.sanitize_katex_unsupported_commands(rendered_article)
+        rendered_formula_lines = [
+            publisher.sanitize_katex_unsupported_commands(item) if isinstance(item, str) else item
+            for item in rendered_formula_lines
+        ]
     lines.extend(['', '## 📌 核心摘要', '', presentation['summary'], '', '## 🔗 开源与复现资源', '',
-                  presentation['resourceBlock'], '', '## 🧭 深度解读', '', article.strip(), '',
-                  *formula_lines,
+                  presentation['resourceBlock'], '', '## 🧭 深度解读', '', rendered_article, '',
+                  *rendered_formula_lines,
                   *specs_lines,
                   *metadata_details,
                   '## ⚖️ 评分明细', '', presentation['scoringBlock'], ''])
     lines.extend(['---', '', f'[← 返回 {conference["id"]} 论文汇总]({packet["aggregateUrl"]})', ''])
     lines[-1:] = [hide_arxiv_links(line) for line in lines[-1:]]
     markdown = collapse_consecutive_blank_lines(repair_formula_delimiters(hide_arxiv_links('\n'.join(lines))))
-    return {'markdown': publisher.sanitize_markdown_for_publish(markdown), 'assets': assets}
+    sanitized = publisher.sanitize_markdown_for_publish(markdown)
+    return {'markdown': sanitized, 'assets': assets}
 
 
 def packet_bytes():

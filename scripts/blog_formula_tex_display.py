@@ -13,6 +13,7 @@ if __name__ == '__main__':
     require_external_runtime(__file__)
     raise SystemExit('This pure helper is imported by the normal publisher, not a direct CLI.')
 
+import json
 import re
 import sys
 import unicodedata
@@ -1083,15 +1084,12 @@ def project_bound_source_cell_math_display(article, plan, *, hooks: Mapping | No
     return '\n'.join(lines)
 
 
-_READER_TEX_SYMBOLS = {
-    'uparrow': '↑', 'downarrow': '↓', 'rightarrow': '→', 'leftarrow': '←', 'leftrightarrow': '↔',
-    'times': '×', 'pm': '±', 'cdot': '·', 'approx': '≈', 'geq': '≥', 'leq': '≤', 'neq': '≠', 'sim': '∼',
-    'sigma': 'σ', 'lambda': 'λ', 'tau': 'τ', 'beta': 'β', 'alpha': 'α', 'mu': 'μ', 'pi': 'π',
-    'delta': 'δ', 'eta': 'η', 'theta': 'θ', 'kappa': 'κ', 'rho': 'ρ', 'phi': 'φ', 'chi': 'χ',
-    'psi': 'ψ', 'zeta': 'ζ', 'nu': 'ν', 'xi': 'ξ', 'epsilon': 'ε', 'varepsilon': 'ε',
-    'Delta': 'Δ', 'omega': 'ω', 'gamma': 'γ', 'checkmark': '✓', 'infty': '∞', 'ell': 'ℓ', 'dagger': '†', 'ddagger': '‡',
-    'varnothing': '∅', 'emptyset': '∅', 'circ': '∘', 'star': '⋆', 'bullet': '•', 'prime': '′',
-}
+def _load_reader_tex_symbols():
+    config_path = Path(__file__).resolve().parent.parent / 'config' / 'reader-tex-symbols.json'
+    return dict(json.loads(config_path.read_text(encoding='utf-8'))['symbols'])
+
+
+_READER_TEX_SYMBOLS = _load_reader_tex_symbols()
 _READER_TEX_STYLE_NAMES = re.compile(
     r'\\(?:textnormal|textbf|text|mathrm|mathbf|mathit|mathcal|boldsymbol|mbox|operatorname|'
     r'widehat|overline|underline|tilde|hat|bar)'
