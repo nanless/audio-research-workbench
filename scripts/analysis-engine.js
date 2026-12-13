@@ -1410,11 +1410,30 @@ function hasValidIntegratedApiReaderRecordsUnchecked(paper, options = {}) {
         if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(String(resourceSourceProof.runId || ''))
             || stableSha256(resourceSourceProof) !== stableSha256(manifest.freshRewriteProvenance)) return false;
         const runDir = path.join(FILES.dailyFreshSourceRunsDir, resourceSourceProof.runId);
-        const run = require('./lib/reader-proof-read-scope').readReaderProofJson(path.join(runDir, 'run.json')).value;
-        if (!fresh.isDailySourceRun(run) || run.runId !== resourceSourceProof.runId) return false;
-        resourceClaimSource = fresh.readFreshSource(runDir, paper, {
-            runId: run.runId, sourceExpectations: run.sourceExpectations
-        });
+        const runJsonPath = path.join(runDir, 'run.json');
+        if (fs.existsSync(runJsonPath)) {
+            const run = require('./lib/reader-proof-read-scope').readReaderProofJson(runJsonPath).value;
+            if (!fresh.isDailySourceRun(run) || run.runId !== resourceSourceProof.runId) return false;
+            resourceClaimSource = fresh.readFreshSource(runDir, paper, {
+                runId: run.runId, sourceExpectations: run.sourceExpectations
+            });
+        } else if (paper.arxivId && FILES.freshArxivFetchedSourcesDir) {
+            const freshArxiv = require('./lib/fresh-arxiv-rewrite-source');
+            const sealed = freshArxiv.readFreshArxivRewriteSource({
+                rootDir: FILES.freshArxivFetchedSourcesDir,
+                arxivId: paper.arxivId,
+                generation: resourceSourceProof.sourceGeneration
+            });
+            if (sealed.sourceManifestSha256 !== resourceSourceProof.sourceManifestSha256
+                || sealed.manifest?.text?.responseSha256 !== resourceSourceProof.sourceSha256
+                || (resourceSourceProof.sourceSnapshotSha256
+                    && sealed.runtimeDetails?.sourceSnapshotSha256 !== resourceSourceProof.sourceSnapshotSha256)) {
+                return false;
+            }
+            resourceClaimSource = { text: sealed.text };
+        } else {
+            return false;
+        }
     }
     if (requiresResourceClaimsReplay && !resourceClaimSource) {
         if (options.validationFailure) options.validationFailure.check = 'resource_claim_source_unavailable';

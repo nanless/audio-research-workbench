@@ -142,6 +142,7 @@ from path_config import (
     CURRENT_DIR,
     DEEP_ANALYSIS_RESULT_FILE,
     DAILY_FRESH_SOURCE_RUNS_DIR,
+    FRESH_ARXIV_FETCHED_SOURCES_DIR,
     DAILY_SCORING_REFRESH_RECOVERY_DIR,
     DAILY_RENDER_OBSERVATIONS_DIR,
     resolve_deep_analysis_result_path,
@@ -5355,10 +5356,26 @@ def _paper_header_resource_display_label(paper, resource):
         raise PublishDataValidationError('首页资源展示来源运行 ID 无效。')
     paper_id = _daily_fresh_normalized_paper_id(paper)
     run_dir = DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-    _daily_fresh_safe_directory(run_dir, '首页资源封存来源运行目录')
-    _daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-    raw = _daily_fresh_read_private_file(run_dir / 'sources' / paper_id / 'generation-000001' / 'source.txt',
-                                        '首页资源封存文本', 64 * 1024 * 1024)
+    gen = proof.get('sourceGeneration')
+    hist_gen_dir = (
+        FRESH_ARXIV_FETCHED_SOURCES_DIR / paper_id / f'generation-{gen:06d}'
+        if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1
+        else None
+    )
+    if run_dir.exists() or hist_gen_dir is None or not hist_gen_dir.exists():
+        _daily_fresh_safe_directory(run_dir, '首页资源封存来源运行目录')
+        _daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+        source_txt_path = run_dir / 'sources' / paper_id / 'generation-000001' / 'source.txt'
+    else:
+        _daily_fresh_safe_directory(FRESH_ARXIV_FETCHED_SOURCES_DIR, '首页资源历史封存来源根目录')
+        _daily_fresh_safe_directory(FRESH_ARXIV_FETCHED_SOURCES_DIR / paper_id, '首页资源历史封存论文目录')
+        _daily_fresh_safe_directory(hist_gen_dir, '首页资源历史封存来源目录')
+        manifest_raw = _daily_fresh_read_private_file(
+            hist_gen_dir / 'source-manifest.json', '首页资源历史封存清单', 8 * 1024 * 1024)
+        if _daily_fresh_sha256(manifest_raw) != proof.get('sourceManifestSha256'):
+            raise PublishDataValidationError('首页资源历史封存清单 SHA 不一致。')
+        source_txt_path = hist_gen_dir / 'source.txt'
+    raw = _daily_fresh_read_private_file(source_txt_path, '首页资源封存文本', 64 * 1024 * 1024)
     if _daily_fresh_sha256(raw) != proof.get('sourceSha256') or proof.get('sourceSha256') != paper.get('sourceSha256'):
         raise PublishDataValidationError('首页资源展示重读的封存文本 SHA 漂移。')
     text = raw.decode('utf-8')

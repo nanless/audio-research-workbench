@@ -151,6 +151,7 @@ LLM_USAGE_DAILY_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"
 LLM_RESPONSE_RECOVERY_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["llmResponseRecovery"])
 FRESH_REWRITE_RUNS_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["freshRewrites"])
 DAILY_FRESH_SOURCE_RUNS_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["dailyFreshSourceRuns"])
+FRESH_ARXIV_FETCHED_SOURCES_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["freshArxivFetchedSources"])
 DAILY_SCORING_REFRESH_RECOVERY_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["dailyScoringRefreshRecovery"])
 DAILY_RENDER_OBSERVATIONS_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["dailyRenderObservations"])
 DAILY_DEPLOYMENT_OBSERVATIONS_DIR = _join_relative(RUNTIME_DIR, RUNTIME_PATHS["runtimeEntries"]["dailyDeploymentObservations"])
