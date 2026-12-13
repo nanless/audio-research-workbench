@@ -140,7 +140,15 @@ function assertVisibleSelections(draft, evidence, artifacts, previous) {
         if (!Number.isInteger(id)) continue;
         const count = visible.get(id);
         const table = artifacts.tables?.find(t => t.ordinal === id);
-        if (!count || (selection ? selection.sourceRows?.some(r => r >= count) : count !== table?.matrix.length)) {
+        let rows = selection?.sourceRows;
+        if (Array.isArray(rows) && count) {
+            // 校验编译时实际展示的表头，包括唯一表头被补入或移到首位的情况。
+            const tables = require('./reader-tables');
+            const effective = tables.effectiveReaderTableRows(table);
+            const headers = effective.inferred ? effective.headerRows : tables.effectiveReaderTableHeaderRows(table);
+            rows = tables.putReaderTableHeaderFirst(rows, headers);
+        }
+        if (!count || (selection ? !Array.isArray(rows) || rows.some(r => r >= count) : count !== table?.matrix.length)) {
             throw Object.assign(new Error('tableBindings[' + index + '] 引用了本轮未展示的原表行，sourceTableOrdinal=' + id),
                 { code: 'READER_TABLE_NOT_VISIBLE' });
         }
@@ -148,10 +156,10 @@ function assertVisibleSelections(draft, evidence, artifacts, previous) {
             const issue = require('./reader-column-identity').headerIssue(table.matrix[0]);
             if (issue) throw new Error('tableBindings[' + index + '] ' + issue);
         }
-        if (selection && Array.isArray(selection.sourceColumns) && Array.isArray(selection.sourceRows)
-            && Array.isArray(table.matrix[selection.sourceRows[0]])) {
+        if (selection && Array.isArray(selection.sourceColumns) && Array.isArray(rows)
+            && Array.isArray(table.matrix[rows[0]])) {
             const issue = require('./reader-column-identity').columnIdentityIssue(
-                table, selection.sourceRows[0], selection.sourceColumns);
+                table, rows[0], selection.sourceColumns);
             if (issue) throw new Error('tableBindings[' + index + '] ' + issue);
         }
     }

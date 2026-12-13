@@ -19,6 +19,29 @@ function columnIdentityIssue(table, row, columns) {
     const labels = columns.map(c => table.matrix[row][c]);
     const issue = headerIssue(labels);
     if (issue) return issue;
+    // 只选一个数据集，或从不同数据集各选一个指标，都会让重名列在子集中消失。
+    // 仅当原表明确给出跨列分组表头时，才用未选中的同名列判定歧义。
+    if (row > 0 && Array.isArray(table.cells)) {
+        const parents = new Map();
+        const above = table.matrix[row - 1];
+        for (const cell of table.cells) {
+            if (cell?.row !== row - 1 || cell.header !== true
+                || !Number.isInteger(cell.column) || cell.column < 0
+                || !Number.isInteger(cell.colspan) || cell.colspan < 2) continue;
+            for (let c = cell.column; c < Math.min(above.length, cell.column + cell.colspan); c++) {
+                if (above[c]) parents.set(c, above[c]);
+            }
+        }
+        for (const column of columns) {
+            const name = table.matrix[row][column];
+            if (!name || !parents.has(column)) continue;
+            for (const [other, group] of parents) {
+                if (group !== parents.get(column) && table.matrix[row][other] === name) {
+                    return '同名列缺少区分它们的上层分组，请使用 completeTable 保留完整原表';
+                }
+            }
+        }
+    }
     for (const [i, name] of labels.entries()) {
         if (!name || labels.indexOf(name) === i) continue;
         const other = columns[labels.indexOf(name)];

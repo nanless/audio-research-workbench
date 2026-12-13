@@ -96,3 +96,38 @@ test('旧版真实成稿使用原始资源和表格截取方式可复现历史�
     assert.equal(render(api.selectionVersion(stage,true) !== api.VERSION),stage.evidenceSha256);
     assert.notEqual(render(false),stage.evidenceSha256);
 });
+
+test('selection checks the compiled header even when moved or supplied by the renderer', () => {
+    const grouped = { ordinal: 5, headerRows: [1], matrix: [
+        ['', 'PartialSpoof', 'PartialSpoof', 'LlamaPS', 'LlamaPS'],
+        ['Detector', 'EER', 'FAR', 'EER', 'FAR'],
+        ['BAM', '0.53', '1.01', '19.67', '28.71'],
+        ['Other', '1', '2', '3', '4']
+    ] };
+    const evidence = completeArtifactLines({ tables: [grouped], available: [5], figures: [],
+        formulas: [], budget: 2000, describe: () => ({ header: 'TABLE_5', metadata: '', headerRows: [1] }) });
+    const check = (sourceRows, sourceColumns) => assertVisibleSelections({ tableBindings: [
+        { tableIndex: 1, selection: { sourceTableOrdinal: 5, sourceRows, sourceColumns } }
+    ] }, evidence, { tables: [grouped] });
+    for (const rows of [[2, 3], [2, 1, 3], [1, 2, 3]]) {
+        assert.throws(() => check(rows, [0, 1, 2, 3, 4]), /上层分组/);
+    }
+    assertVisibleSelections({ tableBindings: [{ tableIndex: 1, completeTable: { sourceTableOrdinal: 5 } }] },
+        evidence, { tables: [grouped] });
+});
+
+test('automatic header insertion must stay inside the visible rows', () => {
+    const source = { ordinal: 1, headerRows: [2], matrix: [
+        ['A', '10'], ['B', '12'], ['Method', 'WER']
+    ] };
+    const evidence = count => '[READER_ARTIFACTS] rows\nTABLE_1_SHAPE: '
+        + JSON.stringify({ rows: 3, columns: 2, shownRows: count }) + '\n'
+        + JSON.stringify(source.matrix.slice(0, count));
+    const draft = { tableBindings: [{ tableIndex: 1, selection: {
+        sourceTableOrdinal: 1, sourceRows: [0, 1], sourceColumns: [0, 1]
+    } }] };
+    assert.throws(() => assertVisibleSelections(draft, evidence(2), { tables: [source] }),
+        { code: 'READER_TABLE_NOT_VISIBLE' });
+    assertVisibleSelections(draft, evidence(3), { tables: [source] });
+    assert.deepEqual(draft.tableBindings[0].selection.sourceRows, [0, 1]);
+});

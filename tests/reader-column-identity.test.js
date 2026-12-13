@@ -23,3 +23,15 @@ test('unresolved row roles are flagged without guessing replacements', () => {
     assert.match(columnIdentityIssue({matrix:[['','Train','Dev'],['Language','Utts','Utts']]},1,[0,1,2]),/上层分组/);
     assert.equal(columnIdentityIssue({matrix:[['Model','X','X'],['Clutter','yes','no']]},0,[0,1,2]),'');
 });
+
+test('a subset cannot hide the other dataset by dropping its repeated metric columns', () => {
+    const table = { matrix: [
+        ['', 'PartialSpoof', 'PartialSpoof', 'LlamaPS', 'LlamaPS', 'Latency'],
+        ['Detector', 'EER', 'FAR', 'EER', 'FAR', 'ms']
+    ], cells: [1, 3].map(column => ({ row: 0, column, colspan: 2, header: true })) };
+    for (const cols of [[0, 1, 2], [0, 1, 4], [0, 3, 4]]) {
+        assert.match(columnIdentityIssue(table, 1, cols), /上层分组/);
+    }
+    assert.equal(columnIdentityIssue(table, 1, [0, 5]), '');
+    assert.equal(columnIdentityIssue({ ...table, cells: [] }, 1, [0, 1, 4]), '');
+});
