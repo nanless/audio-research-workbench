@@ -1727,6 +1727,8 @@ function createDefaultDeps(projectRoot, nowMs) {
         measurePapersLedger: () => measurePapersLedgerSize(projectRoot),
         measureSkillsSync: () => measureSkillsSync(projectRoot),
         measureTmpEnvBackups: () => measureTmpEnvBackups(projectRoot),
+        measureLlmUsageFlatBacklog: () => measureLlmUsageFlatBacklog(projectRoot),
+        measureStaleWorkflowLocks: () => measureStaleWorkflowLocks(projectRoot),
         inspectBlog: (env) => inspectBlogRepo(resolveBlogRepoPath(env).path),
         readAccountPool: () => readAccountPoolState(path.join(projectRoot, 'data', 'runtime', 'llm-account-pool.json'), nowMs),
         probeNetwork: (context) => probeNetwork(context)
@@ -2018,6 +2020,206 @@ function evaluateSkillsSync(info) {
     );
 }
 
+const LLM_USAGE_FLAT_WARN_THRESHOLD = 50000;
+const STALE_WORKFLOW_LOCK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const STALE_WORKFLOW_LOCK_SCAN_DIRS = Object.freeze([
+    'conference-processes',
+    'conference-publications',
+    'historical-direct-rewrite-registries',
+    'historical-direct-rewrite-executions',
+    'historical-direct-publications',
+    'fetched-arxiv-sources'
+]);
+const STALE_LOCK_SKIP_SUBDIRS = new Set([
+    'page-review-failures',
+    'page-review-batch-failures',
+    'page-review-passes',
+    'page-review-unit-passes',
+    'page-review-unit-failures',
+    'reader-assets',
+    'bundle',
+    'sources'
+]);
+
+function measureLlmUsageFlatBacklog(projectRoot = PROJECT_ROOT, options = {}) {
+    const fsImpl = options.fs || fs;
+    const threshold = Number.isInteger(options.threshold) && options.threshold > 0
+        ? options.threshold : LLM_USAGE_FLAT_WARN_THRESHOLD;
+    const usageDir = path.join(projectRoot, 'data', 'runtime', 'llm-usage');
+    const result = { exists: false, flatJsonFiles: 0, exceeded: false, threshold, error: null };
+    let rootStat;
+    try {
+        rootStat = fsImpl.lstatSync(usageDir);
+    } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return result;
+        result.error = error?.code || error?.message || String(error);
+        return result;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return result;
+    result.exists = true;
+    let dirHandle;
+    try {
+        dirHandle = fsImpl.opendirSync(usageDir);
+        let entry;
+        while ((entry = dirHandle.readSync()) !== null) {
+            if (entry.name.endsWith('.json') && !entry.name.startsWith('.') && entry.isFile()) {
+                result.flatJsonFiles += 1;
+                if (result.flatJsonFiles > threshold) {
+                    result.exceeded = true;
+                    break;
+                }
+            }
+        }
+    } catch (error) {
+        result.error = error?.code || error?.message || String(error);
+    } finally {
+        if (dirHandle) {
+            try { dirHandle.closeSync(); } catch (_) {}
+        }
+    }
+    return result;
+}
+
+function evaluateLlmUsageFlatBacklog(info) {
+    const state = info || {};
+    if (state.error) {
+        return makeCheck(
+            'warn',
+            'LLM 用量目录堆积',
+            `无法检查 data/runtime/llm-usage 平铺文件数量: ${truncatedText(maskTextPaths(state.error), 120)}`,
+            '请检查目录权限，并在 .env 中启用 PD_LLM_USAGE_SHARD_BY_DATE=1'
+        );
+    }
+    if (!state.exceeded) {
+        return makeCheck('ok', 'LLM 用量目录堆积', `根目录平铺 JSON 数量正常（${state.flatJsonFiles || 0}）`);
+    }
+    return makeCheck(
+        'warn',
+        'LLM 用量目录堆积',
+        `data/runtime/llm-usage 根目录平铺 JSON 超过 ${state.threshold || LLM_USAGE_FLAT_WARN_THRESHOLD} 个，可能拖慢目录扫描`,
+        '建议在 .env 保持 PD_LLM_USAGE_SHARD_BY_DATE=1，并按日索引或周期归档历史平铺账本'
+    );
+}
+
+function measureStaleWorkflowLocks(projectRoot = PROJECT_ROOT, options = {}) {
+    const fsImpl = options.fs || fs;
+    const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const maxAgeMs = Number.isFinite(options.maxAgeMs) ? options.maxAgeMs : STALE_WORKFLOW_LOCK_MAX_AGE_MS;
+    const localHostname = typeof options.hostname === 'string' ? options.hostname : os.hostname();
+    const isPidAlive = typeof options.isPidAlive === 'function'
+        ? options.isPidAlive
+        : pid => {
+            if (!Number.isInteger(pid) || pid <= 0) return false;
+            try { process.kill(pid, 0); return true; }
+            catch (err) { return err?.code === 'EPERM'; }
+        };
+    const runtimeRoot = path.join(projectRoot, 'data', 'runtime');
+    const result = { staleLocks: [], scanned: 0, truncated: false, error: null };
+    const maxEntries = Number.isInteger(options.maxEntries) && options.maxEntries > 0 ? options.maxEntries : 5000;
+    const queue = [];
+    for (const subdir of STALE_WORKFLOW_LOCK_SCAN_DIRS) {
+        const full = path.join(runtimeRoot, subdir);
+        try {
+            const st = fsImpl.lstatSync(full);
+            if (!st.isSymbolicLink() && st.isDirectory()) {
+                queue.push({ dir: full, rel: subdir, depth: 0 });
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') {
+                result.error = result.error || (error?.code || error?.message || String(error));
+            }
+        }
+    }
+    while (queue.length > 0) {
+        const current = queue.shift();
+        let entries;
+        try {
+            entries = fsImpl.readdirSync(current.dir, { withFileTypes: true });
+        } catch (error) {
+            result.error = result.error || (error?.code || error?.message || String(error));
+            continue;
+        }
+        for (const entry of entries) {
+            result.scanned += 1;
+            if (result.scanned > maxEntries) {
+                result.truncated = true;
+                result.staleLocks.sort();
+                return result;
+            }
+            if (entry.isSymbolicLink()) continue;
+            if (entry.isDirectory() && STALE_LOCK_SKIP_SUBDIRS.has(entry.name)) continue;
+            const full = path.join(current.dir, entry.name);
+            const rel = `${current.rel}/${entry.name}`;
+            if (entry.name.endsWith('.lock')) {
+                let st;
+                try { st = fsImpl.lstatSync(full); } catch (_) { continue; }
+                let ownerPid = null;
+                let ownerHost = null;
+                try {
+                    const metaFile = entry.isDirectory() ? path.join(full, 'owner.json') : full;
+                    const metaStat = fsImpl.lstatSync(metaFile);
+                    if (metaStat.isFile() && !metaStat.isSymbolicLink() && metaStat.size <= 64 * 1024) {
+                        const meta = JSON.parse(fsImpl.readFileSync(metaFile, 'utf8'));
+                        const rawPid = meta?.pid ?? meta?.ownerPid;
+                        if (typeof rawPid === 'number' && Number.isSafeInteger(rawPid) && rawPid > 0) {
+                            ownerPid = rawPid;
+                        } else if (typeof rawPid === 'string' && /^[1-9]\d*$/.test(rawPid.trim())) {
+                            const parsedPid = Number(rawPid.trim());
+                            if (Number.isSafeInteger(parsedPid) && parsedPid > 0) ownerPid = parsedPid;
+                        }
+                        const hostVal = meta?.hostname || meta?.host;
+                        if (typeof hostVal === 'string' && hostVal.trim()) ownerHost = hostVal.trim();
+                    }
+                } catch (_) {}
+                const sameHost = !ownerHost || ownerHost === localHostname;
+                const deadPid = sameHost && ownerPid !== null && !isPidAlive(ownerPid);
+                const agedOut = (ownerPid === null || !sameHost) && (nowMs - st.mtimeMs) > maxAgeMs;
+                if (deadPid || agedOut) {
+                    result.staleLocks.push(rel);
+                }
+                continue;
+            }
+            if (entry.isDirectory() && current.depth < 1) {
+                queue.push({ dir: full, rel, depth: current.depth + 1 });
+            }
+        }
+    }
+    result.staleLocks.sort();
+    return result;
+}
+
+function evaluateStaleWorkflowLocks(info) {
+    const state = info || {};
+    const stale = Array.isArray(state.staleLocks) ? state.staleLocks : [];
+    if (stale.length > 0) {
+        const sample = stale.slice(0, 3).join(', ') + (stale.length > 3 ? ` 等 ${stale.length} 处` : '');
+        const truncNote = state.truncated ? '（扫描达上限已截断）' : '';
+        return makeCheck(
+            'warn',
+            '会议/历史残留锁',
+            `发现 ${stale.length} 处疑似陈旧工作流锁${truncNote}：${sample}`,
+            '请先运行 npm run locks 查看锁持有人，确认无在途进程后再按引导清理'
+        );
+    }
+    if (state.error) {
+        return makeCheck(
+            'warn',
+            '会议/历史残留锁',
+            `无法完整扫描会议/历史锁目录: ${truncatedText(maskTextPaths(state.error), 120)}`,
+            '请运行 npm run locks 检查残留锁状态'
+        );
+    }
+    if (state.truncated) {
+        return makeCheck(
+            'warn',
+            '会议/历史残留锁',
+            `锁目录扫描超过上限（已扫描 ${state.scanned || 0} 项）被截断，未能确认全部锁状态`,
+            '请运行 npm run locks 查看完整锁清单'
+        );
+    }
+    return makeCheck('ok', '会议/历史残留锁', '未发现陈旧的会议或历史工作流锁');
+}
+
 const TMP_ENV_BACKUP_MAX_DEPTH = 2;
 const TMP_ENV_BACKUP_MAX_ENTRIES = 2000;
 const TMP_ENV_BACKUP_NAME_RE = /^(?:\.env(?:[._-].+)?|.+\.env(?:[._-](?:bak|backup|before|orig|tmp|old).*)?)$/i;
@@ -2182,6 +2384,15 @@ async function runDoctor(options = {}) {
         const backups = evaluateTmpEnvBackups(deps.measureTmpEnvBackups());
         return backups.ok === 'ok' ? [] : [backups];
     }));
+    // 只在 llm-usage 平铺文件超 50,000 或发现陈旧会议/历史锁时增加提醒；健康配置的体检项数量保持原样。
+    checks.push(...safeCollect('LLM 用量目录堆积', () => {
+        const backlog = evaluateLlmUsageFlatBacklog(deps.measureLlmUsageFlatBacklog());
+        return backlog.ok === 'ok' ? [] : [backlog];
+    }));
+    checks.push(...safeCollect('会议/历史残留锁', () => {
+        const locks = evaluateStaleWorkflowLocks(deps.measureStaleWorkflowLocks());
+        return locks.ok === 'ok' ? [] : [locks];
+    }));
     checks.push(...safeCollect('博客仓库', () => evaluateBlogRepo({
         ...deps.inspectBlog(env),
         date: parsed.date,
@@ -2328,6 +2539,10 @@ module.exports = {
     evaluateSkillsSync,
     measureTmpEnvBackups,
     evaluateTmpEnvBackups,
+    measureLlmUsageFlatBacklog,
+    evaluateLlmUsageFlatBacklog,
+    measureStaleWorkflowLocks,
+    evaluateStaleWorkflowLocks,
     resolveBlogRepoPath,
     pathKind,
     unquoteGitPath,

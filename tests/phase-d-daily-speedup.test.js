@@ -1910,7 +1910,9 @@ test('D1-7: papers.json > 30 MiB triggers advisory warning in digest-status.js a
             git: { status: 0, stdout: '', stderr: '', error: null, timedOut: false }
         }),
         readAccountPool: () => ({ exists: false, valid: true }),
-        measureTmpEnvBackups: () => ({ exists: false, files: [], totalBytes: 0, truncated: false, error: null })
+        measureTmpEnvBackups: () => ({ exists: false, files: [], totalBytes: 0, truncated: false, error: null }),
+        measureLlmUsageFlatBacklog: () => ({ exists: false, flatJsonFiles: 0, exceeded: false, threshold: 50000, error: null }),
+        measureStaleWorkflowLocks: () => ({ staleLocks: [], scanned: 0, truncated: false, error: null })
     };
 
     const healthyRun = await doctor.runDoctor({

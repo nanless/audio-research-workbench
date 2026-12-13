@@ -20,6 +20,22 @@ const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MTIME_SLACK_MS = 12 * 60 * 60 * 1000;
 const MAX_EVENT_BYTES = 512 * 1024;
 const VALID_WORKFLOWS = Object.freeze(['daily', 'conference', 'history']);
+const CONFERENCE_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/i;
+
+function extractEventConferenceId(event) {
+    if (!event || typeof event !== 'object') return null;
+    if (typeof event.conferenceId === 'string' && event.conferenceId.trim()) {
+        return event.conferenceId.trim().toLowerCase();
+    }
+    const paperId = String(event.paperId || '').trim();
+    // 生产会议 paperId 形如 conference:emnlp:2026:conference-paper-id:... -> emnlp-2026
+    const venueYearMatch = /^conference:([a-z0-9-]+):(\d{4})(?::|$)/i.exec(paperId);
+    if (venueYearMatch) {
+        return `${venueYearMatch[1].toLowerCase()}-${venueYearMatch[2]}`;
+    }
+    const combinedMatch = /^conference:([a-z0-9-]+)(?::|$)/i.exec(paperId);
+    return combinedMatch ? combinedMatch[1].toLowerCase() : null;
+}
 
 function classifyEventWorkflow(event) {
     if (!event || typeof event !== 'object') return 'daily';
@@ -350,6 +366,10 @@ function filterEventsByRunAndBatch(events, options = {}) {
     if (options.workflow) {
         out = out.filter(ev => ev && classifyEventWorkflow(ev) === options.workflow);
     }
+    if (options.conference) {
+        const targetConf = String(options.conference).trim().toLowerCase();
+        out = out.filter(ev => ev && extractEventConferenceId(ev) === targetConf);
+    }
     return out;
 }
 
@@ -495,7 +515,7 @@ function finalizeBucket(bucket) {
     };
 }
 
-function buildScorecard(events, { dates, source, workflow = null, coverage, reconciliation, prices = [] }) {
+function buildScorecard(events, { dates, source, workflow = null, conference = null, coverage, reconciliation, prices = [] }) {
     const overall = emptyMetricBucket();
     const byStage = new Map();
     const byDate = new Map();
@@ -531,6 +551,7 @@ function buildScorecard(events, { dates, source, workflow = null, coverage, reco
         dates,
         source,
         ...(workflow ? { workflow } : {}),
+        ...(conference ? { conference } : {}),
         totals: finalizeBucket(overall),
         timing: require('./lib/request-timing').timingSummary(events),
         costBreakdown: require('./lib/llm-usage-summary').usageCostBreakdown(events, prices),
@@ -559,8 +580,9 @@ function formatTextScorecard(card) {
     const fmtPct = v => (v === null ? 'N/A' : `${v.toFixed(1)}%`);
     const fmtMs = v => (v === null ? 'N/A' : `${(v / 1000).toFixed(1)}s`);
     const workflowLabel = card.workflow ? ` | workflow=${card.workflow}` : '';
+    const conferenceLabel = card.conference ? ` | conference=${card.conference}` : '';
     const lines = [
-        `📊 LLM 运行记分卡（${card.dates[0]}${card.dates.length > 1 ? ` ~ ${card.dates[card.dates.length - 1]}` : ''} | source=${card.source}${workflowLabel}）`,
+        `📊 LLM 运行记分卡（${card.dates[0]}${card.dates.length > 1 ? ` ~ ${card.dates[card.dates.length - 1]}` : ''} | source=${card.source}${workflowLabel}${conferenceLabel}）`,
         `总请求: ${t.requests} | 成功: ${t.completed} (${fmtPct(t.successRatePct)}) | 截断: ${t.incomplete} | 传输错: ${t.transportErrors} (ECONNRESET=${t.econnresetErrors}) | HTTP错: ${t.httpErrors} | 服务商错: ${t.providerErrors} | 本地拦截: ${t.blockedBeforeTransport}`,
         `输入 Token: ${t.inputTokens.toLocaleString('en-US')} | 缓存命中: ${t.cachedInputTokens.toLocaleString('en-US')} (${fmtPct(t.cacheHitRatePct)})`,
         `输出 Token: ${t.outputTokens.toLocaleString('en-US')} | 思考占比: ${t.reasoningTokens.toLocaleString('en-US')} (${fmtPct(t.reasoningSharePct)}) | P50=${fmtMs(t.p50DurationMs)} P95=${fmtMs(t.p95DurationMs)}`
@@ -641,9 +663,24 @@ function parseArgs(argv) {
                 throw new Error(`--workflow 必须是 ${VALID_WORKFLOWS.join('|')} 之一：${String(rawWf || '')}`);
             }
             options.workflow = wf;
+        } else if (arg === '--conference' || arg === '--conference-id' || arg.startsWith('--conference=') || arg.startsWith('--conference-id=')) {
+            const rawConf = (arg === '--conference' || arg === '--conference-id')
+                ? argv[++i]
+                : arg.slice(arg.indexOf('=') + 1);
+            const conf = String(rawConf || '').trim().toLowerCase();
+            if (!CONFERENCE_ID_RE.test(conf)) {
+                throw new Error(`--conference 必须是小写字母/数字/短横线标识：${String(rawConf || '')}`);
+            }
+            options.conference = conf;
         } else {
-            throw new Error('用法：digest:scorecard [--date YYYY-MM-DD] [--days N] [--run-id UUID] [--batch-date YYYY-MM-DD] [--workflow daily|conference|history] [--dir DIR] [--fast|--canonical] [--json]');
+            throw new Error('用法：digest:scorecard [--date YYYY-MM-DD] [--days N] [--run-id UUID] [--batch-date YYYY-MM-DD] [--workflow daily|conference|history] [--conference ID] [--dir DIR] [--fast|--canonical] [--json]');
         }
+    }
+    if (options.conference) {
+        if (options.workflow && options.workflow !== 'conference') {
+            throw new Error('--conference 不能与 --workflow daily|history 同时使用');
+        }
+        options.workflow = 'conference';
     }
     return options;
 }
@@ -658,9 +695,17 @@ function main(argv = process.argv.slice(2)) {
         fast: options.fast,
         runId: options.runId,
         batchDate: options.batchDate,
-        workflow: options.workflow
+        workflow: options.workflow,
+        conference: options.conference
     });
-    const card = buildScorecard(events, { dates, source, coverage, reconciliation, workflow: options.workflow || null });
+    const card = buildScorecard(events, {
+        dates,
+        source,
+        coverage,
+        reconciliation,
+        workflow: options.workflow || null,
+        conference: options.conference || null
+    });
     if (options.json) {
         console.log(JSON.stringify(card, null, 2));
     } else {
@@ -683,6 +728,7 @@ module.exports = {
     CUTOFF_THRESHOLDS, summarizeRequestDiagnostics, formatReaderDiagnostics,
     VALID_WORKFLOWS, isValidDate,
     classifyEventWorkflow,
+    extractEventConferenceId,
     main,
     parseArgs,
     resolveTargetDates,

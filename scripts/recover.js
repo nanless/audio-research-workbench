@@ -11,6 +11,12 @@ const { redactSensitive } = require('./lib/error-guidance.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const CURRENT = path.join(ROOT, 'data', 'current');
+const RUNTIME = path.join(ROOT, 'data', 'runtime');
+const VALID_WORKFLOWS = Object.freeze(['daily', 'conference', 'history']);
+const CONFERENCE_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CONFERENCE_PUB_SKIP_DIRS = new Set(['page-review-failures', 'page-review-batch-failures', 'locks']);
+const MAX_HELP_FILE_BYTES = 10 * 1024 * 1024;
 
 function beijingDate(now = new Date()) {
     const shifted = new Date(now.getTime() + 8 * 3600 * 1000);
@@ -98,6 +104,56 @@ function readSavedRecord(file, kind, date, readFile = fs.readFileSync) {
     return { kind, ref: file, sha256, ...savedRecordShape(value, kind, date), value };
 }
 
+function readBlogReviewHelp(date, options = {}) {
+    const currentDir = options.currentDir || CURRENT;
+    const file = path.join(currentDir, `blog-review-help-${date}.json`);
+    const readFile = options.readFile || fs.readFileSync;
+    if (!options.readFile) {
+        let stat;
+        try { stat = fs.lstatSync(file); } catch (_) { return null; }
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_HELP_FILE_BYTES) return null;
+    }
+    let bytes;
+    try { bytes = readFile(file); } catch (_) { return null; }
+    let parsed;
+    try { parsed = JSON.parse(bytes.toString('utf8')); } catch (_) { return null; }
+    if (!isObject(parsed)) return null;
+    // 若 blog-review-help-v1 绑定了 sourceFailureSha256 且与当前失败文件 SHA 不符，跳过过期提示。
+    if (
+        options.expectedFailureSha256
+        && typeof parsed.sourceFailureSha256 === 'string'
+        && parsed.sourceFailureSha256
+        && parsed.sourceFailureSha256 !== options.expectedFailureSha256
+    ) {
+        return null;
+    }
+    const hints = [];
+    const items = Array.isArray(parsed.entries)
+        ? parsed.entries
+        : (Array.isArray(parsed.files)
+            ? parsed.files
+            : (Array.isArray(parsed.issues) ? parsed.issues : (Array.isArray(parsed.suggestions) ? parsed.suggestions : [])));
+    for (const item of items) {
+        if (typeof item === 'string' && item.trim()) {
+            hints.push(redactSensitive(item.trim()).slice(0, 200));
+        } else if (isObject(item)) {
+            const target = String(item.page || item.file || item.path || '').split('/').pop();
+            const text = String(
+                item.howToFix || item.suggestion || item.action || item.claim
+                || item.description || item.message || item.summary || ''
+            ).trim();
+            const route = typeof item.route === 'string' && item.route.trim() ? `[${item.route.trim()}] ` : '';
+            if (text) {
+                hints.push(redactSensitive(target ? `${target}: ${route}${text}` : `${route}${text}`).slice(0, 200));
+            }
+        }
+    }
+    if (typeof parsed.summary === 'string' && parsed.summary.trim() && hints.length === 0) {
+        hints.push(redactSensitive(parsed.summary.trim()).slice(0, 200));
+    }
+    return { ref: file, hints };
+}
+
 function collectSavedRecoveryState(date, options = {}) {
     parseRecoveryDate(date);
     const currentDir = options.currentDir || CURRENT;
@@ -158,6 +214,10 @@ function collectSavedRecoveryState(date, options = {}) {
             message: redactSensitive(description).slice(0, 200)
         });
     }
+    const reviewHelp = readBlogReviewHelp(date, {
+        ...options,
+        expectedFailureSha256: sources[1].state === 'valid' ? sources[1].sha256 : null
+    });
     const blocked = sources.some(source => !['valid', 'missing'].includes(source.state));
     const status = blocked ? 'blocked' : sources.some(source => source.state === 'missing') ? 'partial' : 'collected';
     return { ...require('./lib/protocol-codec').recordHeader('recover-saved-records', 'recover-saved-records'), date, collectionMode: 'saved_records', semanticCoverage: 'not_checked', status,
@@ -165,7 +225,260 @@ function collectSavedRecoveryState(date, options = {}) {
             reviewBatchIssues: review ? (review.issues || []).length : null, scopeComplete: false,
             sources: sources.map(({ value, ...source }) => source) },
         blockers: sources.filter(source => source.state !== 'valid').map(({ kind, state, detail, ioCode }) => ({ kind, state,
-            ...(detail ? { detail } : {}), ...(ioCode ? { ioCode } : {}) })), failures };
+            ...(detail ? { detail } : {}), ...(ioCode ? { ioCode } : {}) })),
+        ...(reviewHelp && reviewHelp.hints.length ? { reviewHelpHints: reviewHelp.hints } : {}),
+        failures };
+}
+
+function readJsonRecordStrict(file, readFile = fs.readFileSync) {
+    let bytes;
+    try { bytes = readFile(file); }
+    catch (error) {
+        return { state: error?.code === 'ENOENT' ? 'missing' : 'unreadable', value: null, error: error?.code || 'IO_ERROR' };
+    }
+    try {
+        const value = JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes));
+        return isObject(value) ? { state: 'valid', value } : { state: 'invalid_shape', value: null };
+    } catch (_) {
+        return { state: 'invalid_json', value: null };
+    }
+}
+
+function listSubdirs(dirPath) {
+    try {
+        const stat = fs.lstatSync(dirPath);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
+        return fs.readdirSync(dirPath, { withFileTypes: true })
+            .filter(entry => !entry.isSymbolicLink() && entry.isDirectory())
+            .map(entry => entry.name)
+            .sort();
+    } catch (_) {
+        return [];
+    }
+}
+
+function collectConferenceRecoveryState(options = {}) {
+    const runtimeDir = options.runtimeDir || RUNTIME;
+    const conferenceFilter = options.conferenceId ? String(options.conferenceId).trim().toLowerCase() : null;
+    if (conferenceFilter && !CONFERENCE_ID_RE.test(conferenceFilter)) {
+        throw new Error(`--conference-id 格式无效：${options.conferenceId}`);
+    }
+    const readFile = options.readFile || fs.readFileSync;
+    const failures = [];
+    const blockers = [];
+    const scannedDirs = [];
+
+    // 1. 会议处理状态：实际目录结构为 conference-processes/<processUuid>/state.json
+    const procRoot = path.join(runtimeDir, 'conference-processes');
+    for (const procId of listSubdirs(procRoot)) {
+        if (!UUID_RE.test(procId)) continue;
+        const stateFile = path.join(procRoot, procId, 'state.json');
+        const loaded = readJsonRecordStrict(stateFile, readFile);
+        if (loaded.state === 'missing') continue;
+        if (loaded.state !== 'valid') {
+            blockers.push({ kind: `conference-process:${procId}`, state: loaded.state });
+            continue;
+        }
+        const stateObj = loaded.value;
+        const detectedConfId = String(
+            stateObj.conferenceId
+            || stateObj.authority?.conferenceId
+            || stateObj.conference?.id
+            || ''
+        ).trim().toLowerCase();
+        if (conferenceFilter && detectedConfId && detectedConfId !== conferenceFilter) continue;
+        if (conferenceFilter && !detectedConfId) continue;
+        scannedDirs.push(path.join(procRoot, procId));
+        const itemList = Array.isArray(stateObj.items)
+            ? stateObj.items
+            : (isObject(stateObj.items) ? Object.entries(stateObj.items).map(([k, v]) => ({ paperId: k, ...(isObject(v) ? v : {}) })) : []);
+        for (const item of itemList) {
+            if (!isObject(item)) continue;
+            const itemStatus = String(item.status || '').toLowerCase();
+            const rawErr = item.lastError || item.lastFailure?.message || item.lastFailure?.error || item.error || '';
+            if (itemStatus !== 'failed' && !rawErr) continue;
+            const msg = String(rawErr || `状态=${itemStatus || 'failed'}`);
+            const entry = errorCodes.classify(msg);
+            failures.push({
+                source: 'conference-process',
+                paperId: String(item.paperId || item.id || `${detectedConfId || 'conference'}/${procId}`),
+                code: entry.id,
+                label: entry.label,
+                retryable: entry.retryable,
+                command: 'npm run conference:process -- --status --catalog <CATALOG> --report <REPORT> --filter <FILTER_UUID>',
+                doc: 'docs/conference-workflow.md',
+                message: redactSensitive(msg).slice(0, 200)
+            });
+        }
+    }
+
+    // 2. 会议发布事务：conference-publications/<conferenceId>/<processUuid>/{generation,review,publish}.json
+    const pubRoot = path.join(runtimeDir, 'conference-publications');
+    for (const confId of listSubdirs(pubRoot)) {
+        if (CONFERENCE_PUB_SKIP_DIRS.has(confId) || confId.startsWith('page-review-') || !CONFERENCE_ID_RE.test(confId)) continue;
+        if (conferenceFilter && confId.toLowerCase() !== conferenceFilter) continue;
+        const confDir = path.join(pubRoot, confId);
+        scannedDirs.push(confDir);
+        for (const procId of listSubdirs(confDir)) {
+            if (!UUID_RE.test(procId)) continue;
+            const txDir = path.join(confDir, procId);
+            const gen = readJsonRecordStrict(path.join(txDir, 'generation.json'), readFile);
+            const rev = readJsonRecordStrict(path.join(txDir, 'review.json'), readFile);
+            const pub = readJsonRecordStrict(path.join(txDir, 'publish.json'), readFile);
+            for (const [label, rec] of [['generation', gen], ['review', rev], ['publish', pub]]) {
+                if (rec.state !== 'valid' && rec.state !== 'missing') {
+                    blockers.push({ kind: `conference-publication:${confId}/${procId}:${label}`, state: rec.state });
+                }
+            }
+            if (gen.state === 'valid' && rev.state === 'missing') {
+                failures.push({
+                    source: 'conference-publication',
+                    page: `${confId}/${procId}`,
+                    code: 'blog-review-pending',
+                    label: '会议页面已生成但尚未通过审查',
+                    retryable: true,
+                    command: `npm run conference:publish:review -- --conference-id ${confId} --process-id ${procId}`,
+                    doc: 'docs/conference-workflow.md',
+                    message: '已存在 generation.json，但缺少 review.json'
+                });
+            } else if (rev.state === 'valid' && pub.state === 'missing') {
+                failures.push({
+                    source: 'conference-publication',
+                    page: `${confId}/${procId}`,
+                    code: 'blog-push-pending',
+                    label: '会议页面已通过审查但尚未推送',
+                    retryable: false,
+                    command: `npm run conference:publish:push -- --conference-id ${confId} --process-id ${procId}`,
+                    doc: 'docs/conference-workflow.md',
+                    message: '已存在 review.json，但缺少 publish.json'
+                });
+            }
+        }
+    }
+
+    const status = blockers.length > 0 ? 'blocked' : (scannedDirs.length > 0 ? 'collected' : 'partial');
+    return {
+        workflow: 'conference',
+        ...(conferenceFilter ? { conferenceId: conferenceFilter } : {}),
+        collectionMode: 'saved_records',
+        semanticCoverage: 'not_checked',
+        status,
+        blockers: blockers.length > 0 ? blockers : (scannedDirs.length > 0 ? [] : [{ kind: 'conference-runtime', state: 'missing' }]),
+        failures
+    };
+}
+
+function collectHistoryRecoveryState(options = {}) {
+    const runtimeDir = options.runtimeDir || RUNTIME;
+    const readFile = options.readFile || fs.readFileSync;
+    const failures = [];
+    const blockers = [];
+    const scannedDirs = [];
+
+    // 1. 历史直接重写暂停标记：位于 historical-direct-rewrite-registries/*.pause 与 fetched-arxiv-sources/*.pause
+    for (const subdir of ['historical-direct-rewrite-registries', 'fetched-arxiv-sources']) {
+        const dirPath = path.join(runtimeDir, subdir);
+        try {
+            const stat = fs.lstatSync(dirPath);
+            if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+            scannedDirs.push(dirPath);
+            for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+                if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.pause')) continue;
+                const loaded = readJsonRecordStrict(path.join(dirPath, entry.name), readFile);
+                if (loaded.state !== 'valid') {
+                    blockers.push({ kind: `${subdir}:${entry.name}`, state: loaded.state });
+                    continue;
+                }
+                const pauseObj = loaded.value;
+                const detail = pauseObj?.reason?.detail || pauseObj?.reason?.code || '检测到暂停标记';
+                failures.push({
+                    source: 'history-execution',
+                    paperId: entry.name.replace(/\.pause$/, ''),
+                    code: 'workflow-paused',
+                    label: '历史直接重写已暂停',
+                    retryable: true,
+                    command: 'npm run history:status -- --plan <PLAN_FILE>',
+                    doc: 'docs/maintenance.md',
+                    message: redactSensitive(String(detail)).slice(0, 200)
+                });
+            }
+        } catch (_) {}
+    }
+
+    // 2. 历史发布事务：historical-direct-publications/<publicationUuid>/{plan,review,publication,online-verification}.json
+    const pubRoot = path.join(runtimeDir, 'historical-direct-publications');
+    for (const pubId of listSubdirs(pubRoot)) {
+        if (!UUID_RE.test(pubId)) continue;
+        const txDir = path.join(pubRoot, pubId);
+        scannedDirs.push(txDir);
+        const planRec = readJsonRecordStrict(path.join(txDir, 'plan.json'), readFile);
+        const reviewRec = readJsonRecordStrict(path.join(txDir, 'review.json'), readFile);
+        const pubRec = readJsonRecordStrict(path.join(txDir, 'publication.json'), readFile);
+        const verifyRec = readJsonRecordStrict(path.join(txDir, 'online-verification.json'), readFile);
+        for (const [label, rec] of [['plan', planRec], ['review', reviewRec], ['publication', pubRec], ['online-verification', verifyRec]]) {
+            if (rec.state !== 'valid' && rec.state !== 'missing') {
+                blockers.push({ kind: `history-publication:${pubId}:${label}`, state: rec.state });
+            }
+        }
+        if (planRec.state === 'valid' && reviewRec.state === 'missing') {
+            failures.push({
+                source: 'history-publication',
+                page: pubId,
+                code: 'blog-review-pending',
+                label: '历史发布已生成但尚未审查',
+                retryable: true,
+                command: `npm run history:publication -- review --apply --publication-id ${pubId}`,
+                doc: 'docs/maintenance.md',
+                message: '已存在 plan.json，但缺少 review.json'
+            });
+        } else if (reviewRec.state === 'valid' && pubRec.state === 'missing') {
+            failures.push({
+                source: 'history-publication',
+                page: pubId,
+                code: 'blog-push-pending',
+                label: '历史发布已审查但尚未推送',
+                retryable: false,
+                command: `npm run history:publication -- publish --apply --publication-id ${pubId}`,
+                doc: 'docs/maintenance.md',
+                message: '已存在 review.json，但缺少 publication.json'
+            });
+        } else if (pubRec.state === 'valid') {
+            const v = verifyRec.value;
+            const pubOid = String(pubRec.value?.remoteVerifiedOid || pubRec.value?.publicationCommit || '').toLowerCase();
+            const verifyOid = String(v?.remoteVerifiedOid || v?.publicationCommit || '').toLowerCase();
+            const oidBound = !pubOid || (verifyOid && verifyOid === pubOid);
+            const idBound = !v?.publicationId || v.publicationId === pubId;
+            const fullyVerified = verifyRec.state === 'valid'
+                && v.webVerified === true
+                && v.pagesDeployVerified === true
+                && oidBound
+                && idBound;
+            if (!fullyVerified) {
+                failures.push({
+                    source: 'history-publication',
+                    page: pubId,
+                    code: 'online-verify-pending',
+                    label: '历史发布已推送但线上核验未通过',
+                    retryable: true,
+                    command: `npm run verify:web -- --historical-publication-id ${pubId} --wait`,
+                    doc: 'docs/maintenance.md',
+                    message: verifyRec.state === 'valid'
+                        ? 'online-verification.json 未同时满足 webVerified/pagesDeployVerified 或 OID 绑定'
+                        : '缺少 online-verification.json'
+                });
+            }
+        }
+    }
+
+    const status = blockers.length > 0 ? 'blocked' : (scannedDirs.length > 0 ? 'collected' : 'partial');
+    return {
+        workflow: 'history',
+        collectionMode: 'saved_records',
+        semanticCoverage: 'not_checked',
+        status,
+        blockers: blockers.length > 0 ? blockers : (scannedDirs.length > 0 ? [] : [{ kind: 'history-runtime', state: 'missing' }]),
+        failures
+    };
 }
 
 function collectFailures(date, options = {}) {
@@ -204,6 +517,10 @@ function render(date, failures, groups, snapshot = null) {
     if (snapshot) {
         lines.push(`采集状态：${snapshot.status}；collectionMode=saved_records；semanticCoverage=not_checked；未核正式完整范围或资格。`);
         for (const blocker of snapshot.blockers) lines.push(`输入：${blocker.kind} ${blocker.state}${blocker.detail ? `（${blocker.detail}）` : ''}`);
+        if (Array.isArray(snapshot.reviewHelpHints) && snapshot.reviewHelpHints.length) {
+            lines.push(`审查辅助提示（blog-review-help）：`);
+            for (const hint of snapshot.reviewHelpHints.slice(0, 6)) lines.push(`  * ${hint}`);
+        }
     }
     for (const group of groups) {
         const labelDisplay = Array.isArray(group.labels) && group.labels.length > 1 ? group.labels.join(' / ') : group.label;
@@ -211,7 +528,8 @@ function render(date, failures, groups, snapshot = null) {
         lines.push(`\n建议入口：${group.command}`);
         lines.push(`  类型：${labelDisplay}（${codeDisplay}，${group.retryable ? '可重试' : '需检查后再试'}）`);
         for (const item of group.items.slice(0, 8)) {
-            lines.push(`  - ${item.source === 'review' ? `页面 ${item.page || '?'}` : `论文 ${item.paperId || '?'}`}：${item.message}`);
+            const subject = item.page ? `页面 ${item.page}` : `论文 ${item.paperId || '?'}`;
+            lines.push(`  - ${subject}：${item.message}`);
         }
         if (group.items.length > 8) lines.push(`  …还有 ${group.items.length - 8} 项`);
     }
@@ -220,10 +538,17 @@ function render(date, failures, groups, snapshot = null) {
     return lines.join('\n');
 }
 
+const AUTO_EXECUTE_DISALLOWED_SCRIPTS = new Set([
+    'recover',
+    'blog:push',
+    'conference:publish:push',
+    'history:publication'
+]);
+
 function buildExecutionArgs(command, date) {
     const tokens = String(command || '').trim().split(/\s+/);
     if (tokens[0] !== 'npm' || tokens[1] !== 'run' || !tokens[2]) return null;
-    if (tokens[2] === 'recover' || String(command).includes('<FILE>') || String(command).includes('SPEC.json')) return null;
+    if (AUTO_EXECUTE_DISALLOWED_SCRIPTS.has(tokens[2]) || String(command).includes('<FILE>') || String(command).includes('SPEC.json')) return null;
     const extras = tokens.slice(3).filter(token => token !== '--').map(token => token === '<DATE>' ? date : token);
     if (extras.some(token => token.startsWith('<') && token.endsWith('>'))) return null;
     // 日期已由 collectFailures 把 <DATE> 替换；不要给不认 --date 的工具（config:check/validate:data）自动补参数。
@@ -233,13 +558,23 @@ function buildExecutionArgs(command, date) {
 function main(argv = process.argv.slice(2), dependencies = {}) {
     try { require('./env-loader').requireExternalRuntime('recover.js'); } catch (error) { console.error(`[recover] ${error.message}`); return 1; }
 
-    const options = { date: null, json: false, execute: false, yes: false, strict: false };
+    const options = { date: null, workflow: 'daily', conferenceId: null, json: false, execute: false, yes: false, strict: false };
     for (let index = 0; index < argv.length; index += 1) {
         const value = argv[index];
         if (value === '--date') {
             const next = argv[++index];
             if (!next || next.startsWith('--')) throw new Error('--date 缺少 YYYY-MM-DD');
             options.date = next;
+        } else if (value === '--workflow' || value.startsWith('--workflow=')) {
+            const raw = value === '--workflow' ? argv[++index] : value.slice('--workflow='.length);
+            const next = String(raw || '').trim().toLowerCase();
+            if (!VALID_WORKFLOWS.includes(next)) throw new Error(`--workflow 必须是 ${VALID_WORKFLOWS.join('|')} 之一`);
+            options.workflow = next;
+        } else if (value === '--conference-id' || value === '--conference' || value.startsWith('--conference-id=') || value.startsWith('--conference=')) {
+            const raw = (value === '--conference-id' || value === '--conference') ? argv[++index] : value.slice(value.indexOf('=') + 1);
+            const next = String(raw || '').trim().toLowerCase();
+            if (!CONFERENCE_ID_RE.test(next)) throw new Error('--conference-id 格式无效');
+            options.conferenceId = next;
         }
         else if (value === '--json') options.json = true;
         else if (value === '--execute') options.execute = true;
@@ -248,13 +583,32 @@ function main(argv = process.argv.slice(2), dependencies = {}) {
         else if (value === '--help') options.help = true;
         else throw new Error(`未知参数：${value}`);
     }
-    if (options.help) { console.log('用法: node scripts/recover.js [--date YYYY-MM-DD] [--json] [--strict] [--execute --yes]'); return 0; }
-    const date = parseRecoveryDate(options.date || beijingDate());
-    const snapshot = collectSavedRecoveryState(date, dependencies);
+    if (options.help) {
+        console.log('用法: node scripts/recover.js [--workflow daily|conference|history] [--date YYYY-MM-DD] [--conference-id ID] [--json] [--strict] [--execute --yes]');
+        return 0;
+    }
+    if (options.conferenceId && options.workflow !== 'conference') {
+        throw new Error('--conference-id 仅可与 --workflow conference 搭配使用');
+    }
+    if (options.date && options.workflow !== 'daily') {
+        throw new Error('--date 仅适用于 --workflow daily');
+    }
+    if (options.execute && options.workflow !== 'daily') {
+        throw new Error('--execute 仅允许在 --workflow daily 使用；会议与历史恢复命令请核对后显式手工执行');
+    }
+    const label = options.workflow === 'daily'
+        ? parseRecoveryDate(options.date || beijingDate())
+        : (options.conferenceId ? `${options.workflow}:${options.conferenceId}` : options.workflow);
+    const snapshot = options.workflow === 'daily'
+        ? collectSavedRecoveryState(label, dependencies)
+        : (options.workflow === 'conference'
+            ? collectConferenceRecoveryState({ ...dependencies, conferenceId: options.conferenceId })
+            : collectHistoryRecoveryState(dependencies));
+    const date = options.workflow === 'daily' ? label : beijingDate();
     const { failures } = snapshot;
     const groups = plan(failures);
     if (options.json) console.log(JSON.stringify({ ...snapshot, plan: groups }, null, 2));
-    else console.log(render(date, failures, groups, snapshot));
+    else console.log(render(label, failures, groups, snapshot));
     if (snapshot.status === 'blocked' || (options.execute && snapshot.status === 'partial')) return 2;
     if (!options.execute) return options.strict && (failures.length || snapshot.status === 'partial') ? 1 : 0;
     if (!options.yes) throw new Error('--execute 需要同时传 --yes（确认会调用真实入口）');
@@ -272,7 +626,21 @@ function main(argv = process.argv.slice(2), dependencies = {}) {
     return 0;
 }
 
-module.exports = { beijingDate, parseRecoveryDate, readSavedRecord, collectSavedRecoveryState, buildExecutionArgs, collectFailures, plan, render, main };
+module.exports = {
+    VALID_WORKFLOWS,
+    beijingDate,
+    parseRecoveryDate,
+    readSavedRecord,
+    readBlogReviewHelp,
+    collectSavedRecoveryState,
+    collectConferenceRecoveryState,
+    collectHistoryRecoveryState,
+    buildExecutionArgs,
+    collectFailures,
+    plan,
+    render,
+    main
+};
 
 if (require.main === module) {
     try { process.exitCode = main(); } catch (error) { console.error(`[recover] ${error.message}`); process.exitCode = 2; }
