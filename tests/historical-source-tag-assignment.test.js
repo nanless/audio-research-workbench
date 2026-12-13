@@ -511,3 +511,82 @@ test('来源标签保存响应失败会停派，不重发选择或把未保存�
         assert.equal(f.calls.length, calls, prefix);
     }
 });
+
+const conferenceIdentity = require('../scripts/lib/historical-source-identity-supplement');
+const conferenceRunner = require('../scripts/lib/historical-direct-rewrite-runner');
+const localSources = require('../scripts/lib/historical-conference-local-sources');
+
+function sealedFindings(t, overrides) {
+    const fs = require('node:fs'), path = require('node:path');
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(require('node:os').tmpdir()), 'tag-emnlp-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { root, bundle } = require('./helpers/historical-ledger-fixture').ledgerFixture(t, dir);
+    bundle(2062, 'Speech decoding', overrides);
+    const [record] = localSources.buildLocalSourcesManifest({ conferenceSourcesRoot: root }).records;
+    return { paperId: record.paperId, route: { kind: 'conference-local-pdf', writerInputs: record.sources } };
+}
+
+test('逐篇封存来源的身份与标签使用同一版本核验', async t => {
+    const item = sealedFindings(t), first = item.route.writerInputs[0];
+    const identity = conferenceIdentity.sourceIdentity(item, {});
+    const extracted = await conferenceRunner.extractConferenceSource(item, { extractPdfText: () => evidence.repeat(3) });
+    const record = api.buildConferenceSourceRecord(item, identity, extracted);
+    assert.equal(record.sourceUrl, 'https://aclanthology.org/2026.findings-emnlp.2062/');
+    assert.equal(record.originalTitle, 'Speech decoding');
+    assert.equal(record.provenanceDisclosure, identity.provenanceDisclosure);
+    assert.equal(record.sourceBindings[0].acquisition.versionRelation, 'sealed-conference-source-pdf');
+    assert.equal(conferenceIdentity.versionDisclosure(first, item), null);
+    for (const key of ['versionRelation', 'sourceTitle', 'sourceDoi', 'sourceVersionWarning']) {
+        assert.equal(Object.hasOwn(record, key), false);
+        for (const bad of ['invented', '', null]) {
+            assert.throws(() => api.buildConferenceSourceRecord(item, { ...identity, [key]: bad }, extracted));
+        }
+    }
+    for (const bad of [{ originalTitle: 'Changed' }, { provenanceDisclosure: 'Other' }, { pdfUrl: record.sourceUrl }]) {
+        assert.throws(() => api.buildConferenceSourceRecord(item, { ...identity, ...bad }, extracted));
+    }
+    assert.throws(() => api.buildConferenceSourceRecord(item, identity, { ...extracted, sourceTitle: 'Wrong' }));
+    for (const patch of [{ versionRelation: null }, { versionRelation: 'author-prior-preprint-cross-version' },
+        { sourceKind: 'retained-local-no-network-receipt', versionRelation: null }, { sourceDoi: 'invented' }]) {
+        const changed = structuredClone(item);
+        Object.assign(changed.route.writerInputs[0].pdf.acquisition, patch);
+        assert.throws(() => conferenceIdentity.versionDisclosure(changed.route.writerInputs[0], changed));
+        assert.throws(() => conferenceIdentity.sourceIdentity(changed, {}));
+    }
+    require('node:fs').appendFileSync(first.metadata.absolutePath, ' ');
+    assert.throws(() => api.buildConferenceSourceRecord(item, identity, extracted), /metadata changed/);
+});
+
+test('逐篇会议标签拒绝清单与来源地址不一致', t => {
+    assert.throws(() => sealedFindings(t, { recordUrl: 'https://aclanthology.org/2026.emnlp-main.2062/' }), /URL/);
+});
+
+test('EMNLP 仅接受同年度的主会与 Findings 正式编号', () => {
+    assert.equal(conferenceIdentity.publicSourceURL('conference:emnlp:2026:conference-paper-id:2026.emnlp-main.10'),
+        'https://aclanthology.org/2026.emnlp-main.10/');
+    for (const value of ['2025.emnlp-main.10','2026.other.10','2026.emnlp-main.0','2026.emnlp-main.01','2026.emnlp-main.10/']) {
+        assert.throws(() => conferenceIdentity.publicSourceURL('conference:emnlp:2026:conference-paper-id:' + value));
+    }
+});
+
+test('EMNLP 不得降为无凭证旧来源，ICML 备用来源必须逐字段匹配版本档案', () => {
+    const retained = { pdf: { acquisition: { sourceKind: 'retained-local-no-network-receipt', versionRelation: null } } };
+    assert.throws(() => conferenceIdentity.versionDisclosure(retained, {
+        paperId: 'conference:emnlp:2026:conference-paper-id:2026.emnlp-main.10'
+    }));
+    const alternate = require('../scripts/lib/historical-icml-alternate-pdf-source');
+    for (const forum of ['jfpkqjhex4', 'n1mAjfRDZ6']) {
+        const item = { paperId: 'conference:icml:2026:openreview-forum-id:' + forum };
+        const { sourceKind, versionRelation, sourceTitle, sourceDoi, sourceAuthors } = alternate.profileForForum(forum);
+        const acquisition = { sourceKind, versionRelation, sourceTitle, sourceDoi, sourceAuthors };
+        const disclose = (patch, target = item) => conferenceIdentity.versionDisclosure({
+            pdf: { acquisition: { ...acquisition, ...patch } }
+        }, target);
+        assert.equal(disclose({}).versionRelation, versionRelation);
+        for (const patch of [{ versionRelation: null }, { versionRelation: '' }, { versionRelation: 'sealed-conference-source-pdf' },
+            { sourceTitle: 'Other' }, { sourceDoi: 'Other' }, { sourceAuthors: [] }]) {
+            assert.throws(() => disclose(patch), /unreviewed/);
+        }
+        assert.throws(() => disclose({}, { paperId: item.paperId + 'X' }), /no code-reviewed alternate source profile/);
+    }
+});

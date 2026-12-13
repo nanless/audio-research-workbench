@@ -29,9 +29,41 @@ function metadataTitle(snapshot,index) {
     return row.title||row.name;
 }
 
-function versionDisclosure(first,item) {
+function readConferenceMetadata(first) {
+    const loaded = io.readStableJson(first.metadata.absolutePath, 'conference sealed identity metadata');
+    if (loaded.fileSha256 !== first.metadata.sha256) fail('conference metadata changed');
+    return loaded.value;
+}
+
+// 逐篇封存的版本关系属于获取记录。只有核对材料、论文身份和官方地址后，才能省略预印本声明。
+function conferenceVersionEvidence(first, item) {
+    const local = require('./historical-conference-local-sources');
+    const modernKind = first.pdf.acquisition?.sourceKind === local.MODERN_CONFERENCE_SOURCE_KIND;
+    if (modernKind) {
+        const modern = local.modernMetadataRecord(first, item.paperId, readConferenceMetadata(first));
+        if (modern.recordUrl !== publicSourceURL(item.paperId)) fail('sealed record URL differs from canonical identity');
+        return { disclosure: null, title: modern.title,
+            provenanceDisclosure: '会议封存来源，已核验论文身份、元数据和 PDF 摘要。' };
+    }
+    if (item.paperId.startsWith('conference:emnlp:') || first.sourceSet?.startsWith('modern-conference-')
+        || first.provenance === local.MODERN_CONFERENCE_SOURCES_PROVENANCE
+        || first.provenance === local.MODERN_CONFERENCE_STAGING_PROVENANCE) {
+        fail('modern conference source lacks its sealed acquisition');
+    }
+    return { disclosure: icmlVersionDisclosure(first, item) };
+}
+
+function versionDisclosure(first, item) {
+    return conferenceVersionEvidence(first, item).disclosure;
+}
+
+function icmlVersionDisclosure(first,item) {
     const acquisition=first.pdf.acquisition;
-    if(!acquisition?.versionRelation) return null;
+    // 历史记录可没有版本声明。已指定备用来源时，缺失版本关系必须拒绝。
+    if (item.paperId.startsWith('conference:icassp:') && isDeepStrictEqual(acquisition, {})) return null;
+    if (acquisition?.sourceKind === 'retained-local-no-network-receipt' && acquisition.versionRelation == null
+        && acquisition.sourceTitle == null && acquisition.sourceDoi == null && acquisition.sourceAuthors == null) return null;
+    if (!acquisition?.versionRelation) fail('unreviewed conference version relation');
     const forum=item.paperId.match(/^conference:icml:2026:openreview-forum-id:([A-Za-z0-9_-]+)$/)?.[1];
     const profile=forum?alternate.profileForForum(forum):null;
     if(!profile || acquisition.versionRelation!==profile.versionRelation || acquisition.sourceKind!==profile.sourceKind
@@ -75,6 +107,8 @@ function identityRecord(item, page, bytes, source, options, plan, planFileSha256
 function publicSourceURL(paperId) {
     const arxiv = paperId.match(/^arxiv:(\d{4}\.\d{4,5})$/);
     if (arxiv) return 'https://arxiv.org/abs/' + arxiv[1];
+    const emnlp = paperId.match(/^conference:emnlp:(\d{4}):conference-paper-id:(\1\.(?:findings-emnlp|emnlp-main)\.[1-9]\d*)$/);
+    if (emnlp) return 'https://aclanthology.org/' + emnlp[2] + '/';
     const ieee = paperId.match(/^conference:icassp:\d{4}:icassp-arnumber:([1-9]\d*)$/);
     if (ieee) return 'https://ieeexplore.ieee.org/document/' + ieee[1];
     const forum = paperId.match(/^conference:(?:icml|iclr):\d{4}:openreview-forum-id:([A-Za-z0-9_-]{6,128})$/);
@@ -114,15 +148,13 @@ function sourceIdentity(item, config, generation = 1) {
         sourceBindingSha256: source.sourceBindingSha256, acquisition: publicAcquisition(source.pdf.acquisition),
         acquisitionSha256: runner.stableHash(source.pdf.acquisition) }));
     const first = item.route.writerInputs[0];
-    const loaded = io.readStableJson(first.metadata.absolutePath, 'conference sealed identity metadata');
-    if (loaded.fileSha256 !== first.metadata.sha256) fail('conference metadata changed');
-    const title=metadataTitle(loaded.value,first.metadata.recordIndex);
-    const disclosure = versionDisclosure(first,item);
+    const { disclosure, title, provenanceDisclosure } = conferenceVersionEvidence(first, item);
     return { kind: item.route.kind, paperId: item.paperId, sourceId: item.paperId,
         writerInputsSha256: runner.stableHash(item.route.writerInputs), sourceBindings: bindings,
-        originalTitle: title, sourceUrl: publicSourceURL(item.paperId), pdfUrl: '',
-        provenanceDisclosure: first.pdf.acquisition?.sourceKind === 'retained-local-no-network-receipt'
-            ? '历史本地封存来源；未记录下载时网络响应，身份与PDF/metadata绑定已重放。' : '',
+        originalTitle: title ?? metadataTitle(readConferenceMetadata(first), first.metadata.recordIndex),
+        sourceUrl: publicSourceURL(item.paperId), pdfUrl: '',
+        provenanceDisclosure: provenanceDisclosure ?? (first.pdf.acquisition?.sourceKind === 'retained-local-no-network-receipt'
+            ? '历史本地封存来源；未记录下载时网络响应，身份与PDF/metadata绑定已重放。' : ''),
         ...(disclosure ? { versionRelation: disclosure.versionRelation, sourceVersionWarning: disclosure.warning,
             sourceTitle: disclosure.sourceTitle, sourceDoi: disclosure.sourceDoi } : {}) };
 }
@@ -272,4 +304,4 @@ async function buildIdentitySupplement(options) {
     const result = {supplement,report};
     return saved ? reuseSavedIdentity(saved, result, checkpoints) : result;
 }
-module.exports = {CONTRACT,LEGACY_CONTRACT,publicSourceURL,publicAcquisition,metadataTitle,versionDisclosure,pdfVersionDisclosure,identityRecord,sourceIdentity,buildIdentitySupplement};
+module.exports = {CONTRACT,LEGACY_CONTRACT,publicSourceURL,publicAcquisition,metadataTitle,conferenceVersionEvidence,versionDisclosure,pdfVersionDisclosure,identityRecord,sourceIdentity,buildIdentitySupplement};

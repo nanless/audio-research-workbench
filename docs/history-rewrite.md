@@ -120,6 +120,30 @@ npm run history:plan -- --apply \
 
 没有冻结历史页面对应关系的来源记录不进入抓取、crosswalk 或模型队列。反过来，没有可用来源的冻结论文页须出现在 `uncoveredFrozenPaperPages` 和 `paperPageCoverage`，记录页面与内容 SHA、范围及身份线索状态，并按范围和状态统计。`none/conflict/multiple` 是待处理问题，不能据此猜身份。`--apply` 还会保存与计划 SHA 绑定的不可变 `historical-direct-rewrite-unprojected-catalog-report`（旧 `-v1` 标签按原格式读取），记录未找到对应冻结历史页面的来源所涉及的论文 ID、来源类型和原因；该报告不是待执行任务清单。
 
+### 只更正已核实的会议论文
+
+若本地保存的是按论文编号组织的会议来源目录，可用 `--conference-sources-root` 指向已封存的一代目录。若只重写其中几篇，先从来源清单核实完整的规范论文 ID。不要用标题关键词或论文编号的末尾数字代替。多篇 ID 用英文逗号分隔，不留空项。
+
+下例中，`ROOT` 是已封存的会议来源目录，`I` 是冻结页面清单，`B` 是门户根目录，`P` 是选定的会议论文 ID。每步完成后，分别用输出中 `filename` 的绝对路径设置 `M`、`C`、`F`、`T`。以下文件名只用于示例，新任务另取名称。
+
+```bash
+npm run history:conference-local-sources -- --apply \
+  --conference-sources-root "$ROOT" --output selected-local.json
+npm run history:inputs -- --apply --inventory "$I" --blog-root "$B" \
+  --conference-manifest "$M" --conference-paper-ids "$P" --name selected-inputs.json
+npm run history:conference-projections -- --apply \
+  --catalog "$C" --inventory "$I" --output selected-pages.json
+npm run history:plan -- --apply --catalog "$C" --inventory "$I" \
+  --conference-projections "$F" --output selected-plan.json
+npm run history:sources -- --dry-run --plan "$T" --queue conference --paper-ids "$P"
+```
+
+首次导入和重放时，程序用原会议台账、导入凭证和会议进程记录核验元数据及 PDF。即使文件名和标题吻合，错放的 PDF 仍会被拒绝。缺少这些独立凭证时须找回现有记录，不得用待验证的文件重新签发证明。
+
+选篇目录须单独命名，不更新全量来源的当前指针。每个 ID 须唯一对应一份已核实的来源和一个冻结会议单篇页。标题、会议身份、论文身份或文件摘要不符时，先回查原始材料。省略 `--conference-paper-ids` 时，仍按原范围核对来源覆盖率。
+
+确认计划中只有指定的会议论文、没有 arXiv 任务，并逐一核对保留页。再按下文准备来源、运行分析和暂存。选篇不替代原会议汇总和任务页的复核。只有已明确选定发布范围，才能按[历史发布流程](history-direct-publication.md)建立相同范围的发布计划。保留页也有错误时先核实范围，不得把它算作已更正。
+
 ## 获取和检查论文来源
 
 `history:sources` 准备来源，不调用分析或 Reader，也不生成博客。arXiv 的 `generation` 是来源获取序号，不是论文修订号；新序号重新获取官方正文和 PDF，保存到 `data/runtime/fetched-arxiv-sources/<arxivId>/generation-000001/`。该目录只能有 `source.txt`、`source.pdf`、`source-runtime.json` 和 `source-manifest.json` 四文件。标题来自同批官方来源保存的运行信息，不能沿用旧博客标题。会议论文核对清单已绑定的本地论文信息及 PDF SHA，标题取自对应论文信息。

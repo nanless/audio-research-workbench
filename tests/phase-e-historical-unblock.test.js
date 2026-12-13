@@ -353,12 +353,14 @@ test('conference-local-sources: reads modern conference-sources & conference-sta
     writeFile(path.join(stagingRoot, `${blockedPrefix}-extraction-receipt.json`),
         confLocal.prettyBytes({ ...blockedBody, receiptSha256: confLocal.stableHash(blockedBody) }));
 
-    const manifest = confLocal.buildLocalSourcesManifest({
-        conferenceSourcesRoot: sourcesRoot,
-        conferenceStagingSourcesRoot: stagingRoot
-    });
-    assert.equal(manifest.summary.canonicalPapers, 3);
-    assert.equal(manifest.summary.directRewriteEligible, 3);
+    // 目录中的文件不能为自己背书。缺少会议台账时仅允许独立的暂存凭证路径。
+    assert.throws(() => confLocal.buildLocalSourcesManifest({ conferenceSourcesRoot: sourcesRoot }), /台账/);
+    assert.throws(() => confLocal.buildLocalSourcesManifest({
+        conferenceSourcesRoot: path.dirname(path.dirname(genDir))
+    }), /台账/);
+    const manifest = confLocal.buildLocalSourcesManifest({ conferenceStagingSourcesRoot: stagingRoot });
+    assert.equal(manifest.summary.canonicalPapers, 1);
+    assert.equal(manifest.summary.directRewriteEligible, 1);
     assert.equal(confLocal.assertManifest(manifest), manifest);
     const interspeechRec = manifest.records.find(r => r.paperId === 'conference:interspeech:2026:conference-paper-id:lahtinen26_interspeech');
     assert.ok(interspeechRec);
@@ -375,7 +377,7 @@ test('conference-local-sources: reads modern conference-sources & conference-sta
     fs.writeFileSync(tamperedPdf, readyPdfBytes, { mode: 0o600 });
 
     // Negative 2: symlinked PDF inside conference-sources fails closed
-    const symlinkPaper = path.join(sourcesRoot, 'eacl-2026-2026', 'conference-paper-id--symlinked');
+    const symlinkPaper = path.join(root, 'link-test', 'eacl-2026-2026', 'conference-paper-id--symlinked');
     writeFile(path.join(symlinkPaper, 'metadata.json'), JSON.stringify({
         conferenceId: 'eacl-2026',
         year: 2026,
@@ -384,7 +386,7 @@ test('conference-local-sources: reads modern conference-sources & conference-sta
     }));
     fs.symlinkSync(path.join(directDir, 'pdf.pdf'), path.join(symlinkPaper, 'pdf.pdf'));
     assert.throws(
-        () => confLocal.buildLocalSourcesManifest({ conferenceSourcesRoot: sourcesRoot }),
+        () => confLocal.buildLocalSourcesManifest({ conferenceSourcesRoot: path.join(root, 'link-test') }),
         /不允许是符号链接/
     );
 });

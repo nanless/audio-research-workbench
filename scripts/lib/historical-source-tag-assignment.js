@@ -110,12 +110,22 @@ function buildConferenceSourceRecord(item,identity,extracted) {
     if(runner.stableHash(expected)!==runner.stableHash(identity.sourceBindings)||extracted.pdfSha256!==expected[0]?.pdfSha256)fail('会议来源的对应记录或 PDF SHA 与已核验材料不一致。');
     if(identity.sourceUrl!==identityApi.publicSourceURL(item.paperId)
         ||expected[0]?.acquisition?.sourceKind==='retained-local-no-network-receipt'&&!identity.provenanceDisclosure)fail('会议官方来源地址不一致，或保留的本地来源缺少获取情况说明。');
-    const disclosure=identityApi.versionDisclosure(item.route.writerInputs[0],item);
-    if(disclosure&&(identity.versionRelation!==disclosure.versionRelation||identity.sourceVersionWarning!==disclosure.warning
-        ||identity.sourceTitle!==disclosure.sourceTitle||identity.sourceDoi!==disclosure.sourceDoi)
-        ||!disclosure&&(identity.versionRelation||identity.sourceVersionWarning||identity.sourceTitle||identity.sourceDoi))fail('会议来源的版本、标题、DOI 或版本说明与指定材料不一致，或出现了不适用的版本字段。');
+    const { disclosure, title, provenanceDisclosure } = identityApi.conferenceVersionEvidence(item.route.writerInputs[0], item);
+    if (title !== undefined && (identity.originalTitle !== title || identity.pdfUrl !== ''
+        || identity.provenanceDisclosure !== provenanceDisclosure
+        || extracted.sourceTitle !== title.replace(/\s+/g, ' ').trim())) {
+        fail('逐篇会议来源的标题、获取说明或 PDF 地址与封存记录不一致。');
+    }
+    const versionFields = ['sourceTitle', 'sourceDoi', 'versionRelation', 'sourceVersionWarning'];
+    const versionMatches = disclosure
+        ? versionFields.every(key => Object.hasOwn(identity, key)
+            && identity[key] === disclosure[key === 'sourceVersionWarning' ? 'warning' : key])
+        : versionFields.every(key => !Object.hasOwn(identity, key));
+    if (!versionMatches) {
+        fail('会议来源的版本、标题、DOI 或版本说明与指定材料不一致，或出现了不适用的版本字段。');
+    }
     const publicFields={};
-    for(const key of ['sourceBindings','originalTitle','sourceUrl','pdfUrl','sourceTitle','sourceDoi','versionRelation','sourceVersionWarning','provenanceDisclosure']) {
+    for(const key of ['sourceBindings','originalTitle','sourceUrl','pdfUrl',...versionFields,'provenanceDisclosure']) {
         if(Object.hasOwn(identity,key))publicFields[key]=structuredClone(identity[key]);
     }
     return {kind:item.route.kind,paperId:item.paperId,sourceId:details.sourceId,writerInputsSha256:identity.writerInputsSha256,

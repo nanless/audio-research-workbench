@@ -263,12 +263,15 @@ function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly =
     }
     const isScoped = scoped === true || arxivOnly === true || mode === 'scoped-subset';
     const normalizedPlan = planApi.normalizePlan(plan);
+    if (normalizedPlan.selectedConferencePaperIds && (!isScoped || mode === 'full-scope')) {
+        fail('选篇会议计划仅允许 scoped 投影，保留原会议汇总与任务页');
+    }
     if (arxivOnly === true && normalizedPlan.queue.some(item => item.route.kind !== 'arxiv-fresh-fetch')) {
         fail('arxivOnly aggregate projection requires an arXiv-only direct rewrite plan');
     }
     const pages = normalizeInventoryForAggregateProjection(inventory, normalizedPlan, { allowScopedUnknown: isScoped });
     const dailyKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'daily').map(page => page.scope.key))].sort();
-    const conferenceKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'conference').map(page => page.scope.key))].sort();
+    const conferenceKeys = normalizedPlan.selectedConferencePaperIds ? [] : [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'conference').map(page => page.scope.key))].sort();
     const conferenceKeySet = new Set(conferenceKeys);
     const build = (scope, key, kind) => {
         const target = pages.filter(page => page.kind === kind && page.scope.type === scope && page.scope.key === key);
@@ -337,6 +340,10 @@ function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly =
                 reason: OUT_OF_SCOPE_RETAINED_REASON
             }, `out-of-scope retained page ${page.pageKey}`))
             .sort((left, right) => left.pageKey.localeCompare(right.pageKey));
+        if (normalizedPlan.selectedConferencePaperIds
+            && planApi.retainedPageDigest(outOfScopeRetainedPages) !== normalizedPlan.selectedRetainedSha256) {
+            fail('选篇会议计划保留范围与冻结清单不一致');
+        }
         const coveredPageKeys = [...new Set([
             ...inScopePageKeys,
             ...outOfScopeRetainedPages.map(page => page.pageKey)
@@ -441,6 +448,10 @@ function normalizeAggregateProjection(value, plan) {
         || !validSha(value.conferenceTaskPageSetSha256) || !validSha(value.conferenceTaskCoverageSha256)
         || !validSha(value.retainedPageSetSha256) || !validSha(value.pageCoverageSha256)
         || !validSha(value.projectionSha256)) fail('direct aggregate projection envelope is invalid');
+    if (normalizedPlan.selectedConferencePaperIds && (!isScoped || value.conferenceTaskPages.length
+        || value.retainedPages.length || value.daily.length || value.conference.length)) {
+        fail('选篇会议投影不能改写汇总或任务页');
+    }
     const seenPages = new Set();
     const normalizeCohort = (item, index, scope) => {
         exact(item, ['scope', 'key', 'outputPage', 'requiredPaperIds', 'requiredPageKeys'], `${scope}[${index}]`);
@@ -496,7 +507,7 @@ function normalizeAggregateProjection(value, plan) {
         || stableHash(retainedPages) !== value.retainedPageSetSha256) fail('retained page dispositions are duplicate, unsorted, or hash-drifted');
     const expectedDailyKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'daily')
         .map(page => page.scope.key))].sort();
-    const expectedConferenceKeys = [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'conference')
+    const expectedConferenceKeys = normalizedPlan.selectedConferencePaperIds ? [] : [...new Set(normalizedPlan.projectedPages.filter(page => page.scope.type === 'conference')
         .map(page => page.scope.key))].sort();
     if (daily.some((item, index) => index && daily[index - 1].key >= item.key)
         || conference.some((item, index) => index && conference[index - 1].key >= item.key)
@@ -508,6 +519,10 @@ function normalizeAggregateProjection(value, plan) {
     if (isScoped) {
         const outOfScopeRetainedPages = value.outOfScopeRetainedPages.map((item, index) =>
             projectionOutOfScopeRetainedPage(item, `outOfScopeRetainedPages[${index}]`));
+        if (normalizedPlan.selectedConferencePaperIds
+            && planApi.retainedPageDigest(outOfScopeRetainedPages) !== normalizedPlan.selectedRetainedSha256) {
+            fail('选篇会议投影的保留范围发生变化');
+        }
         if (new Set(outOfScopeRetainedPages.map(item => item.pageKey)).size !== outOfScopeRetainedPages.length
             || outOfScopeRetainedPages.some((item, index) => index && outOfScopeRetainedPages[index - 1].pageKey.localeCompare(item.pageKey) >= 0)
             || stableHash(outOfScopeRetainedPages) !== value.outOfScopeRetainedPageSetSha256) {

@@ -211,13 +211,13 @@ function normalizeHistoricalArxivLink(value, expectedArxivId) {
     return { arxivId: value.arxivId, canonicalUrl: value.canonicalUrl, hintSources: value.hintSources.slice() };
 }
 
-function normalizedConferenceProjections(value, { catalogFileSha256, inventory }) {
+function normalizedConferenceProjections(value, { catalogFileSha256, inventory, selection }) {
     const artifact = conferencePageMappingsApi.normalizeConferencePageMappingRecord(value);
     if (artifact.catalogFileSha256 !== catalogFileSha256 || artifact.inventory.ledgerSha256 !== inventory.ledgerSha256
         || artifact.inventory.pageSetSha256 !== inventory.pageSetSha256) {
         fail('会议论文与页面对应记录使用了另一份来源目录或页面清单');
     }
-    if (artifact.unmatchedPages.length) {
+    if (!selection && artifact.unmatchedPages.length) {
         fail(`会议论文与页面对应记录中仍有 ${artifact.unmatchedPages.length} 个历史会议页面未找到对应论文`);
     }
     return artifact;
@@ -260,6 +260,12 @@ function coverageSummary(projectedPages, uncoveredPages) {
             .map(item => ({ status: item.key, count: item.count })) };
 }
 
+// 单篇纠错不能用不完整的会议成员重建整会汇总。保留范围也进入计划摘要。
+function retainedPageDigest(rows) {
+    return stableHash(rows.map(row => [row.pageKey, row.path, row.previousContentSha256, row.kind])
+        .sort(([a], [b]) => a.localeCompare(b)));
+}
+
 function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, conferencePageProjections, blogRoot = require('../config.js').PUBLISH_CONFIG.blogRepo } = {}) {
     if (!validSha(catalogFileSha256)) fail('来源目录文件 SHA 是必需的');
     const currentCatalog = normalizeCurrentCatalog(catalog); const entries = currentCatalog.entries;
@@ -271,6 +277,13 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
     const arxivOnlyCatalog = currentCatalog.inputs.length === 0
         && currentCatalog.summary.conferencePapers === 0
         && currentCatalog.scopeBinding.conferencePageCount === 0;
+    const selection = currentCatalog.scopeBinding.selectedConferencePaperIds;
+    if (selection) {
+        const replay = conferencePageMappingsApi.buildConferencePageMappings({
+            catalog, catalogFileSha256, inventory, blogRoot
+        });
+        if (stableHash(replay) !== stableHash(conferencePageProjections)) fail('选篇页面对应记录与来源重放不一致');
+    }
     const conferenceArtifact = (arxivOnlyCatalog && (conferencePageProjections === null || conferencePageProjections === undefined))
         ? {
             projections: [],
@@ -282,7 +295,7 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
             })
         }
         : normalizedConferenceProjections(conferencePageProjections, {
-            catalogFileSha256, inventory: history
+            catalogFileSha256, inventory: history, selection
         });
     const conferenceByPaperId = new Map(conferenceArtifact.projections.map(item => [item.paperId, item]));
     dailyPrimaryArxiv.verifyBodyOnlyIdentityHints({ inventory, blogRoot });
@@ -316,7 +329,12 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
     }
     queue.sort((left, right) => left.paperId.localeCompare(right.paperId));
     unprojectedCatalogEntries.sort((left, right) => left.paperId.localeCompare(right.paperId));
-    if (!arxivOnlyCatalog) {
+    if (selection) {
+        if (unprojectedCatalogEntries.length || stableHash(queue.map(q => q.paperId)) !== stableHash(selection)
+            || queue.some(q => q.pages.length !== 1 || q.pages[0].scope.type !== 'conference')) {
+            fail('选篇必须逐篇唯一覆盖指定的会议页面');
+        }
+    } else if (!arxivOnlyCatalog) {
         const coveredConferencePages = new Set(conferenceArtifact.projections.flatMap(item => item.pages
             .filter(page => page.scope.type === 'conference').map(page => page.pageKey)));
         const requiredConferencePages = history.pages.filter(page => page.scope.type === 'conference');
@@ -335,6 +353,9 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
         .map(uncoveredPageRecord).sort((left, right) => left.pageKey.localeCompare(right.pageKey));
     const paperPageCoverage = coverageSummary(projectedPages, uncoveredFrozenPaperPages);
     const body = { ...codec.recordHeader(CONTRACT, 'historical-direct-rewrite-plan'), catalogFileSha256,
+        ...(selection ? { selectedConferencePaperIds: selection,
+            selectedRetainedSha256: retainedPageDigest(inventory.pages.filter(page => !allPageKeys.has(page.pageId))
+                .map(page => ({ pageKey: page.pageId, path: page.path, previousContentSha256: page.contentSha256, kind: page.kind }))) } : {}),
         inventory: { ledgerSha256: history.ledgerSha256, pageSetSha256: history.pageSetSha256 },
         conferenceProjectionArtifactSha256: conferenceArtifact.artifactSha256,
         queue, queueSha256: stableHash(queue), projectedPages,
@@ -353,7 +374,10 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
 
 function normalizePlan(value) {
     const header = recordHeaderFor(value, 'historical-direct-rewrite-plan');
-    exact(value, [...Object.keys(header), 'catalogFileSha256', 'inventory', 'conferenceProjectionArtifactSha256',
+    const selection = Object.hasOwn(value, 'selectedConferencePaperIds')
+        ? inputCatalogApi.selectedIds(value.selectedConferencePaperIds) : null;
+    exact(value, [...Object.keys(header), ...(selection ? ['selectedConferencePaperIds', 'selectedRetainedSha256'] : []),
+        'catalogFileSha256', 'inventory', 'conferenceProjectionArtifactSha256',
         'queue', 'queueSha256', 'projectedPages', 'unprojectedCatalogEntries', 'unprojectedCatalogEntrySetSha256',
         'dailyPrimaryArxivBindings', 'dailyPrimaryArxivBindingSetSha256',
         'dailyIcmlPosterBindings', 'dailyIcmlPosterBindingSetSha256', 'icmlPosterAuthoritySha256',
@@ -558,7 +582,17 @@ function normalizePlan(value) {
         || stableHash(value.paperPageCoverage) !== stableHash(expectedCoverage)) {
         fail('直接重写计划的队列、页面对应记录、覆盖统计或其 SHA 已变化');
     }
+    if (!selection && queue.some(item => item.route.kind === 'conference-local-pdf')
+        && uncoveredFrozenPaperPages.some(page => page.scope.type === 'conference')) {
+        fail('未显式选篇的会议计划必须覆盖全部会议论文页');
+    }
+    if (selection && (!validSha(value.selectedRetainedSha256) || unprojectedCatalogEntries.length || stableHash(selection) !== stableHash(value.selectedConferencePaperIds)
+        || stableHash(queue.map(q => q.paperId)) !== stableHash(selection)
+        || queue.some(q => q.pages.length !== 1 || q.pages[0].scope.type !== 'conference'
+            || q.pages[0].scope.key !== q.paperId.split(':').slice(1, 3).join('-')
+            || q.route.writerInputs.length !== 1))) fail('选篇计划范围与唯一会议映射不一致');
     const body = { ...header, catalogFileSha256: value.catalogFileSha256,
+        ...(selection ? { selectedConferencePaperIds: selection, selectedRetainedSha256: value.selectedRetainedSha256 } : {}),
         inventory: clone(value.inventory), conferenceProjectionArtifactSha256: value.conferenceProjectionArtifactSha256,
         queue, queueSha256: value.queueSha256, projectedPages, dailyPrimaryArxivBindings,
         dailyPrimaryArxivBindingSetSha256: value.dailyPrimaryArxivBindingSetSha256,
@@ -926,6 +960,9 @@ function verifyConferenceWriterInputs(item) {
         if (metadata.fileSha256 !== source.metadata.sha256) {
             fail(`${item.paperId} 保留的会议元数据文件在规划后已变化`);
         }
+        if (source.pdf.acquisition?.sourceKind === localSources.MODERN_CONFERENCE_SOURCE_KIND) {
+            localSources.modernMetadataRecord(source, item.paperId, JSON.parse(metadata.bytes.toString('utf8')));
+        }
         const pdf = localSources.hashAvailablePdf(source.pdf.absolutePath);
         if (pdf.availability !== 'available' || pdf.sha256 !== source.pdf.sha256) {
             fail(`${item.paperId} 保留的会议 PDF 在规划后已变化`);
@@ -1175,7 +1212,7 @@ async function prepareDirectSources({ plan, queue = 'all', arxivGeneration = 1,
     conference: conferenceResults.sort((left, right) => left.paperId.localeCompare(right.paperId)) };
 }
 
-module.exports = { CONTRACT, CATALOG_CONTRACT, SAFE_NAME_RE, HistoricalDirectRewritePlanError,
+module.exports = { retainedPageDigest, CONTRACT, CATALOG_CONTRACT, SAFE_NAME_RE, HistoricalDirectRewritePlanError,
     stableHash, deterministicRunId, normalizeCatalog, normalizeInventory, arxivPageProjections, sourceRoute,
     conferenceSourceDisclosure, normalizeConferenceSourceDisclosure,
     normalizeHistoricalArxivLink, buildDirectRewritePlan, normalizePlan, writePlan, verifySelectedHistoricalIdentityLinks,

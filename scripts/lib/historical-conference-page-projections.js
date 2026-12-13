@@ -178,7 +178,8 @@ function getSourceTitleFingerprints(source, paperId, cache) {
         cache.set(metadata.absolutePath, snapshot);
     }
     if (snapshot.fileSha256 !== metadata.sha256) fail(`${paperId}：会议元数据文件的 SHA 与来源记录不符`);
-    const records = Array.isArray(snapshot.value) ? snapshot.value : snapshot.value?.papers || snapshot.value?.results;
+    const modern = require('./historical-conference-local-sources').modernMetadataRecord(source, paperId, snapshot.value);
+    const records = modern ? [modern] : Array.isArray(snapshot.value) ? snapshot.value : snapshot.value?.papers || snapshot.value?.results;
     if (!Array.isArray(records) || !plain(records[metadata.recordIndex])
         || typeof (records[metadata.recordIndex].title || records[metadata.recordIndex].name) !== 'string') {
         fail(`${paperId}：元数据文件在记录的索引处没有字符串 title 的记录`);
@@ -216,6 +217,17 @@ function buildConferencePageMappings({ catalog, catalogFileSha256, inventory, bl
     if (currentCatalog.scopeBinding.inventoryLedgerSha256 !== history.ledgerSha256
         || currentCatalog.scopeBinding.inventoryPageSetSha256 !== history.pageSetSha256) {
         fail('这份带范围限制的 v5 目录引用的是另一份冻结页面清单');
+    }
+    // 原清单中的其他身份也参与唯一性检验，不能只重放入选后的子集。
+    const selection = currentCatalog.scopeBinding.selectedConferencePaperIds;
+    if (selection) {
+        const catalogApi = require('./historical-direct-rewrite-input-catalog');
+        const descriptor = currentCatalog.inputs[0];
+        const manifest = readStableJson(descriptor.path, '选篇原会议来源清单');
+        if (manifest.fileSha256 !== descriptor.sha256) fail('选篇原会议来源清单已变化');
+        const scoped = catalogApi.scopeConferenceEntries({ conferenceManifest: manifest.value,
+            inventory, blogRoot, conferencePaperIds: selection });
+        if (stableHash(scoped.entries) !== stableHash(entries)) fail('选篇来源与原始会议清单不一致');
     }
     const cache = new Map(); const candidatesByScopeAndTitle = new Map();
     const sourceByPaperId = new Map();

@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**555** 个运行时文件（顶层 Node 106 · 顶层 Python 122 · `lib/` 内部库 327）。
+总计：**556** 个运行时文件（顶层 Node 106 · 顶层 Python 122 · `lib/` 内部库 328）。
 
 ## 顶层 Node 入口与共享模块（106）
 
@@ -243,7 +243,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（327）
+## 内部支撑库（`scripts/lib/`）（328）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -376,6 +376,7 @@
 | `lib/historical-arxiv-batch.js` | 本模块只处理直接 arXiv 来源阶段保存的、按文件名指定的抓取失败交接记录， |
 | `lib/historical-arxiv-publication-metadata.js` | 给每份历史 arXiv 来源配的独立发布元数据附件，只和发布有关。 |
 | `lib/historical-conference-crawl-authority.js` | 只读重放旧会议爬虫身份凭据，不再扫描或签发。已保存的标题绑定仍须核对原网页， |
+| `lib/historical-conference-ledger.js` | generation 目录不是来源凭证。只信任配置目录中的独立会议记录，绝不从待证文件生成凭证。 |
 | `lib/historical-conference-local-sources.js` | 只收集已保留的会议爬取输入，不碰历史页面。这个模块有意不引入对照表、博客、 |
 | `lib/historical-conference-page-projections.js` | 用清单元数据、本地元数据记录里的标题、以及页面 frontmatter 里的标题指纹， |
 | `lib/historical-correction-guard.js` | Node 内部共享支撑模块 |

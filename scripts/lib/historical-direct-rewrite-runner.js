@@ -1053,7 +1053,8 @@ function titleFromConferenceMetadata(source, item) {
     const isIcmlPoster = source.sourceSet === 'workspace-icml-official-poster-2026' && posterBinding;
     const records = Array.isArray(value) ? value : Array.isArray(value?.papers) ? value.papers
         : Array.isArray(value?.items) ? value.items : isIcmlPoster && Array.isArray(value?.results) ? value.results : null;
-    const record = records?.[source.metadata.recordIndex];
+    const record = conferenceLocalSources.modernMetadataRecord(source, item.paperId, value)
+        ?? records?.[source.metadata.recordIndex];
     if (isIcmlPoster && (String(record?.id) !== posterBinding.posterId
         || record?.paper_url !== posterBinding.openreviewUrl
         || record?.virtualsite_url !== `/virtual/2026/poster/${posterBinding.posterId}`)) {
@@ -1072,7 +1073,8 @@ function controlledConferenceMetadataAuthors(item) {
     if (metadata.sha256 !== source.metadata.sha256) fail(`${item.paperId} conference metadata SHA changed`);
     const value = JSON.parse(metadata.bytes.toString('utf8'));
     const records = Array.isArray(value) ? value : value.papers || value.items || value.results;
-    const record = records?.[source.metadata.recordIndex];
+    const record = conferenceLocalSources.modernMetadataRecord(source, item.paperId, value)
+        ?? records?.[source.metadata.recordIndex];
     const raw = record?.authors || record?.author;
     const names = Array.isArray(raw) ? raw.map(value => typeof value === 'string' ? value : value?.name)
         : typeof raw === 'string' ? raw.split(/\s*;\s*/).filter(Boolean) : [];

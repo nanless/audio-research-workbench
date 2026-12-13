@@ -6,6 +6,7 @@
 // 并保存全新的官方文本和 PDF，之后才能分析。
 
 const crypto = require('node:crypto');
+const YAML = require('yaml');
 const fs = require('node:fs');
 const path = require('node:path');
 const conferenceAuthority = require('./historical-conference-crawl-authority.js');
@@ -142,7 +143,56 @@ function selectedConferenceSource(sources, pageFingerprints, paperId) {
         metadata: clone(source.metadata), pdf: clone(source.pdf), sourceBindingSha256: source.sourceBindingSha256 };
 }
 
-function scopeConferenceEntries({ conferenceManifest, inventory, blogRoot } = {}) {
+function selectedIds(ids) {
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length
+        || ids.some(id => typeof id !== 'string' || !/^conference:[a-z0-9-]+:\d{4}:[a-z0-9-]+:[^\s,:]+$/.test(id))) {
+        fail('须显式指定不重复的规范会议论文 ID');
+    }
+    return ids.slice().sort((a, b) => a.localeCompare(b));
+}
+
+function verifySelectedPage(blogRoot, page, paperId, selected) {
+    const loaded = conferencePageMappingsApi.readStableFile(path.resolve(blogRoot, page.pagePath), '选定会议页面');
+    const block = loaded.bytes.toString('utf8').match(/^---\n([\s\S]*?)\n---\n/);
+    if (!block || loaded.fileSha256 !== page.pageContentSha256) fail('选定会议页面发生变化');
+    // 与日更边界同样按 YAML 读值。直接检查语法树，不展开别名或合并键。
+    const doc = YAML.parseDocument(block[1], { uniqueKeys: true, strict: true });
+    if (doc.errors.length || doc.warnings.length || !YAML.isMap(doc.contents)) fail('会议页面 YAML 无效或键重复');
+    const primary = 'paper_digest_paper_id';
+    const conferenceKey = 'paper_digest_conference_id';
+    const identityKeys = [primary, 'paper_digest_direct_paper_id', 'paper_digest_workbench_paper_id', conferenceKey];
+    const fields = new Map();
+    for (const { key, value } of doc.contents.items) {
+        if (!YAML.isScalar(key) || typeof key.value !== 'string' || key.value === '<<') fail('会议页面 YAML 键不明确');
+        const name = key.value.trim().toLowerCase();
+        if (!identityKeys.includes(name)) continue;
+        if (key.value !== name || fields.has(name) || !YAML.isScalar(value) || value.anchor || value.tag
+            || typeof value.value !== 'string' || !value.value || /\s/u.test(value.value)) {
+            fail('会议页面身份声明不是唯一的非空字符串');
+        }
+        fields.set(name, value.value);
+    }
+    const claims = identityKeys.slice(0, 3).filter(key => fields.has(key)).map(key => fields.get(key));
+    if (new Set(claims).size > 1 || (!paperId && claims.some(id => selected.has(id)))) {
+        fail('选定会议论文的页面声明与标题匹配冲突');
+    }
+    if (paperId && (fields.get(primary) !== paperId || fields.get(conferenceKey) !== page.scope.key)) {
+        fail('选定页面须有唯一且一致的会议和论文身份');
+    }
+}
+
+function scopeConferenceEntries(options) {
+    return conferenceManifestApi.withLedgerReplay(() => resolveConferenceEntries(options));
+}
+function resolveConferenceEntries({ conferenceManifest, inventory, blogRoot, conferencePaperIds = null } = {}) {
+    const selected = conferencePaperIds === null ? null : new Set(selectedIds(conferencePaperIds));
+    if (selected) {
+        const { ledgerSha256, ...body } = inventory;
+        if (stableHash(body) !== ledgerSha256 || stableHash(body.pages) !== body.pageSetSha256) {
+            fail('选篇冻结清单自哈希或页面集合发生变化');
+        }
+    }
+    const scopes = selected && new Set([...selected].map(id => conferenceScopeFor(id).key));
     try { conferenceManifestApi.assertManifest(conferenceManifest); }
     catch (error) { fail(`已批准的会议本地来源 manifest 非法：${error.message}`); }
     const history = conferencePageMappingsApi.normalizeInventory(inventory);
@@ -152,12 +202,17 @@ function scopeConferenceEntries({ conferenceManifest, inventory, blogRoot } = {}
         if (!plain(record) || typeof record.paperId !== 'string' || !Array.isArray(record.sources)) {
             fail('已批准的会议本地来源记录格式错误');
         }
+        if (selected && !scopes.has(conferenceScopeFor(record.paperId).key)) continue;
         let sources;
         // Poster 快照记录能证明日更页面身份，但它们的 `name` 字段不是那 1,302 个会议页面的
         // 保留标题权威。这条证据路径只留给更早的 deep 爬虫和 accepted 快照。
         const titleSources = record.sources.filter(source => source.sourceSet !== 'workspace-icml-official-poster-2026');
         try { sources = conferencePageMappingsApi.selectConferenceSources({ paperId: record.paperId, sources: clone(titleSources) }, sourceCache); }
-        catch { continue; } // 没有可用的保留 PDF，就不算直接本地输入。
+        catch (error) {
+            // 选篇仍须核对同会其他候选，防止错误被吞掉后留下假唯一匹配。
+            if (selected) fail(error.message);
+            continue;
+        }
         const scope = conferenceScopeFor(record.paperId);
         entriesByPaperId.set(record.paperId, { paperId: record.paperId, sources });
         for (const source of sources) for (const fingerprint of source.titleProjectionFingerprintSha256s) {
@@ -168,12 +223,17 @@ function scopeConferenceEntries({ conferenceManifest, inventory, blogRoot } = {}
     }
     const pageFingerprintsByPaperId = new Map(); const unresolved = [];
     for (const page of history.pages.filter(item => item.scope.type === 'conference')) {
+        if (selected && !scopes.has(page.scope.key)) continue;
         let binding;
         try {
             binding = conferenceAuthority.pageTitleBinding({ blogRoot, pageKey: page.pageKey,
                 pagePath: page.pagePath, pageContentSha256: page.pageContentSha256 });
         } catch (error) { fail(`冻结的会议标题绑定非法：${error.message}`); }
         const candidates = candidatesByScopeAndTitle.get(`${page.scope.key}\0${binding.titleFingerprintSha256}`) || new Set();
+        if (selected && ![...candidates].some(id => selected.has(id))) {
+            verifySelectedPage(blogRoot, page, null, selected);
+            continue;
+        }
         if (candidates.size === 0) {
             unresolved.push({ pageKey: page.pageKey, pagePath: page.pagePath, scope: clone(page.scope),
                 reason: 'no-retained-local-title-match' });
@@ -181,15 +241,28 @@ function scopeConferenceEntries({ conferenceManifest, inventory, blogRoot } = {}
         }
         if (candidates.size !== 1) fail(`${page.pageKey} 的 frontmatter 标题映射到多个留存会议身份`);
         const paperId = [...candidates][0]; const values = pageFingerprintsByPaperId.get(paperId) || new Set();
+        if (selected) {
+            if (pageFingerprintsByPaperId.has(paperId)) fail('选定会议论文对应多个冻结页面');
+            verifySelectedPage(blogRoot, page, paperId, selected);
+        }
         values.add(binding.titleFingerprintSha256); pageFingerprintsByPaperId.set(paperId, values);
     }
+    if (selected && pageFingerprintsByPaperId.size !== selected.size) fail('选定会议论文未唯一对应冻结页面');
     if (unresolved.length) fail(`已批准的本地会议来源仍留下 ${unresolved.length} 个未解析的冻结会议页面`);
     const entries = [...pageFingerprintsByPaperId.entries()].map(([paperId, fingerprints]) => {
         const item = entriesByPaperId.get(paperId);
         if (!item) fail(`${paperId} 的选择没有留存来源记录`);
+        if (selected) {
+            if (item.sources.length !== 1) fail('选定会议论文须有唯一来源');
+            const pdf = item.sources[0].pdf;
+            const live = conferenceManifestApi.hashAvailablePdf(pdf.absolutePath);
+            if (live.availability !== 'available' || live.sha256 !== pdf.sha256 || live.bytes !== pdf.bytes) {
+                fail('选定会议 PDF 与清单不同');
+            }
+        }
         return { paperId, sources: [selectedConferenceSource(item.sources, fingerprints, paperId)] };
     }).sort((left, right) => left.paperId.localeCompare(right.paperId));
-    return { entries, conferencePageCount: history.pages.filter(item => item.scope.type === 'conference').length };
+    return { entries, conferencePageCount: selected ? selected.size : history.pages.filter(item => item.scope.type === 'conference').length };
 }
 
 function dailyPrimaryArxivBindingsFromFrozenInventory(value, blogRoot) {
@@ -277,7 +350,9 @@ function inputDescriptor(loaded, selectedPapers) {
     return { path: loaded.filename, sha256: loaded.fileSha256, selectedPapers };
 }
 
-function buildScopedCatalog({ conferenceManifest = null, inventoryFile, blogRoot, arxivOnly = false } = {}) {
+function buildScopedCatalog({ conferenceManifest = null, inventoryFile, blogRoot, arxivOnly = false, conferencePaperIds = null } = {}) {
+    const selection = conferencePaperIds === null ? null : selectedIds(conferencePaperIds);
+    if (selection && arxivOnly) fail('会议选篇与 arXiv 范围互斥');
     if (typeof arxivOnly !== 'boolean') fail('arxivOnly 必须是布尔值');
     if (arxivOnly && conferenceManifest !== null && conferenceManifest !== undefined) {
         fail('--arxiv-only 模式不能同时传入会议本地来源 manifest');
@@ -288,12 +363,13 @@ function buildScopedCatalog({ conferenceManifest = null, inventoryFile, blogRoot
     const inventory = typeof inventoryFile?.filename === 'string' ? inventoryFile : readStableJson(inventoryFile, 'frozen historical inventory');
     const normalizedInventory = conferencePageMappingsApi.normalizeInventory(inventory.value);
     dailyPrimaryArxiv.verifyBodyOnlyIdentityHints({ inventory: inventory.value, blogRoot });
-    const dailyPrimaryArxivBindings = dailyPrimaryArxivBindingsFromFrozenInventory(inventory.value, blogRoot);
-    const arxiv = arxivEntriesFromFrozenInventory(inventory.value, dailyPrimaryArxivBindings);
+    const dailyPrimaryArxivBindings = selection ? [] : dailyPrimaryArxivBindingsFromFrozenInventory(inventory.value, blogRoot);
+    const arxiv = selection ? { entries: [], pageCount: 0, singlePageCount: 0, bindingPageCount: 0 }
+        : arxivEntriesFromFrozenInventory(inventory.value, dailyPrimaryArxivBindings);
     const scopedConference = arxivOnly
         ? { entries: [], conferencePageCount: 0 }
-        : scopeConferenceEntries({ conferenceManifest: conference.value, inventory: inventory.value, blogRoot });
-    const dailyIcml = arxivOnly
+        : scopeConferenceEntries({ conferenceManifest: conference.value, inventory: inventory.value, blogRoot, conferencePaperIds: selection });
+    const dailyIcml = arxivOnly || selection
         ? { entries: [], bindings: [], routableBindings: [], authoritySha256: null }
         : dailyIcmlPosterEntries({ conferenceManifest: conference.value, inventory: inventory.value, blogRoot });
     const conferenceById = new Map(scopedConference.entries.map(entry => [entry.paperId, entry]));
@@ -316,7 +392,8 @@ function buildScopedCatalog({ conferenceManifest = null, inventoryFile, blogRoot
         sourceRecords: conferenceEntries.length,
         conferenceSourceSets: Object.fromEntries(Object.entries(sourceSets).sort(([left], [right]) => left.localeCompare(right))) };
     return { ...codec.recordHeader(CONTRACT, 'historical-direct-local-input-catalog'), scope: SCOPE,
-        scopeBinding: { inventoryPath: inventory.filename, inventorySha256: inventory.fileSha256,
+        scopeBinding: { ...(selection ? { selectedConferencePaperIds: selection } : {}),
+            inventoryPath: inventory.filename, inventorySha256: inventory.fileSha256,
             inventoryLedgerSha256: normalizedInventory.ledgerSha256, inventoryPageSetSha256: normalizedInventory.pageSetSha256,
             arxivPageCount: arxiv.pageCount, singleArxivPageCount: arxiv.singlePageCount,
             dailyPrimaryArxivBindingCount: arxiv.bindingPageCount,
@@ -342,7 +419,8 @@ function normalizeCatalog(value) {
         'dailyPrimaryArxivBindingSetSha256', 'dailyIcmlPosterBindings', 'dailyIcmlPosterBindingSetSha256',
         'dailyIcmlPosterRoutableBindings', 'dailyIcmlPosterRoutableBindingSetSha256',
         'icmlPosterAuthoritySha256', 'entries'], 'scoped direct rewrite catalog');
-    exact(value.scopeBinding, ['inventoryPath', 'inventorySha256', 'inventoryLedgerSha256', 'inventoryPageSetSha256',
+    const scoped = Object.hasOwn(value.scopeBinding, 'selectedConferencePaperIds');
+    exact(value.scopeBinding, [...(scoped ? ['selectedConferencePaperIds'] : []), 'inventoryPath', 'inventorySha256', 'inventoryLedgerSha256', 'inventoryPageSetSha256',
         'arxivPageCount', 'singleArxivPageCount', 'dailyPrimaryArxivBindingCount', 'dailyIcmlPosterBindingCount',
         'dailyIcmlPosterRoutableBindingCount', 'conferencePageCount'], 'catalog scope binding');
     if (typeof value.scopeBinding.inventoryPath !== 'string' || !path.isAbsolute(value.scopeBinding.inventoryPath)
@@ -450,6 +528,12 @@ function normalizeCatalog(value) {
     if (JSON.stringify(canonical(value.summary)) !== JSON.stringify(canonical(expectedSummary))) fail('目录摘要发生变化');
     const arxivPaperIds = new Set(entries.filter(entry => entry.paperId.startsWith('arxiv:')).map(entry => entry.paperId));
     const conferencePaperIds = new Set(entries.filter(entry => entry.paperId.startsWith('conference:')).map(entry => entry.paperId));
+    if (scoped) {
+        const ids = value.scopeBinding.selectedConferencePaperIds;
+        if (stableHash(selectedIds(ids)) !== stableHash(ids) || stableHash(ids) !== stableHash(entries.map(e => e.paperId))
+            || value.scopeBinding.conferencePageCount !== ids.length || arxivPages || dailyIcmlPosterBindings.length
+            || dailyIcmlPosterRoutableBindings.length || value.icmlPosterAuthoritySha256 !== null) fail('选定会议范围与目录不符');
+    }
     const expectedIcmlRoutableBindings = dailyIcmlPosterRoutableBindings.filter(binding => conferencePaperIds.has(
         `conference:icml:2026:openreview-forum-id:${binding.poster.forumId}`)).length;
     const selectedConferencePapers = isArxivOnlyInputs ? 0 : value.inputs[0].selectedPapers;
@@ -540,6 +624,7 @@ function buildAndWrite(options, overrides = {}) {
         fail('目录文件名不安全，current.json 仅供当前目录指针使用');
     }
     const files = overrides.files || require('../config.js').FILES;
+    if (options.apply && options.conferencePaperIds && !options.name) fail('选篇目录须单独命名');
     const catalog = buildScopedCatalog(options);
     const result = { status: options.apply ? null : 'dry-run', paperCount: catalog.summary.canonicalRecords,
         arxivPaperCount: catalog.summary.arxivPapers, arxivPageCount: catalog.summary.arxivPages,
@@ -549,12 +634,13 @@ function buildAndWrite(options, overrides = {}) {
         dailyIcmlPosterBindingCount: catalog.scopeBinding.dailyIcmlPosterBindingCount, catalog };
     if (!options.apply) return result;
     const written = writeCatalog({ catalogRoot: files.historicalDirectRewriteInputCatalogDir, name: options.name, catalog });
+    if (options.conferencePaperIds) return { ...result, status: written.status, filename: written.filename };
     const current = writeCurrentCatalogPointer({ catalogRoot: files.historicalDirectRewriteInputCatalogDir,
         catalogName: options.name, fileSha256: written.fileSha256 });
     return { ...result, status: written.status, filename: written.filename, currentCatalogPointer: current.filename };
 }
 
-module.exports = { CONTRACT, SCOPE, SAFE_NAME_RE, BLOCKED_CROSS_VERSION_RELATION,
+module.exports = { selectedIds, CONTRACT, SCOPE, SAFE_NAME_RE, BLOCKED_CROSS_VERSION_RELATION,
     AUTHORIZED_PRIOR_PREPRINT_PAPER_ID, PRIOR_PREPRINT_DISCLOSURE_CONTRACT,
     HistoricalDirectRewriteInputCatalogError, stableHash, prettyBytes, directEligibleConferenceSource,
     priorPreprintSourceDisclosure, replayPriorPreprintSourceDisclosure,

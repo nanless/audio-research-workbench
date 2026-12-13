@@ -8,6 +8,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const identityApi = require('./paper-identity.js');
+const ledgerApi = require('./conference-source-ledger');
+const authority = require('./historical-conference-ledger');
 const icmlPosterApi = require('./historical-icml-poster-authority.js');
 const openreviewPdfApi = require('./historical-openreview-pdf-source.js');
 const alternatePdfApi = require('./historical-icml-alternate-pdf-source.js');
@@ -277,6 +279,45 @@ function readVerifiedStagingReceipt(receiptFile, label) {
         }
     };
 }
+// 仅在同一次同步扫描中共享已认证的不可变台账，下一次重放须重新读取独立证明。
+let activeLedgers = null;
+function withLedgerReplay(callback) {
+    if (activeLedgers) return callback();
+    activeLedgers = new Map();
+    try { return callback(); } finally { activeLedgers = null; }
+}
+
+function verifyLedgerSource(source, paperId, metadata) {
+    const { conference, externalId, paperId: actual } = modernConferenceIdentity(metadata, paperId);
+    const conferenceId = `${conference.slug}-${conference.year}`;
+    const root = path.resolve(source.metadata.absolutePath, '../../..');
+    const key = JSON.stringify([root, conferenceId]);
+    const handle = activeLedgers?.get(key) || authority.loadAuthority(root, conferenceId);
+    activeLedgers?.set(key, handle);
+    const snapshot = ledgerApi.ledgerHandleReadOnlyView(handle);
+    const member = ledgerApi.ledgerHandleReadOnlyMember(handle, externalId.scheme + ':' + externalId.value);
+    if (actual !== paperId || snapshot.ledger.conference.id !== conferenceId
+        || snapshot.ledger.conference.year !== conference.year || member?.status.state !== 'verified'
+        || source.metadata.recordIndex !== 0 || source.metadata.sha256 !== member.metadataSha256
+        || source.pdf.availability !== 'available' || source.pdf.sha256 !== member.pdfSha256
+        || ledgerApi.safeArtifactPath(root, member.metadataFile) !== source.metadata.absolutePath
+        || ledgerApi.safeArtifactPath(root, member.pdfFile) !== source.pdf.absolutePath) {
+        fail(`${paperId} 会议台账与成员身份、路径、元数据或 PDF 摘要不一致`);
+    }
+    if ((metadata.recordUrl && metadata.recordUrl !== member.provenance.metadata.locator)
+        || (metadata.pdfUrl && metadata.pdfUrl !== member.provenance.pdf.locator)
+        || (externalId.scheme === 'conference-paper-id' && metadata.id !== undefined && metadata.id !== externalId.value)) {
+        fail(`${paperId} 会议台账与来源 URL 或 ID 不一致`);
+    }
+    if (conference.slug === 'emnlp' && externalId.scheme === 'conference-paper-id') {
+        const url = 'https://aclanthology.org/' + externalId.value;
+        if (!externalId.value.startsWith(conference.year + '.') || metadata.recordUrl !== url + '/'
+            || metadata.pdfUrl !== url + '.pdf' || metadata.doi !== '10.18653/v1/' + externalId.value) {
+            fail(`${paperId} EMNLP 身份与 URL 或 DOI 不一致`);
+        }
+    }
+}
+
 function scanModernConferenceSourcesDir(rootDir, hashCache) {
     const root = safeDirectory(rootDir, 'conferenceSourcesRoot');
     const paperDirs = [];
@@ -320,9 +361,12 @@ function scanModernConferenceSourcesDir(rootDir, hashCache) {
         if (pdfStat && !pdfStat.isFile()) fail(`conference-sources ${item.relKey}/pdf.pdf 必须是普通文件`);
         let pdf = hashCache.get(pdfPath);
         if (!pdf) { pdf = hashAvailablePdf(pdfPath); hashCache.set(pdfPath, pdf); }
+        verifyLedgerSource({ metadata: { absolutePath: meta.absolute, sha256: meta.sha256, recordIndex: 0 }, pdf },
+            paperId, meta.data);
         const sourceSet = `modern-conference-sources-${conference.slug}-${conference.year}`;
         const existing = selectedByPaperId.get(paperId);
         if (existing) {
+            if (existing.metadata.sha256 !== meta.sha256) fail(`conference-sources 存在冲突的元数据：${paperId}`);
             if (existing.pdf.availability === 'available' && pdf.availability === 'available'
                 && (existing.pdf.bytes !== pdf.bytes || existing.pdf.sha256 !== pdf.sha256)) {
                 fail(`conference-sources 存在冲突的 PDF 字节：${paperId}`);
@@ -405,6 +449,7 @@ function scanModernConferenceStagingDir(rootDir, hashCache) {
         const sourceSet = `modern-conference-staging-${conference.slug}-${conference.year}`;
         const existing = selectedByPaperId.get(paperId);
         if (existing) {
+            if (existing.metadata.sha256 !== meta.sha256) fail(`conference-staging-sources 存在冲突的元数据：${paperId}`);
             if (existing.pdf.bytes !== pdf.bytes || existing.pdf.sha256 !== pdf.sha256) {
                 fail(`conference-staging-sources 存在冲突的 PDF 字节：${paperId}`);
             }
@@ -448,7 +493,10 @@ function scanModernConferenceStagingDir(rootDir, hashCache) {
     }
     return { items, summaries: [...summariesBySourceSet.values()] };
 }
-function modernConferenceManifestSources({ conferenceSourcesRoot = null, conferenceStagingSourcesRoot = null } = {}, hashCache = new Map()) {
+function modernConferenceManifestSources(options, hashCache) {
+    return withLedgerReplay(() => collectModernSources(options, hashCache));
+}
+function collectModernSources({ conferenceSourcesRoot = null, conferenceStagingSourcesRoot = null } = {}, hashCache = new Map()) {
     const items = [];
     const summaries = [];
     if (conferenceSourcesRoot !== null && conferenceSourcesRoot !== undefined) {
@@ -800,9 +848,48 @@ function validateSource(source, paperId) {
         pdfIdentityBindingSha256: source.pdf.pdfIdentityBindingSha256 };
     if (!SHA_RE.test(String(source.sourceBindingSha256 || ''))
         || stableHash(sourceBindingBody) !== source.sourceBindingSha256) fail('local source manifest source binding drifted');
+    if (source.provenance === MODERN_CONFERENCE_SOURCES_PROVENANCE) {
+        const meta = readStrictJsonFile(source.metadata.absolutePath, '会议台账元数据');
+        if (meta.sha256 !== source.metadata.sha256) fail('会议台账元数据 SHA 已变化');
+        verifyLedgerSource(source, paperId, meta.data);
+    }
     return clone(source);
 }
+// 仅限已绑定的逐篇来源。旧数组、poster 和跨版本凭证继续使用原读取器。
+function modernMetadataRecord(source, paperId, value) {
+    const staged = source.provenance === MODERN_CONFERENCE_STAGING_PROVENANCE;
+    if (!staged && source.provenance !== MODERN_CONFERENCE_SOURCES_PROVENANCE
+        && source.pdf.acquisition?.sourceKind !== MODERN_CONFERENCE_SOURCE_KIND
+        && !source.sourceSet.startsWith('modern-conference-')) return null;
+    validateSource(source, paperId);
+    const { conference, externalId, paperId: actual } = modernConferenceIdentity(value, paperId);
+    const { metadata, pdf } = source;
+    const prefix = staged ? 'staging' : 'sources';
+    if (actual !== paperId || metadata.recordIndex !== 0 || metadata.posterBinding !== null
+        || source.sourceSet !== `modern-conference-${prefix}-${conference.slug}-${conference.year}`
+        || (!staged && source.provenance !== MODERN_CONFERENCE_SOURCES_PROVENANCE)
+        || pdf.availability !== 'available' || pdf.acquisition?.sourceKind !== MODERN_CONFERENCE_SOURCE_KIND
+        || typeof value.title !== 'string' || !value.title.trim()
+        || (value.identity.type && value.identity.scheme && value.identity.type !== value.identity.scheme)) {
+        fail(`${paperId} 逐篇会议元数据身份或来源集不一致`);
+    }
+    if (externalId.scheme === 'conference-paper-id' && value.id !== undefined && String(value.id) !== externalId.value) {
+        fail('逐篇会议元数据 id 与规范身份冲突');
+    }
+    const dir = path.dirname(metadata.absolutePath);
+    if (dir !== path.dirname(pdf.absolutePath)) fail('逐篇元数据与 PDF 不在同一目录');
+    // validateSource 已重放暂存凭证的自哈希、论文 ID、两个文件路径与摘要。
+    if (staged ? !pdf.acquisition.receipt : (pdf.acquisition.receipt !== null
+        || path.basename(metadata.absolutePath) !== 'metadata.json' || path.basename(pdf.absolutePath) !== 'pdf.pdf')) {
+        fail('逐篇会议来源文件名或凭证不一致');
+    }
+    return value;
+}
+
 function assertManifest(value) {
+    return withLedgerReplay(() => validateManifestMembers(value));
+}
+function validateManifestMembers(value) {
     if (!plain(value) || !protocols.hasValidHeader(value, CONTRACT) || !Array.isArray(value.records)
         || !plain(value.summary) || !SHA_RE.test(String(value.manifestSha256 || ''))) fail('local source manifest has an invalid envelope');
     const body = clone(value); delete body.manifestSha256;
@@ -910,7 +997,7 @@ function writeManifest({ root, outputName, manifest }) {
     return { filename, status, manifestSha256: normalized.manifestSha256, summary: clone(normalized.summary) };
 }
 
-module.exports = { CONTRACT, ICML_POSTER_SOURCE_SET, ICML_POSTER_PROVENANCE,
+module.exports = { withLedgerReplay, modernMetadataRecord, CONTRACT, ICML_POSTER_SOURCE_SET, ICML_POSTER_PROVENANCE,
     MODERN_CONFERENCE_SOURCES_PROVENANCE, MODERN_CONFERENCE_STAGING_PROVENANCE, MODERN_CONFERENCE_SOURCE_KIND,
     SAFE_JSON_NAME, HistoricalConferenceLocalSourcesError, stableHash, prettyBytes, externalIdFor, hashAvailablePdf,
     localSourceSets, posterManifestSources, modernConferenceManifestSources, validateAcquisition, validateSource,

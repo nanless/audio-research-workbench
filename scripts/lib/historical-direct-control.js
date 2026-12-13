@@ -315,7 +315,14 @@ function registrySnapshot({ registryFile, plan, currentRendererImplementationSha
             updatedAt: item.updatedAt || null, error: item.latestError ? runner.safeErrorText(item.latestError) : null }));
     const staleStaged = registry.entries.filter(item => item.status === 'staged'
         && item.staging?.pageStaging?.rendererImplementationSha256 !== currentRendererImplementationSha256);
+    const selectedStages = plan.selectedConferencePaperIds && registry.entries.filter(item => item.status === 'staged')
+        .map(({ paperId, runId, staging }) => ({ paperId, runId,
+            manifestSha256: staging?.pageStaging?.manifestSha256,
+            pageSetSha256: staging?.pageStaging?.pageSetSha256,
+            assetSetSha256: staging?.pageStaging?.assetSetSha256,
+            stagingBindingSha256: staging?.stagingBindingSha256 }));
     return { present: true, registryFile, replayedCount, fileSha256: loaded.fileSha256, registrySha256: registry.registrySha256,
+        ...(selectedStages ? { selectedStageSetSha256: stableHash(selectedStages) } : {}),
         counts, currentRendererImplementationSha256,
         currentStagedCount: (counts.staged || 0) - staleStaged.length,
         staleStagedCount: staleStaged.length,
@@ -324,6 +331,7 @@ function registrySnapshot({ registryFile, plan, currentRendererImplementationSha
 }
 
 function expectedCohorts(plan) {
+    if (plan.selectedConferencePaperIds) return { daily: [], conference: [] };
     const daily = [...new Set(plan.projectedPages.filter(page => page.scope.type === 'daily').map(page => page.scope.key))].sort();
     const conference = [...new Set(plan.projectedPages.filter(page => page.scope.type === 'conference').map(page => page.scope.key))].sort();
     return { daily, conference };
@@ -341,6 +349,9 @@ function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [] } = {}) 
             const filename = path.join(runRoot, entry.name);
             try {
                 const loaded = conferencePageMappingsApi.readStableJson(filename, '历史汇总的状态输入记录'); const value = loaded.value;
+                if (plan.selectedConferencePaperIds && value?.source?.planSha256 === plan.planSha256) {
+                    fail('选篇会议计划不应产生任何日更、会议或任务汇总');
+                }
                 if (!codec.isContract(value?.contract, 'historical-direct-aggregate')
                     || value?.status !== 'complete' || value?.source?.planSha256 !== plan.planSha256) continue;
                 recordHeaderFor(value, 'historical-direct-aggregate');
@@ -382,6 +393,31 @@ function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [] } = {}) 
         unexpectedTaskKeys, errors };
 }
 
+// normalizeAggregateProjection 已核验原计划、保留摘要和投影自哈希。
+// 另核对逐页归属，防止相同的保留总数掩盖论文、路径或会议范围的变化。
+function selectedProjectionEvidence(plan, projection) {
+    const retained = projection.outOfScopeRetainedPages;
+    const paths = new Set(plan.projectedPages.map(page => page.pagePath));
+    const papers = new Map(plan.uncoveredFrozenPaperPages.map(page => [page.pageKey, page]));
+    if (projection.contract !== aggregateApi.SCOPED_PROJECTION_CONTRACT
+        || paths.size !== plan.selectedConferencePaperIds.length) fail('选篇投影的目标路径不唯一或范围无效');
+    for (const row of retained) {
+        if (paths.has(row.path)) fail('选篇投影的保留路径重复或与目标路径重叠');
+        paths.add(row.path);
+        if (row.kind !== 'paper') continue;
+        const page = papers.get(row.pageKey);
+        if (!page || page.pagePath !== row.path || page.pageContentSha256 !== row.previousContentSha256
+            || page.primaryUrl !== row.primaryUrl || page.scope.type !== row.scope.type || page.scope.key !== row.scope.key) {
+            fail('选篇投影的保留论文与原计划不一致');
+        }
+        papers.delete(row.pageKey);
+    }
+    if (papers.size) fail('选篇投影缺少原计划中的保留论文');
+    return { projectionSha256: projection.projectionSha256,
+        retainedPageSetSha256: stableHash(retained.map(row => ({ pageKey: row.pageKey, path: row.path,
+            baselineSha256: row.previousContentSha256, reason: row.reason }))) };
+}
+
 function taskSnapshot({ aggregateProjectionRoot, plan } = {}) {
     const matches = []; const projectionErrors = [];
     for (const entry of safeChildren(aggregateProjectionRoot).filter(item => item.isFile() && item.name.endsWith('.json'))) {
@@ -395,28 +431,33 @@ function taskSnapshot({ aggregateProjectionRoot, plan } = {}) {
             continue;
         }
         const value = loaded.value;
-        // 其他协议或计划不属于本次范围；已登记的本计划格式仍须完整核验。
-        if (!codec.isContract(value?.contract, 'historical-direct-aggregate-projection')
-            || value?.planSha256 !== plan.planSha256) continue;
-        let normalized;
-        try { normalized = aggregateApi.normalizeAggregateProjection(value, plan); }
-        catch (error) {
+        // 选篇只承认与该计划绑定的限域投影。全库仍沿用原协议集合。
+        if (value?.planSha256 !== plan.planSha256) continue;
+        if (!plan.selectedConferencePaperIds && !codec.isContract(value?.contract, 'historical-direct-aggregate-projection')) continue;
+        let normalized, selection;
+        try {
+            normalized = aggregateApi.normalizeAggregateProjection(value, plan);
+            if (plan.selectedConferencePaperIds) selection = selectedProjectionEvidence(plan, normalized);
+        } catch (error) {
             // 已声明属于本计划的汇总记录未通过检查时，必须报告损坏，不能显示成尚未准备好。
             projectionErrors.push({ filename, stage: 'normalize', error: String(error.message).slice(0, 500) });
             continue;
         }
-        matches.push({ filename, coverage: normalized.conferenceTaskCoverage || null,
+        matches.push({ filename, selection, coverage: normalized.conferenceTaskCoverage || null,
             pageCoverage: normalized.pageCoverage || null,
             expectedTaskKeys: normalized.conferenceTaskPages.map(page => `${page.conferenceKey}-${page.legacyTaskKey}`).sort(),
             projectionSha256: normalized.projectionSha256 });
     }
-    if (!matches.length) return { projectionPresent: false, projectionErrors, total: null, pending: null, publicationReady: false };
+    if (!matches.length || (plan.selectedConferencePaperIds && projectionErrors.some(e => e.stage === 'normalize'))) {
+        return { projectionPresent: false, projectionErrors, total: null, pending: null, publicationReady: false };
+    }
     const identities = new Set(matches.map(item => item.projectionSha256));
     if (identities.size !== 1) fail('同一历史重写计划有多份汇总页面对应记录，且 SHA 不同');
     const coverage = matches[0].coverage; const pageCoverage = matches[0].pageCoverage;
     return { projectionPresent: true, projectionErrors, total: coverage?.total ?? 0, pending: coverage?.pending ?? 0,
         publicationReady: coverage?.publicationReady === true, reason: coverage?.reason ?? null,
         expectedTaskKeys: matches[0].expectedTaskKeys, pageCoverage,
+        ...(matches[0].selection ? { selection: matches[0].selection } : {}),
         projectionFile: matches[0].filename };
 }
 
@@ -489,6 +530,46 @@ function sourceSnapshot({ sourceRoot, plan, generation = 1, verifySources = fals
             deepShaVerified: verifySources, durableSchedulerProgressAvailable: Boolean(progress) }, progressByRoute: byRoute };
 }
 
+// 发布状态仅返回计划摘要和保留页计数。按同一份已验证的发布计划复核实际文件集合。
+function matchesSelectedPublication(plan, tasks, execution, publication, saved) {
+    const proof = saved.authorityProof;
+    const matchesIds = ids => Array.isArray(ids) && ids.every(id => typeof id === 'string')
+        && stableHash([...ids].sort((a, b) => a.localeCompare(b)))
+        === stableHash(plan.selectedConferencePaperIds);
+    if (!tasks.selection || saved.planSha256 !== publication.publicationPlanSha256
+        || saved.publicationScope !== 'selected-sample' || proof.publicationScope !== saved.publicationScope
+        || !matchesIds(saved.selectedPaperIds) || !matchesIds(proof.selectedPaperIds)
+        || proof.plan?.planSha256 !== plan.planSha256 || proof.registry?.registrySha256 !== execution.registrySha256
+        || proof.projection?.projectionSha256 !== tasks.selection.projectionSha256
+        || saved.retainedPageSetSha256 !== tasks.selection.retainedPageSetSha256
+        || saved.retainedDisposition.pageCoverageSha256 !== stableHash(tasks.pageCoverage)
+        || !Array.isArray(proof.aggregates) || proof.aggregates.length !== 0
+        || !Array.isArray(proof.stages) || !matchesIds(proof.stages.map(stage => stage?.paperId))
+        || stableHash(proof.stages) !== proof.stageSetSha256 || proof.stageSetSha256 !== execution.selectedStageSetSha256
+        || !Array.isArray(proof.artifacts) || proof.artifacts.length !== saved.files.length
+        || stableHash(proof.artifacts) !== proof.artifactSetSha256) return false;
+    const targets = new Map(plan.projectedPages.map(page => [page.pagePath, page]));
+    const stages = new Map(proof.stages.map(stage => [stage.paperId, stage]));
+    if (plan.queue.some(item => stages.get(item.paperId)?.runId !== item.runId)) return false;
+    for (const [index, file] of saved.files.entries()) {
+        const artifact = proof.artifacts[index];
+        if (file.path !== artifact?.path || file.sha256 !== artifact.sha256
+            || !file.source || !artifact.source || !Array.isArray(file.producers) || !Array.isArray(artifact.producers)
+            || stableHash(file.source) !== stableHash(artifact.source)
+            || stableHash(file.producers) !== stableHash(artifact.producers)) return false;
+        if (!file.producers.length
+            || file.producers.some(p => p?.kind !== 'direct-page-staging'
+                || !stages.has(p.paperId) || stages.get(p.paperId).runId !== p.runId
+                || stages.get(p.paperId).manifestSha256 !== p.manifestSha256)) return false;
+        if (file.source?.kind === 'direct-page-asset' && !file.path.startsWith('content/posts/')) continue;
+        const page = targets.get(file.path);
+        if (!page || file.source?.kind !== 'direct-page-staging' || file.baselineSha256 !== page.pageContentSha256
+            || file.producers.length !== 1 || file.producers[0].paperId !== page.paperId) return false;
+        targets.delete(file.path);
+    }
+    return targets.size === 0;
+}
+
 function buildStatus({ planFile, generation = 1, registryRoot, aggregateRoot, aggregateProjectionRoot,
     sourceRoot, publicationRoot, publicationId = null, blogRepo = null, remoteName = 'origin', liveRemote = null,
     verifySources = false, observedAt = new Date().toISOString() } = {}, dependencies = {}) {
@@ -510,7 +591,9 @@ function buildStatus({ planFile, generation = 1, registryRoot, aggregateRoot, ag
     const coverage = plan.paperPageCoverage || { frozenPaperPages: null, projectedPaperPages: plan.projectedPages.length,
         uncoveredFrozenPaperPages: null, coverageComplete: false };
     const blockers = [];
-    if (coverage.coverageComplete !== true) blockers.push({ code: 'uncovered-paper-pages', count: coverage.uncoveredFrozenPaperPages });
+    if (coverage.coverageComplete !== true && !tasks.selection) {
+        blockers.push({ code: 'uncovered-paper-pages', count: coverage.uncoveredFrozenPaperPages });
+    }
     if (total && !sources.checkpoint.present) blockers.push({ code: 'source-checkpoint-missing', count: total });
     for (const status of ['pending', 'handoff', 'failed']) {
         const count = sources.checkpoint.counts[status] || 0;
@@ -567,6 +650,10 @@ function buildStatus({ planFile, generation = 1, registryRoot, aggregateRoot, ag
         } else if (rewritePlanSha256 !== plan.planSha256) {
             publication = { ...publication, complete: false, planMatchesHistory: false };
             blockers.push({ code: 'historical-publication-plan-mismatch' });
+        } else if (plan.selectedConferencePaperIds && !matchesSelectedPublication(plan, tasks, execution, publication,
+            require('./historical-direct-publication.js').loadPlan({ outputRoot: publicationRoot, publicationId }).plan)) {
+            publication = { ...publication, complete: false, planMatchesHistory: false };
+            blockers.push({ code: 'historical-publication-selection-mismatch' });
         } else {
             publication.planMatchesHistory = true;
             if (!publication.complete) blockers.push({ code: 'historical-publication-incomplete', phase: publication.phase });
@@ -579,6 +666,8 @@ function buildStatus({ planFile, generation = 1, registryRoot, aggregateRoot, ag
             : blockers.length ? 'awaiting-closeout' : 'complete';
     const complete = blockers.length === 0;
     return { ...codec.recordHeader(STATUS_CONTRACT, 'historical-direct-rewrite-status'), observedAt, plan: { filename: planFile,
+        ...(plan.selectedConferencePaperIds ? { selectedConferencePaperIds: plan.selectedConferencePaperIds,
+            selectedRetainedSha256: plan.selectedRetainedSha256 } : {}),
         fileSha256: loaded.fileSha256, planSha256: plan.planSha256, canonicalPapers: total,
         projectedPages: plan.projectedPages.length, coverage }, execution: { generation: generationNumber(generation),
         registryFile: paths.registryFile, pauseFile: paths.pauseFile, operationLockDirectory: paths.operationLockDirectory,

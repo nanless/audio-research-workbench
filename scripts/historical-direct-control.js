@@ -9,7 +9,7 @@ const conferencePageMappingsApi = require('./lib/historical-conference-page-proj
 const planApi = require('./lib/historical-direct-rewrite-plan.js');
 const control = require('./lib/historical-direct-control.js');
 
-const USAGE = 'status --plan ABSOLUTE.json [--generation N] [--watch-seconds N] [--verify-sources true] [--publication-id UUID] [--live-remote true|false] | pause|resume --plan ABSOLUTE.json --phase source|analysis [--generation N]';
+const USAGE = 'status --plan ABSOLUTE.json [--generation N] [--watch-seconds N] [--verify-sources true] [--publication-id UUID [--live-remote true|false]] | pause|resume --plan ABSOLUTE.json --phase source|analysis [--generation N]';
 function parseArgs(argv) {
     const [action, ...rest] = argv; const values = {};
     if (!['status', 'pause', 'resume'].includes(action) || rest.length < 2 || rest.length > 12 || rest.length % 2) {

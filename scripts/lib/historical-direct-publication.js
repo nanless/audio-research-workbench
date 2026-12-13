@@ -602,6 +602,11 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         if (typeof filename !== 'string' || !path.isAbsolute(filename)) fail(`${label} 必须是绝对文件路径`);
     }
     const planLoaded = strictJsonFile(planFile, '直接重写计划'); const plan = planApi.normalizePlan(planLoaded.value);
+    if (plan.selectedConferencePaperIds && (!Array.isArray(selectedPaperIds)
+        || stableHash(selectedPaperIds.slice().sort((a, b) => String(a).localeCompare(String(b))))
+            !== stableHash(plan.selectedConferencePaperIds))) {
+        fail('选篇会议计划必须显式按原论文范围发布，不能转为全历史发布');
+    }
     const registryLoaded = strictJsonFile(registryFile, '直接重写登记表');
     const registryBase = runnerApi.normalizeRegistry(registryLoaded.value, plan);
     const registryReplayed = typeof runnerApi.replayRegistryJournal === 'function'
@@ -622,7 +627,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
     }
     const projectionLoaded = strictJsonFile(projectionFile, '直接重写汇总页面对应记录');
     const projection = aggregateApi.normalizeAggregateProjection(projectionLoaded.value, plan);
-    if (!sample && (projection.pageCoverage?.publicationReady !== true || projection.pageCoverage?.uncoveredPageKeys?.length !== 0
+    if ((!sample || plan.selectedConferencePaperIds) && (projection.pageCoverage?.publicationReady !== true || projection.pageCoverage?.uncoveredPageKeys?.length !== 0
         || projection.conferenceTaskCoverage?.publicationReady !== true)) {
         fail('汇总页面对应记录尚未满足完整页面发布条件');
     }
@@ -812,7 +817,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
             seenRetainedKeys.add(retained.pageKey);
             seenRetainedPaths.add(retained.path);
         }
-        if (!sample && (!Number.isSafeInteger(pageCoverage.outOfScopeRetainedPageCount)
+        if ((!sample || plan.selectedConferencePaperIds) && (!Number.isSafeInteger(pageCoverage.outOfScopeRetainedPageCount)
             || outOfScopeRetainedPages.length !== pageCoverage.outOfScopeRetainedPageCount
             || projection.retainedPages.length !== pageCoverage.retainedUnchangedPageCount
             || rewrittenPages.length + projection.retainedPages.length + outOfScopeRetainedPages.length !== pageCoverage.inventoryPageCount
