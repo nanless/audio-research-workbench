@@ -4,7 +4,7 @@ set -euo pipefail
 app_root="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$app_root/../.." && pwd)"
 cd "$repo_root"
-swift_suites=(ClientProtocols PublicProtocolEndpoints DesktopDetailsContract DesktopStore FavoriteCollections BackupCodec ReleaseBootstrap ReleaseEmptyLibrary PersonalWebDavSync NoteConflictMerger FullWebDavSync SyncedArchiveHistory CloudArchiveService CloudSessionCredentials CloudIntegrationReview DesktopStorage DesktopStorageDetail DesktopNativeDetails DesktopNative DesktopEvidenceReview DesktopProvenanceReview DesktopArchiveIdentity DesktopContextReview DesktopReaderLink ModelEvidenceExport DesktopAppDocsEvidence DesktopDiagnostics LibraryService NativeLibraryAccessibility WebsiteClassification LibraryCatalogPaging CatalogScheduling LibraryImageSources LibraryMathML PublishedSourceWarning PublishedAggregate AggregatePreload AggregateReadScope AggregateImageReadScope AggregatePresentation AggregateResources AggregateResourceTransport AggregateResourceBudget AggregateSystemPaths ReaderSourceNoticeSnapshot ZoteroService NativeTaskPresentation NativeAggregateTask AggregateReady NativeAggregateHost NativeTaskUsageAliases NativeTasksHostProtocol NativeTasksHostMain NativeTasksHostProgress NativeNotesHost NativeNotesHostMain NativeWorkspaceFocus NativeWorkspaceScroll NativeWorkspaceAttachment PodcastPlayerService LibraryFilters)
+swift_suites=(AggregateImageReadScope ClientProtocols PublicProtocolEndpoints DesktopDetailsContract DesktopStore FavoriteCollections BackupCodec ReleaseBootstrap ReleaseEmptyLibrary PersonalWebDavSync NoteConflictMerger FullWebDavSync SyncedArchiveHistory CloudArchiveService CloudSessionCredentials CloudIntegrationReview DesktopStorage DesktopStorageDetail DesktopNativeDetails DesktopNative DesktopEvidenceReview DesktopProvenanceReview DesktopArchiveIdentity DesktopContextReview DesktopReaderLink ModelEvidenceExport DesktopAppDocsEvidence DesktopDiagnostics LibraryService NativeLibraryAccessibility WebsiteClassification LibraryCatalogPaging CatalogScheduling LibraryImageSources LibraryMathML PublishedSourceWarning PublishedAggregate AggregatePreload AggregateReadScope AggregatePresentation AggregateResources AggregateResourceTransport AggregateResourceBudget AggregateSystemPaths ReaderSourceNoticeSnapshot ZoteroService NativeTaskPresentation NativeAggregateTask AggregateReady NativeAggregateHost NativeTaskUsageAliases NativeTasksHostProtocol NativeTasksHostMain NativeTasksHostProgress NativeNotesHost NativeNotesHostMain NativeWorkspaceFocus NativeWorkspaceScroll NativeWorkspaceAttachment PodcastPlayerService LibraryFilters)
 cjs_suites=(ModelService)
 # 清单是手写的：Tests/ 下每个 *Tests.swift 都必须接入，否则新增套件会静默漏跑。
 # ModelServiceTests 由 ModelWorker.test.cjs 显式编译并 spawn，因此只登记为 CJS 例外。
@@ -12,7 +12,7 @@ shopt -s nullglob
 suite_total=0
 for suite_file in "$app_root"/Tests/*Tests.swift; do
   suite_total=$((suite_total + 1))
-  suite_name="$(basename "$suite_file")"
+  suite_name="${suite_file##*/}"
   suite_name="${suite_name%Tests.swift}"
   suite_known=0
   for known in "${swift_suites[@]}" "${cjs_suites[@]}"; do
@@ -60,7 +60,7 @@ escape_ere() {
 }
 shopt -s nullglob
 for cjs_file in "$app_root"/Tests/*.test.cjs; do
-  cjs_name="$(basename "$cjs_file")"
+  cjs_name="${cjs_file##*/}"
   escaped_name="$(escape_ere "$cjs_name")"
   if grep -Eq "^[[:space:]]*([A-Z0-9_]+=([^[:space:]\"']+|\"[^\"]*\"|'[^']*')[[:space:]]+)*(node|bash)[[:space:]].*Tests/${escaped_name}([\"'[:space:]]|$)" <<< "$active_test_sh"; then
     continue
@@ -75,7 +75,7 @@ for cjs_file in "$app_root"/Tests/*.test.cjs; do
   fi
 done
 for py_file in "$app_root"/Tests/*.test.py; do
-  py_name="$(basename "$py_file")"
+  py_name="${py_file##*/}"
   escaped_name="$(escape_ere "$py_name")"
   if ! grep -Eq "^[[:space:]]*([A-Z0-9_]+=([^[:space:]\"']+|\"[^\"]*\"|'[^']*')[[:space:]]+)*(node|bash)[[:space:]].*Tests/${escaped_name}([\"'[:space:]]|$)" <<< "$active_test_sh"; then
     echo "Python 测试未接入：Tests/${py_name} 未在 $app_root/test.sh 中调用。" >&2
@@ -92,10 +92,15 @@ done
 bash "$repo_root/scripts/python-runtime.sh" "$repo_root/apps/generate-client-protocols.py" --check
 test_work="$(mktemp -d "${TMPDIR:-/tmp}/paperdigest-tests.XXXXXX")"
 compile_pids=()
+image_pid=""
 active_mac_suite=""
 cleanup_test_work() {
   if [[ -n "$active_mac_suite" ]]; then
     printf 'MAC_SUITE %s failed\n' "$active_mac_suite"
+  fi
+  if [[ -n "$image_pid" ]]; then
+    kill "$image_pid" 2>/dev/null || true
+    wait "$image_pid" 2>/dev/null || true
   fi
   if [[ "${#compile_pids[@]}" -gt 0 ]]; then
     for pid in "${compile_pids[@]}"; do
@@ -106,6 +111,8 @@ cleanup_test_work() {
   rm -rf "$test_work"
 }
 trap cleanup_test_work EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$test_work/Sources" "$test_work/Modules" "$test_work/Tests"
 cp "$app_root"/Sources/*.swift "$test_work/Sources/"
 sources=("$test_work"/Sources/*.swift)
@@ -118,11 +125,27 @@ if [[ "$suite_total" -ne 62 || "${#swift_suites[@]}" -ne 61 || "${#cjs_suites[@]
   exit 1
 fi
 echo "套件覆盖预检通过：Tests/*Tests.swift 共 ${suite_total} 个，Swift 循环 ${#swift_suites[@]} 个，CJS 例外 ${#cjs_suites[@]} 个；开始预编译共享核心测试模块。"
-xcrun swiftc -module-name PaperDigestTestableHost -enable-testing -parse-as-library -D PAPER_DIGEST_TESTS \
+TMPDIR="$test_work/" xcrun swiftc -j 4 -module-name PaperDigestTestableHost -enable-testing -parse-as-library -D PAPER_DIGEST_TESTS \
   -emit-module -emit-module-path "$test_work/Modules/PaperDigestTestableHost.swiftmodule" \
   -emit-library -static "${sources[@]}" -o "$test_work/libPaperDigestTestableHost.a"
 echo "共享核心测试模块编译完成，开始并行链接 ${#swift_suites[@]} 个测试可执行文件…"
 escaped_app_root="$(/usr/bin/python3 -c 'import sys; b, q = chr(92), chr(34); m = {b: b+b, q: b+q, chr(10): b+"n", chr(13): b+"r", chr(9): b+"t"}; print("".join(m.get(c, b+"u{"+format(ord(c), "x")+"}" if ord(c) < 32 or ord(c) == 127 else c) for c in sys.argv[1]))' "$app_root")"
+# macOS 自带 Bash 3.2 没有 wait -n。只用 kill -0 找到已退出的进程，
+# 每个退出码都由 wait 读取。链接完成一个就补一个，最多同时运行 8 个。
+wait_for_link_slot() {
+  local pid
+  while [[ ${#compile_pids[@]} -ge 8 ]]; do
+    for pid in "${compile_pids[@]}"; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid"
+        unset 'compile_pids[pid]'
+      fi
+    done
+    if [[ ${#compile_pids[@]} -ge 8 ]]; then sleep 0.1; fi
+  done
+}
+# 大图文套件只使用合成夹具，链接后即可在独立目录运行。涉及桌面的套件仍串行。
+image_suite=AggregateImageReadScope
 for suite in "${swift_suites[@]}"; do
   suite_source="$app_root/Tests/${suite}Tests.swift"
   wrapper_source="$test_work/Tests/${suite}TestsWrapper.swift"
@@ -134,12 +157,18 @@ for suite in "${swift_suites[@]}"; do
   xcrun swiftc -parse-as-library -D PAPER_DIGEST_TESTS \
     -I "$test_work/Modules" -L "$test_work" -lPaperDigestTestableHost -Xlinker -ObjC \
     "$wrapper_source" -o "$test_work/$suite" &
-  compile_pids+=("$!")
-  if [[ "${#compile_pids[@]}" -ge 8 ]]; then
-    for pid in "${compile_pids[@]}"; do
-      wait "$pid"
-    done
-    compile_pids=()
+  link_pid=$!
+  compile_pids[$link_pid]=$link_pid
+  if [[ "$suite" == "$image_suite" ]]; then
+    wait "$link_pid"
+    unset 'compile_pids[link_pid]'
+    mkdir "$test_work/image-home" "$test_work/image-tmp"
+    echo "正在核验 ${suite}（独立后台进程）"
+    HOME="$test_work/image-home" CFFIXED_USER_HOME="$test_work/image-home" TMPDIR="$test_work/image-tmp/" \
+      "$test_work/$suite" >"$test_work/image.log" 2>&1 &
+    image_pid=$!
+  else
+    wait_for_link_slot
   fi
 done
 if [[ "${#compile_pids[@]}" -gt 0 ]]; then
@@ -148,8 +177,9 @@ if [[ "${#compile_pids[@]}" -gt 0 ]]; then
   done
   compile_pids=()
 fi
-echo "全部 ${#swift_suites[@]} 个 Swift 测试可执行文件链接完成，开始逐套件隔离核验。"
+echo "全部 ${#swift_suites[@]} 个 Swift 测试可执行文件链接完成，开始串行核验其余套件。"
 for suite in "${swift_suites[@]}"; do
+  if [[ "$suite" == "$image_suite" ]]; then continue; fi
   active_mac_suite="$suite"
   skipped_before=$swift_skipped
   echo "正在核验 ${suite}（隔离临时资料，不访问用户文库或付费服务）"
@@ -181,6 +211,16 @@ for suite in "${swift_suites[@]}"; do
   fi
   active_mac_suite=""
 done
+active_mac_suite="$image_suite"
+status=0
+wait "$image_pid" || status=$?
+image_pid=""
+cat "$test_work/image.log"
+if [[ $status -ne 0 ]]; then exit "$status"; fi
+swift_executed=$((swift_executed + 1))
+printf 'MAC_SUITE %s passed\n' "$image_suite"
+active_mac_suite=""
+
 node --test "$app_root/Tests/DesktopProtocolReview.test.cjs" "$repo_root/tests/llm-declared-protocol.test.js"
 node "$app_root/Tests/LibraryPDFRevalidation.test.cjs"
 # ModelServiceTests 不在上面的 swiftc 套件循环里：它需要真实回环 HTTP，由这个 CJS 壳
