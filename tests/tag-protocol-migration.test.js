@@ -90,3 +90,43 @@ test('same stable catalog name replays the exact registered fingerprint rather t
     assert.throws(()=>reader.registryData({...original,schemaFingerprint:'0'.repeat(64)}));
     assert.deepEqual(original,catalog.registryData(catalog.loadTagCatalog()),'original dictionary remains unchanged');
 });
+
+test('Reader 失败后恢复标签时保留已绑定贡献证据、阶段声明与检查点', () => {
+    const deep = require('../scripts/deep-analyzer');
+    for (const status of ['not_needed', 'complete']) {
+        const manifest = deep.createAnalysisRecoveryManifest({});
+        manifest.contracts = { tagSelectionRecord: records.tagStageRecordDeclaration() };
+        manifest.stages = {
+            tagSelection: { status, contributionEvidence: { sourceSha256: 'a'.repeat(64), findings: [] } },
+            coreSummaryRepair: { status: 'not_needed' },
+            apiReaderArticle: { status: 'invalid_output', error: '正文长度不足' }
+        };
+        const paper = { analysisManifest: manifest, analysisCheckpoint: '正文',
+            analysisStageCheckpoints: { tagSelection: '标签检查点', coreSummaryRepair: '正文' } };
+        const before = structuredClone(paper);
+        const restored = deep.createAnalysisRecoveryManifest(paper);
+        assert.deepEqual(restored.stages, before.analysisManifest.stages);
+        assert.deepEqual(restored.contracts, before.analysisManifest.contracts);
+        assert.deepEqual(paper.analysisStageCheckpoints, before.analysisStageCheckpoints);
+        assert.equal(deep.isRecoveryStageComplete(restored, 'tagSelection'), true);
+        assert.equal(deep.isRecoveryStageComplete(restored, 'apiReaderArticle'), false);
+    }
+});
+
+test('恢复不得补造标签声明、迁移旧证据或容忍当前终态证据缺失', () => {
+    const deep = require('../scripts/deep-analyzer');
+    const manifest = deep.createAnalysisRecoveryManifest({});
+    const stage = { status: 'not_needed', contributionEvidence: { sourceSha256: 'a'.repeat(64), findings: [] } };
+    manifest.stages = { tagSelection: stage };
+    const recover = () => deep.createAnalysisRecoveryManifest({ analysisManifest: manifest });
+    for (const contracts of [{}, { tagSelectionRecord: records.surfaceOnlyTagStageDeclaration() },
+        { tagSelectionRecord: 'paper-tag-stage-record-v2' }]) {
+        manifest.contracts = contracts;
+        assert.throws(recover, /旧标签阶段不能附带未绑定的贡献证据/);
+    }
+    manifest.contracts = { tagSelectionRecord: records.tagStageRecordDeclaration() };
+    delete stage.contributionEvidence;
+    assert.throws(recover, /贡献证据缺失或无效/);
+    manifest.contracts.tagSelectionRecord = records.surfaceOnlyTagStageDeclaration();
+    assert.deepEqual(recover().contracts, manifest.contracts);
+});

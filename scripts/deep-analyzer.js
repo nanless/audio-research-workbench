@@ -9426,8 +9426,9 @@ function createAnalysisRecoveryManifest(paper) {
         : {};
     const tagRecord = readTagStageRecord(existing, paper?.analysisStageCheckpoints);
     const savedStageKey = stage => stage === 'tagSelection' ? tagRecord.stageKey : stage;
+    // 标签贡献证据的绑定范围由原清单的 contracts.tagSelectionRecord 声明，不能只传 stages。
     const failedStages = RECOVERY_STAGE_ORDER.filter(stage => (
-        stages[savedStageKey(stage)] && !isRecoveryStageComplete({ stages }, stage)
+        stages[savedStageKey(stage)] && !isRecoveryStageComplete(existing, stage)
     ));
     for (const failedStage of failedStages) {
         for (const stage of recoveryInvalidationClosure(failedStage).filter(item => item !== failedStage)) {
