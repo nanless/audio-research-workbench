@@ -11447,9 +11447,65 @@ def _review_single_paper(args):
         return (expected_path, title, 0, blocking_count, 0, lines, 'content',
                 page_artifact['sha256'], blocking_details)
 
-    # 2. LLM 文本审查
-    with review_trace.collect() as text_trace, review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
-        llm_passed, llm_issues, llm_fixed_content = llm_review_post(content, title, required=require_llm, paper=paper)
+    # 2 & 3. LLM 文本审查 ∥ 多模态图片审查（只读不可变字节，各自使用独立 review_trace 与 text/image 单元检查点，
+    # 仍共享进程级全局 LLM 并发闸门；仅在存在图片时双路并行以缩短单页总墙钟）。
+    clean_passed_images = {}
+    has_review_images = bool(parse_markdown_images(content))
+    paper_run_id = _paper_fresh_run_id(paper)
+
+    def _run_paper_text_review():
+        with review_trace.collect() as local_text_trace, review_unit_cache(
+            date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=paper_run_id
+        ):
+            passed, review_issues, fixed_out = llm_review_post(
+                content, title, required=require_llm, paper=paper
+            )
+        return passed, review_issues, fixed_out, local_text_trace
+
+    def _run_paper_image_review():
+        with review_trace.collect() as local_image_trace, review_unit_cache(
+            date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=paper_run_id
+        ):
+            # 单页内图片默认串行，实测每页约 3.9 张、每张 p50 14.3 秒，是论文页审查
+            # 的主要耗时。论文页之间已按 PD_BLOG_REVIEW_CONCURRENCY 并行，这里只把
+            # 单页内图片提到 2 路，避免页面并发 × 图片并发叠乘后撞限流。
+            img_kwargs = {'required': require_llm, 'paper': paper, 'image_concurrency': 2}
+            if 'passed_image_registry' in inspect.signature(multimodal_review_images).parameters:
+                img_kwargs['passed_image_registry'] = clean_passed_images
+            passed, review_issues = multimodal_review_images(content, title, **img_kwargs)
+        return passed, review_issues, local_image_trace
+
+    if has_review_images:
+        import contextvars as _contextvars
+        text_ctx = _contextvars.copy_context()
+        image_ctx = _contextvars.copy_context()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as page_pair_pool:
+            text_future = page_pair_pool.submit(text_ctx.run, _run_paper_text_review)
+            image_future = page_pair_pool.submit(image_ctx.run, _run_paper_image_review)
+            text_exc = None
+            image_exc = None
+            try:
+                llm_passed, llm_issues, llm_fixed_content, text_trace = text_future.result()
+            except BaseException as exc:
+                text_exc = exc
+            try:
+                img_passed, img_issues, image_trace = image_future.result()
+            except BaseException as exc:
+                image_exc = exc
+            if text_exc is not None or image_exc is not None:
+                if text_exc is not None and not isinstance(text_exc, Exception):
+                    raise text_exc
+                if image_exc is not None and not isinstance(image_exc, Exception):
+                    raise image_exc
+                if getattr(text_exc, 'scope', None) == 'run':
+                    raise text_exc
+                if getattr(image_exc, 'scope', None) == 'run':
+                    raise image_exc
+                raise (text_exc or image_exc)
+    else:
+        llm_passed, llm_issues, llm_fixed_content, text_trace = _run_paper_text_review()
+        img_passed, img_issues, image_trace = _run_paper_image_review()
+
     if llm_passed is False and count_blocking_review_issues(llm_issues) == 0:
         llm_issues = list(llm_issues or []) + [{
             'severity': 'error',
@@ -11473,16 +11529,6 @@ def _review_single_paper(args):
         blocking_details.extend(issue for issue in llm_issues if is_blocking_review_issue(issue))
         advisory_count += len(llm_issues) - llm_blocking
 
-    # 3. 多模态图片审查
-    clean_passed_images = {}
-    with review_trace.collect() as image_trace, review_unit_cache(date_str, paper_file, required=require_llm, paper_id=arxiv_id, run_id=_paper_fresh_run_id(paper)):
-        # 单页内图片默认串行，实测每页约 3.9 张、每张 p50 14.3 秒，是论文页审查
-        # 的主要耗时。论文页之间已按 PD_BLOG_REVIEW_CONCURRENCY 并行，这里只把
-        # 单页内图片提到 2 路，避免页面并发 × 图片并发叠乘后撞限流。
-        img_kwargs = {'required': require_llm, 'paper': paper, 'image_concurrency': 2}
-        if 'passed_image_registry' in inspect.signature(multimodal_review_images).parameters:
-            img_kwargs['passed_image_registry'] = clean_passed_images
-        img_passed, img_issues = multimodal_review_images(content, title, **img_kwargs)
     if img_passed is False and count_blocking_review_issues(img_issues) == 0:
         img_issues = list(img_issues or []) + [{
             'severity': 'error',

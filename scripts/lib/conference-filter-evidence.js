@@ -1839,20 +1839,35 @@ async function prepareEvidenceConcurrent(options = {}) {
             const pending = state.members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
                 .slice(0, processLimit);
             let processed = 0;
-            for (let start = 0; start < pending.length; start += concurrency) {
-                signal?.throwIfAborted();
-                const group = pending.slice(start, start + concurrency);
-                const results = await Promise.allSettled(group.map(async index =>
-                    processMember({ runRoot, state, member: state.members[index], snapshot, discoveryHandle, extract, loadExtraction, now })));
-                for (const [index, result] of results.entries()) {
-                    if (result.status === 'fulfilled') {
-                        state = saveProcessedMember(state, state.members[group[index]], result.value, stateFile, now);
+            // 滑动窗口 worker 池：任一 PDF 抽取完成后立即拉取下一篇，避免固定批次栅栏的尾部空转。
+            // Node 单线程事件循环保证 saveProcessedMember 串行落盘；首条失败立即停止派发新任务并等待在途收尾后抛出。
+            let cursor = 0;
+            let firstError = null;
+            const workerCount = Math.min(Math.max(1, concurrency), pending.length);
+            const runWorker = async () => {
+                while (!firstError) {
+                    if (signal?.aborted) {
+                        firstError = signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+                        return;
+                    }
+                    const nextPos = cursor++;
+                    if (nextPos >= pending.length) return;
+                    const memberIndex = pending[nextPos];
+                    try {
+                        const value = await processMember({
+                            runRoot, state, member: state.members[memberIndex],
+                            snapshot, discoveryHandle, extract, loadExtraction, now
+                        });
+                        state = saveProcessedMember(state, state.members[memberIndex], value, stateFile, now);
                         processed += 1;
+                    } catch (error) {
+                        if (!firstError) firstError = error;
+                        return;
                     }
                 }
-                const failed = results.find(result => result.status === 'rejected');
-                if (failed) throw failed.reason;
-            }
+            };
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+            if (firstError) throw firstError;
             const result = evidenceRunResult(runRoot, state, processed);
             signal?.throwIfAborted();
             return result;

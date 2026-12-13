@@ -712,6 +712,8 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
                 shared_checkpoint_root=None, chunk_concurrency=1,
                 cache_hit_proofs=None, cache_proofs_lock=None,
                 attempt_index=None, attempt_index_lock=None):
+    if attempt_index is not None and attempt_index_lock is None:
+        attempt_index_lock = threading.Lock()
     relative = page['path']
     rel_path = Path(relative)
     if rel_path.is_absolute() or '..' in rel_path.parts or not rel_path.parts:
@@ -871,14 +873,15 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
         if is_summary and len(chunks) > 1 and int(chunk_concurrency) > 1
         else 1
     )
-    if effective_chunk_workers > 1:
-        chunk_results = run_bounded_llm_tasks(
-            list(enumerate(chunks)),
-            review_one_chunk,
-            effective_chunk_workers,
-        )
-    else:
-        chunk_results = [review_one_chunk((index, chunk)) for index, chunk in enumerate(chunks)]
+
+    def _run_all_text_chunks():
+        if effective_chunk_workers > 1:
+            return run_bounded_llm_tasks(
+                list(enumerate(chunks)),
+                review_one_chunk,
+                effective_chunk_workers,
+            )
+        return [review_one_chunk((index, chunk)) for index, chunk in enumerate(chunks)]
 
     image_matches = module.parse_markdown_images(content)
     # 审查器拿到的是全文，不只是图片链接。周围说法变了，
@@ -928,15 +931,47 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
             return _call_with_transient_ssl_retry(invoke)
 
         restored_from_img_cp = {}
-        image_result = checkpoint(
-            checkpoint_root, relative, 'images', 0, image_input_sha, protocol,
-            run_image_review,
-            shared_checkpoint_root=shared_checkpoint_root,
-            attempt_index=attempt_index,
-            attempt_index_lock=attempt_index_lock,
-            clean_images_out=restored_from_img_cp,
-            clean_images_in=captured_clean_images,
-        )
+
+        def _run_image_checkpoint():
+            return checkpoint(
+                checkpoint_root, relative, 'images', 0, image_input_sha, protocol,
+                run_image_review,
+                shared_checkpoint_root=shared_checkpoint_root,
+                attempt_index=attempt_index,
+                attempt_index_lock=attempt_index_lock,
+                clean_images_out=restored_from_img_cp,
+                clean_images_in=captured_clean_images,
+            )
+
+        # 文本审查与多模态图片审查均只读不可变字节且检查点路径按 kind ('text' vs 'images') 隔离，
+        # 共享全局 LLM 并发闸门并行执行可显著缩短单页墙钟。
+        import contextvars as _contextvars
+        text_ctx = _contextvars.copy_context()
+        image_ctx = _contextvars.copy_context()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as page_pair_pool:
+            text_future = page_pair_pool.submit(text_ctx.run, _run_all_text_chunks)
+            image_future = page_pair_pool.submit(image_ctx.run, _run_image_checkpoint)
+            text_exc = None
+            image_exc = None
+            try:
+                chunk_results = text_future.result()
+            except BaseException as exc:
+                text_exc = exc
+            try:
+                image_result = image_future.result()
+            except BaseException as exc:
+                image_exc = exc
+            if text_exc is not None or image_exc is not None:
+                if text_exc is not None and not isinstance(text_exc, Exception):
+                    raise text_exc
+                if image_exc is not None and not isinstance(image_exc, Exception):
+                    raise image_exc
+                if getattr(text_exc, 'scope', None) == 'run':
+                    raise text_exc
+                if getattr(image_exc, 'scope', None) == 'run':
+                    raise image_exc
+                raise (text_exc or image_exc)
+
         if not is_summary and image_result.get('passed') is True and not image_result.get('issues'):
             page_clean_images = _sanitize_clean_passed_images(captured_clean_images or restored_from_img_cp)
             if page_clean_images and zero_warning_paper_images is not None:
@@ -946,6 +981,7 @@ def review_page(module, page, staged_repo, checkpoint_root, protocol, *,
                 else:
                     zero_warning_paper_images.update(page_clean_images)
     else:
+        chunk_results = _run_all_text_chunks()
         image_result = {'passed': True, 'issues': []}
     issues = [issue for result in [*chunk_results, image_result]
               for issue in result.get('issues', [])]

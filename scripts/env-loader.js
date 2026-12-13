@@ -25,7 +25,7 @@ const PROJECT_ENV_KEYS = new Set([
 const CHILD_ENV_PASSTHROUGH_KEYS = Object.freeze([
     'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP',
     'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'SYSTEMROOT', 'WINDIR', 'PATHEXT',
-    'COMSPEC'
+    'COMSPEC', 'PD_PYTHON_RUNTIME_VERIFIED_BIN'
 ]);
 
 const VCS_CHILD_ENV_KEYS = Object.freeze(['SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GPG_TTY']);

@@ -2444,9 +2444,29 @@ async function analyzeBatchInternal(papers, options = {}) {
     const repeatedIds = new Set(ids.filter((id, index) => ids.indexOf(id) !== index));
     let roundResult;
     try {
+        const defaultPaperWeight = paper => {
+            if (!paper || typeof paper !== 'object') return 0;
+            const candidates = [
+                paper.fullTextChars,
+                paper.usedTextChars,
+                paper.sourceTextBytes,
+                paper.sourceBytes,
+                paper.pdfBytes,
+                typeof paper.fullText === 'string' ? paper.fullText.length : 0,
+                typeof paper.sourceText === 'string' ? paper.sourceText.length : 0,
+                typeof paper.abstract === 'string' ? paper.abstract.length : 0
+            ];
+            for (const value of candidates) {
+                if (Number.isFinite(value) && value > 0) return value;
+            }
+            return 0;
+        };
         roundResult = await runFailureRounds(papers, {
             concurrency, maxRounds,
             getProgressKey: options.getProgressKey,
+            getItemWeight: typeof options.getItemWeight === 'function'
+                ? options.getItemWeight
+                : (options.lptScheduling === false ? null : defaultPaperWeight),
             // Alias rows still share the canonical paper lock and locked latest-state read.
             getItemId: (_paper, index) => repeatedIds.has(ids[index]) ? `${ids[index]}#${index}` : ids[index],
             manualHandoffMaxItems: options.manualHandoffMaxItems ?? ANALYSIS_CONFIG.manualHandoffMaxItems,

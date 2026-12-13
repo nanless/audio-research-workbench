@@ -613,15 +613,25 @@ async function checkedPublicationPage(page, expected, marker, options) {
     });
     if (!response.identityCheck || response.status !== 200) return { ...response, fullTitleOk: false };
     const { identityCheck, ...result } = response;
-    const attachments = [];
-    for (const item of expected.attachments || []) {
-        const file = await fetchPage(item.url, {
-            ...options,
-            checkResponse: body => ({ sha256: crypto.createHash('sha256').update(body).digest('hex') })
-        });
-        const ok = file.status === 200 && (!file.finalUrl || file.finalUrl === item.url)
-            && file.identityCheck?.sha256 === item.sha256;
-        attachments.push({ name: item.name, expectedSha256: item.sha256, sha256: file.identityCheck?.sha256, ok });
+    const expectedAttachments = Array.isArray(expected.attachments) ? expected.attachments : [];
+    const attachments = new Array(expectedAttachments.length);
+    if (expectedAttachments.length > 0) {
+        const attachWorkers = Math.min(4, expectedAttachments.length);
+        let attachCursor = 0;
+        await Promise.all(Array.from({ length: attachWorkers }, async () => {
+            while (true) {
+                const idx = attachCursor++;
+                if (idx >= expectedAttachments.length) return;
+                const item = expectedAttachments[idx];
+                const file = await fetchPage(item.url, {
+                    ...options,
+                    checkResponse: body => ({ sha256: crypto.createHash('sha256').update(body).digest('hex') })
+                });
+                const ok = file.status === 200 && (!file.finalUrl || file.finalUrl === item.url)
+                    && file.identityCheck?.sha256 === item.sha256;
+                attachments[idx] = { name: item.name, expectedSha256: item.sha256, sha256: file.identityCheck?.sha256, ok };
+            }
+        }));
     }
     return { ...result, ...identityCheck, ...(attachments.length ? { attachmentsRequired: true, attachments } : {}) };
 }
@@ -1232,18 +1242,29 @@ function validateReceiptBinding({ receipt, manifestSha256, deployOid } = {}) {
 
 async function waitForDeploy(oid, options = {}) {
     const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
-    const intervalMs = Number.isFinite(options.pollIntervalMs) ? options.pollIntervalMs : 10000;
+    const fixedIntervalMs = Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs >= 0
+        ? options.pollIntervalMs
+        : null;
     const waitMs = Number.isFinite(options.waitSeconds) ? options.waitSeconds * 1000 : DEFAULT_WAIT_SECONDS * 1000;
-    const deadline = Date.now() + waitMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + waitMs;
     const shouldKeepPolling = current => {
         if (!current || current.ambiguous) return false;
         if (!current.available) return current.permanentUnavailable !== true;
         return current.status !== 'completed';
     };
+    const nextPollIntervalMs = current => {
+        if (fixedIntervalMs !== null) return fixedIntervalMs;
+        // 自适应轮询：排队初期 12s，进入构建后 6s，超过 60s 临近收尾缩至 4s，减少无谓 gh 查询并更快检出上线。
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs >= 60_000) return 4000;
+        if (current?.status === 'in_progress') return 6000;
+        return 12000;
+    };
     let deploy = deployStatus(oid, options);
     const snapshots = [deploy];
     while (Date.now() < deadline && shouldKeepPolling(deploy)) {
-        await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+        await sleep(Math.min(nextPollIntervalMs(deploy), Math.max(0, deadline - Date.now())));
         deploy = deployStatus(oid, options);
         snapshots.push(deploy);
     }
@@ -1279,7 +1300,7 @@ function parseVerifyArgs(argv = []) {
         wait: false,
         autoDeploy: false,
         waitSeconds: DEFAULT_WAIT_SECONDS,
-        pollIntervalMs: 10000,
+        pollIntervalMs: null,
         workflowSource: false,
         help: false
     };

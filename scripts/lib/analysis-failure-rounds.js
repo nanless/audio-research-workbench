@@ -65,11 +65,14 @@ async function runFailureRounds(items, options = {}) {
     if (!Array.isArray(items)) throw new TypeError('Failure rounds require an item array');
     const { runItem, concurrency = 3, maxRounds = 3, getItemId = (item, index) =>
         String(item?.paperId || item?.arxivId || item?.id || index).replace(/^(\d{4}\.\d{4,5})v\d+$/, '$1'),
-        getProgressKey = semanticAnalysisProgress, shouldStop = null, onRunStop = null,
+        getProgressKey = semanticAnalysisProgress, getItemWeight = null, shouldStop = null, onRunStop = null,
         onRoundStart = null, onRoundDone = null, roundDelayMs = 0,
         manualHandoffMaxItems = 5, manualHandoffMinRounds = 3, manualHandoffNoProgressRounds = 3 } = options;
     if (typeof runItem !== 'function' || typeof getItemId !== 'function' || typeof getProgressKey !== 'function') {
         throw new TypeError('Failure rounds require runItem and valid identity/progress functions');
+    }
+    if (getItemWeight !== null && typeof getItemWeight !== 'function') {
+        throw new TypeError('Failure rounds getItemWeight must be a function or null');
     }
     integer(concurrency, 'concurrency', 1, 1000);
     integer(maxRounds, 'maxRounds', 1, 10);
@@ -139,8 +142,18 @@ async function runFailureRounds(items, options = {}) {
     }
     for (let round = 1; round <= maxRounds && pending.length; round++) {
         if (await checkStop()) break;
-        const input = pending.slice(), attempted = [], startedAt = Date.now();
+        const input = pending.slice();
+        const attempted = [], startedAt = Date.now();
         try {
+            if (getItemWeight && input.length > 1) {
+                // LPT（最长预计耗时优先）调度：按权重降序派发，避免大 PDF 排在队尾拉长批次总墙钟；
+                // 同权重按原 index 稳定保序，outcomes 仍按原数组下标回填。
+                const weights = new Map(input.map(index => {
+                    const raw = Number(getItemWeight(items[index], index));
+                    return [index, Number.isFinite(raw) ? raw : 0];
+                }));
+                input.sort((a, b) => (weights.get(b) - weights.get(a)) || (a - b));
+            }
             if (onRoundStart) await onRoundStart({ round, maxRounds, indices: input.slice(), inputIds: input.map(index => ids[index]) });
         } catch (error) { halt(error); break; }
         let cursor = 0;
