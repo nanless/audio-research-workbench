@@ -43,6 +43,7 @@
     "blog:manual-plan": "bash scripts/python-runtime.sh manual/scripts/assemble-manual-review-attestation.py --plan",
     "review:overrides": "node scripts/review-overrides-cli.js",
     "verify:web": "node scripts/verify-web.js",
+    "audit:pages-artifacts": "node scripts/workspace-role.js exec daily -- bash scripts/python-runtime.sh -B scripts/pages_artifact.py",
     "publish:finish": "node scripts/publish-finish.js",
     "conference:acquire": "node scripts/workspace-role.js exec daily -- node scripts/official-conference-acquire.js",
     "conference:discover": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-discover.js",

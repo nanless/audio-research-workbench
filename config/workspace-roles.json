@@ -71,6 +71,7 @@
       ],
       "daily": [
         "generate-blog.py",
+        "pages_artifact.py",
         "review-blog.py",
         "push-blog.py",
         "publish-to-blog.py",

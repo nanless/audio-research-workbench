@@ -243,6 +243,22 @@ JSON 损坏、符号链接、路径逃逸或计划后文件变化会在删除前
 
   默认要求完整页面与部署证据：抽样不完整或部署未成功时标记 partial 并返回非零。省略 `--deploy` 时，默认从已绑定凭证选取发布提交。单独传 `--allow-partial` 可能跳过自动选取。需要等待时显式加 `--wait` 并确认有提交号。仅调整等待秒数不会启用等待。**诊断也会写入当天验收路径，可能替换完整记录。** 已有正式验收时，先用 `npm run digest:status -- --date YYYY-MM-DD` 查看，不用抽样覆盖它。`--allow-partial` 只放宽页面/抽样 partial 的退出判断；`--allow-degraded` 只放宽部署不可得或进行中的退出判断，不降低页面与凭证要求，也不把诊断记录升级为完整验收。
 
+### 还原最近两次 Pages 部署
+
+在工作台运行 `npm run -s audit:pages-artifacts`。命令通过已登录的 GitHub CLI 查询门户最近两次部署。它核对工作流文件、作业、环境、提交和产物身份，依次列出当前版与前版的运行编号、产物编号、大小和 SHA-256。遇到重跑、缺件、产物过期、部署失败或无法确认前版已停用时，先查明原因。不要用更早的成功构建补位。
+
+按输出中的两个产物编号下载原始 ZIP，各自以对应的运行编号命名。以下命令中的 `ARTIFACT`、`RUN` 分别代表一对产物编号和运行编号。下载目录和临时目录均须提前建好，临时目录须在仓库外。为两份 ZIP 和解包文件预留空间。
+
+```bash
+gh api --hostname github.com "repos/nanless/audio-research-portal/actions/artifacts/$ARTIFACT/zip" > "$ARCHIVES/$RUN.zip"
+# 两份 ZIP 都下载后执行一次
+npm run -s audit:pages-artifacts -- --archives "$ARCHIVES" --output "$TEMP_ROOT"
+```
+
+还原程序只在新建的私有子目录写入文件。它校验两份 ZIP 的长度和摘要，拒绝越界路径、链接和同名文件，核对客户端清单、快照及来源提交，最后再次查询部署与产物。成功后返回目录和核验结果。失败时清理本次创建的子目录。
+
+该结果用于离线复核。仍须在门户按 [前版核验说明](https://github.com/nanless/audio-research-portal/blob/main/docs/publishing.md) 校验详情分片、附件、标题、修订号和撤下记录。还原不会改写站点、切换 Pages 工作流或签发发布凭证。线上验收仍按上节执行。
+
 ### 解释疑似误报，不改正式结论
 
 - `npm run review:overrides -- --date DATE --file OVERRIDES.json [--receipt RECEIPT.json]`：只读核对误报解释，按页面 SHA 与逐字 claim 匹配，不修改失败文件或凭证，也不授予正式审查或发布资格。现行诊断报告的 `matched` 统计实际命中的解释条目，`matchedIssues` 与 `matches` 记录本次问题位置；`inputDeclaredOverridden` 单列原输入的旧标记，`sourceFailureSha256` 绑定原文件字节。严格退出码由 `currentMatchVerdict` 决定：仍有 error 或未完整解释的失败页退出 1，诊断无阻断退出 0，执行或参数错误退出 2。旧 `pendingBlockedFiles`、`overriddenFailedPages`、`wouldPass` 及 `legacyProjection` 保留旧投影，不能作为新退出依据。此变化会使只靠输入旧 `overridden` 标记的旧调用返回非零。`receiptCheck` 仅报告参考提交字段是否相等，`receiptContractVerified` 始终为 false；字段冲突退出 2，缺字段明确告警。失败文件显式日期冲突同样退出 2；旧文件缺日期时 `failureDateCheck` 明确未比对，`formalScopeVerified` 始终为 false。同一失败页中原有的 `overridden` 位置也须由本次匹配覆盖，不能用另一条新解释掩盖。`--json` 的正常诊断输出为单份 JSON，告警写入 stderr。

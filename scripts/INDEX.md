@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**553** 个运行时文件（顶层 Node 106 · 顶层 Python 120 · `lib/` 内部库 327）。
+总计：**555** 个运行时文件（顶层 Node 106 · 顶层 Python 122 · `lib/` 内部库 327）。
 
 ## 顶层 Node 入口与共享模块（106）
 
@@ -116,7 +116,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（120）
+## 顶层 Python 入口与共享模块（122）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -178,6 +178,8 @@
 | `manual_agent_policy.py` | 按外层记录的版本核对人工审查身份；旧身份只供读取原记录。 |
 | `markdown_hugo_gate.py` | 教程页面的 Markdown 格式与 Hugo 渲染检查。 |
 | `original_file_evidence.py` | Return registered original bytes; never execute code or grant source/completion authority. |
+| `pages_artifact.py` | 从 GitHub Pages 最近两次部署核对归档身份，在独立目录还原客户端回放所需的站点文件。 |
+| `pages_snapshot.py` | 核验 Pages 清单、快照原始字节及其中的文件描述符。分片和词表正文由客户端核验。 |
 | `paper_identity.py` | 跨运行时读取论文身份，保留原记录的格式和身份摘要。 |
 | `paper_reader_presentation.py` | Shared Reader presentation after each workflow authenticates its source records. |
 | `parse-arxiv-atom.py` | 严格解析抓取阶段的 Atom 响应，只向标准输出写入结构化 JSON。 |
