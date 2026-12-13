@@ -162,6 +162,10 @@ function collectWorkflowImplementationFiles({ root, entryFiles }) {
             || filename === 'scripts/lib/reader-tables' + '.js') {
             add('config/reader-tex-symbols.json', true);
         }
+        if (filename === 'scripts/git_publication_primitives' + '.py'
+            || filename === 'scripts/lib/git-publication-primitives' + '.js') {
+            add('config/portal-remote-aliases.json', true);
+        }
         if (filename === 'scripts/publish-to-blog' + '.py') {
             add('config/tag-display-policy.json', true);
             add('config/publish-image-exclusions.json', true);

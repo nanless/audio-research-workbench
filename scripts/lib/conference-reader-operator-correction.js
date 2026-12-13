@@ -1,7 +1,7 @@
 'use strict';
 // Explicit human edits are source-bound local operations, never model responses
 // or a new response/outer allowance. No API, network or canonical writer lives here.
-const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const fs = require('node:fs'), path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const { relocatePathWithinRoot, matchesRelocatedRepoPath } = require('./repo-rename-path');
@@ -31,36 +31,31 @@ const SINGLE_TABLE_APPEND = codec.contract('single-source-table-append');
 const HISTORICAL_NORMAL_TERMINAL = codec.contract('historical-normal-terminal');
 const PAID_RAW_JSON_SCHEMA = codec.contract('paid-raw-json-schema');
 const DECLARED_TABLE_RESTORATION = codec.contract('declared-table-placeholder-restoration');
-const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+const operatorCore = require('./reader-operator-correction-core');
+const sha = operatorCore.sha256Bytes;
 const hash = value => require('./reader-repair').hashDraft(value);
 const fail = message => { throw Object.assign(new Error('会议人工Reader修正拒绝：' + message), {
     code: 'CONFERENCE_READER_OPERATOR_INTEGRITY', category: 'integrity', scope: 'run', retryable: false }); };
 const clone = value => structuredClone(value);
-function freeze(value) { if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); } return value; }
-function sameStat(a, b) {
-    return ['dev','ino','size','mode','nlink','mtimeNs','ctimeNs'].every(key => a[key] === b[key]);
-}
+const freeze = operatorCore.deepFreeze;
+const sameStat = operatorCore.sameFileIdentity;
 function read(filename, json = true) {
-    const file = path.resolve(filename), named = fs.lstatSync(file, { bigint: true });
-    if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n || (named.mode & 0o777n) !== 0o600n
-        || named.size > 64n * 1024n * 1024n) fail('必须读取私有有界独立文件');
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-        const opened = fs.fstatSync(fd, { bigint: true });
-        if (!opened.isFile() || !sameStat(opened, named)) fail('文件打开身份变化');
-        const bytes = fs.readFileSync(fd), after = fs.fstatSync(fd, { bigint: true }), last = fs.lstatSync(file, { bigint: true });
-        if (!last.isFile() || last.isSymbolicLink() || !sameStat(opened, after) || !sameStat(after, last)
-            || BigInt(bytes.length) !== opened.size) fail('文件读取期间变化');
-        return { file, bytes, sha256: sha(bytes), ...(json ? { value: JSON.parse(bytes) } : {}) };
-    } finally { fs.closeSync(fd); }
+    return operatorCore.readBoundedPrivateFile(filename, {
+        maxBytes: 64 * 1024 * 1024,
+        parseJson: json,
+        verifyIdentity: true,
+        onError: fail,
+        invalidMessage: '必须读取私有有界独立文件',
+        changedMessage: '文件打开身份变化',
+        readChangedMessage: '文件读取期间变化'
+    });
 }
 function inside(file, root) {
-    if (typeof file !== 'string' || !file || file.split(/[\\/]/).includes('..')) fail('记录离开受控目录');
-    const candidatePath = path.isAbsolute(file) ? file : path.resolve(file);
-    const resolved = relocatePathWithinRoot(candidatePath, root);
-    if (!resolved) fail('记录离开受控目录');
-    require('./fresh-rewrite-run').assertSafeDirectory(path.dirname(resolved));
-    return resolved;
+    return operatorCore.resolveWithinControlledRoot(file, root, {
+        onError: fail,
+        outsideMessage: '记录离开受控目录',
+        assertSafeDirectory: dir => require('./fresh-rewrite-run').assertSafeDirectory(dir)
+    });
 }
 function tree(directory) {
     const rows = []; let total = 0;

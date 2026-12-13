@@ -15,6 +15,7 @@ const { spawnSync: defaultSpawnSync } = require('node:child_process');
 const doctor = require('./doctor.js');
 const { buildChildProcessEnv, TRANSPORT_ENV_KEYS } = require('./env-loader.js');
 const publicNetworkPolicy = require('./lib/public-network-policy.js');
+const gitPublication = require('./lib/git-publication-primitives.js');
 
 const webEvidence = require('./lib/publication-web-evidence');
 const ROOT = path.resolve(__dirname, '..');
@@ -1289,6 +1290,8 @@ function parseVerifyArgs(argv = []) {
     const options = {
         date: null,
         historicalPublicationId: null,
+        conferenceId: null,
+        processId: null,
         publicationRoot: null,
         limit: null,
         deploy: null,
@@ -1305,6 +1308,7 @@ function parseVerifyArgs(argv = []) {
         help: false
     };
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const CONFERENCE_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
     for (let index = 0; index < argv.length; index += 1) {
         const value = argv[index];
         if (value === '--date') options.date = argv[++index] || null;
@@ -1312,6 +1316,14 @@ function parseVerifyArgs(argv = []) {
             const pubId = argv[++index] || '';
             if (!UUID_RE.test(pubId)) throw new Error('--historical-publication-id 必须是合法的 UUID');
             options.historicalPublicationId = pubId;
+        } else if (value === '--conference-id') {
+            const confId = argv[++index] || '';
+            if (!CONFERENCE_ID_RE.test(confId)) throw new Error('--conference-id 必须是小写字母/数字/短横线标识');
+            options.conferenceId = confId;
+        } else if (value === '--process-id') {
+            const procId = argv[++index] || '';
+            if (!UUID_RE.test(procId)) throw new Error('--process-id 必须是合法的 UUID');
+            options.processId = procId;
         } else if (value === '--publication-root') {
             const rootDir = argv[++index] || '';
             if (!rootDir || !path.isAbsolute(rootDir)) throw new Error('--publication-root 必须是绝对路径');
@@ -1338,7 +1350,7 @@ function parseVerifyArgs(argv = []) {
     return options;
 }
 
-const USAGE = '用法: node scripts/verify-web.js (--date YYYY-MM-DD | --historical-publication-id UUID [--publication-root ABS]) [--limit N] [--deploy OID] [--workflow-source] [--receipt RECEIPT.json] [--wait] [--wait-seconds N] [--poll-interval-ms N] [--timeout-ms N] [--allow-degraded] [--allow-partial] [--json]';
+const USAGE = '用法: node scripts/verify-web.js (--date YYYY-MM-DD | --historical-publication-id UUID | --conference-id ID --process-id UUID) [--publication-root ABS] [--limit N] [--deploy OID] [--workflow-source] [--receipt RECEIPT.json] [--wait] [--wait-seconds N] [--poll-interval-ms N] [--timeout-ms N] [--allow-degraded] [--allow-partial] [--json]';
 
 function loadHistoricalPublicationContext(publicationId, options = {}) {
     const pubRoot = options.publicationRoot || require('./config.js').FILES.historicalDirectPublicationDir;
@@ -1388,40 +1400,11 @@ function validateHistoricalRemoteOid(remote) {
 }
 
 function readGitBlobsBatch(blogRepo, specs, spawnSyncImpl = defaultSpawnSync) {
-    if (!specs.length) return new Map();
-    const input = `${specs.join('\n')}\n`;
-    const result = spawnSyncImpl('git', ['-C', blogRepo, 'cat-file', '--batch'], {
-        input,
-        encoding: null,
+    return gitPublication.readGitBlobsBatch(blogRepo, specs, {
+        spawnSyncImpl,
         timeout: 60000,
-        maxBuffer: 256 * 1024 * 1024
+        env: null
     });
-    if (!result || result.error || result.status !== 0) {
-        throw new Error(`git cat-file --batch 执行失败：${result?.error?.message || result?.status}`);
-    }
-    const buf = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout || ''), 'utf8');
-    const out = new Map();
-    let offset = 0;
-    for (const spec of specs) {
-        const nl = buf.indexOf(0x0a, offset);
-        if (nl === -1) throw new Error(`git cat-file --batch 输出提前截断：${spec}`);
-        const header = buf.subarray(offset, nl).toString('utf8');
-        offset = nl + 1;
-        if (header.endsWith(' missing')) {
-            out.set(spec, null);
-            continue;
-        }
-        const parts = header.split(' ');
-        const type = parts[1];
-        const size = Number.parseInt(parts[2], 10);
-        if (type !== 'blob' || !Number.isInteger(size) || size < 0 || offset + size > buf.length) {
-            throw new Error(`git cat-file --batch 返回非法对象头：${spec}`);
-        }
-        out.set(spec, buf.subarray(offset, offset + size));
-        offset += size;
-        if (buf[offset] === 0x0a) offset += 1;
-    }
-    return out;
 }
 
 function manifestFilesForDeployBinding(manifestObj) {
@@ -1431,11 +1414,10 @@ function manifestFilesForDeployBinding(manifestObj) {
         if (!item || typeof item !== 'object') return;
         const filePath = item.path || item.relativePath || item.file || null;
         if (typeof filePath !== 'string' || !filePath.trim()) return;
-        const sha = typeof item.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(item.sha256)
-            ? item.sha256.toLowerCase()
-            : (typeof item.contentSha256 === 'string' && /^[0-9a-f]{64}$/i.test(item.contentSha256)
-                ? item.contentSha256.toLowerCase()
-                : null);
+        const rawSha = item.sha256 || item.contentSha256 || item.sourceSha256 || null;
+        const sha = typeof rawSha === 'string' && /^[0-9a-f]{64}$/i.test(rawSha)
+            ? rawSha.toLowerCase()
+            : null;
         byPath.set(filePath, {
             path: filePath,
             ...(sha ? { sha256: sha } : {}),
@@ -1611,6 +1593,175 @@ async function verifyHistoricalPublication(publicationId, options = {}) {
     return { summary, outputFile: outFile };
 }
 
+function loadConferencePublicationContext(conferenceId, processId, options = {}) {
+    if (!conferenceId || !/^[a-z0-9][a-z0-9-]{1,63}$/.test(String(conferenceId))) {
+        throw new Error(`会议标识无效：${conferenceId}`);
+    }
+    if (!processId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(processId))) {
+        throw new Error(`会议进程 ID 无效：${processId}`);
+    }
+    const pubRoot = options.publicationRoot || require('./config.js').FILES.conferencePublicationDir;
+    const txDir = path.join(path.resolve(pubRoot), conferenceId, processId);
+    const generateFile = path.join(txDir, 'generation.json');
+    if (!fs.existsSync(generateFile)) {
+        throw new Error(`找不到会议发布生成清单：${generateFile}`);
+    }
+    const generation = JSON.parse(fs.readFileSync(generateFile, 'utf8'));
+    if (
+        !generation || typeof generation !== 'object'
+        || generation.conferenceId !== conferenceId
+        || generation.processId !== processId
+        || !Array.isArray(generation.files)
+    ) {
+        throw new Error(`会议发布生成清单无效或身份不匹配：${generateFile}`);
+    }
+    const publishFile = path.join(txDir, 'publish.json');
+    let publish = null;
+    if (fs.existsSync(publishFile)) {
+        publish = JSON.parse(fs.readFileSync(publishFile, 'utf8'));
+        if (
+            !publish || typeof publish !== 'object'
+            || (publish.conferenceId && publish.conferenceId !== conferenceId)
+            || (publish.processId && publish.processId !== processId)
+        ) {
+            throw new Error(`会议发布凭证无效：${publishFile}`);
+        }
+    }
+    return { txDir, generation, publish, publishFile: publish ? publishFile : null };
+}
+
+function conferenceOnlineVerificationPath(txDir) {
+    return path.join(txDir, 'web-verification.json');
+}
+
+function validateConferenceRemoteOid(publish) {
+    if (!publish) return null;
+    const rawCommit = typeof publish.publicationCommit === 'string' ? publish.publicationCommit.trim() : '';
+    const rawVerified = typeof publish.remoteVerifiedOid === 'string' ? publish.remoteVerifiedOid.trim() : '';
+    const validOid = value => /^[0-9a-f]{40}$/i.test(value);
+    if (rawCommit && !validOid(rawCommit)) {
+        throw new Error('会议发布凭证的 publicationCommit 不是合法的 40 位提交 OID');
+    }
+    if (rawVerified && !validOid(rawVerified)) {
+        throw new Error('会议发布凭证的 remoteVerifiedOid 不是合法的 40 位提交 OID');
+    }
+    if (rawCommit && rawVerified && rawCommit.toLowerCase() !== rawVerified.toLowerCase()) {
+        throw new Error('会议发布凭证的 publicationCommit 与 remoteVerifiedOid 不一致');
+    }
+    const resolved = rawVerified || rawCommit;
+    return resolved ? resolved.toLowerCase() : null;
+}
+
+async function verifyConferencePublication(conferenceId, processId, options = {}) {
+    const env = options.env || readEnv();
+    const baseUrl = defaultBaseUrl(env);
+    const { txDir, generation, publish } = loadConferencePublicationContext(conferenceId, processId, options);
+    const postEntries = (generation.files || []).filter(entry =>
+        entry && typeof entry.path === 'string'
+        && entry.path.startsWith('content/posts/')
+        && entry.path.endsWith('.md')
+        && !entry.deleted
+    );
+    const allPages = postEntries.map(entry => {
+        const slug = path.posix.basename(entry.path, '.md');
+        const isAggregate = entry.kind === 'aggregate' || slug === `conference-${conferenceId}` || slug === conferenceId;
+        return {
+            kind: isAggregate ? 'index' : 'paper',
+            slug,
+            path: entry.path,
+            url: `${baseUrl}/${encodeURIComponent(slug)}/`
+        };
+    });
+    const expected = allPages.length;
+    const pages = Number.isInteger(options.limit) && options.limit > 0
+        ? allPages.slice(0, options.limit)
+        : allPages;
+    const results = new Array(pages.length);
+    const concurrency = Number.isInteger(options.concurrency) && options.concurrency > 0
+        ? Math.min(options.concurrency, 16) : DEFAULT_VERIFY_CONCURRENCY;
+    const marker = options.siteTitleMarker || SITE_TITLE_MARKER;
+    const normalizeUrl = value => String(value || '').replace(/\/+$/, '');
+    let cursor = 0;
+    const worker = async () => {
+        while (cursor < pages.length) {
+            const idx = cursor++;
+            const page = pages[idx];
+            try {
+                const fetched = await fetchPage(page.url, {
+                    env,
+                    fetchImpl: options.fetchImpl,
+                    timeoutMs: options.timeoutMs,
+                    allowLoopbackHttp: options.allowLoopbackHttp,
+                    maxRetries: options.maxRetries,
+                    retryBaseDelayMs: options.retryBaseDelayMs,
+                    sleep: options.sleep,
+                    random: options.random,
+                    signal: options.signal
+                });
+                const redirectOk = !fetched.finalUrl || normalizeUrl(fetched.finalUrl) === normalizeUrl(page.url);
+                const stripped = stripSiteTitleMarker(fetched.title, marker);
+                const titleOk = fetched.status === 200
+                    && titleMatches(fetched.title, marker)
+                    && !titleHasCorruptionArtifacts(fetched.title)
+                    && stripped.length > 2;
+                const pageDate = fetched.publishedDate || null;
+                const mathFallback = Boolean(fetched.hasMathFallback) && requiresZeroMathFallback(pageDate);
+                results[idx] = {
+                    ...page,
+                    ...fetched,
+                    titleOk,
+                    redirectOk,
+                    ...(mathFallback ? { mathFallback: true, error: `页面 HTML 包含未渲染的公式降级标记 <code class="math-fallback">（自 ${MATH_FALLBACK_ZERO_SINCE} 起禁止）` } : {}),
+                    ok: titleOk && redirectOk && !mathFallback
+                };
+            } catch (error) {
+                results[idx] = {
+                    ...page, status: null, title: null, titleOk: false, redirectOk: false, ok: false, error: error.message
+                };
+            }
+        }
+    };
+    const workers = Array.from({ length: Math.min(concurrency, Math.max(1, pages.length)) }, () => worker());
+    await Promise.all(workers);
+    const failed = results.filter(item => !item.ok).length + (results.length === 0 ? 1 : 0);
+    const ok = results.filter(item => item.ok).length;
+    const deploy = options.deploy || null;
+    const recordedRemoteOid = validateConferenceRemoteOid(publish);
+    const deployOid = options.deployOid ? String(options.deployOid).toLowerCase() : recordedRemoteOid;
+    const pagesDeployVerified = Boolean(
+        recordedRemoteOid
+        && deploy && deploy.available && deploy.status === 'completed'
+        && deploy.conclusion === 'success' && deploy.jobVerified === true
+        && (!options.workflowSource || deploy.workflowSourceVerified === true)
+    );
+    const webVerified = results.length > 0 && failed === 0 && results.length === expected;
+    const nowIso = new Date().toISOString();
+    const summary = {
+        ...formats.recordHeader(ARTIFACT_FORMAT, ARTIFACT_FORMAT),
+        mode: 'conference-publication',
+        createdAt: nowIso,
+        verifiedAt: nowIso,
+        conferenceId,
+        processId,
+        generationSha256: generation.generationSha256 || null,
+        publicationCommit: publish?.publicationCommit || null,
+        remoteVerifiedOid: recordedRemoteOid,
+        ...(deployOid ? { deployOid } : {}),
+        pagesDeployVerified,
+        webVerified,
+        partial: !pagesDeployVerified || !webVerified,
+        deploy,
+        expected,
+        checked: results.length,
+        ok,
+        failed,
+        results
+    };
+    const outFile = conferenceOnlineVerificationPath(txDir);
+    if (!options.noWrite) atomicWriteJson(outFile, summary);
+    return { summary, outputFile: outFile };
+}
+
 // 可测 CLI：所有副作用（目录、fetch、gh、时钟、输出）都从 deps 注入。
 async function runVerifyWebCli(argv = [], deps = {}) {
     const print = typeof deps.print === 'function' ? deps.print : line => console.log(line);
@@ -1629,13 +1780,133 @@ async function runVerifyWebCli(argv = [], deps = {}) {
         printError(`[verify-web] ${error.message}`);
         return 2;
     }
-    if (options.help || (!options.date && !options.historicalPublicationId)) {
+    const hasConferenceTarget = Boolean(options.conferenceId || options.processId);
+    if (options.help || (!options.date && !options.historicalPublicationId && !hasConferenceTarget)) {
         print(USAGE);
         return options.help ? 0 : 2;
     }
-    if (options.date && options.historicalPublicationId) {
-        printError('[verify-web] --date 与 --historical-publication-id 不能同时指定');
+    const selectedModes = [Boolean(options.date), Boolean(options.historicalPublicationId), hasConferenceTarget].filter(Boolean).length;
+    if (selectedModes > 1) {
+        printError('[verify-web] --date、--historical-publication-id 与 --conference-id/--process-id 不能同时指定');
         return 2;
+    }
+    if (hasConferenceTarget && (!options.conferenceId || !options.processId)) {
+        printError('[verify-web] 会议线上核验必须同时指定 --conference-id 与 --process-id');
+        return 2;
+    }
+    if (hasConferenceTarget) {
+        try {
+            const pubRoot = options.publicationRoot || deps.publicationRoot;
+            const { generation, publish } = loadConferencePublicationContext(options.conferenceId, options.processId, {
+                publicationRoot: pubRoot
+            });
+            const recordedRemoteOid = validateConferenceRemoteOid(publish);
+            const resolvedDeployOid = options.deploy
+                ? verifyDeployOidBinding({
+                    deployOid: options.deploy,
+                    recordedOid: recordedRemoteOid,
+                    files: manifestFilesForDeployBinding(generation),
+                    blogRepo: deps.blogRepo || env.PAPER_DIGEST_BLOG_REPO || require('./config.js').PUBLISH_CONFIG.blogRepo,
+                    spawnSyncImpl,
+                    label: '会议发布'
+                })
+                : recordedRemoteOid;
+            if (options.wait && !resolvedDeployOid) {
+                printError('[verify-web] --wait 需要会议发布远端 OID 或显式 --deploy OID');
+                return 2;
+            }
+            if (options.workflowSource && !resolvedDeployOid) {
+                printError('[verify-web] --workflow-source 需要会议发布远端 OID 或显式 --deploy OID');
+                return 2;
+            }
+            let deploy = null;
+            if (resolvedDeployOid) {
+                if (options.wait) {
+                    const waited = await waitForDeploy(resolvedDeployOid, {
+                        spawnSync: spawnSyncImpl,
+                        repository: options.repository || deployRepository(env),
+                        env,
+                        sleep,
+                        pollIntervalMs: options.pollIntervalMs,
+                        waitSeconds: options.waitSeconds
+                    });
+                    deploy = waited.deploy;
+                    if (options.json) {
+                        for (const snapshot of waited.snapshots) {
+                            print(JSON.stringify({ type: 'deploy', oid: resolvedDeployOid, ...snapshot }));
+                        }
+                    } else {
+                        for (const snapshot of waited.snapshots) {
+                            print(`[verify-web] 部署状态：${snapshot.available
+                                ? `${snapshot.status} ${snapshot.conclusion || ''}`.trim()
+                                : snapshot.message}`);
+                        }
+                    }
+                } else {
+                    deploy = deployStatus(resolvedDeployOid, {
+                        spawnSync: spawnSyncImpl,
+                        repository: options.repository || deployRepository(env),
+                        env
+                    });
+                }
+            }
+            if (options.workflowSource && resolvedDeployOid) {
+                const workflow = verifyWorkflowSource(resolvedDeployOid, {
+                    spawnSync: spawnSyncImpl,
+                    repository: options.repository || deployRepository(env),
+                    env,
+                    run: deploy,
+                    profile: deps.workflowProfile
+                });
+                deploy = {
+                    ...(deploy || {}),
+                    workflowSourceVerified: workflow.verified === true,
+                    workflowSource: workflow.workflowSource || null,
+                    workflowJobs: workflow.jobs || null,
+                    workflowChecks: workflow.checks || null,
+                    workflowError: workflow.verified ? null : {
+                        code: workflow.code || 'workflow_unverified',
+                        message: workflow.message || null,
+                        nextStep: workflow.nextStep || null
+                    }
+                };
+                if (options.json) {
+                    print(JSON.stringify({ type: 'workflow-source', oid: resolvedDeployOid, ...workflow }));
+                }
+            }
+            const allowLoopbackHttp = options.allowLoopbackHttp === true
+                || (Boolean(process.env.NODE_TEST_CONTEXT) && Boolean(deps.env));
+            const { summary, outputFile } = await verifyConferencePublication(options.conferenceId, options.processId, {
+                publicationRoot: pubRoot,
+                env,
+                fetchImpl,
+                timeoutMs: options.timeoutMs,
+                limit: options.limit,
+                deploy,
+                deployOid: resolvedDeployOid || null,
+                workflowSource: options.workflowSource,
+                allowLoopbackHttp
+            });
+            if (options.json) {
+                print(JSON.stringify({ type: 'summary', ...summary }));
+                if (deploy) print(JSON.stringify({ type: 'deploy-final', oid: resolvedDeployOid, deploy }));
+            } else {
+                for (const result of summary.results) {
+                    print(`${result.ok ? '✅' : '❌'} ${result.status || '-'} ${result.url}  ${result.title || result.error || ''}`);
+                }
+                print(`合计：${summary.ok}/${summary.checked} 通过，${summary.failed} 失败；结果已写入 ${outputFile}`);
+                if (deploy) {
+                    print(`部署：${deploy.available
+                        ? `${deploy.status || ''} ${deploy.conclusion || ''} ${deploy.url || deploy.message || ''}`.trim()
+                        : deploy.message}`);
+                }
+            }
+            const partialFailed = summary.partial && !options.allowPartial;
+            return summary.failed > 0 || deployExitCode(deploy, options) !== 0 || partialFailed ? 1 : 0;
+        } catch (error) {
+            printError(`[verify-web] ${error.message}`);
+            return 2;
+        }
     }
     if (options.historicalPublicationId) {
         try {
@@ -1973,6 +2244,10 @@ module.exports = {
     loadHistoricalPublicationContext,
     historicalOnlineVerificationPath,
     validateHistoricalRemoteOid,
+    loadConferencePublicationContext,
+    conferenceOnlineVerificationPath,
+    validateConferenceRemoteOid,
+    verifyConferencePublication,
     verifyDeployOidBinding,
     verifyHistoricalDeployOidBinding,
     verifyHistoricalPublication,

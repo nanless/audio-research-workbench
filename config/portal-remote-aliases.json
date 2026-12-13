@@ -1,0 +1,8 @@
+{
+  "schema": "portal-remote-aliases-v1",
+  "canonicalSlug": "nanless/audio-research-portal",
+  "renamePair": [
+    "nanless/audio-paper-digest-blog",
+    "nanless/audio-research-portal"
+  ]
+}

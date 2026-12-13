@@ -1,6 +1,6 @@
 'use strict';
 // Explicit local corrections are not model responses or new request allowances.
-const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const fs = require('node:fs'), path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const scope = new AsyncLocalStorage();
@@ -15,45 +15,27 @@ const PAID_FINGERPRINT_COMPLETION = 'reader-paid-draft-fingerprint-completion';
 const hasOperatorProof = value => codec.hasValidHeader(value, PROOF);
 const operatorProofTags = new Set(codec.registeredHeaders(PROOF).map(header => header.contract));
 const hasOperatorProofMarker = value => operatorProofTags.has(value?.contract);
-const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const operatorCore = require('./reader-operator-correction-core');
+const sha = operatorCore.sha256Bytes;
 const id = paper => require('../utils').normalizedId({arxivId:paper?.arxivId||paper?.paper_id||paper?.paperId});
 function read(file) {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-        const s = fs.fstatSync(fd);
-        if (!s.isFile() || s.nlink !== 1 || (s.mode & 0o777) !== 0o600 || s.size > 20*1024*1024)
-            throw new Error('Operator correction requires a bounded private regular file');
-        const bytes = fs.readFileSync(fd); return { file:path.resolve(file), sha256:sha(bytes), value:JSON.parse(bytes) };
-    } finally { fs.closeSync(fd); }
+    const loaded = operatorCore.readBoundedPrivateFile(file, {
+        maxBytes: 20 * 1024 * 1024,
+        parseJson: true,
+        verifyIdentity: false
+    });
+    return { file: loaded.file, sha256: loaded.sha256, value: loaded.value };
 }
 function within(file, root) {
-    if (typeof file !== 'string' || !file || file.split(/[\\/]/).includes('..')) {
-        throw new Error('Operator file outside controlled runtime');
-    }
-    const candidatePath = path.isAbsolute(file) ? file : path.resolve(file);
-    const resolved = relocatePathWithinRoot(candidatePath, root);
-    if (!resolved) throw new Error('Operator file outside controlled runtime');
-    require('./fresh-rewrite-run').assertSafeDirectory(path.dirname(resolved));
-    return resolved;
+    return operatorCore.resolveWithinControlledRoot(file, root, {
+        assertSafeDirectory: dir => require('./fresh-rewrite-run').assertSafeDirectory(dir)
+    });
 }
 function unchanged(snapshot) {
     if (read(snapshot.file).sha256 !== snapshot.sha256) throw new Error('Operator correction source bytes changed');
 }
 function nearFingerprint(before, expected) {
-    if (typeof before !== 'string' || !/^[a-f0-9]{48,63}$/.test(before)) return false;
-    const anchored = (before.slice(0, 16) === expected.slice(0, 16) && before.slice(-16) === expected.slice(-16))
-        || before.slice(0, 32) === expected.slice(0, 32)
-        || before.slice(-32) === expected.slice(-32);
-    if (!anchored) return false;
-    let previous = Array.from({ length: expected.length + 1 }, (_, index) => index);
-    for (let row = 1; row <= before.length; row++) {
-        const current = [row];
-        for (let column = 1; column <= expected.length; column++)
-            current.push(Math.min(previous[column] + 1, current[column - 1] + 1,
-                previous[column - 1] + Number(before[row - 1] !== expected[column - 1])));
-        previous = current;
-    }
-    return previous[expected.length] <= 16;
+    return operatorCore.isAnchoredNearFingerprint(before, expected, 16);
 }
 const { AUTHORIZED_READER_PATCH_PATH_RE: AUTHORIZED_PATCH_PATH } = require('./reader-patch-paths');
 function applyHeaderRawEdits(raw, members, fpMember, replacementFp, versionMember) {

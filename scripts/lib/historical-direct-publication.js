@@ -1729,6 +1729,47 @@ function deterministicPublishMarkdownIssues(markdown) {
     return issues;
 }
 
+function runAuthoritativeMarkdownGateBatch(files, options = {}) {
+    if (!Array.isArray(files) || files.length === 0) return [];
+    const scriptsDir = path.resolve(__dirname, '..');
+    const pythonRuntime = path.join(scriptsDir, 'python-runtime.sh');
+    const gateScript = path.join(scriptsDir, 'markdown_hugo_gate.py');
+    const spawnSyncImpl = options.spawnSyncImpl || childProcess.spawnSync;
+    const env = buildChildProcessEnv({}, [
+        ...VCS_CHILD_ENV_KEYS,
+        'PD_PYTHON_RUNTIME_VERIFIED_BIN'
+    ]);
+    const payload = JSON.stringify({
+        files: files.map(item => ({
+            path: String(item.path || ''),
+            content: typeof item.content === 'string'
+                ? item.content
+                : new TextDecoder('utf-8', { fatal: true }).decode(item.bytes)
+        }))
+    });
+    const result = spawnSyncImpl('bash', [pythonRuntime, gateScript, '--batch-json'], {
+        input: payload,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: Number.isInteger(options.timeout) && options.timeout > 0 ? options.timeout : 120000,
+        env
+    });
+    if (!result || result.error || result.status !== 0) {
+        const detail = (result?.stderr || result?.error?.message || `exit ${result?.status}`).trim();
+        fail(`权威 Markdown 门禁批量执行失败：${detail.slice(0, 400)}`);
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(String(result.stdout || '').trim());
+    } catch (error) {
+        fail(`权威 Markdown 门禁输出无法解析为 JSON：${error.message}`);
+    }
+    if (!parsed || !Array.isArray(parsed.results) || parsed.results.length !== files.length) {
+        fail('权威 Markdown 门禁返回结果数量与输入不匹配');
+    }
+    return parsed.results;
+}
+
 function deterministicReview(record, bytes) {
     if (sha256(bytes) !== record.sha256) fail(`待审查文件的内容已变化：${record.path}`);
     if (record.path.endsWith('.md')) {
@@ -2064,12 +2105,41 @@ function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', ap
         }
     }
     const plannedByPath = new Map(loaded.plan.files.map(record => [record.path, record]));
-    const files = generation.manifest.files.map(record => {
+    const loadedEntries = generation.manifest.files.map(record => {
         const bytes = readRegular(inside(generation.root, path.posix.join('bundle', record.path), '生成文件集合')).bytes;
         const planned = plannedByPath.get(record.path);
         if (!planned) fail(`待审查文件路径不在计划中：${record.path}`);
-        return (dependencies.reviewArtifact || deterministicReview)({ ...record, producers: planned.producers }, bytes);
+        return { record: { ...record, producers: planned.producers }, bytes };
     });
+    const files = loadedEntries.map(({ record, bytes }) =>
+        (dependencies.reviewArtifact || deterministicReview)(record, bytes)
+    );
+    if (!dependencies.reviewArtifact && dependencies.authoritativeMarkdownGate !== false) {
+        const mdEntries = loadedEntries
+            .filter(({ record }) => record.path.endsWith('.md'))
+            .map(({ record, bytes }) => ({ path: record.path, bytes }));
+        if (mdEntries.length > 0) {
+            const gateBatch = typeof dependencies.authoritativeMarkdownGate === 'function'
+                ? dependencies.authoritativeMarkdownGate(mdEntries)
+                : runAuthoritativeMarkdownGateBatch(mdEntries);
+            if (!Array.isArray(gateBatch) || gateBatch.length !== mdEntries.length) {
+                fail('权威 Markdown 格式门禁返回结果集合不完整');
+            }
+            const allIssues = [];
+            for (let i = 0; i < mdEntries.length; i += 1) {
+                const item = gateBatch[i];
+                if (!item || item.path !== mdEntries[i].path || !Array.isArray(item.issues)) {
+                    fail(`权威 Markdown 格式门禁返回条目结构无效：${mdEntries[i].path}`);
+                }
+                if (item.issues.length > 0) {
+                    allIssues.push(`${item.path}: ${item.issues.join('；')}`);
+                }
+            }
+            if (allIssues.length > 0) {
+                fail(`权威 Markdown 格式门禁未通过：${allIssues.join(' | ')}`);
+            }
+        }
+    }
     const hugoGate = (dependencies.hugoGate || defaultHugoGate)({ blogRepo, generation, plan: loaded.plan });
     if (hugoGate?.status !== 'passed') fail('Hugo 构建检查未通过');
     const closing = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '完成审查时的博客状态');
@@ -2857,82 +2927,29 @@ function loadPublication(loadedPlan) {
         || !iso(value.remoteVerifiedAt) || value.publicationSha256 !== stableHash(body)) fail('历史发布凭证与生成、审查、激活或提交记录不一致');
     return { receipt: value, fileSha256: loaded.fileSha256 };
 }
-const PORTAL_RENAME_SLUGS = ['nanless/audio-paper-digest-blog', 'nanless/audio-research-portal'];
+const gitPublication = require('./git-publication-primitives.js');
+const PORTAL_RENAME_SLUGS = gitPublication.PORTAL_RENAME_SLUGS;
 
 function portalRenameUrlAliases(pushUrl) {
-    if (typeof pushUrl !== 'string' || !pushUrl) return [];
-    const lower = pushUrl.toLowerCase();
-    const aliases = [pushUrl];
-    for (let i = 0; i < PORTAL_RENAME_SLUGS.length; i += 1) {
-        const slug = PORTAL_RENAME_SLUGS[i];
-        const alt = PORTAL_RENAME_SLUGS[1 - i];
-        const idx = lower.indexOf(slug);
-        if (idx !== -1) {
-            aliases.push(pushUrl.slice(0, idx) + alt + pushUrl.slice(idx + slug.length));
-        }
-    }
-    return [...new Set(aliases)];
+    return gitPublication.portalRenameUrlAliases(pushUrl);
 }
 
 function liveRemoteIdentityMatches(live, expectedIdentity, remoteName) {
-    if (!live || typeof expectedIdentity !== 'string') return false;
-    if (live.remoteIdentitySha256 === expectedIdentity) return true;
-    const pushUrl = typeof live.pushUrl === 'string' ? live.pushUrl : null;
-    if (!pushUrl) return false;
-    const remote = live.remoteName || remoteName || 'origin';
-    return portalRenameUrlAliases(pushUrl).some(aliasUrl => stableHash({ remote, pushUrl: aliasUrl }) === expectedIdentity);
+    return gitPublication.liveRemoteIdentityMatches(live, expectedIdentity, remoteName, stableHash);
 }
 
 function readGitBlobsBatch(blogRepo, commitOid, filePaths) {
-    if (!filePaths.length) return new Map();
-    const out = new Map();
-    const prefix = commitOid === null || commitOid === undefined ? '' : String(commitOid);
-    const label = prefix || 'index';
-    const env = buildChildProcessEnv(
-        { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
-        VCS_CHILD_ENV_KEYS
-    );
-    for (let start = 0; start < filePaths.length; start += GIT_BLOBS_BATCH_CHUNK_SIZE) {
-        const chunk = filePaths.slice(start, start + GIT_BLOBS_BATCH_CHUNK_SIZE);
-        for (const filePath of chunk) {
-            if (typeof filePath !== 'string' || !filePath || /[\r\n\0]/.test(filePath)) {
-                fail(`git cat-file --batch 路径无效：${String(filePath)}`);
-            }
-        }
-        const input = chunk.map(filePath => `${prefix}:${filePath}\n`).join('');
-        const result = childProcess.spawnSync('git', ['-C', blogRepo, 'cat-file', '--batch'], {
-            input,
-            encoding: null,
-            maxBuffer: 256 * 1024 * 1024,
-            timeout: 120000,
-            env
-        });
-        if (result.error || result.status !== 0) {
-            fail(`无法通过 git cat-file --batch 核验提交 ${label} 的文件字节`);
-        }
-        const buf = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout || '');
-        let offset = 0;
-        for (const filePath of chunk) {
-            const nl = buf.indexOf(0x0a, offset);
-            if (nl === -1) fail(`git cat-file --batch 输出提前截断：${filePath}`);
-            const header = buf.subarray(offset, nl).toString('utf8');
-            offset = nl + 1;
-            if (header.endsWith(' missing')) {
-                out.set(filePath, null);
-                continue;
-            }
-            const parts = header.split(' ');
-            const type = parts[1];
-            const size = Number.parseInt(parts[2], 10);
-            if (type !== 'blob' || !Number.isInteger(size) || size < 0 || offset + size > buf.length) {
-                fail(`git cat-file --batch 返回非法对象头：${filePath}`);
-            }
-            out.set(filePath, buf.subarray(offset, offset + size));
-            offset += size;
-            if (buf[offset] === 0x0a) offset += 1;
-        }
-    }
-    return out;
+    return gitPublication.readGitBlobsBatch(blogRepo, filePaths, {
+        commitOid: commitOid === undefined ? null : commitOid,
+        chunkSize: GIT_BLOBS_BATCH_CHUNK_SIZE,
+        spawnSyncImpl: childProcess.spawnSync,
+        timeout: 120000,
+        env: buildChildProcessEnv(
+            { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+            VCS_CHILD_ENV_KEYS
+        ),
+        onError: fail
+    });
 }
 
 function verifyLiveRemoteAncestryAndBlobs({ blogRepo, remoteName, live, publication, plan, dependencies = {} }) {
@@ -3086,7 +3103,7 @@ module.exports = {
     generate, loadGeneration, reviewProtocolImplementationFiles, reviewProtocolFingerprint,
     semanticReviewProtocol, historicalReviewConcurrency, sharedReviewCheckpointDir,
     defaultHugoGate, defaultSemanticReview,
-    deterministicPublishMarkdownIssues, runHugoRenderedHtmlGate,
+    deterministicPublishMarkdownIssues, runAuthoritativeMarkdownGateBatch, runHugoRenderedHtmlGate,
     deterministicReview, review, loadReview, activate, loadActivation, publish, loadPublication, status,
     defaultBlogState, defaultGitBlob, readGitTreeModes, readGitBlobsBatch,
     defaultValidateActivatedWorktree, defaultValidateActivationRecovery,

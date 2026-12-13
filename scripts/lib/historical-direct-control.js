@@ -12,7 +12,7 @@ const runner = require('./historical-direct-rewrite-runner.js');
 const aggregateApi = require('./historical-direct-aggregate.js');
 const directPages = require('./historical-direct-page-staging.js');
 const conferencePageMappingsApi = require('./historical-conference-page-projections.js');
-const { writeImmutableFile, recoverImmutableFileLink } = require('./immutable-file.js');
+const batchPauseControl = require('./batch-pause-control.js');
 const codec = require('./protocol-codec');
 const { recordHeaderFor: readRecordHeader } = require('./workflow-record-format');
 
@@ -225,24 +225,21 @@ function writePauseRequest({ phase = 'analysis', registryRoot, sourceRoot, plan,
         phase === 'analysis' ? '执行登记目录' : '本次抓取的 arXiv 来源目录', true);
     const paths = phasePaths({ phase, registryRoot, sourceRoot, plan, generation });
     const record = pauseRecord(plan, generation, requestedAt, reason);
-    recoverImmutableFileLink(paths.pauseFile, fail, 1024 * 1024);
-    const existing = readPauseFile(paths.pauseFile, plan, generation);
-    if (existing) return { status: 'already-pause-requested', phase, ...paths, record: existing.record };
-    // 并发暂停保留第一份完整记录；仅内容冲突可重读复用，I/O 与文件身份变化仍须失败。
     const rejectWrite = (message, details) => {
         const error = new HistoricalDirectControlError(message);
         if (details?.code === 'IMMUTABLE_FILE_CONTENT_CONFLICT') error.code = details.code;
         throw error;
     };
-    try {
-        const status = writeImmutableFile(paths.pauseFile, prettyBytes(record), rejectWrite);
-        return { status: status === 'created' ? 'pause-requested' : 'already-pause-requested', phase, ...paths, record };
-    } catch (error) {
-        if (error.code !== 'IMMUTABLE_FILE_CONTENT_CONFLICT') throw error;
-        const winner = readPauseFile(paths.pauseFile, plan, generation);
-        if (!winner) throw error;
-        return { status: 'already-pause-requested', phase, ...paths, record: winner.record };
-    }
+    const outcome = batchPauseControl.writePauseSentinel(paths.pauseFile, prettyBytes(record), {
+        onError: rejectWrite,
+        onReadExisting: file => readPauseFile(file, plan, generation)
+    });
+    return {
+        status: outcome.status,
+        phase,
+        ...paths,
+        record: outcome.existing ? outcome.existing.record : record
+    };
 }
 function lockPresent(lockDirectory) {
     const stat = fs.lstatSync(lockDirectory, { throwIfNoEntry: false });

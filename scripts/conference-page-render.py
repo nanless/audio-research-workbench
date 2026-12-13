@@ -26,6 +26,7 @@ from tag_catalog import (tag_catalog_identity,is_supported_flat_tag_contract, is
                          TAG_FLAT_COMPAT_CONTRACT, LEGACY_TAG_FLAT_COMPAT_CONTRACT)
 from runtime_guard import require_external_runtime
 from publish_common import _assert_hash_key_premises, _assert_ecmascript_number_premises
+import paper_page_skeleton
 import protocol_codec as protocols
 from scoring_record_format import has_scoring_audit_format
 from reader_record_format import (is_integrated_plan, validate_bindings, stage_matches,
@@ -5219,9 +5220,10 @@ def render_packet(packet):
              f'paper_digest_api_reader_resource_count: {len(resources)}',
              f'paper_digest_api_reader_decision_projection: "{publisher.API_READER_DECISION_PROJECTION_CONTRACT}"',
              f'paper_digest_api_reader_decision_projection_schema_fingerprint: "{publisher.API_READER_DECISION_PROJECTION_SCHEMA_FINGERPRINT}"',
-             f'paper_digest_scoring_contract: "{paper["analysisManifest"]["stages"]["scoringAudit"]["scoringContract"]}"',
-             *([f'paper_digest_scoring_schema_fingerprint: "{paper["analysisManifest"]["stages"]["scoringAudit"]["scoringSchemaFingerprint"]}"']
-               if 'scoringSchemaFingerprint' in paper['analysisManifest']['stages']['scoringAudit'] else []),
+             *paper_page_skeleton.render_scoring_rubric_frontmatter_lines(
+                 paper['analysisManifest']['stages']['scoringAudit'],
+                 paper.get('parsed') if isinstance(paper.get('parsed'), dict) else paper,
+             ),
              f'paper_digest_tags_contract: "{FLAT_TAG_CONTRACT}"',
              f'paper_digest_tags_schema_fingerprint: "{protocols.schema_fingerprint(FLAT_TAG_CONTRACT)}"',
              f'paper_digest_tags_selection_contract: "{assignment["selectionContract"]}"',

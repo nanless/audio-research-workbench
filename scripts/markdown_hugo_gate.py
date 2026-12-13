@@ -2594,3 +2594,46 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             heading_figure_table_number_issues(headings, rendered_label)
         )
     return issues
+
+
+def validate_markdown_batch(files):
+    """批量运行权威 Markdown 格式门禁，供日更/会议/历史三线通过单次调用复用。"""
+    results = []
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+            raise PublishDataValidationError('batch Markdown 门禁条目缺少 path')
+        file_path = item['path']
+        content = item.get('content')
+        if not isinstance(content, str):
+            raise PublishDataValidationError(f'batch Markdown 门禁条目缺少文本 content: {file_path}')
+        try:
+            frontmatter, body = parse_frontmatter_content(file_path, content)
+            issues = list(validate_markdown_format_gate(file_path, frontmatter, body))
+        except PublishDataValidationError as exc:
+            issues = [str(exc)]
+        results.append({'path': file_path, 'issues': issues})
+    return results
+
+
+def _main_batch_json(argv=None):
+    import json
+    import sys
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args != ['--batch-json']:
+        raise SystemExit('用法: markdown_hugo_gate.py --batch-json (JSON payload on stdin)')
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not isinstance(payload.get('files'), list):
+        raise SystemExit('输入必须是包含 files 数组的 JSON 对象')
+    results = validate_markdown_batch(payload['files'])
+    sys.stdout.write(json.dumps({'results': results}, ensure_ascii=False) + '\n')
+
+
+if __name__ == '__main__':
+    import sys as _sys
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in _sys.path:
+        _sys.path.insert(0, _scripts_dir)
+    from runtime_guard import require_external_runtime
+    require_external_runtime('markdown_hugo_gate.py')
+    _main_batch_json()

@@ -419,16 +419,12 @@ def render_packet(packet):
                     f'paper_digest_api_reader_decision_projection: "{publisher.API_READER_DECISION_PROJECTION_CONTRACT}"',
                     f'paper_digest_api_reader_decision_projection_schema_fingerprint: "{publisher.API_READER_DECISION_PROJECTION_SCHEMA_FINGERPRINT}"',
                 ])
+        from paper_page_skeleton import (
+            render_scoring_rubric_frontmatter_lines,
+            sanitize_rendered_body_for_publish,
+        )
         scoring_stage = ((projected.get('analysisManifest') or {}).get('stages') or {}).get('scoringAudit') or {}
-        if isinstance(scoring_stage.get('scoringContract'), str) and scoring_stage['scoringContract']:
-            frontmatter.append(f'paper_digest_scoring_contract: "{scoring_stage["scoringContract"]}"')
-        if isinstance(scoring_stage.get('scoringSchemaFingerprint'), str) and scoring_stage['scoringSchemaFingerprint']:
-            frontmatter.append(
-                f'paper_digest_scoring_schema_fingerprint: "{scoring_stage["scoringSchemaFingerprint"]}"'
-            )
-        rubric_version = parsed.get('scoringRubricVersion') or scoring_stage.get('rubricVersion')
-        if isinstance(rubric_version, str) and rubric_version.strip():
-            frontmatter.append(f'paper_digest_scoring_rubric_version: {json.dumps(rubric_version.strip())}')
+        frontmatter.extend(render_scoring_rubric_frontmatter_lines(scoring_stage, parsed))
         frontmatter.extend([
             workbench_fm,
             '---',
@@ -476,7 +472,7 @@ def render_packet(packet):
             back_link = f'[← 返回 {date} 音频研究日报]({publisher.BASE_PATH}/posts/{date}/)'
         frontmatter.extend(['---', back_link, ''])
         return {
-            'markdown': publisher.sanitize_markdown_for_publish('\n'.join(frontmatter)),
+            'markdown': sanitize_rendered_body_for_publish('\n'.join(frontmatter), publisher),
             'assets': [{'path': relative.as_posix(),
                         'base64': base64.b64encode(raw).decode('ascii')}
                        for relative, raw in workbench['sidecars'].items()],

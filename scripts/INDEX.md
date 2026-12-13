@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**556** 个运行时文件（顶层 Node 106 · 顶层 Python 122 · `lib/` 内部库 328）。
+总计：**563** 个运行时文件（顶层 Node 106 · 顶层 Python 126 · `lib/` 内部库 331）。
 
 ## 顶层 Node 入口与共享模块（106）
 
@@ -116,10 +116,11 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（122）
+## 顶层 Python 入口与共享模块（126）
 
 | 文件 | 职责摘要 |
 |---|---|
+| `aggregate_page_renderer.py` | Shared Studio Monograph 2.0 aggregate page helpers across Daily / Conference / History. |
 | `analysis_quality_format.py` | Select the original or current quality rules without changing the source record. |
 | `analysis_sections.py` | 识别论文评价的章节标题，兼容旧标题而不改写原文。 |
 | `arxiv_tex_extract.py` | Safe arXiv /e-print/<id> TeX source archive unpacker and AST extractor. |
@@ -161,6 +162,7 @@
 | `figure_crop_quality_gate.py` | Shared deterministic figure-crop edge-ink / sliver quality gate & bounded whitespace expansion. |
 | `generate-blog.py` | 只生成博客 Markdown 并保存为文件；不审查、不提交、不推送。 |
 | `git_file_bytes.py` | Read exact file/Git bytes without executing them or granting workflow authority. |
+| `git_publication_primitives.py` | Shared Git publication primitives for Daily / Conference / History Python workflows. |
 | `github_pages_deployment.py` | Fixed, anonymous Pages metadata observations, never publication authority. |
 | `historical_page_scan.py` | 只读盘点历史 Hugo 页面，并保存扫描结果与配对凭证。 |
 | `historical-direct-review.py` | 检查单批历史页面的正文及图片，保留进度以便失败后继续。 |
@@ -181,6 +183,7 @@
 | `pages_artifact.py` | 从 GitHub Pages 最近两次部署核对归档身份，在独立目录还原客户端回放所需的站点文件。 |
 | `pages_snapshot.py` | 核验 Pages 清单、快照原始字节及其中的文件描述符。分片和词表正文由客户端核验。 |
 | `paper_identity.py` | 跨运行时读取论文身份，保留原记录的格式和身份摘要。 |
+| `paper_page_skeleton.py` | Shared Studio Monograph 2.0 single-paper frontmatter & display sanitization helpers. |
 | `paper_reader_presentation.py` | Shared Reader presentation after each workflow authenticates its source records. |
 | `parse-arxiv-atom.py` | 严格解析抓取阶段的 Atom 响应，只向标准输出写入结构化 JSON。 |
 | `path_config.py` | Python 侧共用的项目路径，以及确保文件内容完整保存的写入辅助函数。 |
@@ -197,6 +200,7 @@
 | `publication_activation.py` | 将旧发布状态文件归档，让新的正式分析结果能重新生成和发布；中断后可恢复。 |
 | `publication_local_replay.py` | Private, invocation-local transport evidence for read-only publication workers. |
 | `publication_review_context.py` | 按原文位置组织送审视图，不生成或替换页面内容。 |
+| `publication_review_engine.py` | Shared read-only publication review engine primitives for Daily / Conference / History. |
 | `publication_review_trace.py` | 只摘录审查请求与原结果的身份，不记录账号、原文或图片字节。 |
 | `publish_common.py` | Audio Research Workbench 发布公共模块 (Python) |
 | `publish_llm_client.py` | 发布阶段 LLM HTTP/SSE 客户端、账号池调度与分级推理封装（从 publish_common.py 拆出）。 |
@@ -243,7 +247,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（328）
+## 内部支撑库（`scripts/lib/`）（331）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -262,6 +266,7 @@
 | `lib/arxiv-origin-gate.js` | 进程内全局 arXiv 源站并发与共享 Retry-After 冷却门禁。 |
 | `lib/arxiv-source-authority.js` | 保存官方 arXiv 抓取结果，供历史 paper-source-authority 来源核验读取。 |
 | `lib/arxiv-tex-source.js` | arXiv /e-print/<id> TeX Source Channel Fetcher & Sidecar Manager. |
+| `lib/batch-pause-control.js` | Reusable graceful `.pause` sentinel control primitives for long-running |
 | `lib/blog-record-format.js` | Node 内部共享支撑模块 |
 | `lib/bradley-terry-calibration.js` | Post-Batch Swiss-Tournament Bradley-Terry Relative Score Calibration. |
 | `lib/calibration-coverage.js` | Sidecar only. Keep the original calibration fingerprint and raw predictions. |
@@ -372,6 +377,7 @@
 | `lib/fresh-rewrite-publication.js` | 本模块不生成正文、不调用模型，也不改博客。旧的生成字节只是恢复用的备份，不是 |
 | `lib/fresh-rewrite-run.js` | Node 内部共享支撑模块 |
 | `lib/git-file-bytes.js` | Byte readers only. Catalog/path membership and workflow authority remain with |
+| `lib/git-publication-primitives.js` | Shared Git publication primitives for Daily / Conference / History JS workflows: |
 | `lib/historical-archive-crawl-authority.js` | 只读重放已保存的归档爬虫身份凭据；不再扫描或签发新的凭据。 |
 | `lib/historical-arxiv-batch.js` | 本模块只处理直接 arXiv 来源阶段保存的、按文件名指定的抓取失败交接记录， |
 | `lib/historical-arxiv-publication-metadata.js` | 给每份历史 arXiv 来源配的独立发布元数据附件，只和发布有关。 |
@@ -478,6 +484,7 @@
 | `lib/reader-inline-svg.js` | Node 内部共享支撑模块 |
 | `lib/reader-malformed-previous-draft-view.js` | Node 内部共享支撑模块 |
 | `lib/reader-next-request-plan.js` | Node 内部共享支撑模块 |
+| `lib/reader-operator-correction-core.js` | Shared zero-network local operator-correction primitives for Daily, Conference, |
 | `lib/reader-operator-patch.js` | Node 内部共享支撑模块 |
 | `lib/reader-ordinal-format.js` | Pure encoding selection. No marker or header grants a request, source scope, |
 | `lib/reader-paid-resolved-render.js` | Node 内部共享支撑模块 |
