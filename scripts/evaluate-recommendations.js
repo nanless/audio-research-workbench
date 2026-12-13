@@ -1,5 +1,5 @@
 'use strict';
-const { check, ordered, mean, pairedInterval, readExperiment } = require('./lib/evaluation-statistics');
+const { check, distinctReviewers, ordered, mean, pairedInterval, readExperiment } = require('./lib/evaluation-statistics');
 const { identitySha256, stableSha256, isSha256 } = require('./lib/paper-identity');
 
 const tasks = ['code','deployment','method'];
@@ -29,8 +29,19 @@ function rank(rows, query, method) {
     }).slice(0,5);
 }
 
+// Date-only observation records use UTC midnight. The cutoff always needs a zone.
+function instant(value, allowDate=false) {
+    if (typeof value!=='string') return NaN;
+    const date=value.slice(0,10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+        new Date(date).toISOString().slice(0,10)!==date) return NaN;
+    if (allowDate && value===date) return Date.parse(date);
+    if (!/^T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value.slice(10))) return NaN;
+    return Date.parse(value);
+}
 function evaluate({seed,asOf,queries,versions,judgments,coverage}) {
-    check(typeof seed==='string' && seed && Number.isFinite(Date.parse(asOf)),'需提供固定种子和截点');
+    const cutoff=instant(asOf);
+    check(typeof seed==='string' && seed && Number.isFinite(cutoff),'需提供固定种子和截点');
     check(Array.isArray(queries) && queries.length && new Set(queries.map(q=>q.id)).size===queries.length,'查询重复或为空');
     const suggestions=new Map();
     if (coverage) {
@@ -42,20 +53,25 @@ function evaluate({seed,asOf,queries,versions,judgments,coverage}) {
         }
     }
     const methods=coverage?['original','evidence','calibrated']:['original','evidence'];
-    const ids=new Set();
+    const ids=new Set(), links=new Map();
     const rows=versions.map(v=>{
         const identity=identitySha256(v.identity);
         check(typeof v.version==='string' && v.version && isSha256(v.recordSha256)
             && Array.isArray(v.tags) && Number.isFinite(v.score) && v.score>=0 && v.score<=10
-            && Date.parse(v.observedAt)<=Date.parse(asOf),'版本、日期、原分或摘要无效');
+            && instant(v.observedAt,true)<=cutoff,'版本、日期、原分或摘要无效');
         const versionKey=stableSha256([identity,v.version,v.recordSha256]);
         check(!ids.has(versionKey),'重复导读'); ids.add(versionKey);
         // A title collision never grants a cross-workflow association.
-        const group=v.link?.confirmed===true && isSha256(v.link.evidenceSha256)
-            ? 'link:'+v.link.evidenceSha256 : identity;
+        if (v.link?.confirmed===true && isSha256(v.link.evidenceSha256)) {
+            const group='link:'+v.link.evidenceSha256;
+            check(!links.has(identity) || links.get(identity)===group,'同一论文身份的关联凭证冲突');
+            links.set(identity,group);
+        }
         const suggestion=suggestions.get(versionKey)??v.score;
-        return {...v,versionKey,group,suggestion};
+        return {...v,versionKey,group:identity,suggestion};
     });
+    // Only the deduplication key is shared. Ranking still filters each version first.
+    for (const row of rows) row.group=links.get(row.group)??row.group;
     if (coverage) check(coverage.papers.every(p=>ids.has(p.paperId)),'校准对象需绑定同一导读版本，不能按标题或论文编号套用');
     const digest=stableSha256({seed,asOf,versions,queries,coverage:coverage?.sha256??null});
     const blind=[],key=[];
@@ -76,11 +92,11 @@ function evaluate({seed,asOf,queries,versions,judgments,coverage}) {
     check(labels.size===judgments.length && labels.size===blind.length,'评判缺失或重复');
     for (const r of blind) {
         const j=labels.get(r.token);
-        check(j && Array.isArray(j.reviewers) && j.reviewers.length===2 && j.reviewers.every(x=>typeof x==='string'&&x)
-            && j.reviewers[0]!==j.reviewers[1] && Array.isArray(j.votes) && j.votes.length===2 && j.votes.every(v=>typeof v==='boolean')
+        check(j && Array.isArray(j.votes) && j.votes.length===2 && j.votes.every(v=>typeof v==='boolean')
             && typeof j.falsePromise==='boolean','需双人盲判及错误承诺标记');
-        if (j.votes[0]!==j.votes[1]) check(j.arbiter && !j.reviewers.includes(j.arbiter)
-            && typeof j.verdict==='boolean','评判不一致，需第三人裁定');
+        const disputed=j.votes[0]!==j.votes[1];
+        check(distinctReviewers(j.reviewers,disputed,j.arbiter) && (!disputed || typeof j.verdict==='boolean'),
+            '需双人盲判，评判不一致时需第三人裁定');
     }
     const perQuery=key.map(({query,task,lists})=>{
         const metrics={};

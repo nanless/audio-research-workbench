@@ -1,5 +1,5 @@
 'use strict';
-const { check, ordered, mean, pairedInterval, readExperiment } = require('./lib/evaluation-statistics');
+const { check, distinctReviewers, ordered, mean, pairedInterval, readExperiment } = require('./lib/evaluation-statistics');
 const { stableSha256, sha256 } = require('./lib/paper-identity');
 const rubric = require('../config/scoring-rubric.json');
 const groups = Object.keys(rubric.documentTypes).filter(t=>t!=='理论研究');
@@ -21,6 +21,8 @@ function plan({papers,seed,model,budget}) {
     const key=[], requests=[];
     for (const p of selected) {
         check(typeof p.source==='string' && p.source.trim() && sha256(p.source)===p.sourceSha256,'原文摘要不符');
+        // Research prose can legitimately contain confidence intervals and fractions.
+        check(!/(?:rank_bucket|rubric_version|评分理由|总分)["'”]?\s*[:：=]/iu.test(p.source),'原文材料含旧评分字段');
         check([p.neutral,p.draft].every(s=>typeof s==='string' && s.trim()) &&
             Array.from(p.neutral).length===Array.from(p.draft).length,'缺中性复述或两段长度不一致');
         check(!/(?:总分|评分理由|rank_bucket|confidence|rubric_version|前(?:10|25|50)%|后50%|[0-9]\s*\/\s*10\b)/iu.test(
@@ -44,9 +46,8 @@ function report(input) {
         const j=byToken.get(k.token);
         check(j && j.bodySha256===k.bodySha256 && j.sourceSha256===k.sourceSha256 &&
             Object.hasOwn(rubric.documentTypes,j.type),'评判与请求不匹配');
-        check(Array.isArray(j.reviewers) && j.reviewers.length===2 && j.reviewers.every(r=>typeof r==='string' && r) &&
-            j.reviewers[0]!==j.reviewers[1] && typeof j.agree==='boolean' && (j.agree || (j.arbiter && !j.reviewers.includes(j.arbiter))),
-        '须由两人分别核验，分歧另裁');
+        check(typeof j.agree==='boolean' && distinctReviewers(j.reviewers,!j.agree,j.arbiter),
+            '须由两人分别核验，分歧另裁');
         check(Number.isSafeInteger(j.claims) && j.claims>0 && Number.isSafeInteger(j.errors) && j.errors>=0 &&
             j.errors<=j.claims && Array.isArray(j.evidence) && j.evidence.length && j.evidence.every(e=>typeof e==='string' && e.trim()) && Number.isFinite(j.cost) && j.cost>=0,'事实、出处或费用不完整');
         check(dims.every(d=>Number.isInteger(j.scores?.[d]*10) && Number.isFinite(j.scores[d]) &&
