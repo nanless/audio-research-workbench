@@ -295,6 +295,44 @@ function detectDailyAbstractRejectionRule(paper, baseResult) {
     return null;
 }
 
+// 仅补召回具体任务。上下文可来自题摘，但正文核验必须在正文中另找到动作和对象。
+const TRANSCRIBE_SESSION_RE = /\b(?:transcrib(?:e[sd]?|ing)|transcription of) (?:(?:the|a|an|in-person|outpatient|clinical|medical|(?:patient|doctor|physician|clinician)(?:-(?:patient|doctor|physician|clinician))?) ){0,3}(?:conversations?|consultations?|encounters?|dialogues?)\b|\b(?:conversations?|consultations?|encounters?|dialogues?) (?:is|are|was|were|has been|have been) (?:automatically )?transcribed\b/gi;
+const RECORD_SESSION_RE = /\brecord(?:s|ed|ing)? (?:(?:the|a|[\d,]+) )?(?:conversations?|consultations?)\b/gi;
+const NEGATED_ACTION_RE = /(?:\b(?:never|no|not|without|neither|nor)|n['’]t) (?:\w+ ){0,2}$/i;
+const DOCUMENTATION_ONLY_RE = /^ (?:counts?|numbers?|rates?|notes?|summaries|records?|codes?|logs?|dates?|metadata|(?:in|into|to) (?:a |the |our )?(?:database|registry|spreadsheet|ledger)|(?:for|using|with) (?:only )?billing)\b/i;
+
+const SCORE_DECODING_RE = /\b(?:decod(?:e[sd]?|ing)|convert(?:s|ed|ing)?|transcrib(?:e[sd]?|ing))\b[^.!?;]{0,60}\b(?:printed|scanned|sheet|images? of)\b[^.!?;]{0,40}\b(?:scores?|notation|staves)\b[^.!?;]{0,50}\b(?:to|into|as) (?:\w+ ){0,2}(?:MusicXML|note sequences?|sequences? of notes)\b/gi;
+const SPEAKING_RATE_RE = /\b(?:adapt(?:s|ed|ing)?|adjust(?:s|ed|ing)?|var(?:y|ies|ied|ying)|chang(?:e[sd]?|ing)) (?:\w+ ){0,3}speaking rate\b[^.!?;]{0,120}\b(?:interruptions?|interrupting|turn[- ]taking|barge[- ]ins?)\b/gi;
+
+// 逐次判断，避免前一句的否定遮住下一次实际操作。
+function firstAffirmedAction(text, pattern, excludedSuffix) {
+    for (const match of text.matchAll(pattern)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (NEGATED_ACTION_RE.test(text.slice(Math.max(0, start - 60), start))
+            || excludedSuffix?.test(text.slice(end, end + 60))) continue;
+        return match[0];
+    }
+    return null;
+}
+
+function taskCues(text, metadata = '') {
+    const scribe = /\bambient[- ]scrib(?:es?|ing)\b/i;
+    const ambient = scribe.exec(metadata) || scribe.exec(text);
+    const clinical = /\bclinical (?:notes?|documentation)\b/i;
+    const context = ambient || clinical.exec(metadata) || clinical.exec(text);
+    if (context) {
+        const action = firstAffirmedAction(text, TRANSCRIBE_SESSION_RE, DOCUMENTATION_ONLY_RE)
+            || (ambient && firstAffirmedAction(text, RECORD_SESSION_RE, DOCUMENTATION_ONLY_RE));
+        if (action) return { group: 'clinical_transcription', keywords: [context[0], action] };
+    }
+    const score = firstAffirmedAction(text, SCORE_DECODING_RE);
+    if (score) return { group: 'score_transcription', keywords: [score] };
+    const interaction = firstAffirmedAction(text, SPEAKING_RATE_RE);
+    if (interaction) return { group: 'speaking_rate_interaction', keywords: [interaction] };
+    return null;
+}
+
 function evaluateDailyFilterPrefilter(paper) {
     if (isWithdrawnArxivPaper(paper)) {
         return {
@@ -313,6 +351,18 @@ function evaluateDailyFilterPrefilter(paper) {
     const base = evaluateKeywordPrefilter(paper);
     const text = normalizeInputText(`${paper?.title || ''} ${paper?.abstract || paper?.summary || ''}`);
 
+    const cues = taskCues(text);
+    if (cues && !base.categoryFallback && !base.failOpen) {
+        return {
+            ...base,
+            pass: true,
+            matchedGroups: [...base.matchedGroups, cues.group],
+            matchedKeywords: [...new Set([...base.matchedKeywords, ...cues.keywords])].slice(0, 24),
+            reason: `命中具体任务线索，交给模型判断：${cues.keywords.join(', ')}`,
+            dailyFilterPrefilterRule: null,
+            dailyFilterPrefilterSha256: DAILY_FILTER_PREFILTER_SHA256
+        };
+    }
     if (!base.pass && text) {
         const rescuePool = [...MODERN_AUDIO_TERMS, ...EXTRA_DAILY_AUDIO_RESCUE_TERMS];
         const rescueMatches = rescuePool.filter(term => {
@@ -491,8 +541,13 @@ function stripReferencesFromScopeText(text) {
 
 const MIN_SCOPE_BODY_CHARS_FOR_ANCHOR_REJECTION = 4000;
 
-function matchStrongBodyAudioAnchor(body) {
-    return STRONG_BODY_AUDIO_ANCHOR_RE.exec(body) || STRONG_BODY_AUDIO_ANCHOR_CASE_SENSITIVE_RE.exec(body);
+function matchBodyAudioAnchor(body, paper) {
+    const strong = STRONG_BODY_AUDIO_ANCHOR_RE.exec(body) || STRONG_BODY_AUDIO_ANCHOR_CASE_SENSITIVE_RE.exec(body);
+    if (strong) return strong[0];
+    // 不改变历史选段依赖的强锚点正则。补充线索只在剥离参考文献后的正文里匹配。
+    const text = normalizeInputText(body);
+    const metadata = normalizeInputText(`${paper?.title || ''} ${paper?.abstract || paper?.summary || ''}`);
+    return taskCues(text, metadata)?.keywords.at(-1) || null;
 }
 
 function hasPreReferencesAudioAnchor(scopeText, paper = null) {
@@ -502,7 +557,7 @@ function hasPreReferencesAudioAnchor(scopeText, paper = null) {
     }
     const body = stripReferencesFromScopeText(scopeText);
     if (body.trim().length < MIN_SCOPE_BODY_CHARS_FOR_ANCHOR_REJECTION) return true;
-    return Boolean(matchStrongBodyAudioAnchor(body));
+    return Boolean(matchBodyAudioAnchor(body, paper));
 }
 
 function evaluateScopeBodyAudioAnchor(scopeText, paper = null) {
@@ -528,11 +583,11 @@ function evaluateScopeBodyAudioAnchor(scopeText, paper = null) {
             dailyFilterPrefilterSha256: DAILY_FILTER_PREFILTER_SHA256
         };
     }
-    const match = matchStrongBodyAudioAnchor(body);
+    const match = matchBodyAudioAnchor(body, paper);
     return {
         pass: Boolean(match),
         coreAudioCategory: false,
-        matchedAnchor: match ? match[0] : null,
+        matchedAnchor: match,
         bodyChars: body.length,
         dailyFilterPrefilterSha256: DAILY_FILTER_PREFILTER_SHA256
     };

@@ -173,12 +173,14 @@ const PRIOR_LLM_FILTER_POLICY = JSON.stringify({
     ...FILTER_CONFIG_BINDING_BASE,
     coreAudioConferenceLabels: PRIOR_CORE_AUDIO_CONFERENCE_LABELS
 });
+// 旧策略只用于核验，不能随现行预筛文件一起变动。
+const PRE_SCRIBE_PREFILTER_SHA = '2cdf0952e9a2ce5cb172c02d66d2326249b56567887fa28d6af25f87c686aaa4';
 const PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY = JSON.stringify({
     prompt: 'filter:first-fenced-block',
     parser: DAILY_DECISION_PARSER_CONTRACT,
     ...FILTER_CONFIG_BINDING_BASE,
     coreAudioConferenceFamilyLabels: PRIOR_CORE_AUDIO_CONFERENCE_FAMILY_LABELS,
-    dailyFilterPrefilterSha256: dailyFilterPrefilter.DAILY_FILTER_PREFILTER_SHA256
+    dailyFilterPrefilterSha256: PRE_SCRIBE_PREFILTER_SHA
 });
 const LLM_FILTER_POLICY = JSON.stringify({
     prompt: 'filter:first-fenced-block',
@@ -217,6 +219,8 @@ const LLM_FILTER_POLICY_SHA256 = sha256(Buffer.from(LLM_FILTER_POLICY, 'utf8'));
 // Before conflict-aware parsing, the same policy bound the original parser bytes.
 // Only allow this full preimage for replay of a previously issued filter.
 const previousDecisionPolicy = JSON.parse(LLM_FILTER_POLICY);
+previousDecisionPolicy.dailyFilterPrefilterSha256 = PRE_SCRIBE_PREFILTER_SHA;
+const PRE_SCRIBE_POLICY_SHA = sha256(JSON.stringify(previousDecisionPolicy));
 previousDecisionPolicy.decisionContractProfile.implementationSha256 =
     '949b78e310b78ef48cf61f3e05e1ca52b05a83b4e0c381659869a5d12b9a59f6';
 const PRE_CONFLICT_POLICY_SHA = sha256(JSON.stringify(previousDecisionPolicy));
@@ -236,13 +240,14 @@ const PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS = Object.freeze([
 ]);
 const LEGACY_KEYWORD_FILTER_POLICY_SHA256 = new Set([
     ...historicalWorkflows.previousKeywordPolicyHashes(),
+    PRE_SCRIBE_POLICY_SHA, PRE_CONFLICT_POLICY_SHA,
     PRIOR_LLM_FILTER_POLICY_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
     ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS
 ]);
 const LEGACY_FILTER_POLICY_SHA256_LIST = Object.freeze([...new Set([
     ...historicalWorkflows.filterPolicyHashes(),
-    PRE_CONFLICT_POLICY_SHA,
+    PRE_SCRIBE_POLICY_SHA, PRE_CONFLICT_POLICY_SHA,
     PRIOR_LLM_FILTER_POLICY_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
     ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS
@@ -257,7 +262,8 @@ const LEGACY_LLM_FILTER_PROMPT_SHA256_LIST = Object.freeze([
     '62da57271fbce9b9bf944b060612053e73c97a65c4bd3241ca260b15c33a7bd5',
     '7550a71d13052a5a82936b26ddb774c9753ab6be3f737a471188936b56865f9f',
     '58d875d9dfef3861c6e343e6186d2b8181753af8fe2fbce3ea41f70976523f29',
-    'f27567dd2f3038e64740c49521af884aee6091c945e23ea53850c23e240e3975'
+    'f27567dd2f3038e64740c49521af884aee6091c945e23ea53850c23e240e3975',
+    '7938519aebf155a8a565fe73d18b82fd902a5f66697c6fdac94b8dcbee2184b4'
 ]);
 const ACCEPTED_LLM_FILTER_PROMPT_SHA256 = new Set([LLM_FILTER_PROMPT_SHA256, ...LEGACY_LLM_FILTER_PROMPT_SHA256_LIST]);
 const FILTER_CONFIG_SHA256 = stableHash(FILTER_CONFIG_BINDING);
@@ -1610,6 +1616,8 @@ function renderFrozenDailyFilterPrompt(envelope) {
 
 // 只恢复明确登记的历史筛选模板，不把其他阶段的归档作为筛选提示。
 const HISTORICAL_FILTER_PROMPT_ARCHIVES = Object.freeze({
+    '7938519aebf155a8a565fe73d18b82fd902a5f66697c6fdac94b8dcbee2184b4':
+        'f2121bd47958b4693b8b278c74fecddb1734b01988e394e845ec5e4981f1747f',
     'e567bf955491c945c2003e043232c8aaa55525113f05bed122166fb7cf390eec':
         'e8678d07c58b38862dafa5b74a715db667d29db2a4e20664423208cff2f3cd8f',
     'f27567dd2f3038e64740c49521af884aee6091c945e23ea53850c23e240e3975':

@@ -682,3 +682,135 @@ describe('F6 & Cold Replay: uniform low dailyFilter reasoning & historical v1/f2
         assert.equal(scope.assertFilterScopeEvidence(candidate, originalV1, BATCH_DATE), originalV1);
     });
 });
+
+describe('会话转写和跨领域声音任务', () => {
+    const clinical = abstract => makeMultimodalPaper('2612.90001', {
+        title: 'Ambient scribing for clinical documentation',
+        abstract: abstract + ' We studied implementation in outpatient departments across two hospitals for eighteen weeks.',
+        categories: ['cs.HC']
+    });
+
+    it('会话转写可进入复筛，模型仍可拒绝，撤稿优先隔离', async t => {
+        withIsolatedSources(t);
+        const paper = clinical('AI ambient scribes transcribe the conversation between physician and patient.');
+        const result = prefilter.evaluateDailyFilterPrefilter(paper);
+        assert.ok(result.pass && !result.failOpen && !result.categoryFallback);
+        assert.ok(result.matchedGroups.includes('clinical_transcription'));
+        assert.equal(result.related, undefined);
+        assert.equal(prefilter.evaluateDailyFilterPrefilter({ ...paper, isWithdrawn: true }).pass, false);
+        let calls = 0;
+        const selected = await fetchPapers.filterPapersWithLLM([paper], makeFilterOptions('', async () => {
+            calls++;
+            return { related: false, reason: '只涉及背景介绍', rawResponse: '结论：不相关',
+                parseSource: 'conclusion_line', retryable: false, fallback: false };
+        }));
+        assert.equal(calls, 1);
+        assert.deepEqual(selected, []);
+    });
+
+    it('转写须指向会话，记录结果、病历录入和转录因子不足以放行', () => {
+        for (const text of ['We transcribed doctor-patient conversations.', 'Transcription of clinical consultations.',
+            'Physicians recorded 8,818 consultations.', 'The scribe records the consultation.']) {
+            assert.ok(prefilter.evaluateDailyFilterPrefilter(clinical(text)).pass, text);
+        }
+        const recording = clinical('We recorded 15 consultations.');
+        assert.ok(prefilter.evaluateDailyFilterPrefilter({ ...recording,
+            title: 'Clinical documentation with ambient scribing' }).pass);
+        assert.equal(prefilter.evaluateDailyFilterPrefilter({ ...recording,
+            title: 'Clinical documentation' }).pass, false);
+        for (const text of ['We recorded patient outcomes after consultations.', 'Transcription factors in patients.',
+            'We transcribe handwritten clinical notes from consultations.', 'Patients read the clinical notes.',
+            'We recorded 120 encounters in a database.']) {
+            assert.equal(prefilter.evaluateDailyFilterPrefilter(clinical(text)).pass, false, text);
+        }
+    });
+
+    it('临床转写支持角色互换、被动语态和就诊方式', () => {
+        for (const text of ['We transcribe physician-patient conversations.',
+            'We transcribe clinician–patient dialogues.', 'We transcribe patient-clinician conversations.',
+            'We transcribe outpatient conversations.', 'Consultations were transcribed automatically by our system.',
+            'Our system automatically transcribes in-person consultations between clinicians and patients.',
+            'We never record conversations, but we transcribe patient dialogues in real time.']) {
+            const result = prefilter.evaluateDailyFilterPrefilter({ ...clinical(text), title: 'Clinical documentation' });
+            assert.ok(result.pass && result.matchedGroups.includes('clinical_transcription'), text);
+        }
+    });
+
+    it('否定录制、统计就诊数量和登记账单不触发临床补召回', () => {
+        for (const text of ['We recorded 120 consultations in a database using only billing codes.',
+            'We never record conversations or collect recordings.', 'We recorded consultation counts using text alone.',
+            'We did not transcribe physician-patient conversations.', 'Consultations were not transcribed.',
+            'No consultations were transcribed.', 'We recorded consultations for billing purposes.',
+            'We recorded 120 consultations in the registry.', 'We transcribe consultation notes.']) {
+            assert.equal(prefilter.evaluateDailyFilterPrefilter(clinical(text)).pass, false, text);
+        }
+    });
+
+    it('多模态会话转写仍须取证，非参考文献正文有实际转写才能据此送审', async t => {
+        withIsolatedSources(t);
+        const action = 'Our multimodal system transcribes doctor-patient conversations.';
+        const paper = clinical(action);
+        const result = prefilter.evaluateDailyFilterPrefilter(paper);
+        assert.ok(result.pass && result.requiresScopeEvidence);
+        const filler = 'The implementation was evaluated in two departments over the study period. '.repeat(80);
+        for (const text of [filler, filler + 'We never record conversations.', filler + '\nReferences\n[1] ' + action]) {
+            assert.equal(prefilter.evaluateScopeBodyAudioAnchor(text, paper).pass, false);
+            assert.equal(prefilter.hasPreReferencesAudioAnchor(text, paper), false);
+        }
+        const body = filler + action;
+        assert.ok(prefilter.evaluateScopeBodyAudioAnchor(body, paper).pass);
+        assert.ok(prefilter.hasPreReferencesAudioAnchor(body, paper));
+        const generic = makeMultimodalPaper('2612.90002');
+        assert.equal(prefilter.evaluateScopeBodyAudioAnchor(body, generic).pass, false);
+        assert.ok(prefilter.evaluateScopeBodyAudioAnchor('Clinical documentation. ' + body, generic).pass);
+        let calls = 0;
+        const selected = await fetchPapers.filterPapersWithLLM([paper], makeFilterOptions(body, async input => {
+            calls++;
+            assert.ok(input.filterScopeEvidence.text.includes(action));
+            return { related: true, reason: '正文确认会话转写', rawResponse: '结论：相关',
+                parseSource: 'conclusion_line', retryable: false, fallback: false };
+        }));
+        assert.equal(calls, 1);
+        assert.equal(selected.length, 1);
+    });
+
+    it('符号乐谱解码和语速交互有任务依据时召回，格式清单与纯文字交互不补召回', () => {
+        for (const category of ['cs.CV', 'cs.HC']) {
+            for (const [title, abstract, expected] of [
+                ['Automatic score transcription', 'We decode images of printed scores into MusicXML sequences and compare note durations against expert annotations.', true],
+                ['Notation recognition', 'We convert scanned sheet scores to MusicXML and evaluate the recovered rhythms and notes.', true],
+                ['Notation recognition', 'We decode scanned scores into sequences of notes and compare note durations to expert annotations.', true],
+                ['Interaction timing', 'A robot adapts its speaking rate to the user and we measure interruptions during human-robot interaction.', true],
+                ['Turn taking', 'We vary the speaking rate of the assistant and measure user interruptions across sessions.', true],
+                ['Document storage', 'We support import of MusicXML files and store images of printed scores in our document archive.', false],
+                ['Document storage', 'We do not convert scanned scores to MusicXML and only store images in an online archive.', false],
+                ['Interaction timing', 'We never adjust the speaking rate and instead count interruptions during typed exchanges.', false],
+                ['Interaction timing', 'We measure interruptions and response time in text chat during interactions with a robot.', false],
+                ['Interaction timing', 'The user profile lists speaking rate as an optional field alongside location and age.', false]
+            ]) {
+                const paper = { title, abstract, categories: [category] };
+                const result = prefilter.evaluateDailyFilterPrefilter(paper);
+                assert.equal(result.pass, expected, abstract);
+                assert.equal(result.failOpen, false);
+                assert.equal(prefilter.evaluateScopeBodyAudioAnchor(abstract + ' Experimental results.'.repeat(220), paper).pass, expected, abstract);
+                assert.equal(prefilter.evaluateDailyFilterPrefilter({ ...paper, isWithdrawn: true }).pass, false);
+            }
+        }
+    });
+
+    it('首围栏保留任务边界与反例，日更与会议均使用新模板', () => {
+        const conference = require('../scripts/lib/conference-filter');
+        const prompt = conference.LLM_FILTER_PROMPT;
+        for (const term of ['打断行为', '重播', '语音区间', '现场使用', '词错率', '麦克风', '符号音乐序列',
+            '只看见工具清单', '音画时差', '不能把效果单独归给']) assert.ok(prompt.includes(term), term);
+        assert.deepEqual(prompt.match(/\{\w+\}/g), ['{title}', '{abstract}', '{categories}']);
+        assert.notEqual(fullFetch.getFilterPromptHash(), '8334a014b4d4a309');
+        const previous = '7938519aebf155a8a565fe73d18b82fd902a5f66697c6fdac94b8dcbee2184b4';
+        assert.notEqual(conference.LLM_FILTER_PROMPT_SHA256, previous);
+        assert.ok(conference.ACCEPTED_LLM_FILTER_PROMPT_SHA256.has(previous));
+        const policy = JSON.parse(conference.LLM_FILTER_POLICY);
+        policy.dailyFilterPrefilterSha256 = '2cdf0952e9a2ce5cb172c02d66d2326249b56567887fa28d6af25f87c686aaa4';
+        const prior = require('node:crypto').createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+        assert.ok(conference.LEGACY_FILTER_POLICY_SHA256_LIST.includes(prior));
+    });
+});

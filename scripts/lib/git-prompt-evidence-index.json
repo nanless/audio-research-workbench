@@ -2456,6 +2456,12 @@
         "prompts/api-reader-article-v2.md"
       ]
     },
+    "f2121bd47958b4693b8b278c74fecddb1734b01988e394e845ec5e4981f1747f": {
+      "blobOid": "95aa04f838a6110e110765848aa12a2b5f6a6d6e",
+      "paths": [
+        "prompts/current/filter.md"
+      ]
+    },
     "f2c9a157fd5067fee749aada4bd5680cfdaf9dc7a3b82103938cf647b2e968ee": {
       "blobOid": "cadaeac9cb5960630d067909c87a74f4d3e408eb",
       "paths": [
