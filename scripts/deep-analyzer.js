@@ -9984,189 +9984,24 @@ function makeModelHttpError(status, message, config = DEEP_CONFIG) {
     }, config);
 }
 
-const EXTRACTION_REPAIR_STAGES = new Set([
-    'openSourceScan', 'tagSelection', 'tableRepair', 'structureRepair',
-    'methodRepair', 'coreSummaryRepair', 'apiReaderConceptTerms'
-]);
-const EXTRACTION_REPAIR_TEMPERATURE = 0.1;
-
-function resolveConfiguredStageTemperature(config) {
-    if (Number.isFinite(config?.temperature)) return config.temperature;
-    const stage = config?.reasoningStage || config?.usageContext?.stage;
-    if (typeof stage === 'string' && EXTRACTION_REPAIR_STAGES.has(stage)) {
-        return EXTRACTION_REPAIR_TEMPERATURE;
-    }
-    return API_TEMPERATURE;
-}
-
-const PAPER_STICKY_CACHE_STAGE_FAMILIES = Object.freeze({
-    primaryAnalysis: 'analysis',
-    primaryFactRepair: 'analysis',
-    revision: 'analysis',
-    tableRepair: 'analysis',
-    methodRepair: 'analysis',
-    structureRepair: 'analysis',
-    coreSummaryRepair: 'analysis',
-    tagSelection: 'analysis',
-    openSourceScan: 'opensource',
-    scoringAudit: 'scoring',
-    scoreCalibration: 'scoring',
-    apiReaderArticle: 'reader',
-    apiReaderRepair: 'reader',
-    apiReaderFactLocal: 'reader',
-    apiReaderConceptTerms: 'reader',
-    apiReaderImageProbe: 'reader'
-});
-
-const CROSS_PAPER_FIRST_CALL_STAGES = Object.freeze(new Set([
-    'primaryAnalysis',
-    'openSourceScan',
-    'tagSelection',
-    'tableRepair',
-    'methodRepair',
-    'structureRepair',
-    'coreSummaryRepair',
-    'scoringAudit',
-    'apiReaderArticle'
-]));
-
-const REASONING_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
-const CUTOFF_EFFORT_DOWNGRADE = Object.freeze({
-    xhigh: 'high',
-    high: 'medium',
-    medium: 'low'
-});
-const CUTOFF_DOWNGRADE_STAGES = Object.freeze(new Set([
-    'primaryAnalysis',
-    'apiReaderArticle',
-    'revision',
-    'apiReaderRepair',
-    'scoringAudit',
-    'structureRepair'
-]));
-
-function capReasoningEffort(baseEffort, capEffort) {
-    const base = String(baseEffort || '').trim().toLowerCase();
-    const cap = String(capEffort || '').trim().toLowerCase();
-    if (!base) return '';
-    if (!cap) return base;
-    const baseIdx = REASONING_EFFORT_ORDER.indexOf(base);
-    const capIdx = REASONING_EFFORT_ORDER.indexOf(cap);
-    if (baseIdx < 0 || capIdx < 0) return base;
-    return capIdx < baseIdx ? cap : base;
-}
-
-function resolveRawPaperAffinityId(config) {
-    let raw = (typeof config?.affinityKey === 'string' && config.affinityKey.trim())
-        || (typeof config?.usageContext?.paperId === 'string' && config.usageContext.paperId.trim())
-        || '';
-    if (!raw) {
-        try {
-            const scoped = require('./lib/llm-usage.js').usageContext(config?.usageContext)?.paperId;
-            if (typeof scoped === 'string' && scoped.trim()) raw = scoped.trim();
-        } catch (_) { /* ignore */ }
-    }
-    if (!raw) return '';
-    return raw
-        .replace(/^arxiv:/i, '')
-        .replace(/^(\d{4}\.\d{4,5})v\d+$/i, '$1');
-}
-
-function resolvePromptCachePaperId(config) {
-    const raw = (typeof config?.usageContext?.paperId === 'string' && config.usageContext.paperId.trim())
-        || (typeof config?.affinityKey === 'string' && config.affinityKey.trim())
-        || resolveRawPaperAffinityId(config);
-    if (!raw) return '';
-    const withoutArxivPrefix = raw.replace(/^arxiv:/i, '');
-    const cleaned = withoutArxivPrefix.replace(/[^A-Za-z0-9._-]/g, '');
-    // 标准短 arXiv ID（如 2611.12345）直接保留可读形式；会议长 ID 或含冒号/非 ASCII 字符的 ID 使用无碰撞哈希后缀，避免前 24 字符全部冲突。
-    if (cleaned && cleaned.length <= 24 && cleaned === withoutArxivPrefix) {
-        return cleaned;
-    }
-    const prefix = cleaned.slice(0, 7) || 'p';
-    const digest = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-    return `${prefix}-${digest}`;
-}
-
-function buildStagePromptCacheKey(config) {
-    const rawStage = config?.reasoningStage || config?.usageContext?.stage;
-    const stage = typeof rawStage === 'string' ? rawStage.trim() : '';
-    if (!stage) return undefined;
-    const modelTag = String(config?.model || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24);
-    const contentAttempt = config?.usageContext?.contentAttempt;
-    const transportAttempt = config?.usageContext?.transportAttempt;
-    const isFirstPaperCall = contentAttempt === 1
-        && (transportAttempt === undefined || transportAttempt === null || transportAttempt <= 1)
-        && config?.cacheScope !== 'paper';
-    if (isFirstPaperCall && CROSS_PAPER_FIRST_CALL_STAGES.has(stage)) {
-        // 首次调用尚未缓存本篇原文，使用跨论文同阶段前缀键共享 4K–42K 静态指令/词表 KV 缓存。
-        return `pd:${stage}:${modelTag}`.slice(0, 64);
-    }
-    const stageFamily = PAPER_STICKY_CACHE_STAGE_FAMILIES[stage];
-    const paperId = stageFamily ? resolvePromptCachePaperId(config) : '';
-    if (paperId && stageFamily) {
-        // 同篇论文多阶段与重试共享 paper-sticky 前缀键，配对账号池 paperId 亲和路由提升 KV 缓存命中。
-        return `pd:paper:${paperId}:${stageFamily}:${modelTag}`.slice(0, 64);
-    }
-    // 同阶段跨论文共享静态提示词前缀；无 paperId 时保持原阶段前缀键。
-    return `pd:${stage}:${modelTag}`.slice(0, 64);
-}
-
-function orderPaperStickyPromptPrefix(prompt) {
-    const text = String(prompt || '');
-    if (!text) return text;
-    // gap-fill.md: 把不可变的「论文原文」排在动态「已有分析」之前，使多轮审校与主分析共享稳定前缀。
-    const paperInputRe = /(<paper_input>[\s\S]*?\n\n)(已有分析：\n\n[\s\S]*?)(\n\n)(论文原文：\n\n[\s\S]*?)(\n<\/paper_input>)/;
-    if (paperInputRe.test(text)) {
-        return text.replace(paperInputRe, (_m, head, existingBlock, sep, sourceBlock, tail) =>
-            `${head}${sourceBlock}${sep}${existingBlock}${tail}`
-        );
-    }
-    // method-fill.md: 把不可变的「## 论文原文」排在动态「## 已有方法说明」之前，不改动提示词源文件字节。
-    const methodFillRe = /(<paper_input>[\s\S]*?\n\n)(## 已有方法说明\n\n[\s\S]*?)(\n\n)(## 论文原文\n\n[\s\S]*?)(\n<\/paper_input>)/;
-    if (methodFillRe.test(text)) {
-        return text.replace(methodFillRe, (_m, head, methodBlock, sep, sourceBlock, tail) =>
-            `${head}${sourceBlock}${sep}${methodBlock}${tail}`
-        );
-    }
-    // tag-repair.md: 把不可变的「论文原文证据：」/「论文原文：」排在动态「当前标签校验错误：」之前。
-    const tagRepairRe = /(当前标签校验错误：[\s\S]*?)(\n\n)(论文原文(?:证据)?：\n[\s\S]*?)(\n<\/paper_input>)/;
-    if (tagRepairRe.test(text)) {
-        return text.replace(tagRepairRe, (_m, feedbackBlock, sep, sourceBlock, tail) =>
-            `${sourceBlock}${sep}${feedbackBlock}${tail}`
-        );
-    }
-    return text;
-}
-
-function shouldTriggerScoringConsensus({ firstScore, previousRunScore = null, capsApplied = [] }) {
-    if (!Number.isFinite(firstScore)) return false;
-    if (firstScore >= 8.0) return true;
-    const tierBoundaries = [6.0, 7.5, 8.5];
-    if (tierBoundaries.some(boundary => Math.abs(firstScore - boundary) <= 0.2 + 1e-9)) return true;
-    if (Number.isFinite(previousRunScore) && Math.abs(firstScore - previousRunScore) > SCORING_STABILITY_THRESHOLD) {
-        return true;
-    }
-    if (Array.isArray(capsApplied) && capsApplied.length > 0) {
-        const deterministicCapRules = new Set([
-            'multi_component_without_direct_ablation',
-            'multi_component_with_partial_ablation',
-            'internal_evaluation_without_sample_scale',
-            'engineering_claim_without_measured_or_reusable_evidence',
-            'system_internal_without_measured_deployment'
-        ]);
-        const onlyDeterministicCaps = capsApplied.every(cap => {
-            const rule = typeof cap === 'string' ? cap : cap?.rule;
-            return typeof rule === 'string' && deterministicCapRules.has(rule);
-        });
-        const farFromBoundaries = tierBoundaries.every(boundary => Math.abs(firstScore - boundary) >= 0.4 - 1e-9);
-        if (firstScore < 7.0 && onlyDeterministicCaps && farFromBoundaries) {
-            return false;
-        }
-        return true;
-    }
-    return false;
-}
+const {
+    EXTRACTION_REPAIR_STAGES,
+    EXTRACTION_REPAIR_TEMPERATURE,
+    resolveConfiguredStageTemperature: _resolveConfiguredStageTemperature,
+    PAPER_STICKY_CACHE_STAGE_FAMILIES,
+    CROSS_PAPER_FIRST_CALL_STAGES,
+    REASONING_EFFORT_ORDER,
+    CUTOFF_EFFORT_DOWNGRADE,
+    CUTOFF_DOWNGRADE_STAGES,
+    capReasoningEffort,
+    resolveRawPaperAffinityId,
+    resolvePromptCachePaperId,
+    buildStagePromptCacheKey,
+    orderPaperStickyPromptPrefix,
+    shouldTriggerScoringConsensus: _shouldTriggerScoringConsensus
+} = require('./lib/deep-prompt-cache-and-cutoff.js');
+const resolveConfiguredStageTemperature = config => _resolveConfiguredStageTemperature(config, API_TEMPERATURE);
+const shouldTriggerScoringConsensus = params => _shouldTriggerScoringConsensus(params, SCORING_STABILITY_THRESHOLD);
 
 async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RETRIES, config = null) {
     maxRetries = resolveApiMaxRetries(maxRetries);
@@ -13142,7 +12977,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             throw error;
         }
     }
-    if (branchBResourcesPromise && !options.resumeSavedReaderUpstreamOnly) {
+    if (typeof branchBResourcesPromise !== 'undefined' && branchBResourcesPromise && !options.resumeSavedReaderUpstreamOnly) {
         const bRes = await branchBResourcesPromise;
         if (bRes?.ok) {
             const outcome = await runScoringAuditStage({ requireBranchBResourceMatch: true });
@@ -13154,10 +12989,193 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     return { primaryFailureResult: null };
     };
 
-    async function runScoringAuditStage({ requireBranchBResourceMatch = false } = {}) {
+    if (useParallelReaderBranch) {
+        console.log('    [deep] ⚡ 启用双分支并行：Branch A (主分析/审校/修复/评分) ∥ Branch B (开源与演示探测 → API Reader)');
+        const readerPaper = structuredClone(paper);
+        const readerManifest = structuredClone(analysisManifest);
+        let resolveResourcePrep;
+        const resourcePrepPromise = new Promise(resolve => {
+            resolveResourcePrep = resolve;
+        });
+        let branchBResourcesSettled = false;
+        let resolveBranchBResourcesRaw;
+        const branchBResourcesPromise = new Promise(resolve => {
+            resolveBranchBResourcesRaw = resolve;
+        });
+        const resolveBranchBResources = value => {
+            if (!branchBResourcesSettled) {
+                branchBResourcesSettled = true;
+                resolveBranchBResourcesRaw(value);
+            }
+        };
+
+        const runBranchBPipeline = async () => {
+            try {
+            let ossSeedAnalysis = '';
+            let branchBDemoStage = readerManifest.stages?.demoLinkScan || {};
+            let ossText;
+            throwIfPrimaryAnalysisFailed();
+            // openSourceScan 与 demoLinkScan 分离交付：即使 demoLinkScan 失败，已付费的 ossText 仍交付给 Branch A 落盘保存。
+            try {
+                if (isRecoveryStageComplete(readerManifest, 'openSourceScan')) {
+                    const existingText = readerPaper.analysisStageCheckpoints?.demoLinkScan
+                        || readerPaper.analysisStageCheckpoints?.openSourceScan
+                        || readerPaper.analysisCheckpoint
+                        || '';
+                    ossSeedAnalysis = existingText;
+                } else {
+                    const openSourceEvidence = buildStageEvidenceContext('openSourceScan', '', rawTextForAnalysis);
+                    ossText = await scanOpensource(readerPaper, rawTextForAnalysis, openSourceEvidence);
+                    if (!ossText) {
+                        const error = new Error('开源扫描输出为空');
+                        error.code = 'INVALID_STAGE_OUTPUT';
+                        throw error;
+                    }
+                    ossSeedAnalysis = /^##\s*开源详情/m.test(ossText) ? ossText : `## 开源详情\n${ossText}`;
+                }
+            } catch (ossError) {
+                resolveResourcePrep({ ossError });
+                throw ossError;
+            }
+
+            let demoScanOutcome = null;
+            try {
+                if (!isRecoveryStageComplete(readerManifest, 'demoLinkScan')) {
+                    demoScanOutcome = await runDemoLinkScanProbes(readerPaper, ossSeedAnalysis);
+                    if (demoScanOutcome.demoFoundLinks.length > 0) {
+                        ossSeedAnalysis = updateOpensourceFromDemoLinks(ossSeedAnalysis, demoScanOutcome.demoFoundLinks);
+                    }
+                    branchBDemoStage = {
+                        status: 'complete',
+                        linksFound: demoScanOutcome.demoFoundLinks.length,
+                        discoveredLinks: demoScanOutcome.demoFoundLinks,
+                        ...(demoScanOutcome.audioDemoProbes.length > 0 ? { audioDemoProbes: demoScanOutcome.audioDemoProbes } : {}),
+                        ...(demoScanOutcome.artifactProbes.length > 0 ? { artifactProbes: demoScanOutcome.artifactProbes } : {}),
+                        unavailable: demoScanOutcome.demoScanFailures,
+                        fingerprint: recoveryFingerprints.demoLinkScan
+                    };
+                }
+                resolveResourcePrep({
+                    ...(ossText !== undefined ? { ossText } : {}),
+                    ...(demoScanOutcome ? { demoScanOutcome } : {})
+                });
+            } catch (demoScanError) {
+                resolveResourcePrep({
+                    ...(ossText !== undefined ? { ossText } : {}),
+                    demoScanError
+                });
+                throw demoScanError;
+            }
+
+            const branchResources = await buildApiReaderResourceIdentity(
+                ossSeedAnalysis, rawTextForAnalysis, branchBDemoStage,
+                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            );
+            branchBVerifiedResources = branchResources;
+            branchBResourceSeedSection = extractSectionByTitle(ossSeedAnalysis, '开源详情') || ossSeedAnalysis;
+            branchBResourceCandidatesFingerprint = stableFingerprint(
+                extractApiReaderResourceCandidates(ossSeedAnalysis)
+            );
+            readerPaper.apiReaderResources = branchResources;
+            resolveBranchBResources({ ok: true });
+
+            // 清除旧失败/历史残留的 apiReaderArticle 阶段记录，确保写入指纹与当前协议/策略完全一致。
+            if (readerManifest.stages) delete readerManifest.stages.apiReaderArticle;
+            const branchReaderPolicy = validateReaderCapabilityPolicy(
+                conferenceAnalysisContext.conferenceWeakReaderCapabilityPolicy(
+                    readerPaper, sourceDetails.structuredArtifacts
+                )
+            );
+            const branchNaturalResourceProse = require('./lib/reader-resource-prose').enabled(
+                options, readerManifest.stages.apiReaderArticle
+            );
+            const branchEvidenceContext = buildApiReaderEvidenceContext(
+                '',
+                rawTextForAnalysis,
+                sourceDetails.structuredArtifacts,
+                arxivId,
+                branchReaderPolicy,
+                branchResources,
+                branchNaturalResourceProse
+            );
+            const branchReaderBaseFingerprint = buildApiReaderBaseFingerprint(
+                currentPromptTextContract('apiReaderArticle'),
+                currentPromptTextContract('apiReaderRepair'),
+                arxivId
+            );
+            const branchReaderFingerprint = buildApiReaderExecutionFingerprint(
+                branchReaderBaseFingerprint,
+                branchEvidenceContext,
+                sourceDetails.structuredArtifacts,
+                branchReaderPolicy,
+                readerManifest.stages.apiReaderArticle,
+                branchNaturalResourceProse
+            );
+            throwIfPrimaryAnalysisFailed();
+            await executeApiReaderStageInto(readerPaper, readerManifest, {
+                analysisText: '',
+                verifiedResources: branchResources,
+                readerCapabilityPolicy: branchReaderPolicy,
+                naturalResourceProse: branchNaturalResourceProse,
+                evidenceContext: branchEvidenceContext,
+                fingerprint: branchReaderFingerprint,
+                recordConsistencyNow: false,
+                persistCheckpointNow: false
+            });
+            return { paper: readerPaper, analysisManifest: readerManifest };
+            } finally {
+                resolveBranchBResources({ ok: false });
+            }
+        };
+
+        let branchAPrimaryFailure = null;
+        await executeDualBranchAnalysisAndReader({
+            runBranchA: () => runBranchAPipeline(resourcePrepPromise, branchBResourcesPromise),
+            runBranchB: runBranchBPipeline,
+            onMerge: ({ branchAOutcome, branchBOutcome }) => {
+                if (branchBOutcome.status === 'fulfilled' && branchBOutcome.value) {
+                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, branchBOutcome.value);
+                    branchBReaderCompleted = true;
+                    // 评分完成前绝不将空字符串或评分前草稿写入 apiReaderArticle 检查点；等评分后再对齐。
+                    if (paper.analysisStageCheckpoints) {
+                        delete paper.analysisStageCheckpoints.apiReaderArticle;
+                    }
+                } else if (readerManifest.stages?.apiReaderArticle) {
+                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, {
+                        paper: readerPaper,
+                        analysisManifest: readerManifest
+                    });
+                }
+                if (branchAOutcome.status === 'fulfilled' && branchAOutcome.value?.primaryFailureResult) {
+                    branchAPrimaryFailure = {
+                        ...branchAOutcome.value.primaryFailureResult,
+                        ...(branchBReaderCompleted ? {
+                            apiReaderArticle: paper.apiReaderArticle,
+                            apiReaderPlan: paper.apiReaderPlan,
+                            apiReaderFigures: paper.apiReaderFigures,
+                            apiReaderAuthors: paper.apiReaderAuthors,
+                            apiReaderResources: paper.apiReaderResources,
+                            apiReaderArticleSha256: paper.apiReaderArticleSha256,
+                            apiReaderPlanSha256: paper.apiReaderPlanSha256
+                        } : {}),
+                        analysisManifest
+                    };
+                }
+                saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest, {
+                    omitStageKeys: ['apiReaderArticle']
+                });
+            }
+        });
+        if (branchAPrimaryFailure) return branchAPrimaryFailure;
+    } else {
+        const sequentialOutcome = await runBranchAPipeline(null, null);
+        if (sequentialOutcome?.primaryFailureResult) return sequentialOutcome.primaryFailureResult;
+    }
+
     // 评分前，先核对资源链接的来源和可达状态，再同步开源声明。
     // 只有通过公网地址与重定向检查、返回 2xx/3xx 的资源，或已绑定元数据且满足完整 README 验证要求的仓库，才能标为可用。
     // 超时或 5xx 等暂时故障按 retryable 保存；代理配置等错误仍按原流程抛出。
+    async function runScoringAuditStage({ requireBranchBResourceMatch = false } = {}) {
     const structuralAnalysis = typeof paper.analysisStageCheckpoints?.coreSummaryRepair === 'string'
         ? paper.analysisStageCheckpoints.coreSummaryRepair
         : analysis;
@@ -13402,191 +13420,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     }
     return { ran: true, verifiedReaderResources };
     }
-
-    if (useParallelReaderBranch) {
-        console.log('    [deep] ⚡ 启用双分支并行：Branch A (主分析/审校/修复/评分) ∥ Branch B (开源与演示探测 → API Reader)');
-        const readerPaper = structuredClone(paper);
-        const readerManifest = structuredClone(analysisManifest);
-        let resolveResourcePrep;
-        const resourcePrepPromise = new Promise(resolve => {
-            resolveResourcePrep = resolve;
-        });
-        let branchBResourcesSettled = false;
-        let resolveBranchBResourcesRaw;
-        const branchBResourcesPromise = new Promise(resolve => {
-            resolveBranchBResourcesRaw = resolve;
-        });
-        const resolveBranchBResources = value => {
-            if (!branchBResourcesSettled) {
-                branchBResourcesSettled = true;
-                resolveBranchBResourcesRaw(value);
-            }
-        };
-
-        const runBranchBPipeline = async () => {
-            try {
-            let ossSeedAnalysis = '';
-            let branchBDemoStage = readerManifest.stages?.demoLinkScan || {};
-            let ossText;
-            throwIfPrimaryAnalysisFailed();
-            // openSourceScan 与 demoLinkScan 分离交付：即使 demoLinkScan 失败，已付费的 ossText 仍交付给 Branch A 落盘保存。
-            try {
-                if (isRecoveryStageComplete(readerManifest, 'openSourceScan')) {
-                    const existingText = readerPaper.analysisStageCheckpoints?.demoLinkScan
-                        || readerPaper.analysisStageCheckpoints?.openSourceScan
-                        || readerPaper.analysisCheckpoint
-                        || '';
-                    ossSeedAnalysis = existingText;
-                } else {
-                    const openSourceEvidence = buildStageEvidenceContext('openSourceScan', '', rawTextForAnalysis);
-                    ossText = await scanOpensource(readerPaper, rawTextForAnalysis, openSourceEvidence);
-                    if (!ossText) {
-                        const error = new Error('开源扫描输出为空');
-                        error.code = 'INVALID_STAGE_OUTPUT';
-                        throw error;
-                    }
-                    ossSeedAnalysis = /^##\s*开源详情/m.test(ossText) ? ossText : `## 开源详情\n${ossText}`;
-                }
-            } catch (ossError) {
-                resolveResourcePrep({ ossError });
-                throw ossError;
-            }
-
-            let demoScanOutcome = null;
-            try {
-                if (!isRecoveryStageComplete(readerManifest, 'demoLinkScan')) {
-                    demoScanOutcome = await runDemoLinkScanProbes(readerPaper, ossSeedAnalysis);
-                    if (demoScanOutcome.demoFoundLinks.length > 0) {
-                        ossSeedAnalysis = updateOpensourceFromDemoLinks(ossSeedAnalysis, demoScanOutcome.demoFoundLinks);
-                    }
-                    branchBDemoStage = {
-                        status: 'complete',
-                        linksFound: demoScanOutcome.demoFoundLinks.length,
-                        discoveredLinks: demoScanOutcome.demoFoundLinks,
-                        ...(demoScanOutcome.audioDemoProbes.length > 0 ? { audioDemoProbes: demoScanOutcome.audioDemoProbes } : {}),
-                        ...(demoScanOutcome.artifactProbes.length > 0 ? { artifactProbes: demoScanOutcome.artifactProbes } : {}),
-                        unavailable: demoScanOutcome.demoScanFailures,
-                        fingerprint: recoveryFingerprints.demoLinkScan
-                    };
-                }
-                resolveResourcePrep({
-                    ...(ossText !== undefined ? { ossText } : {}),
-                    ...(demoScanOutcome ? { demoScanOutcome } : {})
-                });
-            } catch (demoScanError) {
-                resolveResourcePrep({
-                    ...(ossText !== undefined ? { ossText } : {}),
-                    demoScanError
-                });
-                throw demoScanError;
-            }
-
-            const branchResources = await buildApiReaderResourceIdentity(
-                ossSeedAnalysis, rawTextForAnalysis, branchBDemoStage,
-                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts }
-            );
-            branchBVerifiedResources = branchResources;
-            branchBResourceSeedSection = extractSectionByTitle(ossSeedAnalysis, '开源详情') || ossSeedAnalysis;
-            branchBResourceCandidatesFingerprint = stableFingerprint(
-                extractApiReaderResourceCandidates(ossSeedAnalysis)
-            );
-            readerPaper.apiReaderResources = branchResources;
-            resolveBranchBResources({ ok: true });
-
-            // 清除旧失败/历史残留的 apiReaderArticle 阶段记录，确保写入指纹与当前协议/策略完全一致。
-            if (readerManifest.stages) delete readerManifest.stages.apiReaderArticle;
-            const branchReaderPolicy = validateReaderCapabilityPolicy(
-                conferenceAnalysisContext.conferenceWeakReaderCapabilityPolicy(
-                    readerPaper, sourceDetails.structuredArtifacts
-                )
-            );
-            const branchNaturalResourceProse = require('./lib/reader-resource-prose').enabled(
-                options, readerManifest.stages.apiReaderArticle
-            );
-            const branchEvidenceContext = buildApiReaderEvidenceContext(
-                '',
-                rawTextForAnalysis,
-                sourceDetails.structuredArtifacts,
-                arxivId,
-                branchReaderPolicy,
-                branchResources,
-                branchNaturalResourceProse
-            );
-            const branchReaderBaseFingerprint = buildApiReaderBaseFingerprint(
-                currentPromptTextContract('apiReaderArticle'),
-                currentPromptTextContract('apiReaderRepair'),
-                arxivId
-            );
-            const branchReaderFingerprint = buildApiReaderExecutionFingerprint(
-                branchReaderBaseFingerprint,
-                branchEvidenceContext,
-                sourceDetails.structuredArtifacts,
-                branchReaderPolicy,
-                readerManifest.stages.apiReaderArticle,
-                branchNaturalResourceProse
-            );
-            throwIfPrimaryAnalysisFailed();
-            await executeApiReaderStageInto(readerPaper, readerManifest, {
-                analysisText: '',
-                verifiedResources: branchResources,
-                readerCapabilityPolicy: branchReaderPolicy,
-                naturalResourceProse: branchNaturalResourceProse,
-                evidenceContext: branchEvidenceContext,
-                fingerprint: branchReaderFingerprint,
-                recordConsistencyNow: false,
-                persistCheckpointNow: false
-            });
-            return { paper: readerPaper, analysisManifest: readerManifest };
-            } finally {
-                resolveBranchBResources({ ok: false });
-            }
-        };
-
-        let branchAPrimaryFailure = null;
-        await executeDualBranchAnalysisAndReader({
-            runBranchA: () => runBranchAPipeline(resourcePrepPromise, branchBResourcesPromise),
-            runBranchB: runBranchBPipeline,
-            onMerge: ({ branchAOutcome, branchBOutcome }) => {
-                if (branchBOutcome.status === 'fulfilled' && branchBOutcome.value) {
-                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, branchBOutcome.value);
-                    branchBReaderCompleted = true;
-                    // 评分完成前绝不将空字符串或评分前草稿写入 apiReaderArticle 检查点；等评分后再对齐。
-                    if (paper.analysisStageCheckpoints) {
-                        delete paper.analysisStageCheckpoints.apiReaderArticle;
-                    }
-                } else if (readerManifest.stages?.apiReaderArticle) {
-                    mergeDualBranchStateToCanonical(paper, analysisManifest, null, {
-                        paper: readerPaper,
-                        analysisManifest: readerManifest
-                    });
-                }
-                if (branchAOutcome.status === 'fulfilled' && branchAOutcome.value?.primaryFailureResult) {
-                    branchAPrimaryFailure = {
-                        ...branchAOutcome.value.primaryFailureResult,
-                        ...(branchBReaderCompleted ? {
-                            apiReaderArticle: paper.apiReaderArticle,
-                            apiReaderPlan: paper.apiReaderPlan,
-                            apiReaderFigures: paper.apiReaderFigures,
-                            apiReaderAuthors: paper.apiReaderAuthors,
-                            apiReaderResources: paper.apiReaderResources,
-                            apiReaderArticleSha256: paper.apiReaderArticleSha256,
-                            apiReaderPlanSha256: paper.apiReaderPlanSha256
-                        } : {}),
-                        analysisManifest
-                    };
-                }
-                saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest, {
-                    omitStageKeys: ['apiReaderArticle']
-                });
-            }
-        });
-        if (branchAPrimaryFailure) return branchAPrimaryFailure;
-    } else {
-        const sequentialOutcome = await runBranchAPipeline(null, null);
-        if (sequentialOutcome?.primaryFailureResult) return sequentialOutcome.primaryFailureResult;
-    }
-
-    const verifiedReaderResources = earlyScoringOutcome?.ran
+    const verifiedReaderResources = (typeof earlyScoringOutcome !== 'undefined' && earlyScoringOutcome?.ran)
         ? earlyScoringOutcome.verifiedReaderResources
         : (await runScoringAuditStage()).verifiedReaderResources;
 

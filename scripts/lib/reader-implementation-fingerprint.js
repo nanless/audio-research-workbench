@@ -16,6 +16,7 @@ const PARSER_CORE_FILES = Object.freeze([
     'deep-analyzer.js',
     'lib/deep-arxiv-source-fetch.js',
     'lib/deep-primary-sections.js',
+    'lib/deep-prompt-cache-and-cutoff.js',
     'lib/scoring-audit-contract.js',
     'lib/scoring-rubric.js',
     '../config/scoring-rubric.json',

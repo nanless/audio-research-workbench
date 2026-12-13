@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**563** 个运行时文件（顶层 Node 106 · 顶层 Python 126 · `lib/` 内部库 331）。
+总计：**564** 个运行时文件（顶层 Node 106 · 顶层 Python 126 · `lib/` 内部库 332）。
 
 ## 顶层 Node 入口与共享模块（106）
 
@@ -247,7 +247,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（331）
+## 内部支撑库（`scripts/lib/`）（332）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -356,6 +356,7 @@
 | `lib/deep-arxiv-source-fetch.js` | arXiv 官方 HTML / PDF / 原文抓取、内容限流与响应清理辅助模块（非 Reader 解析路径）。 |
 | `lib/deep-image-pipeline.js` | 图片下载与缓存、候选筛选、清单 HTTPS 净化、官方原图物化、 |
 | `lib/deep-primary-sections.js` | 主分析 13 章节 Markdown 解析、结构归一化、方法详述检查、 |
+| `lib/deep-prompt-cache-and-cutoff.js` | Cohesive prompt-cache key routing, paper-sticky prefix ordering, |
 | `lib/digest-live-status.js` | 只读合成一屏的日更运行状态。 |
 | `lib/direct-rewrite-analysis-context.js` | 历史直改的运行器传入的来源对象，要么来自刚抓取的 arXiv generation，要么来自 |
 | `lib/empty-daily-batch.js` | 零候选空日只由抓取阶段 `--allow-empty-daily` 显式放行，并由生成清单里的 |
