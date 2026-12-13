@@ -138,10 +138,12 @@ class R5PublishHistoryConfRegressions(unittest.TestCase):
             )
             self.assertTrue(res['passed'])
             self.assertEqual(len(seen_contexts), 2)
-            self.assertEqual(seen_contexts[0][1].get('workflow'), 'history')
-            self.assertEqual(seen_contexts[0][1].get('stage'), 'publish.text')
-            self.assertEqual(seen_contexts[1][1].get('workflow'), 'history')
-            self.assertEqual(seen_contexts[1][1].get('stage'), 'publish.figure')
+            by_kind = dict(seen_contexts)
+            self.assertEqual(set(by_kind), {'text', 'image'})
+            self.assertEqual(by_kind['text'].get('workflow'), 'history')
+            self.assertEqual(by_kind['text'].get('stage'), 'publish.text')
+            self.assertEqual(by_kind['image'].get('workflow'), 'history')
+            self.assertEqual(by_kind['image'].get('stage'), 'publish.figure')
 
     # =========================================================================
     # Bug #9: markdown_hugo_gate.py rendered_html fence strip & unclosed <a> in <h2>

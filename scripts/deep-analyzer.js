@@ -9997,11 +9997,38 @@ const {
     resolveRawPaperAffinityId,
     resolvePromptCachePaperId,
     buildStagePromptCacheKey,
-    orderPaperStickyPromptPrefix,
-    shouldTriggerScoringConsensus: _shouldTriggerScoringConsensus
+    orderPaperStickyPromptPrefix
 } = require('./lib/deep-prompt-cache-and-cutoff.js');
 const resolveConfiguredStageTemperature = config => _resolveConfiguredStageTemperature(config, API_TEMPERATURE);
-const shouldTriggerScoringConsensus = params => _shouldTriggerScoringConsensus(params, SCORING_STABILITY_THRESHOLD);
+
+function shouldTriggerScoringConsensus({ firstScore, previousRunScore = null, capsApplied = [] }) {
+    if (!Number.isFinite(firstScore)) return false;
+    if (firstScore >= 8.0) return true;
+    const tierBoundaries = [6.0, 7.5, 8.5];
+    if (tierBoundaries.some(boundary => Math.abs(firstScore - boundary) <= 0.2 + 1e-9)) return true;
+    if (Number.isFinite(previousRunScore) && Math.abs(firstScore - previousRunScore) > SCORING_STABILITY_THRESHOLD) {
+        return true;
+    }
+    if (Array.isArray(capsApplied) && capsApplied.length > 0) {
+        const deterministicCapRules = new Set([
+            'multi_component_without_direct_ablation',
+            'multi_component_with_partial_ablation',
+            'internal_evaluation_without_sample_scale',
+            'engineering_claim_without_measured_or_reusable_evidence',
+            'system_internal_without_measured_deployment'
+        ]);
+        const onlyDeterministicCaps = capsApplied.every(cap => {
+            const rule = typeof cap === 'string' ? cap : cap?.rule;
+            return typeof rule === 'string' && deterministicCapRules.has(rule);
+        });
+        const farFromBoundaries = tierBoundaries.every(boundary => Math.abs(firstScore - boundary) >= 0.4 - 1e-9);
+        if (firstScore < 7.0 && onlyDeterministicCaps && farFromBoundaries) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
 
 async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RETRIES, config = null) {
     maxRetries = resolveApiMaxRetries(maxRetries);
