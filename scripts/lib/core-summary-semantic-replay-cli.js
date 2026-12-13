@@ -29,7 +29,7 @@ function formatReplayError(error) {
 function runReplayFd(fd) {
     try {
         require('../env-loader').requireExternalRuntime('core-summary-semantic-replay-cli.js');
-        require('../workspace-role').requireWorkspaceRole('daily', path.resolve(__dirname, '../..'));
+        require('../workspace-role').requireWorkspaceRole(['daily', 'history'], path.resolve(__dirname, '../..'));
         if (!Number.isSafeInteger(fd) || fd < 3) {
             throw new Error('A private input descriptor is required');
         }
@@ -97,7 +97,7 @@ if (require.main === module || path.basename(process.argv[1] || '') === 'core-su
     const writeRaw = text => fs.writeSync(1, text);
     try {
         require('../env-loader').requireExternalRuntime('core-summary-semantic-replay-cli.js');
-        require('../workspace-role').requireWorkspaceRole('daily', path.resolve(__dirname, '../..'));
+        require('../workspace-role').requireWorkspaceRole(['daily', 'history'], path.resolve(__dirname, '../..'));
         denyNetwork();
         const descriptor = process.argv[2], fd = Number(descriptor);
         if (process.argv.length !== 3 || !/^\d+$/.test(descriptor || '') || !Number.isSafeInteger(fd) || fd < 3) {

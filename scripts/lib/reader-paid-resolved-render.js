@@ -387,7 +387,7 @@ function assertCurrentSignedTableOnlyChange(old, updated) {
 
 async function currentSignedPaidResolvedRender(paperId, options, previewOnly) {
     require('../env-loader').requireExternalRuntime('current-signed-paid-reader-render');
-    require('../workspace-role').requireWorkspaceRole('daily');
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history']);
     const deep = require('../deep-analyzer'), engine = require('../analysis-engine');
     const fresh = require('./fresh-analysis-context');
     const implementationFiles = [__filename, require.resolve('../deep-analyzer')].map(file => ({ file, sha256: sha(fs.readFileSync(file)) }));

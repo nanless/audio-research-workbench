@@ -16,7 +16,7 @@ function denyNetwork() {
 }
 function main(argv = process.argv.slice(2)) {
     require('../env-loader').requireExternalRuntime('reader-pdf-selection-replay-cli.js');
-    require('../workspace-role').requireWorkspaceRole('daily', path.resolve(__dirname, '../..'));
+    require('../workspace-role').requireWorkspaceRole(['daily', 'history'], path.resolve(__dirname, '../..'));
     denyNetwork();
     if (argv.length !== 1 || !/^(?:[3-9]|[1-9]\d+)$/.test(argv[0])) throw new Error('Expected one private read-only input descriptor');
     const fd = Number(argv[0]), stat = fs.fstatSync(fd);

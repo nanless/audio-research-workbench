@@ -27,7 +27,7 @@ function formatReplayError() {
 function runReplayFd(fd) {
     try {
         require('../env-loader').requireExternalRuntime('reader-dom-span-replay-cli.js');
-        require('../workspace-role').requireWorkspaceRole('daily', path.resolve(__dirname, '../..'));
+        require('../workspace-role').requireWorkspaceRole(['daily', 'history'], path.resolve(__dirname, '../..'));
         const stat = Number.isSafeInteger(fd) && fd >= 3 && fs.fstatSync(fd);
         const uidOk = stat && (typeof process.getuid === 'function' ? stat.uid === process.getuid() : true);
         if (!stat || !stat.isFile() || (stat.mode & 0o077) || !uidOk || stat.size < 2 || stat.size > 128 * 1024 * 1024) {
@@ -139,7 +139,7 @@ if (require.main === module || path.basename(process.argv[1] || '') === 'reader-
     process.stdout.write = process.stderr.write.bind(process.stderr);
     try {
         require('../env-loader').requireExternalRuntime('reader-dom-span-replay-cli.js');
-        require('../workspace-role').requireWorkspaceRole('daily', path.resolve(__dirname, '../..'));
+        require('../workspace-role').requireWorkspaceRole(['daily', 'history'], path.resolve(__dirname, '../..'));
         denyNetwork();
         const raw = process.argv[2], fd = Number(raw);
         if (process.argv.length !== 3 || !/^\d+$/.test(raw || '') || !Number.isSafeInteger(fd) || fd < 3) {
