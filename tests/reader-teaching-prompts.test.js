@@ -41,3 +41,72 @@ test('给普通正文修补说明计算边界，不向纯表格、图注或空�
     assert.match(notice, /阈值相等/);
     assert.match(notice, /缺少依据的数值不得补写/);
 });
+
+const beforeComparisonReview = {
+    primaryAnalysis: 'deef57714c4c4818de3e968420940611df5d6bf9291b1a3b35155d1d805e21b7',
+    revision: '7f998bbfe230715740b5d4101097769ca0598c9b147cad78a99505899d99b937',
+    tableRepair: 'bed829582c462ef70ba6dcd0dbbfd86e9b163edd9979f0c0fb9c2ccfd2cec87a',
+    apiReaderArticle: '75f734fb8781279407c92dd46a5db6484b2744adfab32f18e19fe2cc57597ee4',
+    apiReaderRepair: '1a9e0042e488ac570099a29a741954bd434d7c66cb094cc50c31363b77ffd085'
+};
+
+test('比较口径修订保留输入顺序和输出协议，旧首围栏可由同路径声明冷读', () => {
+    const versions = require('../scripts/lib/prompt-contracts');
+    const evidence = require('../scripts/lib/prompt-evidence');
+    const history = require('../scripts/lib/prompt-history');
+    const codec = require('../scripts/lib/protocol-codec');
+    const slots = text => [...text.matchAll(/\{([A-Za-z_]\w*)\}/g)].map(m => m[1]);
+    for (const [stage, originalFileSha256] of Object.entries(beforeComparisonReview)) {
+        const file = versions.currentTextStagePromptPath(stage);
+        const old = readDeclaredPromptEvidenceBytes(file, originalFileSha256);
+        const template = history.promptTemplateSha256(old.toString());
+        const restored = evidence.declaredPromptTemplateEvidence(file, template);
+        assert.equal(restored.fileSha256, originalFileSha256, stage);
+        assert.deepEqual(restored.bytes, old);
+        assert.notEqual(history.promptTemplateSha256(evidence.readPromptEvidenceBytes(file).toString()), template);
+        const before = loadPrompt(file, {}, { originalFileSha256 });
+        const now = loadPrompt(file, {});
+        assert.deepEqual(slots(now), slots(before), stage);
+        assert.deepEqual(now.match(/^## .+$/gm), before.match(/^## .+$/gm), stage);
+        if (stage.startsWith('apiReader')) {
+            const example = text => JSON.parse(text.match(/^\{"contract".+\}$|^\{\n  "contract"[\s\S]*?^\}$/m)[0]);
+            const contract = stage === 'apiReaderArticle' ? 'reader-draft' : 'reader-node-patch';
+            const sample = example(now);
+            assert.ok(codec.isCurrentHeader(sample, contract), stage);
+            const previous = example(before);
+            assert.deepEqual(Object.keys(sample), Object.keys(previous));
+            if (stage === 'apiReaderArticle') {
+                assert.deepEqual(Object.keys(sample.implementationSpecs), Object.keys(previous.implementationSpecs));
+            } else assert.deepEqual(sample, previous);
+            assert.equal(JSON.parse(now.match(/例如 ("\\\\\(x\\\\\)")/)[1]), '\\(x\\)');
+        }
+    }
+});
+
+test('首写和审校按分母与子组解释比较，规格和补丁保留来源边界', () => {
+    const read = name => loadPrompt('prompts/current/' + name + '.md', {});
+    const main = read('deep-analysis'), revision = read('gap-fill'), table = read('table-fill');
+    const article = read('api-reader-article'), repair = read('api-reader-repair');
+    for (const text of [main, revision, table, article, repair]) {
+        assert.match(text, /分母/);
+        assert.match(text, /反例|逆向|反向|例外/);
+        assert.match(text, /多(?:个条件|个因素|因素).*同.*变/);
+    }
+    for (const text of [main, revision, article, repair]) {
+        assert.match(text, /模型名/);
+        assert.match(text, /冻结/);
+        assert.match(text, /附录/);
+    }
+    for (const text of [article, repair]) {
+        assert.match(text, /所给材料未见附录/);
+        assert.match(text, /25 个汉字/);
+        assert.match(text, /950/);
+    }
+    assert.match(main, /全部错误数.*参考单位数/);
+    assert.match(article, /不把表格和规格卡计入散文/);
+    assert.match(article, /次数增加时占比仍可能下降/);
+    assert.match(revision, /差值区间跨零/);
+    assert.match(table, /缺标不能当零/);
+    assert.match(repair, /原文已披露而草稿未展开/);
+    assert.match(repair, /未授权的绑定与标记保持原样/);
+});

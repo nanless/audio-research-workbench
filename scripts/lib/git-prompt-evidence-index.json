@@ -369,6 +369,12 @@
         "prompts/index.md"
       ]
     },
+    "1a9e0042e488ac570099a29a741954bd434d7c66cb094cc50c31363b77ffd085": {
+      "blobOid": "92c7bb4b51d8ba1359d96981e6b832067c91b7ea",
+      "paths": [
+        "prompts/current/api-reader-repair.md"
+      ]
+    },
     "1b3bd6406a6895e179c6a77bdb8ce7baf70a6de06b39c7e1f09192fd754adbeb": {
       "blobOid": "215f91ff2a2e02ce61215fb4237bc843abcbabd8",
       "paths": [
@@ -1232,6 +1238,12 @@
         "prompts/current/core-summary-repair.md"
       ]
     },
+    "75f734fb8781279407c92dd46a5db6484b2744adfab32f18e19fe2cc57597ee4": {
+      "blobOid": "cb31c169ffe8db5483a4f6e85f59b94ec284b4e4",
+      "paths": [
+        "prompts/current/api-reader-article.md"
+      ]
+    },
     "764e854986d745135d62c158660258592d76037ec96d5d9e47c2ed1d32a308d6": {
       "blobOid": "31b904ed9cddd1cd15a07ddf7d872d77ade49876",
       "paths": [
@@ -1339,6 +1351,12 @@
       "blobOid": "e34edc51ed8e10289b5c7a6c56cb0b0eba2280ba",
       "paths": [
         "prompts/gap-fill.md"
+      ]
+    },
+    "7f998bbfe230715740b5d4101097769ca0598c9b147cad78a99505899d99b937": {
+      "blobOid": "b33d78681b0a09d31ab74ead91942110c08735fc",
+      "paths": [
+        "prompts/current/gap-fill.md"
       ]
     },
     "80367f6043946df0e7f8e2e9d62f7551782eb5a168bae8bbd5e8ffd739e726be": {
@@ -2016,6 +2034,12 @@
         "prompts/history/bebc545e8bb91017b99b6bce2e104cf12f063990a4b0eeaa98f2448a9959a119.md"
       ]
     },
+    "bed829582c462ef70ba6dcd0dbbfd86e9b163edd9979f0c0fb9c2ccfd2cec87a": {
+      "blobOid": "0f633667f68e06d4d9397518cb8de5dd4f1f20c5",
+      "paths": [
+        "prompts/current/table-fill.md"
+      ]
+    },
     "bf280bd338786fde3eef6561e0f6707fe0d143675e376368aa69d4610eb93c7b": {
       "blobOid": "1fd95cfa4aec26a53fb71695c02f8ae37a660dd1",
       "paths": [
@@ -2308,6 +2332,12 @@
       "blobOid": "2a7fc890c344fae2da7d032288441e2925850139",
       "paths": [
         "prompts/current/api-reader-article.md"
+      ]
+    },
+    "deef57714c4c4818de3e968420940611df5d6bf9291b1a3b35155d1d805e21b7": {
+      "blobOid": "1b19006a622fcf6f12d02919a4474cd8aaa78d59",
+      "paths": [
+        "prompts/current/deep-analysis.md"
       ]
     },
     "dfd23d8a35b0dbea6415cb5d3fe02423e1e5ded2e485a93f2711044c880d0c23": {
