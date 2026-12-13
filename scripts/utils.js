@@ -769,7 +769,7 @@ const STAGE_REASONING_EFFORT_TIERS = Object.freeze({
     'publish.text': 'low',
     'publish.review_text': 'low',
     'publish.index_text': 'low',
-    // medium tier: 局部结构/摘要/图表修复与多模态图审
+    // medium tier: 局部结构/摘要/图表修复、批后评分校准、单句事实纠错与多模态图审
     'publish.figure': 'medium',
     'publish.review_figure': 'medium',
     coreSummaryRepair: 'medium',
@@ -777,6 +777,9 @@ const STAGE_REASONING_EFFORT_TIERS = Object.freeze({
     structureRepair: 'medium',
     methodRepair: 'medium',
     imageSupplement: 'medium',
+    scoreCalibration: 'medium',
+    primaryFactRepair: 'medium',
+    apiReaderFactLocal: 'medium',
     // high tier: 盲审评分、Reader 局部修复与全文审校修订
     scoringAudit: 'high',
     apiReaderRepair: 'high',

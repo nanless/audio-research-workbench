@@ -650,33 +650,76 @@ const SCORING_EVIDENCE_PATTERNS = Object.freeze([
     /创新|贡献|复现|超参数|硬件|失败案例|证明|定理|假设|边界条件/
 ]);
 
-function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENCE_PATTERNS, taskLabel = '通用', legacy = false) {
+function findTrailingReferencesRange(source) {
+    const text = String(source || '');
+    if (text.length < 4000) return null;
+    const minStart = Math.floor(text.length * 0.55);
+    const headingRe = /^(?:#{1,4}\s*|\d+(?:\.\d+)?\.?\s+)?(?:references|bibliography|références)\s*$/gim;
+    let refStart = -1;
+    let match;
+    while ((match = headingRe.exec(text)) !== null) {
+        if (match.index >= minStart) {
+            refStart = match.index;
+        }
+    }
+    if (refStart < 0) return null;
+    const tail = text.slice(refStart);
+    const appendixRe = /\n(?:#{1,4}\s*|[A-Z]\.?\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|supplementary\s+material|ethics\s+statement|broader\s+impact)(?:\s*[:：\-—].{0,80})?\s*(?=\n|$)/i;
+    const appendixMatch = appendixRe.exec(tail);
+    const refEnd = appendixMatch ? refStart + appendixMatch.index : text.length;
+    if (refEnd - refStart < 1500) return null;
+    return { start: refStart, end: refEnd };
+}
+
+function buildTaskEvidenceContext(sourceText, maxChars, patterns = BROAD_EVIDENCE_PATTERNS, taskLabel = '通用', legacy = false, options = null) {
     const source = String(sourceText || '');
     const limit = Math.max(1000, Number.parseInt(maxChars, 10) || source.length);
     if (!source) return '';
     if (source.length <= limit) return `[${taskLabel}_SOURCE_1/1]\n${source}`;
+
+    // 默认保持 task-focused-v1 / complete-source-rows-v2 逐字节兼容，避免影响历史冷核与已保存阶段指纹；
+    // 仅当调用方显式启用 options.deweightReferences 时对参考文献区降权。
+    const deweightReferences = !legacy && Boolean(options?.deweightReferences);
+    const refRange = deweightReferences ? findTrailingReferencesRange(source) : null;
 
     // 让五个强制位置块在最小允许预算下也能同时容纳，避免用户把预算调低后
     // 意外丢掉中段或结尾证据；较大预算仍以 4K 块控制遍历成本。
     const chunkSize = Math.min(4000, Math.max(100, Math.floor(limit / 16)));
     const chunks = [];
     for (let start = 0; start < source.length; start += chunkSize) {
-        const text = source.slice(start, Math.min(source.length, start + chunkSize));
+        const end = Math.min(source.length, start + chunkSize);
+        const text = source.slice(start, end);
+        const isPureReference = Boolean(refRange && start >= refRange.start && end <= refRange.end);
         let score = 0;
         for (const pattern of patterns) {
             if (pattern.test(text)) score += 5;
         }
-        score += Math.min(5, (text.match(/https?:\/\//gi) || []).length * 2);
-        score += Math.min(4, (text.match(/\b\d+(?:\.\d+)?%?\b/g) || []).length / 8);
-        chunks.push({ index: chunks.length, start, text, score });
+        if (isPureReference) {
+            // 参考文献列表天然密集包含年份、页码与 DOI/URL，不再给予数值与链接加分并降低优先级，
+            // 让有限证据预算优先覆盖正文方法、实验结果与附录。
+            score = Math.max(0, score - 6);
+        } else {
+            score += Math.min(5, (text.match(/https?:\/\//gi) || []).length * 2);
+            score += Math.min(4, (text.match(/\b\d+(?:\.\d+)?%?\b/g) || []).length / 8);
+        }
+        chunks.push({ index: chunks.length, start, text, score, isPureReference });
     }
 
+    let tailMandatoryIndex = chunks.length - 1;
+    if (refRange && chunks[tailMandatoryIndex]?.isPureReference) {
+        for (let i = chunks.length - 1; i >= 0; i--) {
+            if (!chunks[i].isPureReference) {
+                tailMandatoryIndex = i;
+                break;
+            }
+        }
+    }
     const mandatoryIndexes = new Set([
         0,
-        Math.floor((chunks.length - 1) * 0.25),
-        Math.floor((chunks.length - 1) * 0.5),
-        Math.floor((chunks.length - 1) * 0.75),
-        chunks.length - 1
+        Math.floor(tailMandatoryIndex * 0.25),
+        Math.floor(tailMandatoryIndex * 0.5),
+        Math.floor(tailMandatoryIndex * 0.75),
+        tailMandatoryIndex
     ]);
     const selected = new Map();
     let used = 0;
@@ -874,6 +917,7 @@ async function auditTypeAwareScoringDetailed(analysis, sourceEvidence = '', opti
             [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
             SCORING_AUDIT_MAX_TOKENS,
             { temperature: SCORING_AUDIT_TEMPERATURE,
+                ...(options.cacheScope ? { cacheScope: options.cacheScope } : {}),
                 usageContext: {
                     ...(options.paperId ? { paperId: options.paperId } : {}),
                     stage: 'scoringAudit',
@@ -4927,6 +4971,11 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         }
         throw readerRepairStopped(plan.blocker.code, plan.blocker.message);
     }
+    let sessionEffortCap = (transportFailures > 0
+        && (recovered?.lastTransportErrorCode === 'STREAM_300S_CUTOFF'
+            || /STREAM_300S_CUTOFF|aborted|ECONNRESET|ETIMEDOUT|REQUEST_STREAM_IDLE_TIMEOUT|socket hang up|Client network socket disconnected/i
+                .test(String(recovered?.lastTransportError || ''))))
+        ? 'high' : '';
     for (let attempt = completedAttempts + 1; attempt <= attemptLimit; attempt++) {
         // 构造下一个提示词之前，先做一次有上限、绑定具体问题的恢复归一化。少了这一遍，
         // 模型会在上一次捕获记下诊断之后立刻重新引入同一个无害的表层缺陷，又浪费一次补丁
@@ -5312,6 +5361,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             const messages = buildReaderRequestMessages(prompt, visibilityNoticeFor(selectedInputs, null),
                 selectedInputs.flatMap(image => blocksForImage(image, null)));
             const config = { ...DEEP_CONFIG, temperature: start.temperature,
+                cacheScope: 'paper',
                 usageContext: { paperId: getPaperArxivId(paper), stage: 'apiReaderArticle', contentAttempt: 1 } };
             const protocol = detectApiType(config.endpoint, config.model);
             const body = buildConfiguredModelRequestBody(sanitizeModelMessages(messages), API_READER_MAX_TOKENS, config, protocol);
@@ -5339,6 +5389,17 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 feedback: Boolean(String(options.reviewFeedback || '').trim()), patch: Boolean(repairContext),
                 transportFailures, sourceBindingNeedsFullRetry, completedAttempts: attempt - 1
             });
+            const resolvedReaderStage = conceptTermsContext
+                ? 'apiReaderConceptTerms'
+                : (repairContext && options.readerFactLocalRevision === true
+                    ? 'apiReaderFactLocal'
+                    : (repairContext ? 'apiReaderRepair' : 'apiReaderArticle'));
+            const stageBaseEffort = resolveStageReasoningEffort(
+                process.env.PD_OPENAI_RESPONSES_REASONING_EFFORT,
+                DEEP_CONFIG.model,
+                resolvedReaderStage
+            );
+            const effectiveSessionEffort = capReasoningEffort(stageBaseEffort, sessionEffortCap);
             const requestOptions = {
                 ...(resolveApiReaderJsonRequestPolicy()
                     ? { readerResponseFormat: resolveApiReaderJsonRequestPolicy().responseFormat } : {}),
@@ -5347,12 +5408,17 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 temperature: attempt === 1 && !repairContext
                     ? start.temperature
                     : (conceptTermsContext ? EXTRACTION_REPAIR_TEMPERATURE : API_READER_REPAIR_TEMPERATURE),
-                ...(conceptTermsContext ? { reasoningStage: 'apiReaderConceptTerms' } : {}),
-                ...(!repairContext && transportFailures > 0
-                    && (recovered?.lastTransportErrorCode === 'STREAM_300S_CUTOFF'
-                        || /STREAM_300S_CUTOFF|aborted|ECONNRESET|ETIMEDOUT|REQUEST_STREAM_IDLE_TIMEOUT|socket hang up|Client network socket disconnected/i
-                            .test(String(recovered?.lastTransportError || '')))
-                    ? { reasoningEffortOverride: 'high' } : {}),
+                ...(conceptTermsContext
+                    ? { reasoningStage: 'apiReaderConceptTerms' }
+                    : (repairContext && options.readerFactLocalRevision === true
+                        ? { reasoningStage: 'apiReaderFactLocal' } : {})),
+                ...(effectiveSessionEffort && effectiveSessionEffort !== stageBaseEffort
+                    ? { reasoningEffortOverride: effectiveSessionEffort } : {}),
+                onEffortDowngraded: nextEffort => {
+                    if (nextEffort) {
+                        sessionEffortCap = capReasoningEffort(sessionEffortCap || nextEffort, nextEffort);
+                    }
+                },
                 ...(ordinalCapability ? { readerTargetOrdinalCapability: ordinalCapability } : {}),
                 overallTimeoutMs: API_READER_OVERALL_TIMEOUT_MS,
                 maxRetries: API_READER_TRANSPORT_MAX_RETRIES,
@@ -9932,6 +9998,7 @@ function resolveConfiguredStageTemperature(config) {
 
 const PAPER_STICKY_CACHE_STAGE_FAMILIES = Object.freeze({
     primaryAnalysis: 'analysis',
+    primaryFactRepair: 'analysis',
     revision: 'analysis',
     tableRepair: 'analysis',
     methodRepair: 'analysis',
@@ -9940,11 +10007,51 @@ const PAPER_STICKY_CACHE_STAGE_FAMILIES = Object.freeze({
     tagSelection: 'analysis',
     openSourceScan: 'opensource',
     scoringAudit: 'scoring',
+    scoreCalibration: 'scoring',
     apiReaderArticle: 'reader',
     apiReaderRepair: 'reader',
+    apiReaderFactLocal: 'reader',
     apiReaderConceptTerms: 'reader',
     apiReaderImageProbe: 'reader'
 });
+
+const CROSS_PAPER_FIRST_CALL_STAGES = Object.freeze(new Set([
+    'primaryAnalysis',
+    'openSourceScan',
+    'tagSelection',
+    'tableRepair',
+    'methodRepair',
+    'structureRepair',
+    'coreSummaryRepair',
+    'scoringAudit',
+    'apiReaderArticle'
+]));
+
+const REASONING_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+const CUTOFF_EFFORT_DOWNGRADE = Object.freeze({
+    xhigh: 'high',
+    high: 'medium',
+    medium: 'low'
+});
+const CUTOFF_DOWNGRADE_STAGES = Object.freeze(new Set([
+    'primaryAnalysis',
+    'apiReaderArticle',
+    'revision',
+    'apiReaderRepair',
+    'scoringAudit',
+    'structureRepair'
+]));
+
+function capReasoningEffort(baseEffort, capEffort) {
+    const base = String(baseEffort || '').trim().toLowerCase();
+    const cap = String(capEffort || '').trim().toLowerCase();
+    if (!base) return '';
+    if (!cap) return base;
+    const baseIdx = REASONING_EFFORT_ORDER.indexOf(base);
+    const capIdx = REASONING_EFFORT_ORDER.indexOf(cap);
+    if (baseIdx < 0 || capIdx < 0) return base;
+    return capIdx < baseIdx ? cap : base;
+}
 
 function resolveRawPaperAffinityId(config) {
     let raw = (typeof config?.affinityKey === 'string' && config.affinityKey.trim())
@@ -9983,6 +10090,15 @@ function buildStagePromptCacheKey(config) {
     const stage = typeof rawStage === 'string' ? rawStage.trim() : '';
     if (!stage) return undefined;
     const modelTag = String(config?.model || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24);
+    const contentAttempt = config?.usageContext?.contentAttempt;
+    const transportAttempt = config?.usageContext?.transportAttempt;
+    const isFirstPaperCall = contentAttempt === 1
+        && (transportAttempt === undefined || transportAttempt === null || transportAttempt <= 1)
+        && config?.cacheScope !== 'paper';
+    if (isFirstPaperCall && CROSS_PAPER_FIRST_CALL_STAGES.has(stage)) {
+        // 首次调用尚未缓存本篇原文，使用跨论文同阶段前缀键共享 4K–42K 静态指令/词表 KV 缓存。
+        return `pd:${stage}:${modelTag}`.slice(0, 64);
+    }
     const stageFamily = PAPER_STICKY_CACHE_STAGE_FAMILIES[stage];
     const paperId = stageFamily ? resolvePromptCachePaperId(config) : '';
     if (paperId && stageFamily) {
@@ -9990,7 +10106,7 @@ function buildStagePromptCacheKey(config) {
         return `pd:paper:${paperId}:${stageFamily}:${modelTag}`.slice(0, 64);
     }
     // 同阶段跨论文共享静态提示词前缀；无 paperId 时保持原阶段前缀键。
-    return `pd:${stage}:${modelTag}`;
+    return `pd:${stage}:${modelTag}`.slice(0, 64);
 }
 
 function orderPaperStickyPromptPrefix(prompt) {
@@ -10001,6 +10117,13 @@ function orderPaperStickyPromptPrefix(prompt) {
     if (paperInputRe.test(text)) {
         return text.replace(paperInputRe, (_m, head, existingBlock, sep, sourceBlock, tail) =>
             `${head}${sourceBlock}${sep}${existingBlock}${tail}`
+        );
+    }
+    // method-fill.md: 把不可变的「## 论文原文」排在动态「## 已有方法说明」之前，不改动提示词源文件字节。
+    const methodFillRe = /(<paper_input>[\s\S]*?\n\n)(## 已有方法说明\n\n[\s\S]*?)(\n\n)(## 论文原文\n\n[\s\S]*?)(\n<\/paper_input>)/;
+    if (methodFillRe.test(text)) {
+        return text.replace(methodFillRe, (_m, head, methodBlock, sep, sourceBlock, tail) =>
+            `${head}${sourceBlock}${sep}${methodBlock}${tail}`
         );
     }
     // tag-repair.md: 把不可变的「论文原文证据：」/「论文原文：」排在动态「当前标签校验错误：」之前。
@@ -10125,30 +10248,36 @@ async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RET
                     continue;
                 }
 
-                if (attempt < maxRetries) {
-                    const disconnectCode = String(classified.code || '').toUpperCase();
-                    const isStream300sCutoff = disconnectCode === 'STREAM_300S_CUTOFF';
-                    const isLongGatewayDrop = isStream300sCutoff
-                        || ((classified.category === 'network' || classified.category === 'stream_terminal')
-                            && (disconnectCode === 'ECONNRESET'
-                                || disconnectCode === 'ETIMEDOUT'
-                                || disconnectCode === 'REQUEST_STREAM_IDLE_TIMEOUT'
-                                || /socket hang up|ECONNRESET/i.test(String(classified.message || ''))));
-                    const currentResolvedEffort = reasoningEffortOverride || resolveStageReasoningEffort(
-                        process.env.PD_OPENAI_RESPONSES_REASONING_EFFORT,
-                        cfg.model,
-                        stageName
-                    );
-                    if (apiType === 'openai_responses'
-                        && (stageName === 'apiReaderArticle' || stageName === 'primaryAnalysis')
-                        && (isStream300sCutoff || (isLongGatewayDrop && attemptElapsedMs >= 240_000))
-                        && currentResolvedEffort === 'xhigh') {
-                        reasoningEffortOverride = 'high';
-                        const elapsedSec = Number.isFinite(classified.elapsedActiveMs)
-                            ? (classified.elapsedActiveMs / 1000).toFixed(1)
-                            : (attemptElapsedMs / 1000).toFixed(1);
-                        console.log(`    [api] ⬇️  ${stageName} 单次请求耗时 ${elapsedSec}s 触及网关上限 (${disconnectCode || 'GATEWAY_DROP'})，下一次传输重试降档 reasoning.effort: xhigh → high`);
+                const disconnectCode = String(classified.code || '').toUpperCase();
+                const isStream300sCutoff = disconnectCode === 'STREAM_300S_CUTOFF';
+                const isLongGatewayDrop = isStream300sCutoff
+                    || ((classified.category === 'network' || classified.category === 'stream_terminal')
+                        && (disconnectCode === 'ECONNRESET'
+                            || disconnectCode === 'ETIMEDOUT'
+                            || disconnectCode === 'REQUEST_STREAM_IDLE_TIMEOUT'
+                            || /socket hang up|ECONNRESET/i.test(String(classified.message || ''))));
+                const stageBaseEffort = resolveStageReasoningEffort(
+                    process.env.PD_OPENAI_RESPONSES_REASONING_EFFORT,
+                    cfg.model,
+                    stageName
+                );
+                const currentResolvedEffort = capReasoningEffort(stageBaseEffort, reasoningEffortOverride);
+                const nextDowngradedEffort = CUTOFF_EFFORT_DOWNGRADE[currentResolvedEffort] || '';
+                if (apiType === 'openai_responses'
+                    && CUTOFF_DOWNGRADE_STAGES.has(stageName)
+                    && (isStream300sCutoff || (isLongGatewayDrop && attemptElapsedMs >= 240_000))
+                    && nextDowngradedEffort) {
+                    reasoningEffortOverride = nextDowngradedEffort;
+                    if (typeof cfg.onEffortDowngraded === 'function') {
+                        try { cfg.onEffortDowngraded(nextDowngradedEffort); } catch (_) { /* ignore */ }
                     }
+                    const elapsedSec = Number.isFinite(classified.elapsedActiveMs)
+                        ? (classified.elapsedActiveMs / 1000).toFixed(1)
+                        : (attemptElapsedMs / 1000).toFixed(1);
+                    console.log(`    [api] ⬇️  ${stageName} 单次请求耗时 ${elapsedSec}s 触及网关上限 (${disconnectCode || 'GATEWAY_DROP'})，下一次${attempt < maxRetries ? '传输重试' : '外层重试'}降档 reasoning.effort: ${currentResolvedEffort} → ${nextDowngradedEffort}`);
+                }
+
+                if (attempt < maxRetries) {
                     const delay = Math.pow(2, attempt) * API_RETRY_BASE_DELAY_MS;
                     if (getActiveRemainingTimeoutMs(overallTimeoutMs, budget.elapsedMs()) <= delay) {
                         throw createOverallTimeoutError(
@@ -10382,6 +10511,12 @@ async function callModel(messages, maxTokens = 8000, options = {}) {
             : {}),
         ...(typeof options.promptCacheKey === 'string' && options.promptCacheKey.trim()
             ? { promptCacheKey: options.promptCacheKey.trim() }
+            : {}),
+        ...(typeof options.cacheScope === 'string' && options.cacheScope.trim()
+            ? { cacheScope: options.cacheScope.trim() }
+            : {}),
+        ...(typeof options.onEffortDowngraded === 'function'
+            ? { onEffortDowngraded: options.onEffortDowngraded }
             : {}),
         usageDirectory: options.usageDirectory,
         usageSink: options.usageSink,
@@ -10845,7 +10980,7 @@ async function applyImageSupplement(paper, arxivId, analysis, imageInfos, downlo
             planText = await callModelWithConfig(
                 [{ role: 'user', content: supplementContent }],
                 API_MAX_TOKENS, API_MAX_RETRIES, { ...SECONDARY_CONFIG, temperature: IMAGE_PLAN_TEMPERATURE,
-                    usageContext: { stage: 'imageSupplement' } }
+                    usageContext: { paperId: arxivId, stage: 'imageSupplement', contentAttempt: 1 } }
             );
         } catch (error) {
             if (!isCorruptedMultimodalError(error)) throw error;
@@ -10858,7 +10993,7 @@ async function applyImageSupplement(paper, arxivId, analysis, imageInfos, downlo
             planText = await callModelWithConfig(
                 [{ role: 'user', content: supplementContent }],
                 API_MAX_TOKENS, API_MAX_RETRIES, { ...SECONDARY_CONFIG, temperature: IMAGE_PLAN_TEMPERATURE,
-                    usageContext: { stage: 'imageSupplement' } }
+                    usageContext: { paperId: arxivId, stage: 'imageSupplement', contentAttempt: 1 } }
             );
         }
     } finally {
@@ -12252,7 +12387,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         });
         try {
             const rawPatch = await callModel([{ role: 'user', content: localPrompt }],
-                REPAIR_MAX_TOKENS, { usageContext: { paperId: arxivId, stage: 'primaryAnalysis' } });
+                REPAIR_MAX_TOKENS, { reasoningStage: 'primaryFactRepair', usageContext: { paperId: arxivId, stage: 'primaryAnalysis', contentAttempt: 1 } });
             const repaired = localFactRepair.applyPatch(localFactRepairInput, localFactRepairPlan, rawPatch);
             require('./lib/daily-fact-review').validateRepairedClaims('primaryAnalysis', repaired.analysis, arxivId);
             localFactRepair.validateHeadings(repaired.analysis);
@@ -12285,7 +12420,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
                 API_MAX_TOKENS, API_MAX_RETRIES, { ...DEEP_CONFIG,
                     ...primaryEffortOverride,
-                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis' },
+                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis', contentAttempt: 1 },
                     ...(primaryAnalysisRequestPolicy
                         ? { primaryThinkingMode: primaryAnalysisRequestPolicy.thinkingMode } : {}) }
             );
@@ -12332,7 +12467,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
                 API_MAX_TOKENS, {
                     ...primaryEffortOverride,
-                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis' },
+                    usageContext: { paperId: arxivId, stage: 'primaryAnalysis', contentAttempt: 1 },
                     ...(primaryAnalysisRequestPolicy
                         ? { primaryThinkingMode: primaryAnalysisRequestPolicy.thinkingMode } : {}) }
             );
@@ -12540,7 +12675,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 ? '    [deep] ✅ 局部纠错已核验，继续后续检查'
                 : '    [deep] ✅ 审校重写完成');
         } catch (e) {
-            markRecoveryStage(analysisManifest, 'revision', e.code === 'INVALID_STAGE_OUTPUT' ? 'invalid_output' : 'transient_failure', { error: e.message });
+            markRecoveryStage(analysisManifest, 'revision', e.code === 'INVALID_STAGE_OUTPUT' ? 'invalid_output' : 'transient_failure', { error: e.message, errorCode: e.code || null });
             saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
             throw e;
         }
@@ -12732,7 +12867,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 analysisManifest,
                 'structureRepair',
                 recoveryFailureStatus(error),
-                { error: error.message }
+                { error: error.message, errorCode: error.code || null }
             );
             saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
             throw error;
@@ -13330,6 +13465,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 requiresConsensus: consensusRequired,
                 auditAgain: () => auditTypeAwareScoringDetailed(scoringInputAnalysis, rawTextForAnalysis, {
                     paperId: getPaperArxivId(paper),
+                    cacheScope: 'paper',
                     evidenceContext: scoringEvidenceContext, verifiedResourceIdentity: paper.apiReaderResources,
                     declaredStage: scoringRequestDeclaration,
                     ...(scoringEvidenceOpts || {})
@@ -13403,6 +13539,7 @@ async function analyzePaperDeepInternal(paper, options = {}) {
                 error.code === 'CONTRACT_REJECTED' ? 'contract_rejected' : 'transient_failure',
                 {
                     error: error.message,
+                    errorCode: error.code || null,
                     ...expectedScoringFactFields,
                     ...(error.stabilityResolution
                         ? { stabilityResolution: error.stabilityResolution }
@@ -13872,7 +14009,7 @@ async function scanOpensource(paper, sourceText, preparedEvidence = null) {
         // 上限必须容得下推理：deepseek 开 max 时推理 token 与可见输出共用额度，
         // 8000 会让 78k 字符的扫描在 59 秒就截断，整篇判失败。
         return await callModel([{ role: 'user', content: prompt }], OPEN_SOURCE_SCAN_MAX_TOKENS,
-            { usageContext: { paperId: getPaperArxivId(paper), stage: 'openSourceScan' } });
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'openSourceScan', contentAttempt: 1 } });
     } catch (error) {
         // 明确的结构化拒答不再重复请求；这一节只从原文逐字提取资源 URL。
         // 不把未知空输出、网络、认证、配额或终态错误冒充拒答。
@@ -14098,7 +14235,7 @@ async function repairTagSelection(paper, analysis, evidenceContext, issue, optio
         const raw = await callModelFn(
             [{ role: 'user', content: prompt }],
             TEXT_RECOVERY_STAGE_CONFIG.tagSelection.maxTokens,
-            { usageContext: { paperId: getPaperArxivId(paper), stage: 'tagSelection' } }
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'tagSelection', contentAttempt: attempt } }
         );
         try {
             const repaired = applyTagSelection(analysis, parseTagRepairResult(raw), options);
@@ -14374,7 +14511,7 @@ async function repairCoreSummarySection(
         try {
             rawResponse = String(await repairCallModel([{ role: 'user', content: prompt }],
                 coreRepairBudget,
-                { usageContext: { paperId: getPaperArxivId(paper), stage: 'coreSummaryRepair' },
+                { usageContext: { paperId: getPaperArxivId(paper), stage: 'coreSummaryRepair', contentAttempt: attempt },
                     ...(resolveRepairRequestPolicy('coreSummaryRepair')
                         ? { repairThinkingMode: resolveRepairRequestPolicy('coreSummaryRepair').thinkingMode } : {}) }) || '');
         } catch (error) {
@@ -14468,7 +14605,7 @@ async function repairMissingAnalysisSections(
         }), 'structureRepair', paper);
         const repairCallModel = options.callModelFn || callModel;
         const repairedText = await repairCallModel([{ role: 'user', content: prompt }], STRUCTURE_MAX_TOKENS,
-            { usageContext: { paperId: getPaperArxivId(paper), stage: 'structureRepair' },
+            { usageContext: { paperId: getPaperArxivId(paper), stage: 'structureRepair', contentAttempt: attempt },
                 ...(resolveRepairRequestPolicy('structureRepair')
                     ? { repairThinkingMode: resolveRepairRequestPolicy('structureRepair').thinkingMode } : {}) });
         const cleaned = cleanGapFillPrefix(repairedText.trim());
@@ -14579,17 +14716,17 @@ async function checkAndFixMethodSection(paper, analysis, sourceText, preparedEvi
 
     console.log(`    [deep] 🔍 检测到方法概述不够详细，触发补充...`);
 
-    const prompt = appendPrimaryFactReviewPrompt(loadPrompt(currentTextStagePromptPath('methodRepair'), {
+    const prompt = appendPrimaryFactReviewPrompt(orderPaperStickyPromptPrefix(loadPrompt(currentTextStagePromptPath('methodRepair'), {
         title: paper.title,
         arxivId: getPaperArxivId(paper),
         methodSection,
         textForAnalysis: typeof preparedEvidence === 'string'
             ? preparedEvidence
             : buildStageEvidenceContext('methodRepair', analysis, sourceText)
-    }), 'methodRepair', paper);
+    })), 'methodRepair', paper);
 
     const fixedSection = await callModel([{ role: 'user', content: prompt }], REPAIR_MAX_TOKENS,
-        { usageContext: { paperId: getPaperArxivId(paper), stage: 'methodRepair' } });
+        { usageContext: { paperId: getPaperArxivId(paper), stage: 'methodRepair', contentAttempt: 1 } });
     const normalizedFixedSection = normalizeSectionContent('方法概述和架构', fixedSection);
     if (!normalizedFixedSection || !isMethodSectionDetailed(normalizedFixedSection)) {
         const error = new Error('方法补充输出未达到 600 中文字符、三段结构化说明的要求');
@@ -14625,7 +14762,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
     }), 'tableRepair', paper);
 
     const fixedSection = await callModelFn([{ role: 'user', content: prompt }], REPAIR_MAX_TOKENS,
-        { usageContext: { paperId: getPaperArxivId(paper), stage: 'tableRepair' },
+        { usageContext: { paperId: getPaperArxivId(paper), stage: 'tableRepair', contentAttempt: 1 },
                 ...(resolveRepairRequestPolicy('tableRepair')
                     ? { repairThinkingMode: resolveRepairRequestPolicy('tableRepair').thinkingMode } : {}) });
     if (!fixedSection || String(fixedSection).trim().length < 60) {
@@ -14976,6 +15113,11 @@ module.exports = {
     buildConfiguredModelRequestBody,
     orderPaperStickyPromptPrefix,
     PAPER_STICKY_CACHE_STAGE_FAMILIES,
+    CROSS_PAPER_FIRST_CALL_STAGES,
+    CUTOFF_EFFORT_DOWNGRADE,
+    CUTOFF_DOWNGRADE_STAGES,
+    capReasoningEffort,
+    findTrailingReferencesRange,
     isParallelReaderBranchEnabled,
     isPrimaryStreamCutoffRetry,
     canUseDeterministicOpenSourceScan,

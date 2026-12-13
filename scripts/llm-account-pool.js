@@ -1445,6 +1445,16 @@ function resolveExpiryBucketWindowDays(options = {}) {
     return Math.min(7, parsed);
 }
 
+function resolveMaxInflightPerAccount(options = {}) {
+    const raw = options.maxInflightPerAccount !== undefined
+        ? options.maxInflightPerAccount
+        : process.env.PD_LLM_ACCOUNT_POOL_MAX_INFLIGHT_PER_ACCOUNT;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return 0;
+    const parsed = Number.parseInt(String(raw).trim(), 10);
+    if (!Number.isInteger(parsed) || parsed <= 0) return 0;
+    return Math.min(64, parsed);
+}
+
 function beijingDateDiffDays(earlierDateStr, laterDateStr) {
     if (!earlierDateStr || !laterDateStr) return Infinity;
     if (earlierDateStr === laterDateStr) return 0;
@@ -1480,11 +1490,12 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
             tier1.sort((a, b) => comparePriorityTier1(a, b) || (a.index - b.index));
             const best = tier1[0];
             const windowDays = resolveExpiryBucketWindowDays(options);
+            const maxInflightPerAccount = resolveMaxInflightPerAccount(options);
             const minHealthyPct = Number.isFinite(options.softBucketMinHealthyPct)
                 ? options.softBucketMinHealthyPct
                 : SOFT_BUCKET_HEALTHY_MIN_PCT;
             const bestHealthy = isHealthyForSoftBucket(best.eval, minHealthyPct);
-            const softBucket = tier1.filter(item => {
+            let softBucket = tier1.filter(item => {
                 if (item === best || comparePriorityTier1(item, best) === 0) return true;
                 if (!bestHealthy || !isHealthyForSoftBucket(item.eval, minHealthyPct)) return false;
                 const dayDiff = beijingDateDiffDays(
@@ -1493,7 +1504,23 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
                 );
                 return dayDiff >= 0 && dayDiff <= windowDays;
             });
+            // 并发溢出软分流：当桶内全部账号在途数已达到上限时，将其他三窗口健康的 tier-1 账号纳入溢出池避免打穿单号限流。
+            if (!ignoreInflight && maxInflightPerAccount > 0 && tier1.length > softBucket.length) {
+                const bucketSaturated = softBucket.every(
+                    item => getInflightCount(item.accountId, serviceId) >= maxInflightPerAccount
+                );
+                if (bucketSaturated) {
+                    const bucketIds = new Set(softBucket.map(item => item.accountId));
+                    const overflow = tier1.filter(
+                        item => !bucketIds.has(item.accountId) && isHealthyForSoftBucket(item.eval, minHealthyPct)
+                    );
+                    if (overflow.length > 0) {
+                        softBucket = [...softBucket, ...overflow];
+                    }
+                }
+            }
             let candidates = softBucket;
+            let picked = null;
             if (!ignoreInflight && softBucket.length > 1) {
                 let minInflight = Infinity;
                 const withInflight = softBucket.map(item => {
@@ -1501,16 +1528,31 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
                     if (count < minInflight) minInflight = count;
                     return { item, inflight: count };
                 });
-                candidates = withInflight
-                    .filter(entry => entry.inflight === minInflight)
-                    .map(entry => entry.item);
+                // 亲和迟滞：仅当桶内全部账号均已在途（minInflight >= 1）且亲和槽位在途数与最小值相差 <=1、未达单号上限时优先留守以保护 KV 前缀缓存；
+                // 只要仍有完全空闲账号（minInflight === 0），先铺满空闲账号避免并发堆积。
+                if (affinityKey && minInflight >= 1) {
+                    const stableBucket = [...softBucket].sort((a, b) => a.index - b.index);
+                    const affinitySlot = stableBucket[parseInt(sha256(affinityKey).slice(0, 8), 16) % stableBucket.length];
+                    const affinityInflight = getInflightCount(affinitySlot.accountId, serviceId);
+                    const underCap = maxInflightPerAccount <= 0 || affinityInflight < maxInflightPerAccount;
+                    if (affinityInflight <= minInflight + 1 && underCap) {
+                        picked = affinitySlot;
+                    }
+                }
+                if (!picked) {
+                    candidates = withInflight
+                        .filter(entry => entry.inflight === minInflight)
+                        .map(entry => entry.item);
+                }
             }
-            let picked = candidates[0];
-            if (candidates.length > 1 && affinityKey) {
-                // 按规范 accountId 顺序稳定映射 paperId 亲和槽位，不受配置顺序或轻微额度波动漂移。
-                const stableCandidates = [...candidates].sort((a, b) => a.index - b.index);
-                const pickOffset = parseInt(sha256(affinityKey).slice(0, 8), 16) % stableCandidates.length;
-                picked = stableCandidates[pickOffset];
+            if (!picked) {
+                picked = candidates[0];
+                if (candidates.length > 1 && affinityKey) {
+                    // 按规范 accountId 顺序稳定映射 paperId 亲和槽位，不受配置顺序或轻微额度波动漂移。
+                    const stableCandidates = [...candidates].sort((a, b) => a.index - b.index);
+                    const pickOffset = parseInt(sha256(affinityKey).slice(0, 8), 16) % stableCandidates.length;
+                    picked = stableCandidates[pickOffset];
+                }
             }
             return { selectedIndex: picked.index, accountId: picked.accountId, selectionMode: 'expiry_priority', evaluated: picked.eval };
         }
@@ -1626,6 +1668,7 @@ function selectApiKey(apiKeys, endpoint, stateFile, options = {}) {
                     serviceId: identity.serviceId,
                     expiryBucketWindowDays: options.expiryBucketWindowDays,
                     softBucketMinHealthyPct: options.softBucketMinHealthyPct,
+                    maxInflightPerAccount: options.maxInflightPerAccount,
                     ignoreInflight: options.ignoreInflight
                 });
                 if (candidate && candidate.selectionMode !== 'equal_rotation') {
@@ -1665,6 +1708,7 @@ function selectApiKey(apiKeys, endpoint, stateFile, options = {}) {
             serviceId: identity.serviceId,
             expiryBucketWindowDays: options.expiryBucketWindowDays,
             softBucketMinHealthyPct: options.softBucketMinHealthyPct,
+            maxInflightPerAccount: options.maxInflightPerAccount,
             ignoreInflight: options.ignoreInflight
         });
         if (!candidate) throw buildExhaustedError(service, orderedAccountIds, nowMs);

@@ -1489,11 +1489,6 @@ def repair_review_payload(
 
     prompt = f"""你只负责修复审查响应的输出格式，不得新增、删除或改变审查结论。
 
-原始审查响应：
-```text
-{raw_response}
-```
-
 只输出一个 JSON 对象，不要输出代码围栏或解释：
 {{
   "passed": true/false,
@@ -1508,7 +1503,12 @@ def repair_review_payload(
   ]
 }}
 
-约束：只有 issues 中存在 severity=error 时 passed 才能为 false；没有问题时 issues 必须为空数组。"""
+约束：只有 issues 中存在 severity=error 时 passed 才能为 false；没有问题时 issues 必须为空数组。
+
+原始审查响应：
+```text
+{raw_response}
+```"""
     try:
         with with_llm_usage_context({'stage': 'repair_review_payload'}):
             repaired = call_llm_api(

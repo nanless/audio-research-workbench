@@ -395,8 +395,11 @@ STAGE_REASONING_EFFORT_TIERS = {
     'apiReaderConceptTerms': 'minimal',
     'apiReaderImageProbe': 'minimal',
     'repair_review_payload': 'minimal',
+    'historical-source-tag-classification': 'minimal',
     'dailyFilter': 'low',
+    'dailyFilterAbstractOnly': 'low',
     'conference-filter': 'low',
+    'historical-source-tag-classification-review': 'low',
     'publish.text': 'low',
     'publish.review_text': 'low',
     'publish.index_text': 'low',
@@ -407,6 +410,9 @@ STAGE_REASONING_EFFORT_TIERS = {
     'structureRepair': 'medium',
     'methodRepair': 'medium',
     'imageSupplement': 'medium',
+    'scoreCalibration': 'medium',
+    'primaryFactRepair': 'medium',
+    'apiReaderFactLocal': 'medium',
     'scoringAudit': 'high',
     'apiReaderRepair': 'high',
     'revision': 'high',
@@ -855,10 +861,15 @@ def _open_publish_json_with_account_pool(
         if elapsed >= float(timeout):
             raise TimeoutError(f'LLM 请求在账号切换期间超过 {timeout}s deadline')
         if len(api_keys) > 1:
+            select_kwargs = {
+                'exclude_account_ids': attempted_account_ids,
+                'affinity_key': resolved_affinity or None,
+            }
+            if getattr(_H.select_api_key, '_supports_atomic_inflight_acquire', False):
+                select_kwargs['acquire_inflight_slot'] = True
             selection = _H.select_api_key(
                 api_keys, endpoint, state_file,
-                exclude_account_ids=attempted_account_ids,
-                affinity_key=resolved_affinity or None,
+                **select_kwargs,
             )
             selected_key = selection['api_key']
             selected_account_id = selection['account_id']
@@ -872,164 +883,177 @@ def _open_publish_json_with_account_pool(
                 if _H.is_opencode_go_endpoint(endpoint) and callable(_get_account_id)
                 else None
             )
-        headers = _H.build_publish_headers(api_type, selected_key)
-        if _H.is_opencode_go_endpoint(endpoint):
-            headers['User-Agent'] = 'audio-paper-digest/1.0'
-            headers['x-opencode-session'] = _H._publish_opencode_session_id()
-        request = _H.urllib.request.Request(
-            api_url,
-            data=json.dumps(payload).encode('utf-8'),
-            headers={**headers, 'Content-Type': 'application/json'},
-            method='POST',
-        )
-        usage_started = _H.time.monotonic()
-        response_clock = _ResponseClock()
-        usage_status = None
-        usage_body = None
-        usage_raw = None
-        usage_raw_truncated = False
-        usage_error = None
-        pending_usage = _H.begin_pending_llm_request(
-            protocol=api_type, model=model, request=payload, directory=usage_directory,
-            account_id=selected_account_id,
-        )
+        _acquire_inflight = _H.get('acquire_inflight')
+        _release_inflight = _H.get('release_inflight')
+        inflight_acquired = False
+        if selection is not None:
+            if selection.get('inflight_acquired'):
+                inflight_acquired = True
+            elif callable(_acquire_inflight):
+                _acquire_inflight(selection)
+                inflight_acquired = True
         try:
-            with opener.open(request, timeout=remaining) as response:
-                response_clock.values['headersMs'] = round((_H.time.monotonic() - usage_started) * 1000)
-                status = response.status
-                usage_status = status
-                if response.status < 200 or response.status >= 300:
-                    raise RuntimeError(f'HTTP {response.status}')
-                is_streamed_responses = (api_type == 'openai_responses' and payload.get('stream') is True)
-                response_limit = 16 * 1024 * 1024 if is_streamed_responses else 2 * 1024 * 1024
-                read_deadline = started + float(timeout)
-                raw_sock = None
-                fp_obj = getattr(response, 'fp', None)
-                if fp_obj is not None:
-                    raw_sock = getattr(getattr(fp_obj, 'raw', None), '_sock', None) or getattr(fp_obj, '_sock', None)
-
-                def _tighten_read_socket_timeout():
-                    remaining_read = read_deadline - _H.time.monotonic()
-                    if remaining_read <= 0:
-                        raise TimeoutError(f'LLM 响应读取超过 {timeout}s 总墙钟上限')
-                    sse_idle_cap = _H.get('PUBLISH_LLM_SSE_IDLE_TIMEOUT_SECONDS', 180.0)
-                    chunk_timeout = (
-                        min(remaining_read, sse_idle_cap)
-                        if is_streamed_responses
-                        else remaining_read
-                    )
-                    if raw_sock is not None and hasattr(raw_sock, 'settimeout'):
-                        try:
-                            raw_sock.settimeout(max(0.05, chunk_timeout))
-                        except OSError:
-                            pass
-                    return chunk_timeout
-
-                if is_streamed_responses and isinstance(response, _H.http.client.HTTPResponse):
-                    chunks = []
-                    total_read = 0
-                    while total_read <= response_limit:
-                        idle_budget = _tighten_read_socket_timeout()
-                        want = min(65536, response_limit + 1 - total_read)
-                        read_fn = getattr(response, 'read1', None)
-                        try:
-                            chunk = read_fn(want) if callable(read_fn) else response.read(want)
-                        except TimeoutError as exc:
-                            if _H.time.monotonic() < read_deadline and not getattr(exc, 'code', None):
-                                err = TimeoutError(f'SSE 流在 {int(round(idle_budget))}s 内未收到任何分片，已空闲超时')
-                                err.code = 'REQUEST_STREAM_IDLE_TIMEOUT'
-                                raise err from exc
-                            raise
-                        if not chunk:
-                            break
-                        response_clock.observe(chunk, round((_H.time.monotonic() - usage_started) * 1000))
-                        chunks.append(chunk)
-                        total_read += len(chunk)
-                    raw_response = b''.join(chunks)
-                else:
-                    _tighten_read_socket_timeout()
-                    raw_response = response.read(response_limit + 1)
-                    if _H.time.monotonic() > read_deadline:
-                        raise TimeoutError(f'LLM 响应读取超过 {timeout}s 总墙钟上限')
-                usage_raw = raw_response
-                usage_raw_truncated = len(raw_response) > response_limit
-                if len(raw_response) > response_limit:
-                    limit_mib = response_limit // (1024 * 1024)
-                    raise RuntimeError(f'LLM 响应超过 {limit_mib} MiB 安全上限')
-                usage_raw = raw_response.decode('utf-8')
-                try:
-                    usage_body = json.loads(usage_raw)
-                except ValueError:
-                    streamed = _H.parse_publish_sse_response(usage_raw) if api_type == 'openai_responses' else None
-                    if streamed is None:
-                        raise
-                    usage_body = streamed
-                if selection is not None and isinstance(usage_body, dict) and isinstance(usage_body.get('usage'), dict):
-                    try:
-                        _H.record_account_usage(
-                            selection,
-                            {'usage': usage_body.get('usage'), 'costUsd': usage_body.get('cost')},
-                            state_file,
-                        )
-                    except Exception as usage_exc:
-                        print(f'  [llm-account-pool] 记录账号用量失败（不影响本次成功响应）: {usage_exc}')
-                return status, usage_body
-        except _H.urllib.error.HTTPError as exc:
-            raw_text, parsed = _H._read_publish_http_error(exc)
-            usage_raw = getattr(exc, '_paper_digest_error_raw', None) or raw_text
-            usage_raw_truncated = isinstance(usage_raw, bytes) and len(usage_raw) >= 65536
-            usage_status, usage_body = exc.code, parsed
-            quota = _H.classify_opencode_go_quota_response(
-                exc.code, exc.headers, parsed, raw=raw_text, endpoint=endpoint,
-            ) if _H.is_opencode_go_endpoint(endpoint) else None
-            if _H.is_opencode_go_endpoint(endpoint) and exc.code == 401 and quota is None:
-                raise _H.LlmAccountAuthError() from exc
-            if selection is None and quota is not None:
-                raise _H.LlmAccountPoolExhaustedError('OpenCode Go 当前账号额度不足，未配置后续账号') from exc
-            if selection is None or quota is None:
-                raise
-            blocked_until_ms = _H.mark_quota_exhausted(selection, quota, state_file)
-            blocked_until_values.append(blocked_until_ms)
-            account_number = api_keys.index(selected_key) + 1
-            limit_name = f" ({quota['limit_class']})" if quota.get('limit_class') else ''
-            blocked_until = _H.datetime.fromtimestamp(
-                blocked_until_ms / 1000, tz=_H.timezone.utc
-            ).isoformat()
-            print(
-                f'  [llm-account-pool] OpenCode Go 账号 {account_number} '
-                f'已确认额度耗尽{limit_name}，冷却至 {blocked_until}'
+            headers = _H.build_publish_headers(api_type, selected_key)
+            if _H.is_opencode_go_endpoint(endpoint):
+                headers['User-Agent'] = 'audio-paper-digest/1.0'
+                headers['x-opencode-session'] = _H._publish_opencode_session_id()
+            request = _H.urllib.request.Request(
+                api_url,
+                data=json.dumps(payload).encode('utf-8'),
+                headers={**headers, 'Content-Type': 'application/json'},
+                method='POST',
             )
-        except Exception as exc:
-            inner_exc = (
-                exc.reason
-                if isinstance(exc, _H.urllib.error.URLError) and isinstance(exc.reason, BaseException)
-                else exc
-            )
-            custom_code = getattr(inner_exc, 'code', None) or getattr(exc, 'code', None)
-            usage_error = (
-                str(custom_code)
-                if isinstance(custom_code, str) and custom_code
-                else type(inner_exc).__name__
-            )
-            raise
-        finally:
-            try:
-                usage_text = _H.parse_publish_response_text(api_type, usage_body) if isinstance(usage_body, dict) else None
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                usage_text = None
-            usage_event = _H.record_llm_usage(
-                protocol=api_type, model=model, request=payload, response=usage_body,
-                status_code=usage_status, duration_ms=(_H.time.monotonic() - usage_started) * 1000,
-                error_code=usage_error,
-                output_text=usage_text,
-                sink=usage_sink, directory=usage_directory,
-                raw_response=usage_raw,
-                raw_response_truncated=usage_raw_truncated,
-                event_id=pending_usage['eventId'], transport_started=True, timing=response_clock.values,
+            usage_started = _H.time.monotonic()
+            response_clock = _ResponseClock()
+            usage_status = None
+            usage_body = None
+            usage_raw = None
+            usage_raw_truncated = False
+            usage_error = None
+            pending_usage = _H.begin_pending_llm_request(
+                protocol=api_type, model=model, request=payload, directory=usage_directory,
                 account_id=selected_account_id,
             )
-            from publication_review_trace import terminal
-            terminal(usage_event)
+            try:
+                with opener.open(request, timeout=remaining) as response:
+                    response_clock.values['headersMs'] = round((_H.time.monotonic() - usage_started) * 1000)
+                    status = response.status
+                    usage_status = status
+                    if response.status < 200 or response.status >= 300:
+                        raise RuntimeError(f'HTTP {response.status}')
+                    is_streamed_responses = (api_type == 'openai_responses' and payload.get('stream') is True)
+                    response_limit = 16 * 1024 * 1024 if is_streamed_responses else 2 * 1024 * 1024
+                    read_deadline = started + float(timeout)
+                    raw_sock = None
+                    fp_obj = getattr(response, 'fp', None)
+                    if fp_obj is not None:
+                        raw_sock = getattr(getattr(fp_obj, 'raw', None), '_sock', None) or getattr(fp_obj, '_sock', None)
+
+                    def _tighten_read_socket_timeout():
+                        remaining_read = read_deadline - _H.time.monotonic()
+                        if remaining_read <= 0:
+                            raise TimeoutError(f'LLM 响应读取超过 {timeout}s 总墙钟上限')
+                        sse_idle_cap = _H.get('PUBLISH_LLM_SSE_IDLE_TIMEOUT_SECONDS', 180.0)
+                        chunk_timeout = (
+                            min(remaining_read, sse_idle_cap)
+                            if is_streamed_responses
+                            else remaining_read
+                        )
+                        if raw_sock is not None and hasattr(raw_sock, 'settimeout'):
+                            try:
+                                raw_sock.settimeout(max(0.05, chunk_timeout))
+                            except OSError:
+                                pass
+                        return chunk_timeout
+
+                    if is_streamed_responses and isinstance(response, _H.http.client.HTTPResponse):
+                        chunks = []
+                        total_read = 0
+                        while total_read <= response_limit:
+                            idle_budget = _tighten_read_socket_timeout()
+                            want = min(65536, response_limit + 1 - total_read)
+                            read_fn = getattr(response, 'read1', None)
+                            try:
+                                chunk = read_fn(want) if callable(read_fn) else response.read(want)
+                            except TimeoutError as exc:
+                                if _H.time.monotonic() < read_deadline and not getattr(exc, 'code', None):
+                                    err = TimeoutError(f'SSE 流在 {int(round(idle_budget))}s 内未收到任何分片，已空闲超时')
+                                    err.code = 'REQUEST_STREAM_IDLE_TIMEOUT'
+                                    raise err from exc
+                                raise
+                            if not chunk:
+                                break
+                            response_clock.observe(chunk, round((_H.time.monotonic() - usage_started) * 1000))
+                            chunks.append(chunk)
+                            total_read += len(chunk)
+                        raw_response = b''.join(chunks)
+                    else:
+                        _tighten_read_socket_timeout()
+                        raw_response = response.read(response_limit + 1)
+                        if _H.time.monotonic() > read_deadline:
+                            raise TimeoutError(f'LLM 响应读取超过 {timeout}s 总墙钟上限')
+                    usage_raw = raw_response
+                    usage_raw_truncated = len(raw_response) > response_limit
+                    if len(raw_response) > response_limit:
+                        limit_mib = response_limit // (1024 * 1024)
+                        raise RuntimeError(f'LLM 响应超过 {limit_mib} MiB 安全上限')
+                    usage_raw = raw_response.decode('utf-8')
+                    try:
+                        usage_body = json.loads(usage_raw)
+                    except ValueError:
+                        streamed = _H.parse_publish_sse_response(usage_raw) if api_type == 'openai_responses' else None
+                        if streamed is None:
+                            raise
+                        usage_body = streamed
+                    if selection is not None and isinstance(usage_body, dict) and isinstance(usage_body.get('usage'), dict):
+                        try:
+                            _H.record_account_usage(
+                                selection,
+                                {'usage': usage_body.get('usage'), 'costUsd': usage_body.get('cost')},
+                                state_file,
+                            )
+                        except Exception as usage_exc:
+                            print(f'  [llm-account-pool] 记录账号用量失败（不影响本次成功响应）: {usage_exc}')
+                    return status, usage_body
+            except _H.urllib.error.HTTPError as exc:
+                raw_text, parsed = _H._read_publish_http_error(exc)
+                usage_raw = getattr(exc, '_paper_digest_error_raw', None) or raw_text
+                usage_raw_truncated = isinstance(usage_raw, bytes) and len(usage_raw) >= 65536
+                usage_status, usage_body = exc.code, parsed
+                quota = _H.classify_opencode_go_quota_response(
+                    exc.code, exc.headers, parsed, raw=raw_text, endpoint=endpoint,
+                ) if _H.is_opencode_go_endpoint(endpoint) else None
+                if _H.is_opencode_go_endpoint(endpoint) and exc.code == 401 and quota is None:
+                    raise _H.LlmAccountAuthError() from exc
+                if selection is None and quota is not None:
+                    raise _H.LlmAccountPoolExhaustedError('OpenCode Go 当前账号额度不足，未配置后续账号') from exc
+                if selection is None or quota is None:
+                    raise
+                blocked_until_ms = _H.mark_quota_exhausted(selection, quota, state_file)
+                blocked_until_values.append(blocked_until_ms)
+                account_number = api_keys.index(selected_key) + 1
+                limit_name = f" ({quota['limit_class']})" if quota.get('limit_class') else ''
+                blocked_until = _H.datetime.fromtimestamp(
+                    blocked_until_ms / 1000, tz=_H.timezone.utc
+                ).isoformat()
+                print(
+                    f'  [llm-account-pool] OpenCode Go 账号 {account_number} '
+                    f'已确认额度耗尽{limit_name}，冷却至 {blocked_until}'
+                )
+            except Exception as exc:
+                inner_exc = (
+                    exc.reason
+                    if isinstance(exc, _H.urllib.error.URLError) and isinstance(exc.reason, BaseException)
+                    else exc
+                )
+                custom_code = getattr(inner_exc, 'code', None) or getattr(exc, 'code', None)
+                usage_error = (
+                    str(custom_code)
+                    if isinstance(custom_code, str) and custom_code
+                    else type(inner_exc).__name__
+                )
+                raise
+            finally:
+                try:
+                    usage_text = _H.parse_publish_response_text(api_type, usage_body) if isinstance(usage_body, dict) else None
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    usage_text = None
+                usage_event = _H.record_llm_usage(
+                    protocol=api_type, model=model, request=payload, response=usage_body,
+                    status_code=usage_status, duration_ms=(_H.time.monotonic() - usage_started) * 1000,
+                    error_code=usage_error,
+                    output_text=usage_text,
+                    sink=usage_sink, directory=usage_directory,
+                    raw_response=usage_raw,
+                    raw_response_truncated=usage_raw_truncated,
+                    event_id=pending_usage['eventId'], transport_started=True, timing=response_clock.values,
+                    account_id=selected_account_id,
+                )
+                from publication_review_trace import terminal
+                terminal(usage_event)
+        finally:
+            if inflight_acquired and callable(_release_inflight):
+                _release_inflight(selection)
     earliest = min(blocked_until_values) if blocked_until_values else None
     suffix = '' if earliest is None else (
         '，最早恢复时间 '
@@ -1193,10 +1217,13 @@ def call_publish_llm_api(
     )
     request_prompt = prompt
     structured_recovery_used = False
+    reasoning_effort_override = None
+    cutoff_downgrade_ladder = {'xhigh': 'high', 'high': 'medium', 'medium': 'low'}
     usage_context = {'logicalRequestId': str(uuid.uuid4()), **(usage_context or {})}
     for attempt in range(max_retries):
         started_at = _H.time.monotonic()
         retry_immediately = False
+        current_payload_effort = None
         try:
             print(
                 f'  [publish-api] → {context} '
@@ -1219,6 +1246,13 @@ def call_publish_llm_api(
                 api_type, model, request_prompt, current_max_tokens, temperature,
                 images=images, stage=stage_name, prompt_cache_key=cache_key,
             )
+            if api_type == 'openai_responses':
+                if reasoning_effort_override:
+                    payload['reasoning'] = {'effort': reasoning_effort_override}
+                current_payload_effort = (
+                    (payload.get('reasoning') or {}).get('effort')
+                    if isinstance(payload.get('reasoning'), dict) else None
+                )
             # Muse Spark Contributor 有地区限制，必须使用项目 .env 的
             # HTTP CONNECT 代理。其他模型明确直连，避免误用这组代理设置。
             connect_timeout_cap = _H.get('PUBLISH_LLM_CONNECT_TIMEOUT_SECONDS', 60.0)
@@ -1412,11 +1446,36 @@ def call_publish_llm_api(
             break
         except Exception as exc:
             last_error = exc
+            elapsed = _H.time.monotonic() - started_at
             print(
                 f'  ⚠️  {context} 调用失败 (尝试 {attempt + 1}/{max_retries}, '
-                f'{_H.time.monotonic() - started_at:.1f}s): '
+                f'{elapsed:.1f}s): '
                 f'{_H._sanitize_publish_llm_error(exc, api_keys)}'
             )
+            if api_type == 'openai_responses' and attempt < max_retries - 1:
+                exc_code = str(getattr(exc, 'code', '') or '').upper()
+                exc_msg = str(exc or '')
+                is_long_cutoff = (
+                    exc_code == 'STREAM_300S_CUTOFF'
+                    or (
+                        elapsed >= 240.0
+                        and (
+                            isinstance(exc, (TimeoutError, ConnectionError, OSError))
+                            or re.search(
+                                r'STREAM_300S_CUTOFF|IncompleteRead|RemoteDisconnected|ConnectionReset|timed out|EOF|socket',
+                                exc_msg,
+                                re.I,
+                            ) is not None
+                        )
+                    )
+                )
+                next_effort = cutoff_downgrade_ladder.get(str(current_payload_effort or '').lower())
+                if is_long_cutoff and next_effort:
+                    reasoning_effort_override = next_effort
+                    print(
+                        f'  [publish-api] ⬇️  {context} 单次请求耗时 {elapsed:.1f}s 触及网关上限，'
+                        f'下一次重试降档 reasoning.effort: {current_payload_effort} → {next_effort}'
+                    )
 
         if attempt < max_retries - 1 and not retry_immediately:
             retry_after = None

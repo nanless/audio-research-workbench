@@ -90,6 +90,7 @@ const SCHEMA = Object.freeze([
         allowed: ['0','1','false','true','no','yes','off','on'] },
     { name: 'PD_CHECKPOINT_COALESCE_MS', required: false, type: 'int', min: 0, max: 30000 },
     { name: 'PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS', required: false, type: 'int', min: 0, max: 7 },
+    { name: 'PD_LLM_ACCOUNT_POOL_MAX_INFLIGHT_PER_ACCOUNT', required: false, type: 'int', min: 0, max: 64 },
     { name: 'PD_CONFERENCE_FILTER_CONCURRENCY', required: false, type: 'int', min: 1, max: 8 },
     { name: 'PD_CONFERENCE_EXTRACT_CONCURRENCY', required: false, type: 'int', min: 1, max: 8 },
     { name: 'PD_HISTORY_REGISTRY_SNAPSHOT_INTERVAL', required: false, type: 'int', min: 1 },

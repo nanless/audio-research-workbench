@@ -1392,7 +1392,120 @@ def _tier1_sort_key(item):
     )
 
 
-def _choose_pool_candidate(service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, strategy):
+SOFT_BUCKET_HEALTHY_MIN_PCT = 10
+_ACTIVE_INFLIGHT_COUNTS = {}
+_ACTIVE_INFLIGHT_LOCK = threading.Lock()
+
+
+def _resolve_inflight_key(selection_or_account_id, service_id=None):
+    if isinstance(selection_or_account_id, dict):
+        acct_id = str(selection_or_account_id.get('account_id') or selection_or_account_id.get('accountId') or '').strip()
+        svc_id = str(selection_or_account_id.get('service_id') or selection_or_account_id.get('serviceId') or service_id or '').strip()
+        return (f'{svc_id}:{acct_id}' if svc_id else acct_id) if acct_id else ''
+    acct_id = str(selection_or_account_id or '').strip()
+    svc_id = str(service_id or '').strip()
+    return (f'{svc_id}:{acct_id}' if svc_id else acct_id) if acct_id else ''
+
+
+def acquire_inflight(selection_or_account_id, service_id=None):
+    key = _resolve_inflight_key(selection_or_account_id, service_id)
+    if not key:
+        return 0
+    with _ACTIVE_INFLIGHT_LOCK:
+        nxt = _ACTIVE_INFLIGHT_COUNTS.get(key, 0) + 1
+        _ACTIVE_INFLIGHT_COUNTS[key] = nxt
+        return nxt
+
+
+def release_inflight(selection_or_account_id, service_id=None):
+    key = _resolve_inflight_key(selection_or_account_id, service_id)
+    if not key:
+        return 0
+    with _ACTIVE_INFLIGHT_LOCK:
+        prev = _ACTIVE_INFLIGHT_COUNTS.get(key, 0)
+        nxt = max(0, prev - 1)
+        if nxt == 0:
+            _ACTIVE_INFLIGHT_COUNTS.pop(key, None)
+        else:
+            _ACTIVE_INFLIGHT_COUNTS[key] = nxt
+        return nxt
+
+
+def get_inflight_count(selection_or_account_id, service_id=None):
+    key = _resolve_inflight_key(selection_or_account_id, service_id)
+    if not key:
+        return 0
+    with _ACTIVE_INFLIGHT_LOCK:
+        return _ACTIVE_INFLIGHT_COUNTS.get(key, 0)
+
+
+def reset_inflight_counts():
+    with _ACTIVE_INFLIGHT_LOCK:
+        _ACTIVE_INFLIGHT_COUNTS.clear()
+
+
+def _resolve_expiry_bucket_window_days(expiry_bucket_window_days=None):
+    raw = (
+        expiry_bucket_window_days
+        if expiry_bucket_window_days is not None
+        else os.environ.get('PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS')
+    )
+    if raw is None or str(raw).strip() == '':
+        return 0
+    try:
+        parsed = int(str(raw).strip(), 10)
+    except ValueError:
+        return 0
+    if parsed < 0:
+        return 0
+    return min(7, parsed)
+
+
+def _resolve_max_inflight_per_account(max_inflight_per_account=None):
+    raw = (
+        max_inflight_per_account
+        if max_inflight_per_account is not None
+        else os.environ.get('PD_LLM_ACCOUNT_POOL_MAX_INFLIGHT_PER_ACCOUNT')
+    )
+    if raw is None or str(raw).strip() == '':
+        return 0
+    try:
+        parsed = int(str(raw).strip(), 10)
+    except ValueError:
+        return 0
+    if parsed <= 0:
+        return 0
+    return min(64, parsed)
+
+
+def _beijing_date_diff_days(earlier_date_str, later_date_str):
+    if not earlier_date_str or not later_date_str:
+        return float('inf')
+    if earlier_date_str == later_date_str:
+        return 0
+    try:
+        d1 = datetime.strptime(earlier_date_str, '%Y-%m-%d').date()
+        d2 = datetime.strptime(later_date_str, '%Y-%m-%d').date()
+        return (d2 - d1).days
+    except ValueError:
+        return float('inf')
+
+
+def _is_healthy_for_soft_bucket(evaluated, min_healthy_pct=SOFT_BUCKET_HEALTHY_MIN_PCT):
+    return (
+        bool(evaluated)
+        and evaluated['effective_monthly_remaining_pct'] >= min_healthy_pct
+        and evaluated['effective_weekly_remaining_pct'] >= min_healthy_pct
+        and evaluated['effective_rolling5h_remaining_pct'] >= min_healthy_pct
+    )
+
+
+def _choose_pool_candidate(
+    service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, strategy,
+    *, service_id=None, ignore_inflight=False, expiry_bucket_window_days=None,
+    max_inflight_per_account=None, soft_bucket_min_healthy_pct=SOFT_BUCKET_HEALTHY_MIN_PCT,
+    inflight_snapshot=None,
+):
     accounts = service.get('accounts') or {}
     if strategy != 'equal_rotation':
         tier1 = []
@@ -1408,11 +1521,64 @@ def _choose_pool_candidate(service, ordered_account_ids, group, excluded, now_ms
             tier1.sort(key=lambda item: (*_tier1_sort_key(item), item['index']))
             best = tier1[0]
             best_key = _tier1_sort_key(best)
-            tied = [item for item in tier1 if _tier1_sort_key(item) == best_key]
-            picked = best
-            if len(tied) > 1 and normalized_affinity:
-                pick_offset = int(_sha256(normalized_affinity)[:8], 16) % len(tied)
-                picked = tied[pick_offset]
+            window_days = _resolve_expiry_bucket_window_days(expiry_bucket_window_days)
+            max_per_acct = _resolve_max_inflight_per_account(max_inflight_per_account)
+            best_healthy = _is_healthy_for_soft_bucket(best['eval'], soft_bucket_min_healthy_pct)
+            soft_bucket = []
+            for item in tier1:
+                if item is best or _tier1_sort_key(item) == best_key:
+                    soft_bucket.append(item)
+                    continue
+                if not best_healthy or not _is_healthy_for_soft_bucket(item['eval'], soft_bucket_min_healthy_pct):
+                    continue
+                day_diff = _beijing_date_diff_days(
+                    best['eval']['monthly_cycle']['expiry_beijing_date'],
+                    item['eval']['monthly_cycle']['expiry_beijing_date'],
+                )
+                if 0 <= day_diff <= window_days:
+                    soft_bucket.append(item)
+            if not ignore_inflight and inflight_snapshot is None:
+                with _ACTIVE_INFLIGHT_LOCK:
+                    inflight_snapshot = dict(_ACTIVE_INFLIGHT_COUNTS)
+            def _snapshot_inflight(acct_id):
+                key = _resolve_inflight_key(acct_id, service_id)
+                return inflight_snapshot.get(key, 0) if (key and inflight_snapshot is not None) else 0
+            # 并发溢出软分流：当桶内全部账号在途数达到上限时，将其他三窗口健康的 tier-1 账号纳入溢出池避免单号打穿限流。
+            if not ignore_inflight and max_per_acct > 0 and len(tier1) > len(soft_bucket):
+                if all(_snapshot_inflight(item['account_id']) >= max_per_acct for item in soft_bucket):
+                    bucket_ids = {item['account_id'] for item in soft_bucket}
+                    overflow = [
+                        item for item in tier1
+                        if item['account_id'] not in bucket_ids
+                        and _is_healthy_for_soft_bucket(item['eval'], soft_bucket_min_healthy_pct)
+                    ]
+                    if overflow:
+                        soft_bucket = [*soft_bucket, *overflow]
+            candidates = soft_bucket
+            picked = None
+            if not ignore_inflight and len(soft_bucket) > 1:
+                with_inflight = [
+                    (item, _snapshot_inflight(item['account_id']))
+                    for item in soft_bucket
+                ]
+                min_inflight = min(cnt for _, cnt in with_inflight)
+                # 亲和迟滞：仅当桶内全部账号均已在途（min_inflight >= 1）且亲和槽位在途数与最小值相差 <=1、未达单号上限时优先留守以保护 KV 前缀缓存；
+                # 只要仍有完全空闲账号（min_inflight == 0），先铺满空闲账号避免并发堆积。
+                if normalized_affinity and min_inflight >= 1:
+                    stable_bucket = sorted(soft_bucket, key=lambda x: x['index'])
+                    affinity_slot = stable_bucket[int(_sha256(normalized_affinity)[:8], 16) % len(stable_bucket)]
+                    affinity_inflight = _snapshot_inflight(affinity_slot['account_id'])
+                    under_cap = max_per_acct <= 0 or affinity_inflight < max_per_acct
+                    if affinity_inflight <= min_inflight + 1 and under_cap:
+                        picked = affinity_slot
+                if picked is None:
+                    candidates = [item for item, cnt in with_inflight if cnt == min_inflight]
+            if picked is None:
+                picked = candidates[0]
+                if len(candidates) > 1 and normalized_affinity:
+                    stable_candidates = sorted(candidates, key=lambda x: x['index'])
+                    pick_offset = int(_sha256(normalized_affinity)[:8], 16) % len(stable_candidates)
+                    picked = stable_candidates[pick_offset]
             return {
                 'selected_index': picked['index'],
                 'account_id': picked['account_id'],
@@ -1509,7 +1675,9 @@ def _resolve_rotation_cursor(group, ordered_account_ids):
 # 单账号配置（len(api_keys) < 2）不会调用本函数：调用方走各自的单账号
 # 直连分支，因此不写账号池状态（既有行为，测试已固化）。
 def select_api_key(api_keys, endpoint, state_file=LLM_ACCOUNT_POOL_STATE_FILE, *,
-                   now_ms=None, exclude_account_ids=(), affinity_key=None, strategy=None, force_write=False):
+                   now_ms=None, exclude_account_ids=(), affinity_key=None, strategy=None, force_write=False,
+                   ignore_inflight=False, expiry_bucket_window_days=None, max_inflight_per_account=None,
+                   acquire_inflight_slot=False):
     keys = normalize_api_keys(api_keys)
     identity = get_pool_identity(keys, endpoint)
     ordered_account_ids = _ordered_account_ids(identity)
@@ -1542,33 +1710,49 @@ def select_api_key(api_keys, endpoint, state_file=LLM_ACCOUNT_POOL_STATE_FILE, *
             if service and isinstance(group, dict) \
                     and (type(stored_cursor) is int and 0 <= stored_cursor <= MAX_SAFE_INTEGER) \
                     and not stale_prune_needed:
-                candidate = _choose_pool_candidate(
-                    service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, resolved_strategy,
-                )
-                if candidate is not None and candidate['selection_mode'] != 'equal_rotation':
-                    next_id = candidate['account_id']
-                    accounts = service.get('accounts') or {}
-                    acct_status = (accounts.get(next_id) or {}).get('status')
-                    last_selected = int(group.get('lastSelectedAtMs') or 0)
-                    same_active_or_affinity = (
-                        candidate['selection_mode'] == 'affinity' or group.get('activeAccountId') == next_id
+                with _ACTIVE_INFLIGHT_LOCK:
+                    candidate = _choose_pool_candidate(
+                        service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, resolved_strategy,
+                        service_id=identity['service_id'],
+                        ignore_inflight=ignore_inflight,
+                        expiry_bucket_window_days=expiry_bucket_window_days,
+                        max_inflight_per_account=max_inflight_per_account,
+                        inflight_snapshot=dict(_ACTIVE_INFLIGHT_COUNTS),
                     )
-                    if same_active_or_affinity and acct_status != 'quota_blocked' and last_selected > 0 \
-                            and now_ms >= last_selected and (now_ms - last_selected) < 60_000:
-                        return {
-                            'api_key': keys_by_id[next_id],
-                            'account_id': next_id,
-                            'selection_mode': candidate['selection_mode'],
-                            **identity,
-                        }
+                    if candidate is not None and candidate['selection_mode'] != 'equal_rotation':
+                        next_id = candidate['account_id']
+                        accounts = service.get('accounts') or {}
+                        acct_status = (accounts.get(next_id) or {}).get('status')
+                        last_selected = int(group.get('lastSelectedAtMs') or 0)
+                        same_active_or_affinity = (
+                            candidate['selection_mode'] == 'affinity'
+                            or group.get('activeAccountId') == next_id
+                            or (candidate['selection_mode'] == 'expiry_priority' and bool(normalized_affinity))
+                        )
+                        if same_active_or_affinity and acct_status != 'quota_blocked' and last_selected > 0 \
+                                and now_ms >= last_selected and (now_ms - last_selected) < 60_000:
+                            fast_result = {
+                                'api_key': keys_by_id[next_id],
+                                'account_id': next_id,
+                                'selection_mode': candidate['selection_mode'],
+                                **identity,
+                            }
+                            if acquire_inflight_slot:
+                                slot_key = _resolve_inflight_key(next_id, identity['service_id'])
+                                if slot_key:
+                                    _ACTIVE_INFLIGHT_COUNTS[slot_key] = _ACTIVE_INFLIGHT_COUNTS.get(slot_key, 0) + 1
+                                    fast_result['inflight_acquired'] = True
+                            return fast_result
         except LlmAccountPoolStateError:
             raise
         except Exception:
             pass
 
     selection = {}
+    acquired_slot_key = ''
 
     def updater(state):
+        nonlocal acquired_slot_key
         service = _ensure_service(state, identity)
         _prune_stale_groups(service, identity['group_id'], now_ms)
         group = service['groups'].get(identity['group_id'])
@@ -1578,12 +1762,23 @@ def select_api_key(api_keys, endpoint, state_file=LLM_ACCOUNT_POOL_STATE_FILE, *
                 'switchedAt': None,
             }
         service['groups'][identity['group_id']] = group
-        candidate = _choose_pool_candidate(
-            service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, resolved_strategy,
-        )
-        if candidate is None:
-            raise _build_exhausted_error(service, ordered_account_ids, now_ms)
-        next_id = candidate['account_id']
+        with _ACTIVE_INFLIGHT_LOCK:
+            candidate = _choose_pool_candidate(
+                service, ordered_account_ids, group, excluded, now_ms, normalized_affinity, resolved_strategy,
+                service_id=identity['service_id'],
+                ignore_inflight=ignore_inflight,
+                expiry_bucket_window_days=expiry_bucket_window_days,
+                max_inflight_per_account=max_inflight_per_account,
+                inflight_snapshot=dict(_ACTIVE_INFLIGHT_COUNTS),
+            )
+            if candidate is None:
+                raise _build_exhausted_error(service, ordered_account_ids, now_ms)
+            next_id = candidate['account_id']
+            if acquire_inflight_slot:
+                slot_key = _resolve_inflight_key(next_id, identity['service_id'])
+                if slot_key:
+                    _ACTIVE_INFLIGHT_COUNTS[slot_key] = _ACTIVE_INFLIGHT_COUNTS.get(slot_key, 0) + 1
+                    acquired_slot_key = slot_key
         if candidate['selection_mode'] == 'equal_rotation':
             group['rotationCursor'] = (candidate['selected_index'] + 1) % len(ordered_account_ids)
         else:
@@ -1602,11 +1797,26 @@ def select_api_key(api_keys, endpoint, state_file=LLM_ACCOUNT_POOL_STATE_FILE, *
             'account_id': next_id,
             'selection_mode': candidate['selection_mode'],
             **identity,
+            **({'inflight_acquired': True} if acquired_slot_key else {}),
         })
         return state
 
-    _update_state(state_file, updater)
+    try:
+        _update_state(state_file, updater)
+    except Exception:
+        if acquired_slot_key:
+            with _ACTIVE_INFLIGHT_LOCK:
+                prev = _ACTIVE_INFLIGHT_COUNTS.get(acquired_slot_key, 0)
+                nxt = max(0, prev - 1)
+                if nxt == 0:
+                    _ACTIVE_INFLIGHT_COUNTS.pop(acquired_slot_key, None)
+                else:
+                    _ACTIVE_INFLIGHT_COUNTS[acquired_slot_key] = nxt
+        raise
     return selection
+
+
+select_api_key._supports_atomic_inflight_acquire = True
 
 
 def mark_quota_exhausted(selection, quota, state_file=LLM_ACCOUNT_POOL_STATE_FILE, *, now_ms=None):
@@ -2663,6 +2873,8 @@ __all__ = [
     'normalize_api_keys', 'parse_fallback_api_keys', 'resolve_api_key_pool', 'resolve_primary_api_key_pool',
     'normalize_opencode_go_service', 'is_opencode_go_endpoint', 'get_opencode_go_usage_url', 'get_account_id',
     'get_pool_identity', 'select_api_key', 'mark_quota_exhausted', 'record_account_usage',
+    'acquire_inflight', 'release_inflight', 'get_inflight_count', 'reset_inflight_counts',
+    'SOFT_BUCKET_HEALTHY_MIN_PCT',
     'parse_opencode_go_usage_payload', 'apply_live_usage_snapshots',
     'fetch_opencode_go_account_usage', 'sync_opencode_go_pool_usage',
     'resolve_live_sync_timeout_ms',

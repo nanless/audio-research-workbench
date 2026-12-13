@@ -145,6 +145,7 @@ npm run validate:data -- --allow-empty
 | `PD_FILTER_PIPELINE_SCOPE`、`PD_PARALLEL_READER_BRANCH` | 分别控制正文筛选流水线和长文并行分支，默认开启，设为 0 关闭 |
 | `PD_CHECKPOINT_COALESCE_MS` | 合并检查点写入的时间间隔，默认 1500 毫秒，范围 0–30000 |
 | `PD_LLM_ACCOUNT_POOL_EXPIRY_BUCKET_DAYS` | 账号池到期分组天数，默认 0，范围 0–7 |
+| `PD_LLM_ACCOUNT_POOL_MAX_INFLIGHT_PER_ACCOUNT` | 账号池同号并发在途软上限，默认 0（不限），范围 0–64；主桶全满时向同池健康账号软溢出 |
 | `PD_CONFERENCE_FILTER_CONCURRENCY`、`PD_CONFERENCE_EXTRACT_CONCURRENCY` | 会议筛选和来源抽取并发，均默认 4，范围 1–8，显式参数优先 |
 | `PD_HISTORY_REGISTRY_SNAPSHOT_INTERVAL` | 历史进度快照间隔，正整数。未指定时启用追加日志用 25，否则为 1 |
 | `PD_HISTORY_SHARED_CHECKPOINT_DIR` | 历史审查共享缓存绝对目录。未指定时在输出根目录的上级创建默认目录 |
