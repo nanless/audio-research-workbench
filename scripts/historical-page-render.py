@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import protocol_codec as codec
 from blog_entry_loader import load_publish_to_blog
 from paper_reader_presentation import build_reader_presentation, normalize_repeated_bold_prefixes
 from tag_presentation import render_tag_hierarchy_markdown
@@ -36,7 +37,7 @@ def _valid_v2_batch_source_name(source_name, query_source_id):
     parsed = urlparse(source_name)
     if parsed.scheme != 'https' or parsed.netloc != 'export.arxiv.org' or parsed.path != '/api/query':
         return False
-    params = parse_qs(parsed.query, strict_parsing=True)
+    params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
     if set(params) != {'id_list', 'max_results'}:
         return False
     id_list_values = params.get('id_list') or []
@@ -71,8 +72,12 @@ def inject_direct_publication_source(projected, publication_source):
         if publication_source is not None:
             raise ValueError('未使用 arXiv 标识的历史页面输入不能携带 arXiv 发布来源记录。')
         return projected
+    source_protocol = 'historical-direct-publication-source'
+    if not codec.has_valid_header(publication_source, source_protocol):
+        raise ValueError('历史 arXiv 发布来源记录的协议或指纹无效。')
     fields = {
-        'contract', 'version', 'paperId', 'sourceSnapshotSha256',
+        *codec.record_header(publication_source['contract'], source_protocol, publication_source.get('schemaFingerprint')),
+        'paperId', 'sourceSnapshotSha256',
         'sourceTextSha256', 'abstract', 'abstractSha256',
     }
     optional_meta_fields = {'comment', 'journalRef', 'doi', 'venueBadge'}
@@ -86,9 +91,7 @@ def inject_direct_publication_source(projected, publication_source):
     abstract = publication_source.get('abstract')
     abstract_sha = publication_source.get('abstractSha256')
     fresh_source_details = projected.get('freshRewriteProvenance')
-    if publication_source.get('contract') != DIRECT_PUBLICATION_SOURCE_CONTRACT \
-            or publication_source.get('version') != 1 \
-            or publication_source.get('paperId') != projected.get('directPaperId') \
+    if publication_source.get('paperId') != projected.get('directPaperId') \
             or publication_source.get('paperId') != f'arxiv:{arxiv_id}' \
             or not SHA256_RE.fullmatch(str(publication_source.get('sourceSnapshotSha256') or '')) \
             or not SHA256_RE.fullmatch(str(publication_source.get('sourceTextSha256') or '')) \
@@ -109,6 +112,9 @@ def inject_direct_publication_source(projected, publication_source):
         sidecar = publication_source.get('metadataSidecar')
         is_v2_sidecar = isinstance(sidecar, dict) \
             and sidecar.get('contract') == DIRECT_PUBLICATION_METADATA_V2_CONTRACT
+        metadata_protocol = 'historical-arxiv-publication-metadata'
+        if not is_v2_sidecar and not codec.has_valid_header(sidecar, metadata_protocol):
+            raise ValueError('历史 arXiv 元数据记录的协议或指纹无效。')
         v1_sidecar_fields = {
             'contract', 'paperId', 'manifestSha256', 'atomResponseSha256',
             'metadataRecordSha256', 'abstractSha256', 'sourceName', 'querySourceId',
@@ -122,7 +128,8 @@ def inject_direct_publication_source(projected, publication_source):
             'version', 'batchResponseSha256', 'batchResponseBytes',
             'entrySha256', 'entryBytes', 'entryByteStart', 'entryByteEnd',
         }
-        expected_fields = v2_sidecar_fields if is_v2_sidecar else v1_sidecar_fields
+        expected_fields = v2_sidecar_fields if is_v2_sidecar else v1_sidecar_fields.union(
+            codec.record_header(sidecar['contract'], metadata_protocol, sidecar.get('schemaFingerprint')))
         expected_source_name = (
             'https://export.arxiv.org/api/query?'
             f'id_list={sidecar.get("querySourceId")}&max_results=1'
@@ -155,10 +162,6 @@ def inject_direct_publication_source(projected, publication_source):
                 and (entry_end - entry_start) == entry_bytes
             )
         if not isinstance(sidecar, dict) or set(sidecar) != expected_fields \
-                or sidecar.get('contract') not in (
-                    DIRECT_PUBLICATION_METADATA_CONTRACT,
-                    DIRECT_PUBLICATION_METADATA_V2_CONTRACT,
-                ) \
                 or not v2_extra_ok \
                 or sidecar.get('paperId') != publication_source.get('paperId') \
                 or not isinstance(sidecar.get('entryVersion'), int) \
@@ -197,6 +200,9 @@ def inject_direct_publication_source(projected, publication_source):
                     and sidecar.get('observedAt')
                     < sidecar.get('sourceLatestCapturedAt')) \
                 or sidecar.get('querySourceId') != sidecar.get('sourceId') \
+                or type(sidecar.get('generation')) is not int \
+                or type(fresh_source_details.get('sourceGeneration')) is not int \
+                or sidecar['generation'] < 1 \
                 or sidecar.get('generation') != fresh_source_details.get('sourceGeneration') \
                 or not source_name_ok:
             raise ValueError('历史 arXiv 元数据记录的格式、日期顺序、来源版本或 SHA 对应关系不符合要求。')

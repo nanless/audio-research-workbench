@@ -865,6 +865,15 @@ test('page-staging: forwards scope & aggregateUrl, populates pixel-free paper & 
         }
     };
     assert.deepEqual(pageStaging.publicationSourceProof(arxivItem, arxivSource, validV2Pub), validV2Pub);
+    for (const patch of [{ comment: ' ' }, { doi: 'x\r' }, { journalRef: 'a'.repeat(4001) },
+        { venueBadge: 'paper\0' }, { abstract: ' ' + validV2Pub.abstract }]) {
+        const changed = { ...structuredClone(validV2Pub), ...patch };
+        if (patch.abstract) {
+            changed.abstractSha256 = changed.metadataSidecar.abstractSha256 =
+                require('node:crypto').createHash('sha256').update(changed.abstract).digest('hex');
+        }
+        assert.throws(() => pageStaging.publicationSourceProof(arxivItem, arxivSource, changed), /发布来源记录/);
+    }
     const badV2Pub = structuredClone(validV2Pub);
     badV2Pub.metadataSidecar.entryByteEnd = 401;
     assert.throws(() => pageStaging.publicationSourceProof(arxivItem, arxivSource, badV2Pub), /元数据对应记录格式无效/);

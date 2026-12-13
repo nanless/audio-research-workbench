@@ -355,6 +355,12 @@ else:
         with self.assertRaisesRegex(ValueError, '历史 arXiv 发布来源记录'):
             renderer.inject_direct_publication_source(without_provenance, proof)
 
+    def test_batch_query_rejects_blank_and_duplicate_keys(self):
+        url = 'https://export.arxiv.org/api/query?id_list=2612.12345&max_results=1'
+        self.assertTrue(renderer._valid_v2_batch_source_name(url, '2612.12345'))
+        for suffix in ('&unexpected=', '&max_results=', '&id_list='):
+            self.assertFalse(renderer._valid_v2_batch_source_name(url + suffix, '2612.12345'))
+
     def test_direct_arxiv_renderer_validates_metadata_sidecar_binding(self):
         paper = llm_api_ephemeral_figure_fixture()
         paper['directPaperId'] = f'arxiv:{paper["arxivId"]}'
@@ -403,6 +409,20 @@ else:
         }
         result = renderer.inject_direct_publication_source(dict(paper), proof)
         self.assertEqual(result['abstract'], abstract)
+        import protocol_codec as codec
+        current = codec.record('historical-direct-publication-source',
+                               {k: v for k, v in proof.items() if k not in ('contract', 'version')})
+        current_sidecar = codec.record('historical-arxiv-publication-metadata',
+                                       {k: v for k, v in sidecar.items() if k != 'contract'})
+        for source in (current, {**current, 'metadataSidecar': current_sidecar}):
+            self.assertEqual(renderer.inject_direct_publication_source(dict(paper), source), result)
+        for bad in ({**current, 'version': 1}, {**proof, 'version': True},
+                    {**current, 'schemaFingerprint': '0'*64},
+                    {**current, 'metadataSidecar': {**current_sidecar, 'version': 1}},
+                    {**current, 'metadataSidecar': {**current_sidecar, 'schemaFingerprint': '0'*64}},
+                    {**current, 'metadataSidecar': {**current_sidecar, 'abstractSha256': '0'*64}}):
+            with self.assertRaises(ValueError):
+                renderer.inject_direct_publication_source(dict(paper), bad)
         enriched = {
             **proof,
             'comment': 'Accepted at ICASSP 2026',
@@ -423,6 +443,8 @@ else:
                 {**sidecar, 'abstractSha256': '0' * 64},
                 {**sidecar, 'sourceManifestSha256': '0' * 64},
                 {**sidecar, 'generation': 2},
+                {**sidecar, 'generation': True},
+                {**sidecar, 'generation': 1.0},
                 {**sidecar, 'observedAt': '2025-12-31T12:00:00.000Z',
                  'sourceId': f'{paper["arxivId"]}v1',
                  'querySourceId': f'{paper["arxivId"]}v1',

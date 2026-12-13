@@ -216,7 +216,9 @@ function publicationSourceProof(item, sourceDescriptor, value) {
     if (value.paperId !== item.paperId
         || value.sourceSnapshotSha256 !== sourceDescriptor?.sourceSnapshotSha256
         || value.sourceTextSha256 !== sourceDescriptor?.textSha256
-        || typeof value.abstract !== 'string' || !value.abstract.trim()
+        || typeof value.abstract !== 'string' || !value.abstract.trim() || value.abstract !== value.abstract.trim()
+        || optionalMetaFields.some(key => typeof value[key] !== 'string' || !value[key]
+            || value[key] !== value[key].trim() || /[\r\0]/.test(value[key]) || Buffer.byteLength(value[key], 'utf8') > 4000)
         || value.abstract.includes('\0') || /\r/.test(value.abstract)
         || Buffer.byteLength(value.abstract, 'utf8') > 200000
         || value.abstractSha256 !== sha256(Buffer.from(value.abstract, 'utf8'))) {
