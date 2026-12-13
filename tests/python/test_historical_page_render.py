@@ -416,6 +416,15 @@ else:
                                        {k: v for k, v in sidecar.items() if k != 'contract'})
         for source in (current, {**current, 'metadataSidecar': current_sidecar}):
             self.assertEqual(renderer.inject_direct_publication_source(dict(paper), source), result)
+        pinned = paper['arxivId'] + 'v2'
+        shifted = {**current, 'metadataSidecar': {
+            **current_sidecar, 'sourceId': pinned, 'querySourceId': pinned, 'entryVersion': 2,
+            'sourceName': f'https://export.arxiv.org/api/query?id_list={pinned}&max_results=1'}}
+        for expected in (None, paper['arxivId'], paper['arxivId'] + 'v1'):
+            with self.assertRaisesRegex(ValueError, '来源版本'):
+                renderer.inject_direct_publication_source(dict(paper), shifted, expected_source_id=expected)
+        self.assertEqual(renderer.inject_direct_publication_source(
+            dict(paper), shifted, expected_source_id=pinned), result)
         for bad in ({**current, 'version': 1}, {**proof, 'version': True},
                     {**current, 'schemaFingerprint': '0'*64},
                     {**current, 'metadataSidecar': {**current_sidecar, 'version': 1}},

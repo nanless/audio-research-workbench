@@ -66,7 +66,7 @@ def canonical_iso_z(value):
         .replace('+00:00', 'Z') == value
 
 
-def inject_direct_publication_source(projected, publication_source):
+def inject_direct_publication_source(projected, publication_source, *, expected_source_id=None):
     arxiv_id = projected.get('arxivId')
     if not arxiv_id:
         if publication_source is not None:
@@ -110,6 +110,14 @@ def inject_direct_publication_source(projected, publication_source):
         raise ValueError('历史 arXiv 发布来源缺少元数据记录。')
     if has_metadata_sidecar:
         sidecar = publication_source.get('metadataSidecar')
+        # Node obtains this ID from the sealed source, independently of Atom.
+        # Old packets lack the extra field. A current unpinned packet may only
+        # describe the unversioned source used by the original renderer.
+        if expected_source_id is None and publication_source['contract'] == source_protocol:
+            expected_source_id = arxiv_id
+        if expected_source_id is not None and (not isinstance(sidecar, dict)
+                                               or expected_source_id != sidecar.get('sourceId')):
+            raise ValueError('历史 arXiv 元数据记录与封存来源版本不一致。')
         is_v2_sidecar = isinstance(sidecar, dict) \
             and sidecar.get('contract') == DIRECT_PUBLICATION_METADATA_V2_CONTRACT
         metadata_protocol = 'historical-arxiv-publication-metadata'
@@ -238,7 +246,7 @@ def render_packet(packet):
             raise ValueError('直接生成历史页面时，论文 ID 必须为非空字符串。')
         projected = dict(paper)
         projected = inject_direct_publication_source(
-            projected, packet.get('publicationSource')
+            projected, packet.get('publicationSource'), expected_source_id=packet.get('expectedSourceId')
         )
     else:
         if packet.get('publicationSource') is not None:
