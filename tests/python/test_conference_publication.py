@@ -893,6 +893,33 @@ class GitPublicationTest(unittest.TestCase):
                 publisher.verify(self.cid, self.pid)
         self.assertEqual(lock_depth_during_http, [0, 0])
 
+    def test_validate_review_with_prior_failure_on_page_parses_frontmatter(self):
+        # Regression test for publish-conference.py validate_review():
+        # when a previously rejected page is fixed and re-reviewed, push() calls
+        # validate_review(..., repo=repo) which parses frontmatter to verify no
+        # recurring source-audit failure remains; must not raise NameError.
+        self.prepare_flow()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(publisher, 'run_hugo', return_value=self.gate):
+            publisher.generate(self.cid, self.pid)
+            publisher.review(self.cid, self.pid)
+        directory = publisher.publication_dir(self.cid, self.pid)
+        generation = publisher.read_json(directory / 'generation.json')
+        review = publisher.read_json(directory / 'review.json')
+        page_path = publisher.publication_page_files(generation)[0]['path']
+        prior_failures = {
+            (page_path, '0' * 64): [({
+                'path': page_path,
+                'sha256': '0' * 64,
+                'stage': 'text',
+                'failureKind': 'content',
+                'passed': False,
+                'issues': [{'severity': 'error', 'type': 'content', 'description': 'prior fixed issue'}],
+            }, 'prior.json')]
+        }
+        with mock.patch.object(publisher, '_content_review_failure_index', return_value=prior_failures):
+            publisher.validate_review(generation, review, repo=self.blog)
+
 
 class HtmlGateTest(unittest.TestCase):
     def rendered(self, body, script=''):

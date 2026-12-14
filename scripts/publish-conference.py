@@ -3176,6 +3176,7 @@ def validate_review(generation, receipt, *, current=True, repo=None):
         if failures_by_page and any(saved_source_audit_failure(failures_by_page, page) for page in page_files):
             raise ConferencePublicationError('当前页面仍有独立 PDF 来源拒稿，须修正文后重新审查')
         if failures_by_page and repo is not None:
+            from markdown_hugo_gate import parse_frontmatter_content
             rejected_paths = {key[0] for key in failures_by_page}
             for page in page_files:
                 if page['path'] not in rejected_paths:
