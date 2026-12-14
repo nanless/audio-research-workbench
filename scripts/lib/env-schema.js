@@ -15,6 +15,7 @@ const SECRET_NAMES = new Set([
     'PAPER_ANALYZER_TERTIARY_FALLBACK_API_KEY', 'PAPER_ANALYZER_SECONDARY_API_KEY',
     'PAPER_ANALYZER_SECONDARY_FALLBACK_API_KEYS', 'PAPER_ANALYZER_SECONDARY_TERTIARY_FALLBACK_API_KEY',
     'PD_INDEXTTS_API_KEY',
+    'GITHUB_TOKEN', 'GH_TOKEN',
     'KIMI_API_KEY', 'MIMO_API_KEY', 'DEEPSEEK_API_KEY',
     'FEISHU_APP_SECRET', 'WECHAT_APP_SECRET', 'XIAOHONGSHU_COOKIES'
 ]);
@@ -56,6 +57,10 @@ const SCHEMA = Object.freeze([
     { name: 'PAPER_DIGEST_ICLR_2026_ACCEPTED_ROOT', required: false, type: 'path', hint: '历史 ICLR 2026 官方本地抓取根目录（可选）' },
     { name: 'PAPER_DIGEST_IMAGE_REPO', required: false, type: 'path', hint: '会议图片仓库本地路径（可选）' },
     { name: 'PAPER_DIGEST_GITHUB_REMOTE', required: false, type: 'string' },
+    { name: 'GITHUB_TOKEN', required: false, type: 'string', secret: true,
+        hint: '可选 GitHub API 访问令牌（将产物探测配额提升至 5,000 次/小时；仅发送至 api.github.com）' },
+    { name: 'GH_TOKEN', required: false, type: 'string', secret: true,
+        hint: '可选 GitHub API 备用令牌（GITHUB_TOKEN 未设置时生效，5,000 次/小时配额；仅发送至 api.github.com）' },
     { name: 'PAPER_DIGEST_IMAGE_BASE_URL', required: false, type: 'string' },
     { name: 'PAPER_DIGEST_IMAGE_HOST', required: false, type: 'string', deprecated: true, hint: '已废弃：运行时不再读取' },
     // 已退役/废弃配置：保留登记以兼容本机既有 .env 与静默脱敏，不在新配置中使用。

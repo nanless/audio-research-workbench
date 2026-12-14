@@ -5755,7 +5755,7 @@ def render_verified_reader_resources(resources, *, paper=None):
                             if isinstance(raw_exts, list):
                                 for ext in raw_exts:
                                     ext_str = str(ext or '').strip().lower()
-                                    if re.fullmatch(r'\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf)', ext_str) and ext_str not in valid_exts:
+                                    if re.fullmatch(r'\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf|nemo)', ext_str) and ext_str not in valid_exts:
                                         valid_exts.append(ext_str)
                                         if len(valid_exts) >= 3:
                                             break
@@ -6387,7 +6387,7 @@ def _paper_resource_badges(paper, parsed_analysis=None, api_reader=None):
             from resource_publication import artifact_status
             stages = (paper.get('analysisManifest') or {}).get('stages') or {}
             evidence = artifact_status(item, stages.get('demoLinkScan') or {})
-            if evidence in ('placeholder', 'restricted'):
+            if evidence in ('placeholder', 'restricted', 'not-observed'):
                 continue
             if (stages.get('scoringAudit') or {}).get('stabilityResolution', {}).get('history') and evidence == 'unknown':
                 continue

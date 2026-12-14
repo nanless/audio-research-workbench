@@ -1,6 +1,20 @@
 'use strict';
 const { compareResourceAttribution, classifyRepositoryHostFacets, hasNotReleasedContext, THIRD_PARTY_RESOURCE } = require('./reader-resource-binding');
 const signals = {code:'hasCodeFiles',model:'hasWeightFiles',dataset:'hasDatasetFiles'};
+const LIMITED_LISTING_STATUSES = new Set(['partial', 'truncated', 'rate_limited', 'failed', 'html_fallback']);
+
+function normalizedProbeUrl(rawUrl) {
+    const raw = String(rawUrl || '').trim();
+    if (!raw) return '';
+    return require('./public-resource-probe').normalizeArtifactProbeUrl(raw) || raw;
+}
+
+function linkedProbeMatchesFacet(lp, type) {
+    if (!lp || typeof lp !== 'object') return false;
+    if (lp.platform === 'huggingface') return lp.resourceKind === type;
+    if (lp.platform === 'zenodo') return type === 'model' || type === 'dataset';
+    return false;
+}
 
 // A release sentence can precede both URLs, outside either URL's local clause.
 // Keep the continuous source span for review. Never infer ownership from the file list.
@@ -42,12 +56,18 @@ function pairedModelRelease(source, url, mention) {
 // A repository tree is evidence about one address at one point in time.
 // Never promote a citation or a repository's dependency to an author's artifact.
 function publicationFacts(resource, probes = [], options = {}) {
-    const urls = new Set([resource.originalUrl, resource.finalUrl].filter(Boolean));
-    const matches = probes.filter(p => p && [p.url,p.canonicalUrl,p.originalUrl].some(u => urls.has(u)));
+    const rawUrls = new Set([resource.originalUrl, resource.finalUrl].filter(Boolean));
+    const normUrls = new Set([...rawUrls].map(normalizedProbeUrl).filter(Boolean));
+    const matches = probes.filter(p => p && [p.url, p.canonicalUrl, p.originalUrl].some(u => {
+        if (!u) return false;
+        if (rawUrls.has(u)) return true;
+        const nk = normalizedProbeUrl(u);
+        return Boolean(nk && normUrls.has(nk));
+    }));
     const probe = matches.length === 1 && matches[0].ok === true ? matches[0] : null;
     const reachable = resource.availability === 'available';
     const files = Object.keys(signals).filter(k => probe?.[signals[k]] === true);
-    const limited = !!probe && (probe.treeTruncated === true || probe.fileListingStatus === 'partial');
+    const limited = !!probe && (probe.treeTruncated === true || LIMITED_LISTING_STATUSES.has(probe.fileListingStatus));
     const gated = probe?.gated === true || probe?.privateRepo === true;
     const placeholder = !!probe && !limited && probe.placeholderSuspected === true && files.length === 0;
     const owner = resource.type === 'third_party' ? 'third_party' : 'author';
@@ -64,12 +84,54 @@ function publicationFacts(resource, probes = [], options = {}) {
     }
     const disputed = attribution?.review === 'paired-model-release' || attribution?.review === 'attribution-change' ||
         attribution?.mentions.some(m => m.deferred || (m.third && owner === 'author'));
-    const status = !reachable ? 'unavailable' : disputed ? 'review' : owner === 'third_party' ? 'third_party'
-        : gated ? 'restricted' : placeholder ? 'placeholder' : resource.type === 'demo' ? 'demo'
-        : files.includes(resource.type) ? 'files-observed' : 'unknown';
+    let observedVia = null;
+    let linkedUrl = null;
+    let status;
+    if (!reachable) {
+        status = 'unavailable';
+    } else if (disputed) {
+        status = 'review';
+    } else if (owner === 'third_party') {
+        status = 'third_party';
+    } else if (gated) {
+        status = 'restricted';
+    } else if (placeholder) {
+        status = 'placeholder';
+    } else if (resource.type === 'demo') {
+        status = 'demo';
+    } else if (files.includes(resource.type)) {
+        status = 'files-observed';
+    } else if (['model', 'dataset'].includes(resource.type)
+        && probe?.platform === 'github' && probe.ok === true) {
+        const linked = Array.isArray(probe.linkedArtifactProbes)
+            ? probe.linkedArtifactProbes.filter(lp => lp && typeof lp === 'object')
+            : [];
+        const observedLinked = linked.find(lp => lp.ok === true
+            && lp.gated !== true
+            && lp.privateRepo !== true
+            && lp[signals[resource.type]] === true);
+        if (observedLinked) {
+            status = 'files-observed';
+            observedVia = 'readme-linked-artifact';
+            linkedUrl = observedLinked.canonicalUrl || observedLinked.url || null;
+        } else if (linked.some(lp => linkedProbeMatchesFacet(lp, resource.type)
+            && (lp.gated === true || lp.privateRepo === true))) {
+            status = 'restricted';
+        } else if (linked.some(lp => lp.ok !== true)) {
+            status = 'unknown';
+        } else if (!limited && probe.hasCodeFiles === true && probe.readmeLinkedChecked === true) {
+            status = 'not-observed';
+        } else {
+            status = 'unknown';
+        }
+    } else {
+        status = 'unknown';
+    }
     return { url: resource.originalUrl, type: resource.type, owner, reachable, files,
         probeOk: !!probe, observedAt: probe?.checkedAt ?? options.observedAt ?? null,
         version: probe?.revision ?? null, license: probe?.spdxLicense || null,
-        limited, gated, placeholder, status, attribution };
+        limited, gated, placeholder, status,
+        ...(observedVia ? { observedVia, linkedUrl } : {}),
+        attribution };
 }
 module.exports = { publicationFacts };

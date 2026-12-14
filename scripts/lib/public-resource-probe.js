@@ -19,6 +19,7 @@ const {
     RESERVED_HF_PREFIXES,
     RESOURCE_NOT_RELEASED,
     THIRD_PARTY_RESOURCE,
+    hasNotReleasedContext,
     stripComparativeClosedSourceContrast,
     demoPlatformForToken,
     hasFollowingResourceRetraction,
@@ -1313,6 +1314,37 @@ const ARTIFACT_MODE_ALLOW_RE = /^[a-z0-9_-]{1,32}$/i;
 const ARTIFACT_WEIGHT_EXT_ALLOW_RE = new RegExp('^' + ARTIFACT_WEIGHT_FILE_RE.source, 'i');
 const ARTIFACT_PROBE_TIMEOUT_MS = 10000;
 const ARTIFACT_PROBE_MAX_BYTES = 256 * 1024;
+const ARTIFACT_PROBE_MAX_BYTES_HARD_CAP = 4 * 1024 * 1024;
+const GITHUB_TREE_PROBE_MAX_BYTES = 4 * 1024 * 1024;
+const GITHUB_HTML_PROBE_MAX_BYTES = 1024 * 1024;
+const MAX_GITHUB_SUBDIR_PROBES = 6;
+const MAX_GITHUB_HTML_SUBDIR_PROBES = 4;
+const MAX_README_LINKED_PROBES = 4;
+const MAX_SUPPLEMENTED_ARTIFACT_PROBES = 6;
+
+const GITHUB_SUBDIR_SKIP_NAMES = new Set([
+    '.git', '.github', '.vscode', 'node_modules', '__pycache__',
+    'docs', 'doc', 'images', 'img', 'figs', 'figures', 'assets', 'static', 'media'
+]);
+const GITHUB_SUBDIR_PRIORITY_LIST = Object.freeze([
+    'src', 'code', 'scripts', 'model', 'models', 'train', 'training',
+    'infer', 'inference', 'eval', 'evaluation', 'dataset', 'datasets',
+    'data', 'tools', 'utils', 'modules', 'core', 'lib', 'app'
+]);
+const GITHUB_SUBDIR_PRIORITY_RANK = new Map(
+    GITHUB_SUBDIR_PRIORITY_LIST.map((name, idx) => [name, idx])
+);
+const KNOWN_UPSTREAM_HF_ORGS = new Set([
+    'openai', 'facebook', 'meta-llama', 'google', 'microsoft', 'qwen', 'nvidia',
+    'stabilityai', 'laion', 'google-bert', 'sentence-transformers', 'speechbrain',
+    'espnet', 'systran', 'pyannote', 'patrickvonplaten', 'jonatasgrosman'
+]);
+const GENERIC_README_REPO_NAMES = new Set([
+    'code', 'model', 'models', 'weights', 'data', 'dataset', 'datasets',
+    'audio', 'speech', 'music', 'voice', 'demo', 'test', 'main', 'repo',
+    'project', 'paper', 'official', 'release', 'checkpoints', 'checkpoint',
+    'pretrained', 'baseline', 'benchmark', 'evaluation', 'inference', 'training'
+]);
 
 function sanitizeArtifactSpdxLicense(raw) {
     const value = String(raw || '').trim();
@@ -1520,6 +1552,9 @@ async function fetchHostLockedJsonApi(apiUrl, config, options = {}) {
     const allowedHosts = config.allowedHosts;
     const allowedPathPrefixes = config.allowedPathPrefixes;
     const secretToken = typeof config.secretToken === 'string' ? config.secretToken : '';
+    const maxBytes = Number.isInteger(config?.maxBytes) && config.maxBytes > 0
+        ? Math.min(config.maxBytes, ARTIFACT_PROBE_MAX_BYTES_HARD_CAP)
+        : ARTIFACT_PROBE_MAX_BYTES;
     const headers = config.headers || {
         'User-Agent': 'Mozilla/5.0 (compatible; AudioPaperDigest/1.0)',
         'Accept': 'application/json'
@@ -1546,7 +1581,7 @@ async function fetchHostLockedJsonApi(apiUrl, config, options = {}) {
             const res = await requestImpl(currentUrl, {
                 headers,
                 timeoutMs: ARTIFACT_PROBE_TIMEOUT_MS,
-                maxBytes: ARTIFACT_PROBE_MAX_BYTES
+                maxBytes
             }, { validateUrlImpl, detectProxyImpl });
             const status = Number(res?.status || 0);
             const location = res?.headers?.get ? res.headers.get('location') : null;
@@ -1629,6 +1664,507 @@ async function fetchHostLockedJsonApi(apiUrl, config, options = {}) {
     }
 }
 
+function mergeArtifactSignals(base, extra, { additiveCount = false } = {}) {
+    const a = base || {
+        hasWeightFiles: false,
+        weightExtensions: [],
+        hasCodeFiles: false,
+        hasDatasetFiles: false,
+        fileCount: 0
+    };
+    const b = extra || {
+        hasWeightFiles: false,
+        weightExtensions: [],
+        hasCodeFiles: false,
+        hasDatasetFiles: false,
+        fileCount: 0
+    };
+    return {
+        hasWeightFiles: Boolean(a.hasWeightFiles || b.hasWeightFiles),
+        weightExtensions: [...new Set([...(a.weightExtensions || []), ...(b.weightExtensions || [])])].sort(),
+        hasCodeFiles: Boolean(a.hasCodeFiles || b.hasCodeFiles),
+        hasDatasetFiles: Boolean(a.hasDatasetFiles || b.hasDatasetFiles),
+        fileCount: additiveCount
+            ? (Number(a.fileCount || 0) + Number(b.fileCount || 0))
+            : Math.max(Number(a.fileCount || 0), Number(b.fileCount || 0))
+    };
+}
+
+function rankGitHubSubdirs(dirNames) {
+    const unique = [];
+    const seen = new Set();
+    let skippedAny = false;
+    for (const raw of (Array.isArray(dirNames) ? dirNames : [])) {
+        const name = String(raw || '').trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const lower = name.toLowerCase();
+        if (!isSafeRepoPathSegment(name) || GITHUB_SUBDIR_SKIP_NAMES.has(lower)) {
+            skippedAny = true;
+            continue;
+        }
+        unique.push(name);
+    }
+    unique.sort((left, right) => {
+        const lLower = left.toLowerCase();
+        const rLower = right.toLowerCase();
+        const lRank = GITHUB_SUBDIR_PRIORITY_RANK.has(lLower) ? GITHUB_SUBDIR_PRIORITY_RANK.get(lLower) : Number.MAX_SAFE_INTEGER;
+        const rRank = GITHUB_SUBDIR_PRIORITY_RANK.has(rLower) ? GITHUB_SUBDIR_PRIORITY_RANK.get(rLower) : Number.MAX_SAFE_INTEGER;
+        if (lRank !== rRank) return lRank - rRank;
+        return lLower < rLower ? -1 : lLower > rLower ? 1 : 0;
+    });
+    return { ranked: unique, skippedAny };
+}
+
+async function fetchHostLockedTextPage(pageUrl, config, options = {}) {
+    require('./conference-reader-operator-correction').assertMayAccessNetwork();
+    require('./conference-source-resource-correction').assertMayAccessNetwork();
+
+    const allowedHosts = config.allowedHosts;
+    const allowedPathPrefixes = config.allowedPathPrefixes;
+    const maxBytes = Number.isInteger(config?.maxBytes) && config.maxBytes > 0
+        ? Math.min(config.maxBytes, ARTIFACT_PROBE_MAX_BYTES_HARD_CAP)
+        : GITHUB_HTML_PROBE_MAX_BYTES;
+    const timeoutMs = Number.isInteger(config?.timeoutMs) && config.timeoutMs > 0
+        ? config.timeoutMs
+        : ARTIFACT_PROBE_TIMEOUT_MS;
+    const headers = config.headers || {
+        'User-Agent': 'Mozilla/5.0 (compatible; AudioPaperDigest/1.0)',
+        'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5'
+    };
+    const validateUrlImpl = options.validateUrlImpl || validatePublicHttpUrl;
+    const requestImpl = options.requestImpl || requestPinnedPublicHttps;
+    const detectProxyImpl = options.detectProxyImpl || resolveHttpConnectProxyUrl;
+    const proxyEnabled = isValidHttpConnectProxyUrl(detectProxyImpl());
+
+    let currentUrl = pageUrl;
+    try {
+        for (let hop = 0; hop <= 2; hop += 1) {
+            if (!currentUrl || ARTIFACT_URL_UNSAFE_CHARS_RE.test(currentUrl)) {
+                return { ok: false, status: null, error: 'unexpected_redirect_host' };
+            }
+            const parsedHop = await validateUrlImpl(currentUrl, { proxyEnabled });
+            const hopHost = String(parsedHop?.hostname || '').toLowerCase();
+            if (parsedHop?.protocol !== 'https:'
+                || !allowedHosts.has(hopHost)
+                || parsedHop.username || parsedHop.password || parsedHop.port
+                || (Array.isArray(allowedPathPrefixes) && allowedPathPrefixes.length > 0
+                    && !allowedPathPrefixes.some(prefix => String(parsedHop.pathname || '').startsWith(prefix)))) {
+                return { ok: false, status: null, error: 'unexpected_redirect_host' };
+            }
+            const res = await requestImpl(currentUrl, {
+                headers,
+                timeoutMs,
+                maxBytes
+            }, { validateUrlImpl, detectProxyImpl });
+            const status = Number(res?.status || 0);
+            const location = res?.headers?.get ? res.headers.get('location') : null;
+            if (status >= 300 && status < 400) {
+                if (res?.body && typeof res.body.cancel === 'function') {
+                    try { await res.body.cancel(); } catch (_) {}
+                }
+                if (!location) return { ok: false, status, error: 'missing_redirect_location' };
+                if (hop >= 2) return { ok: false, status, error: 'too_many_redirects' };
+                const cleanLocation = String(location).trim();
+                if (!cleanLocation || ARTIFACT_URL_UNSAFE_CHARS_RE.test(cleanLocation)) {
+                    return { ok: false, status, error: 'unexpected_redirect_host' };
+                }
+                let next;
+                try {
+                    next = new URL(cleanLocation, parsedHop);
+                } catch (_) {
+                    return { ok: false, status, error: 'unexpected_redirect_host' };
+                }
+                const nextHost = next.hostname.toLowerCase();
+                if (next.protocol !== 'https:'
+                    || !allowedHosts.has(nextHost)
+                    || next.username || next.password || next.port
+                    || ARTIFACT_URL_UNSAFE_CHARS_RE.test(next.href)
+                    || /(?:^|\/)\.\.(?:\/|$)|%2[ef]|%5c/i.test(next.pathname)
+                    || (Array.isArray(allowedPathPrefixes) && allowedPathPrefixes.length > 0
+                        && !allowedPathPrefixes.some(prefix => next.pathname.startsWith(prefix)))) {
+                    return { ok: false, status, error: 'unexpected_redirect_host' };
+                }
+                currentUrl = next.href;
+                continue;
+            }
+            if (status === 429 || status === 403) {
+                if (res?.body && typeof res.body.cancel === 'function') {
+                    try { await res.body.cancel(); } catch (_) {}
+                }
+                return { ok: false, status, rateLimited: true, error: status === 429 ? 'rate_limited' : 'forbidden_or_rate_limited' };
+            }
+            if (status !== 200) {
+                if (res?.body && typeof res.body.cancel === 'function') {
+                    try { await res.body.cancel(); } catch (_) {}
+                }
+                return { ok: false, status, error: `http_${status}` };
+            }
+            const text = Buffer.from(await res.arrayBuffer()).toString('utf8');
+            return { ok: true, status, text, finalUrl: currentUrl };
+        }
+        return { ok: false, status: null, error: 'too_many_redirects' };
+    } catch (err) {
+        if (err?.code === 'PROXY_CONFIG_ERROR' || isPublicNetworkPolicyConfigError(err)) throw err;
+        return {
+            ok: false,
+            status: null,
+            errorCode: err?.code || '',
+            error: sanitizeProbeErrorMessage(err)
+        };
+    }
+}
+
+function extractGitHubEmbeddedTreeFromHtml(html) {
+    const doc = String(html || '');
+    const lowerDoc = doc.toLowerCase();
+    let pos = 0;
+    while (pos < doc.length) {
+        const start = lowerDoc.indexOf('<script', pos);
+        if (start < 0) break;
+        const nextChar = doc[start + 7];
+        if (nextChar && !/[\s>]/.test(nextChar)) {
+            pos = start + 7;
+            continue;
+        }
+        const tagEnd = doc.indexOf('>', start + 7);
+        if (tagEnd < 0) break;
+        const closeStart = lowerDoc.indexOf('</script', tagEnd + 1);
+        if (closeStart < 0) break;
+        const openAttrs = doc.slice(start + 7, tagEnd);
+        pos = closeStart + 8;
+
+        const hasJsonType = /\btype\s*=\s*(?:"application\/json"|'application\/json'|application\/json(?=\s|$))/i.test(openAttrs);
+        const hasEmbeddedTarget = /\bdata-target\s*=\s*(?:"react-app\.embeddedData"|'react-app\.embeddedData'|react-app\.embeddedData(?=\s|$))/i.test(openAttrs);
+        if (!hasJsonType || !hasEmbeddedTarget) continue;
+
+        const rawJson = doc.slice(tagEnd + 1, closeStart).trim();
+        if (!rawJson || rawJson[0] !== '{') continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(rawJson);
+        } catch (_) {
+            continue;
+        }
+        const payload = parsed?.payload;
+        const items = payload?.tree?.items;
+        if (!Array.isArray(items)) continue;
+        const files = [];
+        const dirs = [];
+        for (const item of items) {
+            if (!item || typeof item !== 'object') continue;
+            const itemPath = String(item.path || item.name || '').trim();
+            if (!itemPath) continue;
+            if (item.contentType === 'file') {
+                files.push(itemPath);
+            } else if (item.contentType === 'directory') {
+                const dirName = String(item.name || itemPath.split('/').pop() || '').trim();
+                if (dirName) dirs.push(dirName);
+            }
+        }
+        const rawRef = String(payload?.refInfo?.name || '').trim();
+        const refName = (/^[A-Za-z0-9._/-]{1,128}$/.test(rawRef) && !/(?:^|\/)\.\.(?:\/|$)/.test(rawRef))
+            ? rawRef
+            : '';
+        return { files, dirs, refName };
+    }
+    return null;
+}
+
+async function probeGitHubRepositoryViaHtmlFallback(parsed, partialMeta = null, options = {}) {
+    require('./conference-reader-operator-correction').assertMayAccessNetwork();
+    require('./conference-source-resource-correction').assertMayAccessNetwork();
+
+    if (!parsed || !parsed.owner || !parsed.repo) return null;
+    const htmlConfig = {
+        allowedHosts: new Set(['github.com', 'www.github.com']),
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; AudioPaperDigest/1.0)',
+            'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
+        },
+        timeoutMs: ARTIFACT_PROBE_TIMEOUT_MS,
+        maxBytes: GITHUB_HTML_PROBE_MAX_BYTES
+    };
+    const rootUrl = `https://github.com/${parsed.owner}/${parsed.repo}`;
+    const rootRes = await fetchHostLockedTextPage(rootUrl, htmlConfig, options);
+    if (!rootRes.ok) return null;
+
+    const rootTree = extractGitHubEmbeddedTreeFromHtml(rootRes.text);
+    if (!rootTree) return null;
+
+    const defaultBranch = rootTree.refName || partialMeta?.defaultBranch || 'main';
+    let signals = collectArtifactFileSignals(rootTree.files);
+    const hasRootDirs = rootTree.dirs.length > 0;
+    let hasUnvisitedDirs = false;
+
+    if (hasRootDirs && !signals.hasCodeFiles) {
+        const { ranked, skippedAny } = rankGitHubSubdirs(rootTree.dirs);
+        if (skippedAny || ranked.length > MAX_GITHUB_HTML_SUBDIR_PROBES) {
+            hasUnvisitedDirs = true;
+        }
+        const encodedBranch = defaultBranch.split('/').map(encodeURIComponent).join('/');
+        const toProbe = ranked.slice(0, MAX_GITHUB_HTML_SUBDIR_PROBES);
+        for (let i = 0; i < toProbe.length; i += 1) {
+            const dirName = toProbe[i];
+            const subdirUrl = `https://github.com/${parsed.owner}/${parsed.repo}/tree/${encodedBranch}/${encodeURIComponent(dirName)}`;
+            const subRes = await fetchHostLockedTextPage(subdirUrl, htmlConfig, options);
+            if (!subRes.ok) {
+                hasUnvisitedDirs = true;
+                if (subRes.rateLimited) break;
+                continue;
+            }
+            const subTree = extractGitHubEmbeddedTreeFromHtml(subRes.text);
+            if (!subTree) {
+                hasUnvisitedDirs = true;
+                continue;
+            }
+            if (subTree.dirs.length > 0) {
+                hasUnvisitedDirs = true;
+            }
+            signals = mergeArtifactSignals(signals, collectArtifactFileSignals(subTree.files), { additiveCount: true });
+            if (signals.hasCodeFiles) {
+                if (i + 1 < toProbe.length) hasUnvisitedDirs = true;
+                break;
+            }
+        }
+    } else if (hasRootDirs) {
+        hasUnvisitedDirs = true;
+    }
+
+    const spdxLicense = sanitizeArtifactSpdxLicense(partialMeta?.spdxLicense);
+    const stargazersCount = Number.isInteger(partialMeta?.stargazersCount) ? partialMeta.stargazersCount : null;
+    const pushedAt = typeof partialMeta?.pushedAt === 'string' ? partialMeta.pushedAt.trim() : '';
+
+    return {
+        platform: 'github',
+        url: parsed.canonicalUrl,
+        canonicalUrl: parsed.canonicalUrl,
+        ...(parsed.normalizedHref !== parsed.canonicalUrl ? { originalUrl: parsed.normalizedHref } : {}),
+        repoId: parsed.repoId,
+        ok: true,
+        status: partialMeta?.status ?? rootRes.status,
+        defaultBranch,
+        archived: partialMeta?.archived === true,
+        privateRepo: partialMeta?.privateRepo === true,
+        spdxLicense,
+        hasWeightFiles: signals.hasWeightFiles,
+        weightExtensions: signals.weightExtensions,
+        hasCodeFiles: signals.hasCodeFiles,
+        hasDatasetFiles: signals.hasDatasetFiles,
+        fileCount: signals.fileCount,
+        treeTruncated: hasUnvisitedDirs,
+        fileListingStatus: 'html_fallback',
+        ...(hasRootDirs ? { hasRootDirs: true } : {}),
+        placeholderSuspected: !hasRootDirs && !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles,
+        ...(stargazersCount !== null ? { stargazersCount } : {}),
+        ...(pushedAt ? { pushedAt } : {})
+    };
+}
+
+const README_THIRD_PARTY_CUE_RE = /\b(?:prerequisites?|requirements?|dependencies|dependency|pre[- ]?trained\s+(?:backbone|encoder|decoder|vocoder|checkpoint|weights?)|base\s+model|third[- ]?party|baselines?|acknowledgements?|acknowledgments?|references?|citations?|credits?|built\s+(?:on|upon)|based\s+on|adapted\s+from|uses?\s+pre[- ]?trained|using\s+pre[- ]?trained|upstream|external\s+(?:models?|datasets?|weights?|checkpoints?|resources?)|download\s+(?:the\s+)?(?:base|upstream)\b)\b/i;
+const README_DEFERRED_HEADING_RE = /\b(?:coming\s+soon|todo|roadmap|planned|upcoming|future\s+work)\b|即将|待发布|规划/i;
+const README_DEFERRED_LINE_RE = /\b(?:coming\s+soon|tba|tbd|to\s+be\s+released|will\s+be\s+released|stay\s+tuned)\b|^\s*[-*+]\s*\[\s\]|即将(?:开源|发布)|暂未(?:公开|开源|发布)/i;
+const README_RELEASE_HEADING_RE = /\b(?:model(?:s|\s+weights?)?|weights?|checkpoints?|pre[- ]?trained(?:\s+(?:models?|weights?|checkpoints?))?|downloads?|releases?|datasets?|corpus|corpora|artifacts?|hugging\s*face|zenodo|resources?|links?)\b|模型(?:权重)?|权重|检查点|数据集|下载|发布|开源资源/i;
+const README_RELEASE_LABEL_RE = /\b(?:(?:our|the|official)\s+)?(?:model(?:s|\s+weights?)?|weights?|checkpoints?|datasets?|corpus|artifacts?|downloads?|hugging\s*face|hf|zenodo)\s*[:：|)\]]|\[[^\]]*(?:model|weights?|checkpoints?|dataset|hugging\s*face|hf|zenodo)[^\]]*\]\s*\(/i;
+const README_TOP_PROSE_EXTERNAL_RE = /\b(?:trained\s+on|evaluated?\s+on|fine[- ]?tuned\s+from|initialized\s+from|compare[ds]?\s+(?:with|against)|benchmark(?:ed)?\s+on|uses?\s+(?:the\s+)?(?:pre[- ]?trained|official|public))\b/i;
+
+function extractGitHubReadmeLinkedArtifactCandidates(readme, parsedRepo, requestedTypes = ['model', 'dataset']) {
+    const text = String(readme || '');
+    if (!text.trim() || !parsedRepo?.owner || !parsedRepo?.repo) return [];
+    if (isPlaceholderComingSoonReadme(text)) return [];
+
+    const wantsTypes = new Set(Array.isArray(requestedTypes) && requestedTypes.length > 0
+        ? requestedTypes.filter(t => t === 'model' || t === 'dataset')
+        : ['model', 'dataset']);
+    if (wantsTypes.size === 0) return [];
+
+    const normToken = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const repoOwnerLower = parsedRepo.owner.toLowerCase();
+    const repoNameLower = parsedRepo.repo.toLowerCase();
+    const repoNameNorm = normToken(parsedRepo.repo);
+    const urlRe = /https?:\/\/(?:www\.)?(?:huggingface\.co|zenodo\.org|(?:dx\.)?doi\.org\/10\.5281\/zenodo\.\d+)[^\s`<>()\[\]{}"'，。；：！？、（）【】《》“”‘’\u3400-\u9fff]*/giu;
+
+    const lines = text.split(/\r?\n/);
+    let currentHeading = '';
+    const candidateByCanonical = new Map();
+    const reasonPriority = { owner_match: 3, repo_name_match: 2, readme_release_section: 1 };
+
+    const clauseForMatch = (line, matchIndex, matchLen) => {
+        const start = Math.max(0, matchIndex - 160);
+        const end = Math.min(line.length, matchIndex + matchLen + 160);
+        const slice = line.slice(start, end);
+        const relPos = matchIndex - start;
+        const leftBoundaries = [slice.lastIndexOf('. ', relPos), slice.lastIndexOf('; ', relPos), slice.lastIndexOf('；', relPos), slice.lastIndexOf('。', relPos)]
+            .filter(i => i >= 0);
+        const rightBoundaries = [slice.indexOf('. ', relPos + matchLen), slice.indexOf('; ', relPos + matchLen), slice.indexOf('；', relPos + matchLen), slice.indexOf('。', relPos + matchLen)]
+            .filter(i => i >= 0);
+        const cStart = leftBoundaries.length ? Math.max(...leftBoundaries) + 1 : 0;
+        const cEnd = rightBoundaries.length ? Math.min(...rightBoundaries) : slice.length;
+        return slice.slice(cStart, cEnd).trim();
+    };
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+        const line = lines[idx];
+        const lineNumber = idx + 1;
+        const headingMatch = /^\s*#{1,6}\s+(.+?)\s*#*$/.exec(line);
+        if (headingMatch) {
+            currentHeading = headingMatch[1].trim();
+            continue;
+        }
+        if (!/(?:huggingface\.co|zenodo\.org|10\.5281\/zenodo\.)/i.test(line)) continue;
+
+        for (const match of line.matchAll(urlRe)) {
+            const cleaned = match[0].replace(/[),.;:!?`*，。；：！？、）》】」』]+$/u, '');
+            if (!cleaned) continue;
+            const upgraded = cleaned.replace(/^http:\/\//i, 'https://');
+            const parsedHf = parseValidHuggingFaceResourceUrl(upgraded);
+            const parsedZenodo = parsedHf ? null : parseValidZenodoRecordUrl(upgraded);
+            if (!parsedHf && !parsedZenodo) continue;
+
+            if (parsedHf) {
+                if (parsedHf.kind === 'model' && !wantsTypes.has('model')) continue;
+                if (parsedHf.kind === 'dataset' && !wantsTypes.has('dataset')) continue;
+            }
+
+            const localClause = clauseForMatch(line, match.index, match[0].length);
+            const isDeferred = README_DEFERRED_HEADING_RE.test(currentHeading)
+                || README_DEFERRED_LINE_RE.test(line)
+                || hasNotReleasedContext(localClause);
+            if (isDeferred) continue;
+
+            let ownerMatch = false;
+            let repoNameMatch = false;
+            if (parsedHf) {
+                const hfOwnerLower = parsedHf.owner.toLowerCase();
+                ownerMatch = hfOwnerLower === repoOwnerLower;
+                if (KNOWN_UPSTREAM_HF_ORGS.has(hfOwnerLower) && !ownerMatch) continue;
+                const hfNameLower = parsedHf.name.toLowerCase();
+                const hfNameNorm = normToken(parsedHf.name);
+                if (repoNameNorm.length >= 4
+                    && !GENERIC_README_REPO_NAMES.has(repoNameLower)
+                    && !GENERIC_README_REPO_NAMES.has(repoNameNorm)
+                    && !GENERIC_README_REPO_NAMES.has(hfNameLower)
+                    && !GENERIC_README_REPO_NAMES.has(hfNameNorm)) {
+                    const segMatch = hfNameLower.split(/[-_.]/).includes(repoNameLower);
+                    repoNameMatch = hfNameNorm === repoNameNorm
+                        || hfNameNorm.startsWith(repoNameNorm)
+                        || segMatch
+                        || (hfNameNorm.length >= 4
+                            && repoNameNorm.startsWith(hfNameNorm)
+                            && hfNameNorm.length >= Math.ceil(repoNameNorm.length * 0.7));
+                }
+            }
+
+            const hasThirdPartyCue = README_THIRD_PARTY_CUE_RE.test(currentHeading)
+                || README_THIRD_PARTY_CUE_RE.test(localClause)
+                || THIRD_PARTY_RESOURCE.test(localClause);
+            if (hasThirdPartyCue && !ownerMatch && !repoNameMatch) continue;
+
+            let linkReason = '';
+            if (ownerMatch) {
+                linkReason = 'owner_match';
+            } else if (repoNameMatch) {
+                linkReason = 'repo_name_match';
+            } else {
+                const isReleaseHeading = Boolean(currentHeading)
+                    && README_RELEASE_HEADING_RE.test(currentHeading)
+                    && !README_THIRD_PARTY_CUE_RE.test(currentHeading);
+                const isReleaseLabel = README_RELEASE_LABEL_RE.test(line)
+                    && !README_THIRD_PARTY_CUE_RE.test(localClause);
+                const isTopHero = lineNumber <= 25
+                    && !README_TOP_PROSE_EXTERNAL_RE.test(localClause);
+                if (!hasThirdPartyCue && (isReleaseHeading || isReleaseLabel || isTopHero)) {
+                    linkReason = 'readme_release_section';
+                }
+            }
+            if (!linkReason) continue;
+
+            const canonicalUrl = parsedHf ? parsedHf.canonicalUrl : parsedZenodo.canonicalUrl;
+            const key = canonicalUrl.toLowerCase();
+            const existing = candidateByCanonical.get(key);
+            if (!existing || reasonPriority[linkReason] > reasonPriority[existing.linkReason]) {
+                candidateByCanonical.set(key, {
+                    platform: parsedHf ? 'huggingface' : 'zenodo',
+                    canonicalUrl,
+                    linkReason,
+                    order: existing ? existing.order : idx
+                });
+            }
+        }
+    }
+
+    return [...candidateByCanonical.values()]
+        .sort((a, b) => (reasonPriority[b.linkReason] - reasonPriority[a.linkReason]) || (a.order - b.order))
+        .slice(0, MAX_README_LINKED_PROBES)
+        .map(({ platform, canonicalUrl, linkReason }) => ({ platform, canonicalUrl, linkReason }));
+}
+
+async function probeGitHubReadmeLinkedArtifacts(parsed, defaultBranch, requestedTypes = ['model', 'dataset'], options = {}) {
+    require('./conference-reader-operator-correction').assertMayAccessNetwork();
+    require('./conference-source-resource-correction').assertMayAccessNetwork();
+
+    if (!parsed?.owner || !parsed?.repo) {
+        return { readmeLinkedChecked: false, linkedArtifactProbes: [] };
+    }
+    const branchCandidates = [...new Set([defaultBranch, 'main', 'master'].filter(Boolean))];
+    const fileCandidates = ['README.md', 'readme.md'];
+    const rawConfig = {
+        allowedHosts: new Set(['raw.githubusercontent.com']),
+        allowedPathPrefixes: [`/${parsed.owner}/${parsed.repo}/`],
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; AudioPaperDigest/1.0)',
+            'Accept': 'text/plain,text/markdown;q=0.9,*/*;q=0.1'
+        },
+        timeoutMs: ARTIFACT_PROBE_TIMEOUT_MS,
+        maxBytes: GITHUB_HTML_PROBE_MAX_BYTES
+    };
+
+    let readmeText = null;
+    let sawNon404Failure = false;
+    outer: for (const branch of branchCandidates) {
+        const encodedBranch = String(branch).split('/').map(encodeURIComponent).join('/');
+        for (const filename of fileCandidates) {
+            const rawUrl = `https://raw.githubusercontent.com/${parsed.owner}/${parsed.repo}/${encodedBranch}/${filename}`;
+            const res = await fetchHostLockedTextPage(rawUrl, rawConfig, options);
+            if (res.ok) {
+                readmeText = res.text;
+                break outer;
+            }
+            if (res.status !== 404) {
+                sawNon404Failure = true;
+                break outer;
+            }
+        }
+    }
+
+    if (readmeText === null) {
+        return { readmeLinkedChecked: !sawNon404Failure, linkedArtifactProbes: [] };
+    }
+    if (isPlaceholderComingSoonReadme(readmeText)) {
+        return { readmeLinkedChecked: true, linkedArtifactProbes: [] };
+    }
+
+    const candidates = extractGitHubReadmeLinkedArtifactCandidates(readmeText, parsed, requestedTypes);
+    if (candidates.length === 0) {
+        return { readmeLinkedChecked: true, linkedArtifactProbes: [] };
+    }
+
+    const { githubToken: _omitGithubToken, ...nonGitHubOptions } = options;
+    const settled = await Promise.allSettled(candidates.map(async cand => {
+        const probed = cand.platform === 'huggingface'
+            ? await probeHuggingFaceResourceMetadata(cand.canonicalUrl, nonGitHubOptions)
+            : await probeZenodoRecordMetadata(cand.canonicalUrl, nonGitHubOptions);
+        return { ...probed, linkReason: cand.linkReason };
+    }));
+    const rejected = settled.find(item => item.status === 'rejected');
+    if (rejected) throw rejected.reason;
+
+    const linkedArtifactProbes = settled
+        .filter(item => item.status === 'fulfilled' && item.value)
+        .map(item => item.value);
+    return { readmeLinkedChecked: true, linkedArtifactProbes };
+}
+
 async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
     const parsed = parseValidGitHubRepoUrl(repoUrl);
     if (!parsed) {
@@ -1642,7 +2178,9 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
             error: 'invalid_github_url'
         };
     }
-    const rawToken = options.githubToken !== undefined ? options.githubToken : process.env.GITHUB_TOKEN;
+    const rawToken = options.githubToken !== undefined
+        ? options.githubToken
+        : (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '');
     const githubToken = typeof rawToken === 'string' ? rawToken.trim() : '';
     const headers = {
         'User-Agent': 'Mozilla/5.0 (compatible; AudioPaperDigest/1.0)',
@@ -1655,10 +2193,39 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
         headers,
         secretToken: githubToken
     };
+    const requestedTypes = Array.isArray(options.requestedTypes) ? options.requestedTypes : [];
+    const wantsModel = requestedTypes.includes('model');
+    const wantsDataset = requestedTypes.includes('dataset');
+
+    const attachReadmeLinkedIfRequested = async result => {
+        if (options.probeReadmeLinkedArtifacts !== true || !result || result.ok !== true || result.privateRepo === true) {
+            return result;
+        }
+        const effectiveTypes = (wantsModel || wantsDataset)
+            ? requestedTypes.filter(t => t === 'model' || t === 'dataset')
+            : ['model', 'dataset'];
+        const needsModel = effectiveTypes.includes('model') && result.hasWeightFiles !== true;
+        const needsDataset = effectiveTypes.includes('dataset') && result.hasDatasetFiles !== true;
+        if (!needsModel && !needsDataset) return result;
+        const linked = await probeGitHubReadmeLinkedArtifacts(parsed, result.defaultBranch || 'main', effectiveTypes, options);
+        return {
+            ...result,
+            ...(linked.readmeLinkedChecked ? { readmeLinkedChecked: true } : {}),
+            ...(Array.isArray(linked.linkedArtifactProbes) && linked.linkedArtifactProbes.length > 0
+                ? { linkedArtifactProbes: linked.linkedArtifactProbes }
+                : {})
+        };
+    };
 
     const metaUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}`;
     const metaRes = await fetchHostLockedJsonApi(metaUrl, apiConfig, options);
     if (!metaRes.ok) {
+        if (metaRes.rateLimited) {
+            const htmlFallback = await probeGitHubRepositoryViaHtmlFallback(parsed, null, options);
+            if (htmlFallback && htmlFallback.ok === true) {
+                return attachReadmeLinkedIfRequested(htmlFallback);
+            }
+        }
         return {
             platform: 'github',
             url: parsed.canonicalUrl,
@@ -1682,6 +2249,15 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
     const isEmpty = meta.size === 0;
     const stargazersCount = Number.isInteger(meta.stargazers_count) ? meta.stargazers_count : null;
     const pushedAt = typeof meta.pushed_at === 'string' ? meta.pushed_at.trim() : '';
+    const partialMeta = {
+        status: metaRes.status,
+        defaultBranch,
+        spdxLicense,
+        archived,
+        privateRepo,
+        stargazersCount,
+        pushedAt
+    };
 
     let signals = {
         hasWeightFiles: false,
@@ -1702,7 +2278,7 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
     } else {
         const encodedBranch = defaultBranch.split('/').map(encodeURIComponent).join('/');
         const treeUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees/${encodedBranch}?recursive=1`;
-        const treeRes = await fetchHostLockedJsonApi(treeUrl, apiConfig, options);
+        const treeRes = await fetchHostLockedJsonApi(treeUrl, { ...apiConfig, maxBytes: GITHUB_TREE_PROBE_MAX_BYTES }, options);
         let needRootFallback = false;
 
         if (treeRes.rateLimited) {
@@ -1743,17 +2319,55 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
                 const rootFiles = contentsRes.json
                     .filter(entry => entry && entry.type === 'file')
                     .map(entry => String(entry.path || entry.name || ''));
-                hasRootDirs = contentsRes.json.some(entry => entry && entry.type === 'dir');
-                const rootSignals = collectArtifactFileSignals(rootFiles);
-                signals = {
-                    hasWeightFiles: signals.hasWeightFiles || rootSignals.hasWeightFiles,
-                    weightExtensions: [...new Set([...signals.weightExtensions, ...rootSignals.weightExtensions])].sort(),
-                    hasCodeFiles: signals.hasCodeFiles || rootSignals.hasCodeFiles,
-                    hasDatasetFiles: signals.hasDatasetFiles || rootSignals.hasDatasetFiles,
-                    fileCount: Math.max(signals.fileCount, rootSignals.fileCount)
-                };
-                treeTruncated = true;
-                fileListingStatus = 'truncated';
+                const rootDirs = contentsRes.json
+                    .filter(entry => entry && entry.type === 'dir')
+                    .map(entry => String(entry.name || entry.path || '').trim())
+                    .filter(Boolean);
+                hasRootDirs = rootDirs.length > 0;
+                signals = mergeArtifactSignals(signals, collectArtifactFileSignals(rootFiles));
+                let hasUnvisitedDirs = contentsRes.json.length >= 1000;
+
+                if (hasRootDirs && !signals.hasCodeFiles) {
+                    const { ranked, skippedAny } = rankGitHubSubdirs(rootDirs);
+                    if (skippedAny || ranked.length > MAX_GITHUB_SUBDIR_PROBES) {
+                        hasUnvisitedDirs = true;
+                    }
+                    const toProbe = ranked.slice(0, MAX_GITHUB_SUBDIR_PROBES);
+                    for (let i = 0; i < toProbe.length; i += 1) {
+                        const dirName = toProbe[i];
+                        const subUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/contents/${encodeURIComponent(dirName)}`;
+                        const subRes = await fetchHostLockedJsonApi(subUrl, apiConfig, options);
+                        if (subRes.rateLimited) {
+                            treeRateLimited = true;
+                            hasUnvisitedDirs = true;
+                            break;
+                        }
+                        if (!subRes.ok || !Array.isArray(subRes.json)) {
+                            hasUnvisitedDirs = true;
+                            continue;
+                        }
+                        if (subRes.json.length >= 1000 || subRes.json.some(entry => entry && entry.type === 'dir')) {
+                            hasUnvisitedDirs = true;
+                        }
+                        const subFiles = subRes.json
+                            .filter(entry => entry && entry.type === 'file')
+                            .map(entry => String(entry.path || entry.name || ''));
+                        signals = mergeArtifactSignals(signals, collectArtifactFileSignals(subFiles), { additiveCount: true });
+                        if (signals.hasCodeFiles) {
+                            if (i + 1 < toProbe.length) hasUnvisitedDirs = true;
+                            break;
+                        }
+                    }
+                } else if (hasRootDirs) {
+                    hasUnvisitedDirs = true;
+                }
+
+                treeTruncated = hasUnvisitedDirs;
+                if (treeRateLimited && !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles) {
+                    fileListingStatus = 'rate_limited';
+                } else {
+                    fileListingStatus = hasUnvisitedDirs ? 'truncated' : 'complete';
+                }
                 placeholderSuspected = !hasRootDirs && !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles;
             } else {
                 treeTruncated = true;
@@ -1761,9 +2375,35 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
                 placeholderSuspected = false;
             }
         }
+
+        if (treeRateLimited && !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles) {
+            const htmlFallback = await probeGitHubRepositoryViaHtmlFallback(parsed, partialMeta, options);
+            if (htmlFallback && htmlFallback.ok === true) {
+                return attachReadmeLinkedIfRequested(htmlFallback);
+            }
+        }
     }
 
-    return {
+    const missingRequestedArtifact = (wantsModel && !signals.hasWeightFiles) || (wantsDataset && !signals.hasDatasetFiles);
+    if (!isEmpty && !treeRateLimited && signals.hasCodeFiles === true && missingRequestedArtifact) {
+        const releasesUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/releases?per_page=5`;
+        const releasesRes = await fetchHostLockedJsonApi(releasesUrl, apiConfig, options);
+        if (releasesRes.ok && Array.isArray(releasesRes.json)) {
+            const assetNames = [];
+            for (const release of releasesRes.json.slice(0, 5)) {
+                if (!release || typeof release !== 'object' || !Array.isArray(release.assets)) continue;
+                for (const asset of release.assets) {
+                    const name = typeof asset?.name === 'string' ? asset.name.trim() : '';
+                    if (name) assetNames.push(name);
+                }
+            }
+            if (assetNames.length > 0) {
+                signals = mergeArtifactSignals(signals, collectArtifactFileSignals(assetNames), { additiveCount: true });
+            }
+        }
+    }
+
+    const baseResult = {
         platform: 'github',
         url: parsed.canonicalUrl,
         canonicalUrl: parsed.canonicalUrl,
@@ -1788,6 +2428,7 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
         ...(pushedAt ? { pushedAt } : {}),
         ...(treeRateLimited ? { rateLimited: true } : {})
     };
+    return attachReadmeLinkedIfRequested(baseResult);
 }
 
 async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
@@ -2039,6 +2680,189 @@ function extractArtifactProbeCandidateUrls(analysis, extraLinks = []) {
     return candidates;
 }
 
+async function supplementMissingArtifactProbes(verifiedReaderResources, existingProbes = [], options = {}) {
+    const resourceList = Array.isArray(verifiedReaderResources)
+        ? verifiedReaderResources
+        : (Array.isArray(verifiedReaderResources?.resources) ? verifiedReaderResources.resources : []);
+    const baseProbes = Array.isArray(existingProbes) ? existingProbes.slice() : [];
+    const maxProbes = Number.isInteger(options.maxProbes) && options.maxProbes > 0
+        ? options.maxProbes
+        : MAX_SUPPLEMENTED_ARTIFACT_PROBES;
+
+    const requestedByCanonKey = new Map();
+    for (const resource of resourceList) {
+        if (!resource || resource.availability !== 'available') continue;
+        if (!['code', 'model', 'dataset'].includes(resource.type)) continue;
+        const candidateUrl = [resource.originalUrl, resource.finalUrl].find(u => (
+            parseValidGitHubRepoUrl(u)
+            || parseValidHuggingFaceResourceUrl(u)
+            || parseValidZenodoRecordUrl(u)
+        ));
+        if (!candidateUrl) continue;
+        const canonicalKey = normalizeArtifactProbeUrl(candidateUrl);
+        if (!canonicalKey) continue;
+        let entry = requestedByCanonKey.get(canonicalKey);
+        if (!entry) {
+            entry = {
+                url: candidateUrl,
+                canonicalKey,
+                isGitHub: Boolean(parseValidGitHubRepoUrl(candidateUrl)),
+                requestedTypes: new Set()
+            };
+            requestedByCanonKey.set(canonicalKey, entry);
+        }
+        entry.requestedTypes.add(resource.type);
+    }
+
+    if (requestedByCanonKey.size === 0) {
+        return { probes: baseProbes, supplemented: false, probedUrls: [] };
+    }
+
+    const existingIndexByKey = new Map();
+    for (let i = 0; i < baseProbes.length; i += 1) {
+        const probe = baseProbes[i];
+        if (!probe || typeof probe !== 'object') continue;
+        const key = normalizeArtifactProbeUrl(probe.canonicalUrl || probe.url || probe.originalUrl);
+        if (key && !existingIndexByKey.has(key)) {
+            existingIndexByKey.set(key, i);
+        }
+    }
+
+    const needsProbe = entry => {
+        const existingIdx = existingIndexByKey.get(entry.canonicalKey);
+        if (existingIdx === undefined) return true;
+        const existing = baseProbes[existingIdx];
+        if (!existing || existing.ok !== true) return true;
+        if (existing.rateLimited === true) return true;
+        if (['rate_limited', 'failed'].includes(existing.fileListingStatus)) return true;
+        if (existing.treeTruncated === true
+            && !existing.hasCodeFiles
+            && !existing.hasWeightFiles
+            && !existing.hasDatasetFiles) {
+            return true;
+        }
+        if (existing.platform === 'github') {
+            const missingModel = entry.requestedTypes.has('model') && existing.hasWeightFiles !== true;
+            const missingDataset = entry.requestedTypes.has('dataset') && existing.hasDatasetFiles !== true;
+            if ((missingModel || missingDataset) && existing.readmeLinkedChecked !== true) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const finalKeys = new Set(existingIndexByKey.keys());
+    const toProbe = [];
+    for (const entry of requestedByCanonKey.values()) {
+        if (!needsProbe(entry)) continue;
+        if (!finalKeys.has(entry.canonicalKey)) {
+            if (finalKeys.size >= maxProbes) continue;
+            finalKeys.add(entry.canonicalKey);
+        }
+        toProbe.push(entry);
+    }
+
+    if (toProbe.length === 0) {
+        return { probes: baseProbes, supplemented: false, probedUrls: [] };
+    }
+
+    require('./conference-reader-operator-correction').assertMayAccessNetwork();
+    require('./conference-source-resource-correction').assertMayAccessNetwork();
+
+    const probeArtifact = options.probeRepositoryArtifactsDetailed || probeRepositoryArtifactsDetailed;
+    const {
+        probeRepositoryArtifactsDetailed: _omitProbeFn,
+        maxProbes: _omitMaxProbes,
+        ...probeTransportOptions
+    } = options;
+
+    const nonGitHubEntries = toProbe.filter(e => !e.isGitHub);
+    const githubEntries = toProbe.filter(e => e.isGitHub);
+    const resultsByKey = new Map();
+    const probedUrls = [];
+
+    const nonGitHubTask = Promise.allSettled(nonGitHubEntries.map(async entry => {
+        const probeResult = await probeArtifact(entry.url, {
+            ...probeTransportOptions,
+            requestedTypes: [...entry.requestedTypes]
+        });
+        if (probeResult && probeResult.platform !== 'unsupported') {
+            resultsByKey.set(entry.canonicalKey, probeResult);
+            probedUrls.push(entry.url);
+        }
+    }));
+
+    const githubTask = (async () => {
+        let githubRateLimited = false;
+        for (const entry of githubEntries) {
+            if (githubRateLimited) continue;
+            const requestedTypes = [...entry.requestedTypes];
+            const probeReadmeLinkedArtifacts = requestedTypes.includes('model') || requestedTypes.includes('dataset');
+            const probeResult = await probeArtifact(entry.url, {
+                ...probeTransportOptions,
+                requestedTypes,
+                probeReadmeLinkedArtifacts
+            });
+            if (probeResult && probeResult.platform !== 'unsupported') {
+                if (probeResult.platform === 'github' && probeResult.rateLimited === true) {
+                    githubRateLimited = true;
+                }
+                resultsByKey.set(entry.canonicalKey, probeResult);
+                probedUrls.push(entry.url);
+            }
+        }
+    })();
+
+    const [nonGitHubSettled] = await Promise.all([nonGitHubTask, githubTask]);
+    const nonGitHubRejected = nonGitHubSettled.find(item => item.status === 'rejected');
+    if (nonGitHubRejected) throw nonGitHubRejected.reason;
+
+    if (resultsByKey.size === 0) {
+        return { probes: baseProbes, supplemented: false, probedUrls };
+    }
+
+    const listingRank = status => {
+        if (status === 'complete') return 4;
+        if (status === 'truncated' || status === 'partial') return 3;
+        if (status === 'html_fallback') return 2;
+        if (status === 'rate_limited' || status === 'failed') return 1;
+        return 0;
+    };
+
+    const merged = baseProbes.slice();
+    let supplemented = false;
+    for (const [key, fresh] of resultsByKey.entries()) {
+        const existingIdx = existingIndexByKey.get(key);
+        if (existingIdx === undefined) {
+            existingIndexByKey.set(key, merged.length);
+            merged.push(fresh);
+            supplemented = true;
+            continue;
+        }
+        const existing = merged[existingIdx];
+        if (existing && existing.ok === true && fresh.ok !== true) {
+            // Never downgrade an ok: true probe to ok: false.
+            continue;
+        }
+        let nextProbe = fresh;
+        if (existing && existing.ok === true && fresh.ok === true
+            && listingRank(existing.fileListingStatus) > listingRank(fresh.fileListingStatus)) {
+            // Keep more complete file listing from existing probe while adopting newly observed README-linked results.
+            nextProbe = {
+                ...existing,
+                ...(fresh.readmeLinkedChecked === true ? { readmeLinkedChecked: true } : {}),
+                ...(Array.isArray(fresh.linkedArtifactProbes) && fresh.linkedArtifactProbes.length > 0
+                    ? { linkedArtifactProbes: fresh.linkedArtifactProbes }
+                    : {})
+            };
+        }
+        merged[existingIdx] = nextProbe;
+        supplemented = true;
+    }
+
+    return { probes: merged, supplemented, probedUrls };
+}
+
 function formatArtifactProbeEvidenceBlock(artifactProbes) {
     if (!Array.isArray(artifactProbes) || artifactProbes.length === 0) return '';
     const lines = [];
@@ -2112,6 +2936,49 @@ function formatArtifactProbeEvidenceBlock(artifactProbes) {
         }
         const safeLic = sanitizeArtifactSpdxLicense(probe.spdxLicense);
         notes.push(safeLic ? `许可证=${safeLic}` : '许可证=未声明');
+        if (Array.isArray(probe.linkedArtifactProbes) && probe.linkedArtifactProbes.length > 0) {
+            const linkedSummaries = [];
+            for (const lp of probe.linkedArtifactProbes.slice(0, MAX_README_LINKED_PROBES)) {
+                if (!lp || typeof lp !== 'object') continue;
+                const lpPlatform = ALLOWED_ARTIFACT_PLATFORMS.has(lp.platform) ? lp.platform : '';
+                if (!lpPlatform) continue;
+                const lpRawUrl = String(lp.canonicalUrl || lp.url || '').trim();
+                if (!lpRawUrl || !/^https:\/\//i.test(lpRawUrl) || /[<>[\]\\\s\u0000-\u001f\u007f]/.test(lpRawUrl)) continue;
+                const lpDisplayUrl = lpRawUrl.slice(0, 180);
+                const lpKind = lpPlatform === 'huggingface' && ALLOWED_HF_RESOURCE_KINDS.has(lp.resourceKind)
+                    ? lp.resourceKind
+                    : '';
+                const lpLabel = lpKind ? `huggingface:${lpKind}` : lpPlatform;
+                if (lp.ok !== true) {
+                    linkedSummaries.push(`[${lpLabel}] ${lpDisplayUrl}(探测未成功)`);
+                    continue;
+                }
+                const lpParts = [];
+                if (lp.hasWeightFiles === true) {
+                    const lpExts = Array.isArray(lp.weightExtensions)
+                        ? lp.weightExtensions
+                            .map(ext => String(ext || '').trim().toLowerCase())
+                            .filter(ext => ARTIFACT_WEIGHT_EXT_ALLOW_RE.test(ext))
+                            .slice(0, 3)
+                        : [];
+                    lpParts.push(lpExts.length > 0 ? `权重=检出(${lpExts.join('/')})` : '权重=检出');
+                }
+                if (lp.hasDatasetFiles === true) {
+                    lpParts.push('数据=检出');
+                }
+                if (lp.gated === true || lp.privateRepo === true) {
+                    const rawLpMode = String(lp.gatedMode || lp.accessRight || '').trim();
+                    const safeLpMode = ARTIFACT_MODE_ALLOW_RE.test(rawLpMode) ? rawLpMode : '';
+                    lpParts.push(safeLpMode ? `受控(${safeLpMode})` : '受控');
+                }
+                const lpLic = sanitizeArtifactSpdxLicense(lp.spdxLicense);
+                if (lpLic) lpParts.push(`许可证=${lpLic}`);
+                linkedSummaries.push(`[${lpLabel}] ${lpDisplayUrl}(${lpParts.length > 0 ? lpParts.join('，') : '未检出权重/数据'})`);
+            }
+            if (linkedSummaries.length > 0) {
+                notes.push(`README关联产物=${linkedSummaries.join(' | ')}`);
+            }
+        }
         lines.push(`- [${platformLabel}] ${displayUrl}：${notes.join('；')}`);
     }
     if (lines.length === 0) return '';
@@ -4168,9 +5035,18 @@ module.exports = {
     probeAudioSampleUrls,
     probeHuggingFaceSpaceStatus,
     probeGitHubRepositoryMetadata,
+    probeGitHubRepositoryViaHtmlFallback,
+    extractGitHubEmbeddedTreeFromHtml,
+    extractGitHubReadmeLinkedArtifactCandidates,
+    probeGitHubReadmeLinkedArtifacts,
     probeHuggingFaceResourceMetadata,
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
+    supplementMissingArtifactProbes,
+    parseValidGitHubRepoUrl,
+    parseValidHuggingFaceResourceUrl,
+    parseValidZenodoRecordUrl,
+    isBoundedSourceTokenAt,
     normalizeArtifactProbeUrl,
     extractArtifactProbeCandidateUrls,
     formatArtifactProbeEvidenceBlock,

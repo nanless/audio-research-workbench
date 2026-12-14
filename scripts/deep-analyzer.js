@@ -457,9 +457,15 @@ const {
     probeAudioSampleUrls,
     probeHuggingFaceSpaceStatus,
     probeGitHubRepositoryMetadata,
+    probeGitHubRepositoryViaHtmlFallback,
+    extractGitHubReadmeLinkedArtifactCandidates,
     probeHuggingFaceResourceMetadata,
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
+    supplementMissingArtifactProbes,
+    parseValidZenodoRecordUrl,
+    isBoundedSourceTokenAt,
+    normalizeArtifactProbeUrl,
     extractArtifactProbeCandidateUrls,
     formatArtifactProbeEvidenceBlock,
     inspectDemoPageDetailed,
@@ -6903,6 +6909,23 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
     }
     analysis = applyApiReaderResourceAvailability(analysis, readerResources);
     paper.apiReaderResources = readerResources;
+    if (!options.readerReviewParentSeedHandle && !scoringOnly) {
+        const existingRefreshProbes = Array.isArray(manifest?.stages?.demoLinkScan?.artifactProbes)
+            ? manifest.stages.demoLinkScan.artifactProbes
+            : [];
+        const supplemented = await supplementMissingArtifactProbes(
+            readerResources,
+            existingRefreshProbes,
+            options.artifactProbeOptions || {}
+        );
+        if (supplemented.supplemented) {
+            if (!manifest.stages) manifest.stages = {};
+            if (!manifest.stages.demoLinkScan || typeof manifest.stages.demoLinkScan !== 'object') {
+                manifest.stages.demoLinkScan = { status: 'complete' };
+            }
+            manifest.stages.demoLinkScan.artifactProbes = supplemented.probes;
+        }
+    }
     const refreshArtifactProbes = manifest?.stages?.demoLinkScan?.artifactProbes;
     const refreshScoringEvidenceOpts = Array.isArray(refreshArtifactProbes) && refreshArtifactProbes.length > 0
         ? { artifactProbes: refreshArtifactProbes }
@@ -11204,6 +11227,18 @@ async function runDemoLinkScanProbes(paper, analysis, options = {}) {
 
     const artifactCandidateUrls = extractArtifactProbeCandidateUrls(analysis, demoFoundLinks).slice(0, 4);
     if (artifactCandidateUrls.length > 0) {
+        const requestedTypesByCanonUrl = new Map();
+        for (const cand of extractApiReaderResourceCandidates(analysis)) {
+            if (!['code', 'model', 'dataset'].includes(cand.type)) continue;
+            const canon = normalizeArtifactProbeUrl(cand.url);
+            if (!canon) continue;
+            let set = requestedTypesByCanonUrl.get(canon);
+            if (!set) {
+                set = new Set();
+                requestedTypesByCanonUrl.set(canon, set);
+            }
+            set.add(cand.type);
+        }
         const nonGithubIndexed = [];
         const githubIndexed = [];
         artifactCandidateUrls.forEach((artifactUrl, index) => {
@@ -11224,7 +11259,11 @@ async function runDemoLinkScanProbes(paper, analysis, options = {}) {
             let githubRateLimited = false;
             for (const { index, url } of githubIndexed) {
                 if (githubRateLimited) continue;
-                const probeResult = await probeArtifact(url);
+                const requestedTypes = [...(requestedTypesByCanonUrl.get(normalizeArtifactProbeUrl(url)) || [])];
+                const probeReadmeLinkedArtifacts = requestedTypes.includes('model') || requestedTypes.includes('dataset');
+                const probeResult = requestedTypes.length > 0
+                    ? await probeArtifact(url, { requestedTypes, probeReadmeLinkedArtifacts })
+                    : await probeArtifact(url);
                 if (probeResult && probeResult.platform !== 'unsupported') {
                     if (probeResult.platform === 'github' && probeResult.rateLimited === true) {
                         githubRateLimited = true;
@@ -13230,6 +13269,23 @@ async function analyzePaperDeepInternal(paper, options = {}) {
             { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
         );
     paper.apiReaderResources = verifiedReaderResources;
+    if (!isRecoveryStageComplete(analysisManifest, 'scoringAudit') && !savedScoringCandidate) {
+        const existingDemoProbes = Array.isArray(analysisManifest.stages.demoLinkScan?.artifactProbes)
+            ? analysisManifest.stages.demoLinkScan.artifactProbes
+            : [];
+        const supplemented = await supplementMissingArtifactProbes(
+            verifiedReaderResources,
+            existingDemoProbes,
+            options.artifactProbeOptions || {}
+        );
+        if (supplemented.supplemented) {
+            if (!analysisManifest.stages.demoLinkScan || typeof analysisManifest.stages.demoLinkScan !== 'object') {
+                analysisManifest.stages.demoLinkScan = { status: 'complete' };
+            }
+            analysisManifest.stages.demoLinkScan.artifactProbes = supplemented.probes;
+            saveAnalysisCheckpoint(paper, analysis, analysisManifest, imageManifest);
+        }
+    }
     const demoArtifactProbes = analysisManifest.stages.demoLinkScan?.artifactProbes;
     const scoringEvidenceOpts = Array.isArray(demoArtifactProbes) && demoArtifactProbes.length > 0
         ? { artifactProbes: demoArtifactProbes }
@@ -13926,7 +13982,22 @@ async function scanOpensource(paper, sourceText, preparedEvidence = null) {
 }
 
 function buildDeterministicOpenSourceScan(sourceText) {
-    const candidates = extractPaperSourceRepositoryCandidates(sourceText);
+    const rawSource = String(sourceText || '');
+    const candidates = [...extractPaperSourceRepositoryCandidates(rawSource)];
+    const seenZenodoTokens = new Set();
+    const zenodoUrlRe = /https:\/\/(?:(?:www\.)?zenodo\.org\/records?\/\d{1,16}|(?:dx\.)?doi\.org\/10\.5281\/zenodo\.\d{1,16})/gi;
+    for (const match of rawSource.matchAll(zenodoUrlRe)) {
+        const token = match[0];
+        if (!isBoundedSourceTokenAt(rawSource, match.index, token.length, token)) continue;
+        if (!parseValidZenodoRecordUrl(token)) continue;
+        if (seenZenodoTokens.has(token)) continue;
+        seenZenodoTokens.add(token);
+        const facets = paperSourceResourceFacets(rawSource, token);
+        const effectiveFacets = Array.isArray(facets) && facets.length > 0 ? facets : ['third_party'];
+        for (const facet of effectiveFacets) {
+            candidates.push({ type: facet, url: token });
+        }
+    }
     const valuesByType = type => [...new Set(candidates
         .filter(candidate => candidate.type === type)
         .map(candidate => candidate.url))];
@@ -14753,9 +14824,12 @@ module.exports = {
     probeAudioSampleUrls: publicResourceProbe.probeAudioSampleUrls,
     probeHuggingFaceSpaceStatus,
     probeGitHubRepositoryMetadata,
+    probeGitHubRepositoryViaHtmlFallback,
+    extractGitHubReadmeLinkedArtifactCandidates,
     probeHuggingFaceResourceMetadata,
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
+    supplementMissingArtifactProbes,
     extractArtifactProbeCandidateUrls,
     formatArtifactProbeEvidenceBlock,
     extractHuggingFaceSpaceUrls,
