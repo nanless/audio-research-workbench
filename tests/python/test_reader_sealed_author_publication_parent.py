@@ -281,6 +281,128 @@ const daily = require('./scripts/lib/daily-fresh-source-plan.js');
                             )
                     self.assertEqual(runtime_path.read_bytes(), before + b' ')
 
+    def test_historical_fetched_arxiv_sources_dom_span_replay_end_to_end(self):
+        from unittest import mock
+        import blog_reader_binding_verifier as verifier
+
+        with tempfile.TemporaryDirectory() as temporary_root:
+            root = Path(temporary_root).resolve()
+            fetched_root = root / 'fetched-arxiv-sources'
+            out_path = root / 'hist-dom-span.json'
+            node_code = r'''
+const fs = require('node:fs');
+const path = require('node:path');
+const capturer = require('./scripts/lib/fresh-arxiv-rewrite-source.js');
+const deep = require('./scripts/deep-analyzer.js');
+const fresh = require('./scripts/lib/fresh-analysis-context.js');
+const daily = require('./scripts/lib/daily-fresh-source-plan.js');
+const order = require('./scripts/lib/reader-draft-order.js');
+const repair = require('./scripts/lib/reader-repair.js');
+
+(async () => {
+    const cfg = JSON.parse(process.argv[1]);
+    const text = 'The source reports a controlled measurement of 1.0 under the same protocol. '.repeat(100).trim();
+    const s = require('./tests/reader-signed-draft-fixture').fixture({ noFigures: true, sourceText: text });
+    const matrix = [['Method', 'A', 'B', 'C', 'D', 'E'], Array(6).fill('Proprietary Models'), ['Baseline', '1.0', '1.0', '1.0', '1.0', '1.0']];
+    const table = { ordinal: 1, recoveryStatus: 'complete', sourceDomSha256: 'a'.repeat(64), headerRows: [0], bodyRows: [1, 2], matrix, cells: [] };
+    for (const [r, row] of matrix.entries()) {
+        if (r === 1) table.cells.push({ row: r, column: 0, text: row[0], rowspan: 1, colspan: 6, header: false, sourceDomSha256: 'b'.repeat(64) });
+        else for (const [c, value] of row.entries()) table.cells.push({ row: r, column: c, text: value, rowspan: 1, colspan: 1, header: r === 0, sourceDomSha256: repair.shaText(`py-hist-cell${r}:${c}`) });
+    }
+    const { payloadSha256, ...body } = s.sourceDetails.structuredArtifacts;
+    const sort = v => Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v;
+    const artifactBody = sort({ ...body, tables: [table], formulas: [] });
+    const artifacts = { ...artifactBody, payloadSha256: repair.shaText(JSON.stringify(artifactBody)) };
+    const id = s.paper.arxivId;
+    await capturer.captureFreshArxivRewriteSource({ rootDir: cfg.fetchedRoot, arxivId: id, generation: 2 }, {
+        fetchText: async reqId => ({ title: 'Historical Span Paper', text, structuredArtifacts: artifacts, source: 'html', sourceId: reqId, url: `https://arxiv.org/html/${reqId}`, fetchedAt: '2026-10-11T00:00:00.000Z', imageInfos: [], warnings: [] }),
+        fetchPdf: async reqId => ({ bytes: Buffer.from('%PDF-1.7\n%%EOF\n'), url: `https://arxiv.org/pdf/${reqId}`, fetchedAt: '2026-10-11T00:00:01.000Z' })
+    });
+    const stored = capturer.readFreshArxivRewriteSource({ rootDir: cfg.fetchedRoot, arxivId: id, generation: 2 });
+    const sourceSha256 = stored.manifest.text.responseSha256;
+    const sourceSnapshotSha256 = fresh.historicalSourceSnapshotSha(stored.runtimeDetails);
+    const draft = s.draft;
+    draft.formulaBindings = [];
+    draft.sections[4].body = draft.sections[4].body.replace(/\s*\[\[FORMULA_1\]\]/g, '');
+    draft.sections[7].body = draft.sections[7].body.replace(/\| 比较条件[\s\S]*?仅支持当前口径 \|/, '[[TABLE_2]]');
+    draft.tableBindings[1] = { tableIndex: 2, completeTable: { sourceTableOrdinal: 1 } };
+    const prepared = order.normalizeReaderDraftOrder(draft, { structuredArtifacts: artifacts }).draft;
+    const parsed = deep.parseApiReaderArticleResult(JSON.stringify(prepared), { requiredVersion: 3, requireIntegratedTables: true, minimumIntegratedTables: 2, requireSourceBindings: true, allowDeterministicQuoteRepair: true, sourceText: text, structuredArtifacts: artifacts, availableFigureOrdinals: [] });
+    const proof = {
+        contract: 'fresh-source-analysis-v1',
+        runId: '44444444-4444-4444-8444-444444444444',
+        sourceSha256,
+        structuredArtifactsSha256: artifacts.payloadSha256,
+        sourceSnapshotSha256,
+        sourceGeneration: 2,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        sourceOnly: true,
+        oldGeneratedTextIncluded: false
+    };
+    const paper = s.paper;
+    Object.assign(paper, {
+        directPaperId: `arxiv:${id}`,
+        sourceSha256,
+        freshRewriteProvenance: proof,
+        apiReaderArticle: parsed.article,
+        apiReaderPlan: parsed.plan
+    });
+    paper.analysisManifest.freshRewriteProvenance = structuredClone(proof);
+    paper.analysisManifest.sourceAcquisition.sourceSha256 = sourceSha256;
+    paper.analysisManifest.sourceAcquisition.structuredArtifactsSha256 = artifacts.payloadSha256;
+    const stage = paper.analysisManifest.stages.apiReaderArticle;
+    Object.assign(stage, { formulaBindingCount: 0, structuredArtifactsSha256: artifacts.payloadSha256, qualityMetrics: parsed.qualityMetrics, sourceBindingsSha256: parsed.plan.sourceBindingsSha256, articleSha256: repair.shaText(parsed.article), planSha256: daily.stableHash(parsed.plan) });
+    paper.apiReaderArticleSha256 = stage.articleSha256;
+    paper.apiReaderPlanSha256 = stage.planSha256;
+    fs.writeFileSync(cfg.outPath, JSON.stringify({ paper, arxivId: id }));
+})().catch(err => { console.error(err); process.exit(1); });
+'''
+            result = subprocess.run(
+                ['node', '-e', node_code, json.dumps({'fetchedRoot': str(fetched_root), 'outPath': str(out_path)})],
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(out_path.read_text(encoding='utf-8'))
+            paper = payload['paper']
+            arxiv_id = payload['arxivId']
+            runtime_path = fetched_root / arxiv_id / 'generation-000002' / 'source-runtime.json'
+
+            with mock.patch.object(publisher, 'DAILY_FRESH_SOURCE_RUNS_DIR', root / 'daily-fresh-source-runs'):
+                tables = publisher._api_reader_markdown_tables(paper['apiReaderArticle'])
+                matched = verifier._reader_html_blank_span_keys(
+                    paper, paper['apiReaderArticle'], tables, hooks=vars(publisher),
+                )
+                self.assertEqual(matched, {(2, 1, 1), (2, 1, 2), (2, 1, 3), (2, 1, 4), (2, 1, 5)})
+                publisher._validate_api_reader_source_bindings(paper)
+
+                # Wrong generation fails closed (returns empty set and raises in source bindings check).
+                bad_gen = copy.deepcopy(paper)
+                bad_gen['freshRewriteProvenance']['sourceGeneration'] = 1
+                bad_gen['analysisManifest']['freshRewriteProvenance']['sourceGeneration'] = 1
+                self.assertEqual(
+                    verifier._reader_html_blank_span_keys(
+                        bad_gen, bad_gen['apiReaderArticle'], tables, hooks=vars(publisher),
+                    ),
+                    set(),
+                )
+                with self.assertRaises(publisher.PublishDataValidationError):
+                    publisher._validate_api_reader_source_bindings(bad_gen)
+
+                # Physical file mutation on disk fails closed.
+                before = runtime_path.read_bytes()
+                try:
+                    runtime_path.write_bytes(before + b' ')
+                    self.assertEqual(
+                        verifier._reader_html_blank_span_keys(
+                            paper, paper['apiReaderArticle'], tables, hooks=vars(publisher),
+                        ),
+                        set(),
+                    )
+                    with self.assertRaises(publisher.PublishDataValidationError):
+                        publisher._validate_api_reader_source_bindings(paper)
+                finally:
+                    runtime_path.write_bytes(before)
+
 
 if __name__ == '__main__':
     unittest.main()

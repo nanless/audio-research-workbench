@@ -146,3 +146,154 @@ except Exception as e:
  const tampered = checkPage(ok.rendered.replace('82.4 (↑6.6%)', '82.4 (↑9.9%)'));
  assert.notEqual(tampered.issue, null, 'tampered numeric value in rendered article must be rejected');
 });
+
+function runPrivateDomSpanReplay(input) {
+ const { spawnSync } = require('node:child_process');
+ const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dom-span-fd-replay-'));
+ const filename = path.join(dir, 'input.json');
+ fs.writeFileSync(filename, JSON.stringify(input), { flag: 'wx', mode: 0o600 });
+ const fd = fs.openSync(filename, 'r');
+ try {
+  const res = spawnSync(process.execPath,
+   [path.resolve(__dirname, '../scripts/lib/reader-dom-span-replay-cli.js'), '3'], {
+    stdio: ['ignore', 'pipe', 'pipe', fd], encoding: 'utf8', timeout: 30000,
+    env: { ...process.env, VERIFY_PROJECT_DISABLE_FILE_LOGS: '1' }
+   });
+  assert.equal(res.signal, null);
+  return { status: res.status, output: res.stdout };
+ } finally {
+  fs.closeSync(fd);
+  fs.rmSync(dir, { recursive: true, force: true });
+ }
+}
+
+async function historicalDomSpanFixture(t, { generation = 2 } = {}) {
+ const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'reader-hist-html-span-'));
+ t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+ const fetchedRoot = path.join(root, 'fetched-arxiv-sources');
+ const text = 'The source reports a controlled measurement of 1.0 under the same protocol. '.repeat(100).trim();
+ const s = require('./reader-signed-draft-fixture').fixture({ noFigures: true, sourceText: text });
+ const matrix = [['Method', 'A', 'B', 'C', 'D', 'E'], Array(6).fill('Proprietary Models'), ['Baseline', '1.0', '1.0', '1.0', '1.0', '1.0']];
+ const table = { ordinal: 1, recoveryStatus: 'complete', sourceDomSha256: 'a'.repeat(64), headerRows: [0], bodyRows: [1, 2], matrix, cells: [] };
+ for (const [r, row] of matrix.entries()) {
+  if (r === 1) table.cells.push({ row: r, column: 0, text: row[0], rowspan: 1, colspan: 6, header: false, sourceDomSha256: 'b'.repeat(64) });
+  else for (const [c, value] of row.entries()) table.cells.push({ row: r, column: c, text: value, rowspan: 1, colspan: 1, header: r === 0, sourceDomSha256: repair.shaText(`hist-cell${r}:${c}`) });
+ }
+ const { payloadSha256, ...body } = s.sourceDetails.structuredArtifacts;
+ const sort = v => Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v;
+ const artifactBody = sort({ ...body, tables: [table], formulas: [] });
+ const artifacts = { ...artifactBody, payloadSha256: repair.shaText(JSON.stringify(artifactBody)) };
+ const id = s.paper.arxivId;
+ const capturer = require('../scripts/lib/fresh-arxiv-rewrite-source');
+ await capturer.captureFreshArxivRewriteSource({ rootDir: fetchedRoot, arxivId: id, generation }, {
+  fetchText: async reqId => ({ title: 'Historical merged HTML row', text, structuredArtifacts: artifacts, source: 'html', sourceId: reqId, url: `https://arxiv.org/html/${reqId}`, fetchedAt: '2026-10-11T00:00:00.000Z', imageInfos: [], warnings: [] }),
+  fetchPdf: async reqId => ({ bytes: Buffer.from('%PDF-1.7\n%%EOF\n'), url: `https://arxiv.org/pdf/${reqId}`, fetchedAt: '2026-10-11T00:00:01.000Z' })
+ });
+ const stored = capturer.readFreshArxivRewriteSource({ rootDir: fetchedRoot, arxivId: id, generation });
+ const runtime = stored.runtimeDetails;
+ const sourceSha256 = stored.manifest.text.responseSha256;
+ const sourceSnapshotSha256 = fresh.historicalSourceSnapshotSha(runtime);
+ let dailySnapshotSha256;
+ fresh.withVerifiedBundleReaderAuthorFiles({
+  rootDir: fetchedRoot, arxivId: id, generation,
+  sourceManifestSha256: stored.sourceManifestSha256,
+  sourceSnapshotSha256, snapshotMode: 'historical'
+ }, details => { dailySnapshotSha256 = details.freshSourceDescriptor.sourceSnapshotSha256; });
+ const draft = s.draft;
+ draft.formulaBindings = [];
+ draft.sections[4].body = draft.sections[4].body.replace(/\s*\[\[FORMULA_1\]\]/g, '');
+ draft.sections[7].body = draft.sections[7].body.replace(/\| 比较条件[\s\S]*?仅支持当前口径 \|/, '[[TABLE_2]]');
+ draft.tableBindings[1] = { tableIndex: 2, completeTable: { sourceTableOrdinal: 1 } };
+ const prepared = order.normalizeReaderDraftOrder(draft, { structuredArtifacts: artifacts }).draft;
+ const parsed = deep.parseApiReaderArticleResult(JSON.stringify(prepared), { requiredVersion: 3, requireIntegratedTables: true, minimumIntegratedTables: 2, requireSourceBindings: true, allowDeterministicQuoteRepair: true, sourceText: text, structuredArtifacts: artifacts, availableFigureOrdinals: [] });
+ const proof = {
+  contract: 'fresh-source-analysis-v1',
+  runId: '33333333-3333-4333-8333-333333333333',
+  sourceSha256,
+  structuredArtifactsSha256: artifacts.payloadSha256,
+  sourceSnapshotSha256,
+  sourceGeneration: generation,
+  sourceManifestSha256: stored.sourceManifestSha256,
+  sourceOnly: true,
+  oldGeneratedTextIncluded: false
+ };
+ const paper = s.paper;
+ Object.assign(paper, {
+  directPaperId: `arxiv:${id}`,
+  sourceSha256,
+  freshRewriteProvenance: proof,
+  apiReaderArticle: parsed.article,
+  apiReaderPlan: parsed.plan
+ });
+ paper.analysisManifest.freshRewriteProvenance = structuredClone(proof);
+ paper.analysisManifest.sourceAcquisition.sourceSha256 = sourceSha256;
+ paper.analysisManifest.sourceAcquisition.structuredArtifactsSha256 = artifacts.payloadSha256;
+ const stage = paper.analysisManifest.stages.apiReaderArticle;
+ Object.assign(stage, { formulaBindingCount: 0, structuredArtifactsSha256: artifacts.payloadSha256, qualityMetrics: parsed.qualityMetrics, sourceBindingsSha256: parsed.plan.sourceBindingsSha256, articleSha256: repair.shaText(parsed.article), planSha256: daily.stableHash(parsed.plan) });
+ paper.apiReaderArticleSha256 = stage.articleSha256;
+ paper.apiReaderPlanSha256 = stage.planSha256;
+ const runtimePath = path.join(fetchedRoot, id, `generation-${String(generation).padStart(6, '0')}`, 'source-runtime.json');
+ return { paper, root, fetchedRoot, runtimePath, dailySnapshotSha256, plan: { runDir: path.join(root, 'daily-fresh-source-runs', proof.runId) } };
+}
+
+test('历史 fetched-arxiv-sources 多代次 HTML 全幅分类空白投影通过重放并拒绝伪造路径、世代与跨模式快照', async t => {
+ const f = await historicalDomSpanFixture(t, { generation: 2 });
+ const beforeBytes = fs.readFileSync(f.runtimePath);
+ const pyResult = pythonPublisher(f);
+ assert.equal(pyResult.verified, true, pyResult.error);
+ assert.equal(pyResult.spanCalls, 1);
+ assert.deepEqual(fs.readFileSync(f.runtimePath), beforeBytes);
+
+ const baseInput = { paper: f.paper, article: f.paper.apiReaderArticle, sealedBundleRoot: f.fetchedRoot };
+ const directOk = runPrivateDomSpanReplay(baseInput);
+ assert.equal(directOk.status, 0);
+ assert.deepEqual(JSON.parse(directOk.output).keys, [[2, 1, 1], [2, 1, 2], [2, 1, 3], [2, 1, 4], [2, 1, 5]]);
+
+ const setProof = (value, patch) => {
+  Object.assign(value.paper.freshRewriteProvenance, patch);
+  Object.assign(value.paper.analysisManifest.freshRewriteProvenance, patch);
+ };
+ for (const mutate of [
+  value => { value.sealedBundleRoot = path.join(path.dirname(value.sealedBundleRoot), 'other-sources'); },
+  value => { value.sealedBundleRoot = `${value.sealedBundleRoot}/../fetched-arxiv-sources`; },
+  value => { setProof(value, { sourceGeneration: 0 }); },
+  value => { setProof(value, { sourceGeneration: -1 }); },
+  value => { setProof(value, { sourceGeneration: 1.5 }); },
+  value => { setProof(value, { sourceGeneration: 1 }); },
+  value => { setProof(value, { runId: 'not-a-uuid' }); },
+  value => { setProof(value, { sourceSnapshotSha256: f.dailySnapshotSha256 }); },
+  value => { setProof(value, { sourceManifestSha256: 'f'.repeat(64) }); },
+  value => { value.paper.analysisManifest.freshRewriteProvenance.sourceGeneration = 3; }
+ ]) {
+  const invalid = structuredClone(baseInput);
+  mutate(invalid);
+  assert.deepEqual(runPrivateDomSpanReplay(invalid), { status: 1, output: '{"keys":[]}' });
+ }
+
+ // Reverse cross-mode confusion: historical snapshot SHA must be rejected on a daily sources root.
+ const dailyCase = await fixture(t);
+ const dailyBad = {
+  paper: structuredClone(dailyCase.paper),
+  article: dailyCase.paper.apiReaderArticle,
+  sealedBundleRoot: dailyCase.plan.sourcesDir
+ };
+ const fakeHistSnap = fresh.historicalSourceSnapshotSha({
+  paperId: `arxiv:${dailyCase.paper.arxivId}`,
+  source: dailyCase.source.source,
+  sourceId: dailyCase.source.sourceId,
+  text: dailyCase.source.text,
+  structuredArtifacts: dailyCase.source.structuredArtifacts
+ });
+ dailyBad.paper.freshRewriteProvenance.sourceSnapshotSha256 = fakeHistSnap;
+ dailyBad.paper.analysisManifest.freshRewriteProvenance.sourceSnapshotSha256 = fakeHistSnap;
+ assert.deepEqual(runPrivateDomSpanReplay(dailyBad), { status: 1, output: '{"keys":[]}' });
+
+ // Physical tampering on disk must fail closed without mutating the file.
+ const changed = JSON.parse(beforeBytes);
+ changed.structuredArtifacts.tables[0].cells.find(c => c.row === 1).colspan = 5;
+ fs.writeFileSync(f.runtimePath, JSON.stringify(changed));
+ assert.deepEqual(runPrivateDomSpanReplay(baseInput), { status: 1, output: '{"keys":[]}' });
+ assert.equal(pythonPublisher(f).verified, false);
+ fs.writeFileSync(f.runtimePath, beforeBytes);
+ assert.equal(pythonPublisher(f).verified, true);
+});

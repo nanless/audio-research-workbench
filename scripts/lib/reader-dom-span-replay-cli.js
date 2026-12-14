@@ -45,25 +45,40 @@ function runReplayFd(fd) {
         };
         const sha = value => crypto.createHash('sha256').update(value).digest('hex');
         const id = String(paper?.arxivId || '').replace(/v\d+$/, '');
-        if (typeof root !== 'string' || !path.isAbsolute(root) || path.basename(root) !== 'sources'
+        const isValidRootString = typeof root === 'string'
+            && !root.includes('\0')
+            && path.isAbsolute(root)
+            && path.resolve(root) === root;
+        const isDailyLayout = isValidRootString
+            && path.basename(root) === 'sources'
+            && path.basename(path.dirname(root)) === proof?.runId
+            && proof?.sourceGeneration === 1;
+        const isHistoricalLayout = isValidRootString
+            && path.basename(root) === 'fetched-arxiv-sources'
+            && Number.isSafeInteger(proof?.sourceGeneration)
+            && proof.sourceGeneration >= 1;
+        if ((!isDailyLayout && !isHistoricalLayout)
             || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(proof?.runId || '')
-            || path.basename(path.dirname(root)) !== proof.runId || !/^\d{4}\.\d{4,5}$/.test(id)
-            || !isFreshSourceProvenance(proof) || proof.sourceGeneration !== 1
+            || !/^\d{4}\.\d{4,5}$/.test(id)
+            || !isFreshSourceProvenance(proof)
             || proof.sourceOnly !== true || proof.oldGeneratedTextIncluded !== false
             || stable(proof) !== stable(paper.analysisManifest?.freshRewriteProvenance)) {
             throw new Error('Sealed provenance mismatch');
         }
         const keys = require('./fresh-analysis-context').withVerifiedBundleReaderAuthorFiles({
-            rootDir: root, arxivId: id, generation: 1,
+            rootDir: root, arxivId: id, generation: proof.sourceGeneration,
             sourceManifestSha256: proof.sourceManifestSha256,
-            sourceSnapshotSha256: proof.sourceSnapshotSha256
+            sourceSnapshotSha256: proof.sourceSnapshotSha256,
+            snapshotMode: isHistoricalLayout ? 'historical' : 'daily'
         }, source => {
             const descriptor = source.freshSourceDescriptor, acquisition = paper.analysisManifest?.sourceAcquisition;
+            const descriptorKeys = isHistoricalLayout
+                ? ['sourceSha256', 'structuredArtifactsSha256', 'sourceGeneration', 'sourceManifestSha256']
+                : ['sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256'];
             if (source.source !== 'html' || !source.structuredArtifacts || paper.sourceSha256 !== descriptor.sourceSha256
                 || acquisition?.sourceSha256 !== descriptor.sourceSha256 || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
                 || source.structuredArtifacts.flattenedTextSha256 !== descriptor.sourceSha256
-                || ['sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
-                    .some(k => proof[k] !== descriptor[k])) {
+                || descriptorKeys.some(k => proof[k] !== descriptor[k])) {
                 throw new Error('Sealed source identity mismatch');
             }
             const parse = require('../analysis-contract').extractMarkdownTables;
