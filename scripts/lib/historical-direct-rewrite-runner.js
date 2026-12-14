@@ -28,6 +28,7 @@ const DEFAULT_REGISTRY_SNAPSHOT_INTERVAL = 25;
 const JOURNAL_AUTO_THRESHOLD = 20;
 const STAGING_CONTRACT = codec.contract('historical-direct-rewrite-staging');
 const ANALYSIS_RECOVERY_CONTRACT = codec.contract('historical-direct-analysis-recovery');
+const READER_RETRY_WINDOW_CONTRACT = 'historical-direct-reader-retry-window-v1';
 const LEGACY_PAPER_LOCK_RECLAIM_INTENT_CONTRACT = 'historical-direct-legacy-paper-lock-reclaim-intent-v1';
 const LEGACY_PAPER_LOCK_RECLAIM_COMPLETION_CONTRACT = 'historical-direct-legacy-paper-lock-reclaim-completion-v1';
 const PRIOR_PREPRINT_VERSION_RELATION = 'author-prior-preprint-with-different-title';
@@ -288,6 +289,144 @@ function writeExclusiveAtomicImpl(filename, value) {
         try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     return sha256(bytes);
+}
+
+function checkedReaderRetryEpoch(value) {
+    if (value === undefined || value === null) return undefined;
+    if (!Number.isSafeInteger(value) || value < 1 || value > 999999999) {
+        fail('readerRetryEpoch must be a positive safe integer');
+    }
+    return value;
+}
+
+function checkedReaderRetryReason(value, epoch) {
+    if (value === undefined || value === null) return undefined;
+    if (epoch === undefined) fail('readerRetryReason requires readerRetryEpoch');
+    if (typeof value !== 'string') fail('readerRetryReason must be a non-empty single-line string');
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 240 || /[\r\n\0]/.test(trimmed)) {
+        fail('readerRetryReason must be a non-empty single-line string up to 240 characters');
+    }
+    return trimmed;
+}
+
+function resolveReaderRetryEpoch(options = {}, dependencies = {}) {
+    const optionEpoch = checkedReaderRetryEpoch(options.readerRetryEpoch);
+    const dependencyEpoch = checkedReaderRetryEpoch(dependencies.historicalDirectRetryEpoch);
+    if (optionEpoch !== undefined && dependencyEpoch !== undefined && optionEpoch !== dependencyEpoch) {
+        fail(`conflicting readerRetryEpoch (${optionEpoch}) and historicalDirectRetryEpoch (${dependencyEpoch})`);
+    }
+    return optionEpoch ?? dependencyEpoch;
+}
+
+function readerRetryWindowPath(executionDir, epoch) {
+    if (typeof executionDir !== 'string' || !path.isAbsolute(executionDir)) {
+        fail('reader retry window execution directory must be absolute');
+    }
+    const normalizedEpoch = checkedReaderRetryEpoch(epoch);
+    if (normalizedEpoch === undefined) fail('readerRetryEpoch is required for retry window path');
+    return path.join(path.resolve(executionDir), 'reader-retry-windows',
+        `epoch-${String(normalizedEpoch).padStart(6, '0')}.json`);
+}
+
+function snapshotPriorReaderCandidates(readerAttemptsDir) {
+    if (typeof readerAttemptsDir !== 'string' || !path.isAbsolute(readerAttemptsDir)) {
+        fail('reader attempts directory must be absolute');
+    }
+    const absolute = path.resolve(readerAttemptsDir);
+    let names;
+    try {
+        safeDirectory(absolute, false, 'reader attempts directory');
+        names = fs.readdirSync(absolute).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).sort();
+    } catch (error) {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+    }
+    const candidates = [];
+    for (const filename of names) {
+        const fullPath = path.join(absolute, filename);
+        const { bytes, sha256: envelopeSha256 } = readRegular(fullPath, 20 * 1024 * 1024);
+        let parsed;
+        try { parsed = JSON.parse(bytes.toString('utf8')); }
+        catch (error) { fail(`invalid prior reader candidate JSON ${filename}: ${error.message}`); }
+        const identitySha256 = parsed?.identity && typeof parsed.identity === 'object'
+            ? stableHash(parsed.identity) : null;
+        const payload = parsed?.payload && typeof parsed.payload === 'object' ? parsed.payload : {};
+        candidates.push({
+            filename,
+            envelopeSha256,
+            identitySha256,
+            attempts: Number.isSafeInteger(payload.attempts) ? payload.attempts : 0,
+            fullAttempts: Number.isSafeInteger(payload.fullAttempts) ? payload.fullAttempts : 0,
+            transportFailures: Number.isSafeInteger(payload.transportFailures) ? payload.transportFailures : 0,
+            noProgress: Number.isSafeInteger(payload.noProgress) ? payload.noProgress : 0,
+            historicalDirectRetryEpoch: Number.isSafeInteger(parsed?.identity?.historicalDirectRetryEpoch)
+                ? parsed.identity.historicalDirectRetryEpoch : null
+        });
+    }
+    return candidates;
+}
+
+function verifyReaderRetryWindowRecord(value, { plan, item, arxivGeneration, sourceDescriptor, epoch }) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || value.contract !== READER_RETRY_WINDOW_CONTRACT
+        || !SHA.test(String(value.windowSha256 || ''))) {
+        fail(`${item.paperId} reader retry window record is invalid`);
+    }
+    const body = { ...value };
+    delete body.windowSha256;
+    if (stableHash(body) !== value.windowSha256) {
+        fail(`${item.paperId} reader retry window SHA drifted`);
+    }
+    if (value.planSha256 !== plan.planSha256
+        || value.paperId !== item.paperId
+        || value.runId !== item.runId
+        || value.route !== item.route.kind
+        || value.sourceSnapshotSha256 !== sourceDescriptor.sourceSnapshotSha256
+        || value.readerRetryEpoch !== epoch
+        || (item.route.kind === 'arxiv-fresh-fetch' && value.arxivGeneration !== arxivGeneration)
+        || !Array.isArray(value.priorCandidates)) {
+        fail(`${item.paperId} reader retry window does not match current run/source/epoch`);
+    }
+    return clone(value);
+}
+
+function ensureReaderRetryWindowRegistered({ executionDirectory: execDir, readerAttemptsDir, plan, item,
+    arxivGeneration, sourceDescriptor, activeEntry, epoch, reason, now }) {
+    const normalizedEpoch = checkedReaderRetryEpoch(epoch);
+    if (normalizedEpoch === undefined) return null;
+    const normalizedReason = checkedReaderRetryReason(reason, normalizedEpoch);
+    const windowFile = readerRetryWindowPath(execDir, normalizedEpoch);
+    if (fs.existsSync(windowFile)) {
+        const { bytes } = readRegular(windowFile);
+        let parsed;
+        try { parsed = JSON.parse(bytes.toString('utf8')); }
+        catch (error) { fail(`${item.paperId} reader retry window JSON is invalid: ${error.message}`); }
+        const verified = verifyReaderRetryWindowRecord(parsed, {
+            plan, item, arxivGeneration, sourceDescriptor, epoch: normalizedEpoch
+        });
+        return { filename: windowFile, record: verified, created: false };
+    }
+    const priorCandidates = snapshotPriorReaderCandidates(readerAttemptsDir);
+    const body = {
+        contract: READER_RETRY_WINDOW_CONTRACT,
+        planSha256: plan.planSha256,
+        paperId: item.paperId,
+        runId: item.runId,
+        route: item.route.kind,
+        ...(item.route.kind === 'arxiv-fresh-fetch' ? { arxivGeneration } : {}),
+        sourceSnapshotSha256: sourceDescriptor.sourceSnapshotSha256,
+        readerRetryEpoch: normalizedEpoch,
+        reason: normalizedReason || 'authorized-historical-reader-retry-window',
+        registeredAt: now,
+        priorRegistryStatus: activeEntry?.status || null,
+        priorRegistryAttempts: Number.isSafeInteger(activeEntry?.attempts) ? activeEntry.attempts : 0,
+        priorLatestError: typeof activeEntry?.latestError === 'string' ? activeEntry.latestError : null,
+        priorCandidates
+    };
+    const record = { ...body, windowSha256: stableHash(body) };
+    writeExclusiveAtomic(windowFile, record);
+    return { filename: windowFile, record, created: true };
 }
 
 function analysisRecoveryPath(executionDirectory) {
@@ -1481,6 +1620,8 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
             ? (url => ephemeralArxivPrimaryImageDownloader(item.route.arxivId, url, dependencies)) : undefined;
         await withLlmUsageContext({ workflow: 'history' }, () => directContext.withDirectRewriteAnalysisSource({ paperId: item.paperId, route: item.route.kind,
             sourceDetails, sourceSnapshotSha256: sourceDescriptor.sourceSnapshotSha256, readerAttemptsDir,
+            ...(dependencies.historicalDirectRetryEpoch !== undefined
+                ? { readerRetryEpoch: checkedReaderRetryEpoch(dependencies.historicalDirectRetryEpoch) } : {}),
             materializeReaderFigures, downloadPrimaryImage, deferReaderCandidateCommit: true }, runEngine));
     }
     directContext.assertNoPersistentFigureFields(result);
@@ -2019,6 +2160,8 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
     return withReaderProofReadScope(async () => {
         const saveErrors = persistenceScope.getStore() || new Set();
         const arxivGeneration = checkedArxivGeneration(options.arxivGeneration || 1);
+        const readerRetryEpoch = resolveReaderRetryEpoch(options, dependencies);
+        const readerRetryReason = checkedReaderRetryReason(options.readerRetryReason, readerRetryEpoch);
         const clock = dependencies.now || (() => new Date().toISOString());
         const filename = registryPath(options.registryRoot, plan, arxivGeneration);
         let replayedJournalCount = 0;
@@ -2361,6 +2504,7 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                 const figureCache = new Map();
                 const executionDependencies = { ...dependencies, freshArxivSourceRoot: options.freshArxivSourceRoot,
                     figureCache,
+                    ...(readerRetryEpoch !== undefined ? { historicalDirectRetryEpoch: readerRetryEpoch } : {}),
                     ...(item.route.kind === 'arxiv-fresh-fetch' ? {
                         ...(Number.isSafeInteger(descriptor?.generation) ? { sourceGeneration: descriptor.generation } : {}),
                         ...(descriptor?.sourceManifestSha256 ? { sourceManifestSha256: descriptor.sourceManifestSha256 } : {})
@@ -2371,6 +2515,20 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                     // ledger. Attempt counters never authorize a fresh Reader epoch.
                     persistentRoots: [options.registryRoot, options.executionRoot, options.stagingRoot] };
                 const readerAttemptsDir = path.join(executionDir, 'reader-attempts');
+                if (readerRetryEpoch !== undefined) {
+                    ensureReaderRetryWindowRegistered({
+                        executionDirectory: executionDir,
+                        readerAttemptsDir,
+                        plan,
+                        item,
+                        arxivGeneration,
+                        sourceDescriptor: descriptor,
+                        activeEntry: active,
+                        epoch: readerRetryEpoch,
+                        reason: readerRetryReason,
+                        now: clock()
+                    });
+                }
                 const materializeReaderFigures = async (figures, id) => item.route.kind === 'arxiv-fresh-fetch'
                     ? ephemeralArxivMaterializer(id, figures, executionDependencies)
                     : [];
@@ -2526,6 +2684,7 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                     const counts = { ...countsByStatus };
                     const event = { ...codec.recordHeader(codec.contract('historical-direct-rewrite-progress'), 'historical-direct-rewrite-progress'),
                         planSha256: plan.planSha256, arxivGeneration, queue: selection.queue,
+                        ...(readerRetryEpoch !== undefined ? { readerRetryEpoch } : {}),
                         selectedCount: selected.length, completedThisRun, attemptsThisRun,
                         round: roundContext.round,
                         remainingSelected: Math.max(0, selected.length - completedThisRun),
@@ -2557,7 +2716,9 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
         const paused = await pauseRequested() || boundedResult.stopped;
         const counts = registryCounts(final);
         return { status: paused ? 'paused' : results.some(item => ['failed', 'handoff', 'analysis_partial'].includes(item.status)) ? 'partial' : 'complete',
-            planSha256: plan.planSha256, arxivGeneration, selection, sourcePrerequisite, pauseReason,
+            planSha256: plan.planSha256, arxivGeneration,
+            ...(readerRetryEpoch !== undefined ? { readerRetryEpoch, ...(readerRetryReason ? { readerRetryReason } : {}) } : {}),
+            selection, sourcePrerequisite, pauseReason,
             progress: { selected: selected.length, processed: results.length,
                 remaining: selected.length - results.length }, pauseFile, operationLockTarget: lockTarget,
             operationLockPath: `${lockTarget}.lock`, registryFile,
@@ -2585,6 +2746,8 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
     options = { ...options,
         currentRendererImplementationSha256: directPages.currentRendererImplementationSha256(dependencies) };
     const arxivGeneration = checkedArxivGeneration(options.arxivGeneration || 1);
+    const readerRetryEpoch = resolveReaderRetryEpoch(options, dependencies);
+    const readerRetryReason = checkedReaderRetryReason(options.readerRetryReason, readerRetryEpoch);
     const hasRegistryRoot = typeof options.registryRoot === 'string' && path.isAbsolute(options.registryRoot);
     const registryFile = hasRegistryRoot ? registryPath(options.registryRoot, plan, arxivGeneration) : null;
     let existingRegistry = null;
@@ -2602,6 +2765,7 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
     const sourcePrerequisite = options.apply !== true && hasSourceRoot ? sourcePrerequisiteSnapshot({ sourceRoot: options.freshArxivSourceRoot,
         plan, generation: arxivGeneration, selected, required: false }) : null;
     if (options.apply !== true) return { status: 'dry-run', planSha256: plan.planSha256, arxivGeneration,
+        ...(readerRetryEpoch !== undefined ? { readerRetryEpoch, ...(readerRetryReason ? { readerRetryReason } : {}) } : {}),
         paperCount: selected.length, paperIds: selected.map(item => item.paperId), selection, pauseFile, operationLockTarget: lockTarget,
         operationLockPath: lockTarget === null ? null : `${lockTarget}.lock`, sourcePrerequisite };
     planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot);
@@ -2623,7 +2787,7 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
 }
 
 module.exports = { REGISTRY_CONTRACT, REGISTRY_JOURNAL_CONTRACT, DEFAULT_REGISTRY_SNAPSHOT_INTERVAL,
-    STAGING_CONTRACT, ANALYSIS_RECOVERY_CONTRACT,
+    STAGING_CONTRACT, ANALYSIS_RECOVERY_CONTRACT, READER_RETRY_WINDOW_CONTRACT,
     readVerifiedHistoricalReaderPdfSource,
     replayHistoricalReaderPdfSource,
     PUBLICATION_SOURCE_CONTRACT,
@@ -2633,6 +2797,8 @@ module.exports = { REGISTRY_CONTRACT, REGISTRY_JOURNAL_CONTRACT, DEFAULT_REGISTR
     defaultPauseFilePath, operationLockTarget, pauseFileRequested, selectDirectItems,
     initialRegistry, normalizeRegistry, loadOrCreateRegistry, transition, registryCounts, directPaper, fallbackArxivDetails,
     extractSealedArxivAbstract, parseConferencePdfAuthors, publicationSourceFor, refreshHistoricalDirectReaderAuthors,
+    checkedReaderRetryEpoch, checkedReaderRetryReason, resolveReaderRetryEpoch,
+    readerRetryWindowPath, snapshotPriorReaderCandidates, ensureReaderRetryWindowRegistered,
     analysisRecoveryPath, analysisRecoveryRecord, normalizeAnalysisRecovery, writeAnalysisRecovery,
     readAnalysisRecovery, normalizeLegacyPaperLockReclaimIntent, normalizeLegacyPaperLockReclaimCompletion,
     legacyPaperLockReclaimEventId,

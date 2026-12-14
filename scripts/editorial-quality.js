@@ -1845,7 +1845,7 @@ function findMissingComparisonUnits(text, options = {}) {
     const findings = [];
     // 千分位计数作为一个数值读取，避免把“50,000 条”中的 50 当成另一裸数。
     const quantity = `(?:\\d+(?:,\\d{3})*(?:\\.\\d+)?|[${CHINESE_DIGITS}]+(?:点[${CHINESE_DIGITS}]+)?)`;
-    const unit = '(?:%|个百分点|点|分(?!类)|毫秒|秒|分钟|小时|毫焦|Hz|kHz|MHz|dB|mJ|GB|MB|KB|倍)';
+    const unit = '(?:%|个百分点|pp(?![A-Za-z])|点|分(?!类)|毫秒|秒|分钟|小时|毫焦|Hz|kHz|MHz|dB|mJ|GB|MB|KB|倍)';
     const asymmetric = new RegExp(`(?<![A-Za-z0-9_.])${quantity}\\s*(?:对|vs\\.?|相比)\\s*${quantity}\\s*${unit}(?!之)`, 'giu');
     for (const match of collectRegexMatches(value, asymmetric, 'comparison_unit_only_on_second_value')) {
         if (isFinalCountedPairRate(value, match)) continue;
@@ -1885,7 +1885,7 @@ function findMissingComparisonUnits(text, options = {}) {
             if (!percentMetricsRe.test(sentence.text) || !directionRe.test(sentence.text)) continue;
             const sentenceLine = bodySection.startLine - 1 + sentence.line;
             const explicitScoreUnit = new RegExp(
-                `(?:\\d+(?:\\.\\d+)?|[${CHINESE_DIGITS}]+点[${CHINESE_DIGITS}]+(?![${CHINESE_DIGITS}])|[${CHINESE_DIGITS}]+(?!点[${CHINESE_DIGITS}]))\\s*(?:%|个百分点|点|分)`,
+                `(?:\\d+(?:\\.\\d+)?|[${CHINESE_DIGITS}]+点[${CHINESE_DIGITS}]+(?![${CHINESE_DIGITS}])|[${CHINESE_DIGITS}]+(?!点[${CHINESE_DIGITS}]))\\s*(?:%|个百分点|pp(?![A-Za-z])|点|分)`,
                 'u'
             );
             // 论文可能在指标名里声明单位，后面的数值直接沿用，例如
@@ -2150,6 +2150,12 @@ function findMissingComparisonUnits(text, options = {}) {
                 /第\s*\d+(?:\s*(?:至|到|[-–—])\s*\d+)?(?=\s*(?:位|项|个|组|层|步|轮|章|节|张|表|图|词|词元|样本|阶段|版本))/gu,
                 match => ' '.repeat(match.length)
             )
+            // 行内 TeX 变量下标（如 \(L{10}\)、\(L_{10}\)、L_{10}）表示层号或索引，不是百分比结果。
+            // 仅屏蔽短字母变量名加花括号整数下标，保留等式赋值（如 \(EER = 10\)）与独立裸数。
+            .replace(
+                /\\\(\s*[A-Za-z][A-Za-z0-9]{0,3}_?\{\d+\}\s*\\\)|(?<![A-Za-z0-9_.])[A-Za-z][A-Za-z0-9]{0,3}_\{\d+\}(?![A-Za-z0-9_.])/gu,
+                match => ' '.repeat(match.length)
+            )
             // 描述推理步数或序列步数的范围是一种条件，不是成对的百分比测量值。
             .replace(
                 /(?:时间步|步数|迭代步|NFE)\s*(?:从|为|在)?\s*\d+(?:\.\d+)?\s*(?:到|至|[-–—])\s*\d+(?:\.\d+)?/giu,
@@ -2290,6 +2296,29 @@ function findMissingComparisonUnits(text, options = {}) {
                         || (raw.includes('点') && !/^[负正]?零点/.test(raw))
             );
             const nonPctFollowingUnitRe = /^\s*(?:%|个百分点|pp(?![A-Za-z])|点|分|倍|个|条|段|篇|张|种|类|组|套|块|步|轮|层|题|份|例|名|人|台|所|对|阶段|数据集|测试集|验证集|时|小时|路|模型|系统|骨干|样本|片段|词元|接口|分支|特征|维度|维|模态|bins?|位小数|句(?=$|[^A-Za-z0-9_.])|位\s*(?:评分者|评审者|受试者))/iu;
+            const isCalendarDateFollowing = (rawVal, afterSpan) => {
+                if (!/^\d+$/.test(String(rawVal || '').trim())) return false;
+                const num = Number.parseInt(rawVal, 10);
+                const dateMatch = /^\s*(年|月(?:份)?|日|号)(?=\s*(?:的|与|和|至|到|初|中|底|前|后|份|数据|版本|评测|发布|[，,。；;！？!?]|$))/u.exec(afterSpan);
+                if (!dateMatch) return false;
+                const kind = dateMatch[1];
+                if (kind === '年' && (num < 1900 || num > 2100)) return false;
+                if (kind.startsWith('月') && (num < 1 || num > 12)) return false;
+                if ((kind === '日' || kind === '号') && (num < 1 || num > 31)) return false;
+                // 若日历日期后紧跟「的 <数值>」（如「降至 8 月的 0.53%」），须核验该数值自带单位；
+                // 若写成「降至 8 月的 5.3」漏掉单位，仍不得放行。
+                const boundValMatch = new RegExp(
+                    `^\\s*(?:年|月(?:份)?|日|号)(?:\\s*(?:与|和)\\s*\\d+\\s*(?:年|月(?:份)?|日|号))?\\s*的\\s*(${quantity})`,
+                    'u'
+                ).exec(afterSpan);
+                if (boundValMatch) {
+                    const afterBoundVal = afterSpan.slice(boundValMatch[0].length);
+                    if (isPctScaleRaw(boundValMatch[1]) && !nonPctFollowingUnitRe.test(afterBoundVal)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             const otherNonPercentMetricRe = new RegExp(clauseNonPercentMetricRe.source, 'iu');
             const activePercentMetricKeysAt = (offset, candidateValues = []) => {
                 const nearestInClause = nearestClauseMetricOwner(numericText, offset, candidateValues);
@@ -2337,7 +2366,7 @@ function findMissingComparisonUnits(text, options = {}) {
                 if (isDeclaredMetricScaleForKeys(activeKeys)) continue;
                 if (explicitScoreUnit.test(m[0]) || /\bpp(?![A-Za-z])/i.test(m[0])) continue;
                 const afterSpan = numericText.slice(spanEnd);
-                if (nonPctFollowingUnitRe.test(afterSpan)) continue;
+                if (nonPctFollowingUnitRe.test(afterSpan) || isCalendarDateFollowing(m[2], afterSpan)) continue;
                 const pctVals = [m[1], m[2]].filter(isPctScaleRaw);
                 if (pctVals.length > 0 && !pctVals.every(val => isCoveredByBareTableForKeys(val, activeKeys))) {
                     hasUnboundDelta = true;
@@ -2357,7 +2386,7 @@ function findMissingComparisonUnits(text, options = {}) {
                     if (isDeclaredMetricScaleForKeys(activeKeys)) continue;
                     if (explicitScoreUnit.test(m[0]) || /\bpp(?![A-Za-z])/i.test(m[0])) continue;
                     const afterSpan = numericText.slice(spanEnd);
-                    if (nonPctFollowingUnitRe.test(afterSpan)) continue;
+                    if (nonPctFollowingUnitRe.test(afterSpan) || isCalendarDateFollowing(m[1], afterSpan)) continue;
                     if (isPctScaleRaw(m[1]) && !isCoveredByBareTableForKeys(m[1], activeKeys)) {
                         hasUnboundDelta = true;
                         break;
@@ -2385,6 +2414,18 @@ function findMissingComparisonUnits(text, options = {}) {
                 // 明确的人数不是准确率值；仅整数配合完整人员名称时排除。
                 if (/^(?:\d+|[零〇一二两三四五六七八九十百千万]+)$/.test(match[0])
                     && /^\s*位\s*(?:评分者|评审者|受试者)/u.test(after)) return false;
+                if (/^\d+$/.test(match[0])) {
+                    const num = Number.parseInt(match[0], 10);
+                    const dateMatch = /^\s*(年|月(?:份)?|日|号)(?=\s*(?:的|与|和|至|到|初|中|底|前|后|份|数据|版本|评测|发布|[，,。；;！？!?]|$))/u.exec(after);
+                    if (dateMatch) {
+                        const kind = dateMatch[1];
+                        if ((kind === '年' && num >= 1900 && num <= 2100)
+                            || (kind.startsWith('月') && num >= 1 && num <= 12)
+                            || ((kind === '日' || kind === '号') && num >= 1 && num <= 31)) {
+                            return false;
+                        }
+                    }
+                }
                 // “2 模态”“256 bins”与“3 个模型”“8 步”一样是实验设置，
                 // 不是邻近指标的测量值；漏掉它们会把模态数/bins 数误当成
                 // 缺单位的百分比结果。

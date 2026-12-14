@@ -247,11 +247,14 @@ function projectReaderAnonMacro(value) {
 
 const PARENTHESIZED_SIGNED_DOUBLE_WRITE_RE = /(\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\))\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\)/g;
 const LEADING_EMPTY_LINK_CELL_PREFIX_RE = /^[^\S\r\n]*\[\]\[\][ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])(?!\[\]\[\])/;
-// LaTeXML 未加载 booktabs 宏包时会把 \toprule / \midrule / \bottomrule 原样漏到表格单元格行首：
-// \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule → ''。
-// 仅剥离整格行首单个 booktabs 水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
-const STANDALONE_BOOKTABS_RULE_CELL_RE = /^[^\S\r\n]*\\(?:toprule|midrule|bottomrule)[^\S\r\n]*$/;
-const LEADING_BOOKTABS_RULE_CELL_PREFIX_RE = /^[^\S\r\n]*\\(?:toprule|midrule|bottomrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])/;
+// LaTeXML 未加载 booktabs/revtex/sn-jnl 宏包时会把 \toprule / \midrule / \bottomrule / \botrule / \colrule 原样漏到表格单元格行首：
+// \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule / \botrule → ''。
+// 仅剥离整格行首单个水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
+const STANDALONE_BOOKTABS_RULE_CELL_RE = /^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|botrule|colrule)[^\S\r\n]*$/;
+const LEADING_BOOKTABS_RULE_CELL_PREFIX_RE = /^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|botrule|colrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule|botrule|colrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])/;
+// LaTeXML 在单元格里会把 \textcolor{red}{15.68} 压平成 \textcolorred15.68。
+// 仅剥离已知标准 xcolor 颜色名且紧接有符号/无符号数字的压平前缀；未知颜色名、非数字正文与真数学 TeX 均保留阻断。
+const LATEXML_FLATTENED_TEXTCOLOR_RE = /\\textcolor(?:black|blue|brown|cyan|darkgray|gray|green|lightgray|lime|magenta|olive|orange|pink|purple|red|teal|violet|white|yellow)(?=[-+\uFF0D\u2212]?[0-9\uFF10-\uFF19])/g;
 
 function collapseParenthesizedSignedDoubleWrite(value) {
     const text = String(value ?? '');
@@ -329,6 +332,7 @@ function projectReaderCellTexDisplayBody(value, options = {}) {
     if (!output.includes('\\') && !/[_^]\{/.test(output)
         && !/([^|\n=]{1,12}=[0-9]+(?:\.[0-9]+)?)\1(?![0-9.])/.test(output)) return output;
     output = output.replace(/\\[,;:]/g, '');
+    output = output.replace(LATEXML_FLATTENED_TEXTCOLOR_RE, '');
     // Standard TeX fontmath.ltx arrow delimiter codes leaked by PDF ToUnicode CMaps
     // (\uparrow = "3222378, \downarrow = "3223379, \updownarrow = "326C33F).
     output = output

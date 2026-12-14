@@ -6707,7 +6707,7 @@ def sanitize_markdown_for_publish(text):
     # 表格线命令（\colrule/\toprule/...）是排版记号，不是单元格内容；KaTeX/Hugo
     # 不认，留在表格里会触发“未渲染 TeX”门禁。显示层直接去掉。
     latex_body = re.sub(
-        r'\\(?:colrule|toprule|midrule|bottomrule|hline|hdashline|addlinespace|cmidrule)\b'
+        r'\\(?:colrule|toprule|midrule|bottomrule|botrule|hline|hdashline|addlinespace|cmidrule)\b'
         r'(?:\([^)]*\))?\{[^{}]*\}?',
         '', latex_body)
     # 独立三星号（如注视点 *** 提示）会被 Markdown 当粗斜体起点，Hugo HTML

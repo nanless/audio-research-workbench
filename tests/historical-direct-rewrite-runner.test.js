@@ -2632,3 +2632,233 @@ test('G9: resolveAuthenticatedConferenceSource 识别 direct-rewrite-analysis-co
     assert.equal(outsideResolved.pdfBytes, null);
     assert.equal(outsideResolved.expectedPdfSha, null);
 });
+
+test('历史直改 CLI 支持显式授权 --reader-retry-epoch 与 --reader-retry-reason 并拒绝非法组合', () => {
+    const planPath = '/tmp/historical-plan.json';
+    const parsed = runnerCli.parseArgs([
+        '--apply', '--plan', planPath, '--queue', 'arxiv',
+        '--paper-ids', 'arxiv:2612.03556,arxiv:2612.16096',
+        '--reader-retry-epoch', '2',
+        '--reader-retry-reason', 'batch1-reader-exhausted-window-2'
+    ]);
+    assert.equal(parsed.apply, true);
+    assert.equal(parsed.readerRetryEpoch, 2);
+    assert.equal(parsed.readerRetryReason, 'batch1-reader-exhausted-window-2');
+    assert.deepEqual(parsed.paperIds, ['arxiv:2612.03556', 'arxiv:2612.16096']);
+
+    const defaultParsed = runnerCli.parseArgs(['--dry-run', '--plan', planPath]);
+    assert.equal(defaultParsed.readerRetryEpoch, undefined);
+    assert.equal(defaultParsed.readerRetryReason, undefined);
+
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-epoch', '0']), /用法/);
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-epoch', '-1']), /用法/);
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-epoch', 'abc']), /用法/);
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-reason', 'missing-epoch']), /用法/);
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-epoch', '2', '--reader-retry-reason', '   ']), /用法/);
+    assert.throws(() => runnerCli.parseArgs(['--apply', '--plan', planPath, '--reader-retry-epoch', '2', '--reader-retry-reason', 'line1\nline2']), /用法/);
+});
+
+test('历史直改显式新重试窗口保留原候选与历史计数，写入不可变窗口回执，并在同源下放行新 epoch 恢复', async t => {
+    const f = fixture(t);
+    const roots = files(f.root);
+    const arxivItem = f.plan.queue.find(entry => entry.route.kind === 'arxiv-fresh-fetch');
+    const capture = directArxivCapture();
+
+    // Dry-run reports explicit retry epoch without writing state
+    const dry = await runner.runDirectRewrite({
+        apply: false, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [arxivItem.paperId], readerRetryEpoch: 2, readerRetryReason: 'authorized-round-2'
+    });
+    assert.equal(dry.status, 'dry-run');
+    assert.equal(dry.readerRetryEpoch, 2);
+    assert.equal(dry.readerRetryReason, 'authorized-round-2');
+
+    // Conflicting option & dependency epochs must fail closed
+    await assert.rejects(
+        () => runner.runDirectRewrite({
+            apply: false, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+            paperIds: [arxivItem.paperId], readerRetryEpoch: 2
+        }, { historicalDirectRetryEpoch: 3 }),
+        /conflicting readerRetryEpoch/
+    );
+
+    const repair = require('../scripts/lib/reader-repair.js');
+    const seenEpochs = [];
+    let savedExecutionDir = null;
+    let epoch1CandidatePath = null;
+    let epoch1CandidateBytes = null;
+
+    // Round 1 (no explicit retry epoch): simulate exhausted Round-1 Reader candidate saved on disk
+    const round1 = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [arxivItem.paperId]
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage,
+        analyze: async ({ item, sourceDescriptor, sourceDetails, executionDirectory }) => {
+            const scope = context.getDirectRewriteAnalysisContext();
+            seenEpochs.push(scope.readerRetryEpoch);
+            savedExecutionDir = executionDirectory;
+            const oldIdentity = { paperId: item.paperId.replace(/^arxiv:/, ''), sourceSha256: scope.sourceSha256,
+                promptSha256: '1'.repeat(64), repairPromptSha256: '2'.repeat(64) };
+            epoch1CandidatePath = repair.saveFailedCandidate(path.join(executionDirectory, 'reader-attempts'), oldIdentity, {
+                status: 'failed', draft: null, rawDraft: '', issues: [{ path: null, message: 'exhausted' }],
+                attempts: 6, fullAttempts: 2, noProgress: 2, failureSignature: 'sig1',
+                validationFailureSignature: 'vsig1', validationFailureStreak: 2, transportFailures: 0,
+                implementationRepairAllowanceProof: null, imageEvidence: []
+            });
+            epoch1CandidateBytes = fs.readFileSync(epoch1CandidatePath, 'utf8');
+            const partial = { ...sealedAnalysis(item, sourceDescriptor, sourceDetails),
+                error: 'READER_REPAIR_ATTEMPTS_EXHAUSTED',
+                latestAnalysisAttemptError: 'READER_REPAIR_ATTEMPTS_EXHAUSTED',
+                latestAnalysisAttemptErrorCode: 'READER_REPAIR_ATTEMPTS_EXHAUSTED',
+                latestAnalysisAttemptRetryable: false };
+            runner.writeAnalysisRecovery({ executionDirectory, item, sourceDescriptor,
+                record: partial, updatedAt: '2026-12-14T00:00:00.000Z' });
+            return partial;
+        }
+    });
+    assert.equal(round1.results[0].status, 'analysis_partial');
+    assert.deepEqual(seenEpochs, [undefined]);
+    assert.ok(fs.existsSync(epoch1CandidatePath));
+
+    // Round 2 (authorized --reader-retry-epoch 2): preserves Round-1 candidate untouched, writes window receipt, and runs epoch 2
+    const progressEvents = [];
+    const round2 = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [arxivItem.paperId], readerRetryEpoch: 2, readerRetryReason: 'authorized-round-2'
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage,
+        onProgress: event => progressEvents.push(event),
+        analyze: async ({ item, sourceDescriptor, sourceDetails }) => {
+            const scope = context.getDirectRewriteAnalysisContext();
+            seenEpochs.push(scope.readerRetryEpoch);
+            return sealedAnalysis(item, sourceDescriptor, sourceDetails);
+        }
+    });
+    assert.equal(round2.status, 'complete');
+    assert.equal(round2.readerRetryEpoch, 2);
+    assert.equal(round2.results[0].status, 'staged');
+    assert.deepEqual(seenEpochs, [undefined, 2]);
+    assert.equal(progressEvents[0].readerRetryEpoch, 2);
+
+    // Round-1 candidate file MUST remain byte-for-byte untouched
+    assert.equal(fs.readFileSync(epoch1CandidatePath, 'utf8'), epoch1CandidateBytes);
+
+    // Immutable retry-window receipt MUST exist with prior candidate snapshot & verified SHA
+    const windowFile = runner.readerRetryWindowPath(savedExecutionDir, 2);
+    assert.ok(fs.existsSync(windowFile));
+    const windowRecord = JSON.parse(fs.readFileSync(windowFile, 'utf8'));
+    assert.equal(windowRecord.contract, runner.READER_RETRY_WINDOW_CONTRACT);
+    assert.equal(windowRecord.readerRetryEpoch, 2);
+    assert.equal(windowRecord.reason, 'authorized-round-2');
+    assert.equal(windowRecord.priorRegistryStatus, 'analysis_partial');
+    assert.equal(windowRecord.priorCandidates.length, 1);
+    assert.equal(windowRecord.priorCandidates[0].attempts, 6);
+    assert.equal(windowRecord.priorCandidates[0].fullAttempts, 2);
+    assert.equal(windowRecord.priorCandidates[0].historicalDirectRetryEpoch, null);
+
+    // Tampering with an existing window receipt must fail closed on re-verification
+    const tampered = { ...windowRecord, reason: 'tampered-reason' };
+    fs.writeFileSync(windowFile, JSON.stringify(tampered), { mode: 0o600 });
+    assert.throws(() => runner.ensureReaderRetryWindowRegistered({
+        executionDirectory: savedExecutionDir,
+        readerAttemptsDir: path.join(savedExecutionDir, 'reader-attempts'),
+        plan: f.plan, item: arxivItem, arxivGeneration: 1,
+        sourceDescriptor: { sourceSnapshotSha256: windowRecord.sourceSnapshotSha256 },
+        activeEntry: { status: 'analysis_partial', attempts: 1 },
+        epoch: 2, reason: 'authorized-round-2', now: '2026-12-14T01:00:00.000Z'
+    }), /SHA drifted/);
+});
+
+test('临时图片证据漂移时同 epoch 仍拒绝迁移像素叙述，授权新 --reader-retry-epoch 2 则保留旧稿并从封存四源全新生成', async t => {
+    const f = fixture(t);
+    const item = f.plan.queue.find(entry => entry.route.kind === 'conference-local-pdf');
+    const executionDirectory = path.join(f.root, 'runtime', 'drift-exec');
+    const readerAttemptsDir = path.join(executionDirectory, 'reader-attempts');
+    const extracted = await runner.extractConferenceSource(item, { extractPdfText: async () => 'conference drift source '.repeat(100) });
+    const descriptor = { sourceSnapshotSha256: runner.stableHash(extracted.sourceDetails) };
+    const resourceIdentityBody = { contract: 'api-reader-resource-identity-v1',
+        sourceTextSha256: sha(extracted.sourceDetails.text), resources: [] };
+    const apiReaderResources = { ...resourceIdentityBody, identitySha256: runner.stableHash(resourceIdentityBody) };
+    const deep = require('../scripts/deep-analyzer.js');
+    const { createCanvas } = require('@napi-rs/canvas');
+
+    const makeFigure = fill => {
+        const canvas = createCanvas(8, 6);
+        const draw = canvas.getContext('2d');
+        draw.fillStyle = fill;
+        draw.fillRect(0, 0, 8, 6);
+        const bytes = canvas.toBuffer('image/png');
+        return [{
+            ordinal: 1,
+            url: 'https://arxiv.org/html/2612.03556#S1.F1.pic1',
+            caption: 'Architecture overview',
+            rawBytes: bytes,
+            assetSha256: sha(bytes),
+            mediaType: 'image/png'
+        }];
+    };
+
+    const figureEvidenceText = 'SOURCE_EVIDENCE\nFIGURE_1: Architecture overview\nFIGURE_1_URL: https://arxiv.org/html/2612.03556#S1.F1.pic1';
+    const runReaderOnce = async ({ color, readerRetryEpoch, callModel }) => {
+        const figures = makeFigure(color);
+        return context.withDirectRewriteAnalysisSource({
+            paperId: item.paperId, runId: item.runId, route: item.route.kind,
+            sourceDetails: extracted.sourceDetails,
+            sourceSha256: sha(extracted.sourceDetails.text),
+            structuredArtifactsSha256: extracted.sourceDetails.structuredArtifacts.payloadSha256,
+            sourceSnapshotSha256: descriptor.sourceSnapshotSha256,
+            ...(readerRetryEpoch !== undefined ? { readerRetryEpoch } : {}),
+            readerAttemptsDir, supplementaryReaderImages: [],
+            materializeReaderFigures: async () => figures
+        }, () => deep.generateApiReaderArticleDetailed({
+            directPaperId: item.paperId, id: item.paperId, title: 'drift paper', authors: [], apiReaderResources
+        }, 'canonical analysis', figureEvidenceText, {
+            sourceText: extracted.sourceDetails.text,
+            structuredArtifacts: extracted.sourceDetails.structuredArtifacts,
+            readerMaxAttempts: 1,
+            readerRecordDisposition: () => {},
+            readerCallModel: callModel
+        }));
+    };
+
+    // Attempt 1 (epoch undefined) with blue pixels fails JSON and saves candidate with blue ephemeralImageEvidence
+    let calls = 0;
+    await assert.rejects(() => runReaderOnce({
+        color: '#224466',
+        callModel: async () => { calls += 1; return 'invalid JSON'; }
+    }));
+    assert.equal(calls, 1);
+    const epoch1Files = fs.readdirSync(readerAttemptsDir).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+    assert.equal(epoch1Files.length, 1);
+    const epoch1Path = path.join(readerAttemptsDir, epoch1Files[0]);
+    const epoch1Before = fs.readFileSync(epoch1Path, 'utf8');
+
+    // Attempt 2 (SAME epoch undefined) with drifted green pixels MUST still fail closed BEFORE any model call!
+    await assert.rejects(() => runReaderOnce({
+        color: '#226644',
+        callModel: async () => { calls += 1; return 'should not be called'; }
+    }), /ephemeral image evidence drifted/);
+    assert.equal(calls, 1, '同 epoch 像素漂移时必须在模型调用前 fail-closed');
+    assert.equal(fs.readFileSync(epoch1Path, 'utf8'), epoch1Before);
+
+    // Attempt 3 (AUTHORIZED new epoch 2) with green pixels MUST skip stale epoch-1 candidate and start fresh generation!
+    let epoch2Called = false;
+    await assert.rejects(() => runReaderOnce({
+        color: '#226644',
+        readerRetryEpoch: 2,
+        callModel: async () => { epoch2Called = true; calls += 1; return 'still invalid JSON on epoch 2'; }
+    }), /JSON|Reader/);
+    assert.equal(epoch2Called, true, '授权新 epoch 2 应跳过已漂移的 epoch 1 候选并发起全新 Reader 生成');
+    assert.equal(calls, 2);
+    assert.equal(fs.readFileSync(epoch1Path, 'utf8'), epoch1Before, '旧 epoch 1 漂移候选必须保持原样不动');
+    const afterFiles = fs.readdirSync(readerAttemptsDir).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+    assert.equal(afterFiles.length, 2, '新 epoch 2 候选应独立落盘，与旧 epoch 1 候选并存');
+    const epoch2File = afterFiles.find(name => name !== epoch1Files[0]);
+    const epoch2Envelope = JSON.parse(fs.readFileSync(path.join(readerAttemptsDir, epoch2File), 'utf8'));
+    assert.equal(epoch2Envelope.identity.historicalDirectRetryEpoch, 2);
+});

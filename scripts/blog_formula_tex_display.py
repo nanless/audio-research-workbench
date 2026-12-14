@@ -1263,14 +1263,19 @@ _READER_SYMBOL_RUN = re.compile(r'([≥≤≈≠×·∼])\1')
 _LEADING_EMPTY_LINK_CELL_PREFIX_RE = re.compile(
     r'^[^\S\r\n]*\[\]\[\][ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])(?!\[\]\[\])'
 )
-# LaTeXML 未加载 booktabs 宏包时会把 \toprule / \midrule / \bottomrule 原样漏到表格单元格行首：
-# \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule → ''。
-# 仅剥离整格行首单个 booktabs 水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
+# LaTeXML 未加载 booktabs/revtex/sn-jnl 宏包时会把 \toprule / \midrule / \bottomrule / \botrule / \colrule 原样漏到表格单元格行首：
+# \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule / \botrule → ''。
+# 仅剥离整格行首单个水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
 _STANDALONE_BOOKTABS_RULE_CELL_RE = re.compile(
-    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|colrule)[^\S\r\n]*$'
+    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|botrule|colrule)[^\S\r\n]*$'
 )
 _LEADING_BOOKTABS_RULE_CELL_PREFIX_RE = re.compile(
-    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|colrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule|colrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])'
+    r'^[^\S\r\n]*\\(?:toprule|midrule|bottomrule|botrule|colrule)(?!\s*(?:[_^{}]|\\(?:toprule|midrule|bottomrule|botrule|colrule)))[ \t]*(?=[^\s\u200b\u200c\u200d\u2060\ufeff])'
+)
+# LaTeXML 在单元格里会把 \textcolor{red}{15.68} 压平成 \textcolorred15.68。
+# 仅剥离已知标准 xcolor 颜色名且紧接有符号/无符号数字的压平前缀；未知颜色名、非数字正文与真数学 TeX 均保留阻断。
+_LATEXML_FLATTENED_TEXTCOLOR_RE = re.compile(
+    r'\\textcolor(?:black|blue|brown|cyan|darkgray|gray|green|lightgray|lime|magenta|olive|orange|pink|purple|red|teal|violet|white|yellow)(?=[-+\uFF0D\u2212]?[0-9\uFF10-\uFF19])'
 )
 _PARENTHESIZED_SIGNED_DOUBLE_WRITE_RE = re.compile(
     r'(\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\))\(([+−-])([0-9]+(?:\.[0-9]+)?%?)\)'
@@ -1351,6 +1356,7 @@ def _project_reader_cell_tex_display_body(value):
             and not re.search(r'([^|\n=]{1,12}=[0-9]+(?:\.[0-9]+)?)\1(?![0-9.])', output):
         return output
     output = re.sub(r'\\[,;:]', '', output)
+    output = _LATEXML_FLATTENED_TEXTCOLOR_RE.sub('', output)
     # 与 JS reader-source-display.js 同步：PDF ToUnicode CMap 漏出的标准 TeX fontmath.ltx
     # 箭头定界符代码（\uparrow = "3222378, \downarrow = "3223379, \updownarrow = "326C33F）。
     output = re.sub(r'\\delimiter\s*"3222378(?![0-9A-Fa-f])', '↑', output)

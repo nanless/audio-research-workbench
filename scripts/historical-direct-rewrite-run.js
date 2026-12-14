@@ -12,7 +12,7 @@ const planApi = require('./lib/historical-direct-rewrite-plan.js');
 const runner = require('./lib/historical-direct-rewrite-runner.js');
 const conferencePageMappingsApi = require('./lib/historical-conference-page-projections.js');
 
-const USAGE = '--dry-run|--apply --plan ABSOLUTE.json [--queue all|arxiv|conference] [--generation N] [--concurrency 1-8] [--paper-ids ID[,ID...]] [--max-papers N|--limit N]';
+const USAGE = '--dry-run|--apply --plan ABSOLUTE.json [--queue all|arxiv|conference] [--generation N] [--concurrency 1-8] [--paper-ids ID[,ID...]] [--max-papers N|--limit N] [--reader-retry-epoch N [--reader-retry-reason TEXT]]';
 function parsePaperIds(value) {
     if (value === undefined) return [];
     const paperIds = value.split(',').map(item => item.trim());
@@ -23,22 +23,29 @@ function parsePaperIds(value) {
 }
 function parseArgs(argv) {
     const [mode, ...rest] = argv; const values = {};
-    if (!['--dry-run', '--apply'].includes(mode) || rest.length < 2 || rest.length > 14 || rest.length % 2) throw new Error(`用法：${USAGE}`);
+    if (!['--dry-run', '--apply'].includes(mode) || rest.length < 2 || rest.length > 18 || rest.length % 2) throw new Error(`用法：${USAGE}`);
     for (let index = 0; index < rest.length; index += 2) {
         const flag = rest[index]; const value = rest[index + 1];
-        if (!['--plan', '--queue', '--generation', '--concurrency', '--paper-ids', '--max-papers', '--limit'].includes(flag)
+        if (!['--plan', '--queue', '--generation', '--concurrency', '--paper-ids', '--max-papers', '--limit',
+            '--reader-retry-epoch', '--reader-retry-reason'].includes(flag)
             || !value || Object.hasOwn(values, flag)) throw new Error(`用法：${USAGE}`);
         values[flag] = value;
     }
     if (values['--max-papers'] !== undefined && values['--limit'] !== undefined) throw new Error(`用法：${USAGE}`);
+    if (values['--reader-retry-reason'] !== undefined && values['--reader-retry-epoch'] === undefined) throw new Error(`用法：${USAGE}`);
+    const retryReason = values['--reader-retry-reason'] === undefined ? undefined : values['--reader-retry-reason'].trim();
     const maximum = values['--max-papers'] ?? values['--limit'];
     if (!path.isAbsolute(values['--plan'] || '') || (values['--queue'] !== undefined && !['all', 'arxiv', 'conference'].includes(values['--queue']))
         || (values['--generation'] !== undefined && !/^[1-9]\d{0,8}$/.test(values['--generation']))
         || (values['--concurrency'] !== undefined && !/^[1-8]$/.test(values['--concurrency']))
-        || (maximum !== undefined && !/^[1-9]\d{0,8}$/.test(maximum))) throw new Error(`用法：${USAGE}`);
+        || (maximum !== undefined && !/^[1-9]\d{0,8}$/.test(maximum))
+        || (values['--reader-retry-epoch'] !== undefined && !/^[1-9]\d{0,8}$/.test(values['--reader-retry-epoch']))
+        || (retryReason !== undefined && (!retryReason || retryReason.length > 240 || /[\r\n\0]/.test(retryReason)))) throw new Error(`用法：${USAGE}`);
     return { apply: mode === '--apply', planFile: path.resolve(values['--plan']), queue: values['--queue'] || 'all',
         arxivGeneration: Number(values['--generation'] || 1), concurrency: Number(values['--concurrency'] || 3),
-        paperIds: parsePaperIds(values['--paper-ids']), maxPapers: maximum === undefined ? null : Number(maximum) };
+        paperIds: parsePaperIds(values['--paper-ids']), maxPapers: maximum === undefined ? null : Number(maximum),
+        ...(values['--reader-retry-epoch'] !== undefined ? { readerRetryEpoch: Number(values['--reader-retry-epoch']) } : {}),
+        ...(retryReason !== undefined ? { readerRetryReason: retryReason } : {}) };
 }
 async function main(argv = process.argv.slice(2), runtime = {}) {
     requireExternalRuntime('historical-direct-rewrite-run.js');

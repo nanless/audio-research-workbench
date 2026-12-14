@@ -1711,6 +1711,28 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             const nearestMentions = nearbyMentions.filter(mention => (
                 mentionDistance(mention) === minimumDistance
             ));
+            const isMathematicalOrScalarWeightMention = () => {
+                if (type !== 'model') return false;
+                const nearestModelMentions = nearestMentions.filter(mention => mention.type === 'model');
+                if (!nearestModelMentions.length) return false;
+                const modelArtifactPrefix = /(?:模型|预训练|微调|参数|网络|主干|编码器|解码器|声码器|骨干|基座|自有|自研|官方|作者)的?$/u;
+                for (const mention of nearestModelMentions) {
+                    if (segment.slice(mention.index, mention.end) !== '权重') return false;
+                    const beforeMention = segment.slice(Math.max(0, mention.index - 8), mention.index);
+                    if (modelArtifactPrefix.test(beforeMention)) return false;
+                }
+                if (/(?:开源|可下载|下载|可获取|获取|托管|上传|仓库|链接|地址|Hugging\s*Face|GitHub|ModelScope|Zenodo|checkpoints?|检查点|模型权重|预训练权重|微调权重)/i.test(segment)) {
+                    return false;
+                }
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们)[^。！？!?；;，,]{0,20}(?:已(?:经)?|现已|公开|开源)?(?:发布|开源|公开|提供)(?:了)?(?:的)?权重/u.test(segment)) {
+                    return false;
+                }
+                const mathWeightPrefix = /(?:加权|最优|最佳|目标|损失|注意力|滤波(?:器)?|门控|融合|插值|正则(?:化)?|惩罚|采样|重采样|重加权|自适应|动态|静态|固定|均值|均方误差|方差匹配|引导|分类器自由引导|CFG|空间|时间|频域|频带|通道|帧级|词级|分支|路径|先验|后验|重要性|归一化|softmax|线性|非线性|标量|系数)的?权重/i;
+                const mathWeightSuffix = /权重(?:求和|之和|加权|系数|向量|矩阵|分布|曲线|数值|取值|大小|比例|占比|分配|归一化|衰减|更新|项|因子|值|从\s*[-+]?\d|(?:远)?(?:大于|小于|高于|低于|等于|接近|超过)\s*[-+]?\d)/u;
+                if (mathWeightPrefix.test(segment) || mathWeightSuffix.test(segment)) return true;
+                const scalarGuidanceAnchor = /(?:均方误差最优权重|最优权重|方差匹配权重|引导权重|损失权重|注意力权重|滤波权重|权重数值|权重取值|权重曲线|权重分布|权重求和|权重从\s*[-+]?\d|闭式(?:二次)?方程|加权求和|不引导情形|无引导情形|推离均值|补回(?:缺失的)?方差|对数纵轴展示[^。！？!?；;]{0,24}误差)/u;
+                return /已发布权重/u.test(segment) && scalarGuidanceAnchor.test(value);
+            };
             let associatedTypes = coordinatedResourceTypes(
                 segment, nearbyMentions, nearestMentions
             );
@@ -1741,7 +1763,8 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 && /(?:以(?:作者(?:团队)?|论文(?:作者)?|官方|项目(?:团队|组)?)?(?:后续|日后|未来|正式){0,2}(?:发布|开源|公开|上线|提供)为准|(?:有待|仍待|尚待|等待)(?:作者(?:团队)?|论文(?:作者)?|官方|项目(?:团队|组)?)?(?:后续|日后|未来|正式){0,2}(?:发布|开源|公开|上线|提供))/u.test(segment)) {
                 return true;
             }
-            if (isBoundedResourceMeaningNonClaim(value, type, match.index, match.index + match[0].length, { qualificationResource })
+            if (isMathematicalOrScalarWeightMention()
+                || isBoundedResourceMeaningNonClaim(value, type, match.index, match.index + match[0].length, { qualificationResource })
                 || isThirdPartyTypeAttribution(segment, type, mentions, localMatchIndex, localMatchEnd)
                 || isDataSourceRepositoryAttribution(segment, type)
                 || isExistingDatasetAttribution(segment, type)

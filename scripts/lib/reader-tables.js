@@ -338,6 +338,43 @@ function isMultiplicativeDimensionChain(text, compact, doubled) {
     return true;
 }
 
+function isArrowProgressionChain(text, compact, doubled) {
+    // 整个单元格完全复写（如 `8→16→168→16→16` 或 `→16→16`）直接拒绝。
+    if (/^(.{4,})\1$/.test(compact)) return false;
+    const prefixOp = /^(\d+(?:\.\d+)?)(→|->|\\rightarrow)$/.exec(doubled[1]);
+    const suffixOp = /^(→|->|\\rightarrow)(\d+(?:\.\d+)?)$/.exec(doubled[1]);
+    if (!prefixOp && !suffixOp) return false;
+    const op = prefixOp ? prefixOp[2] : suffixOp[1];
+    const escOp = op.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const scalar = '\\d+(?:\\.\\d+)?';
+    // 匹配包含完整 3+ 级数值演进链（首尾均为完整数值，无前导/尾随箭头或粘连小数），
+    // 避免将架构通道/维度递进（如 `8→16→16`、`64→128→128`、`16→16→32`）误判为粘连复写；
+    // 同时保留对 `→16→16`、`8→16→16→`、`8→16→16 8→16→16` 及 `8→1616` 的拦截。
+    const chainRe = new RegExp(`(?<![\\d.]|${escOp})(${scalar}(?:${escOp}${scalar}){2,})(?![\\d.]|${escOp})`, 'g');
+    const doubledStart = doubled.index;
+    const doubledEnd = doubled.index + doubled[0].length;
+    let matchedChain = null;
+    for (const match of compact.matchAll(chainRe)) {
+        const chainStart = match.index;
+        const chainEnd = match.index + match[1].length;
+        if (chainStart <= doubledStart && doubledEnd <= chainEnd) {
+            matchedChain = { chain: match[1], start: chainStart, end: chainEnd };
+            break;
+        }
+    }
+    if (!matchedChain) return false;
+    // 要求重复片段严格位于合法数值起止的演进链内部，不放行裸重复片段。
+    if (prefixOp && doubledEnd >= matchedChain.end) return false;
+    if (suffixOp && doubledStart <= matchedChain.start) return false;
+    if (compact.slice(matchedChain.end).startsWith(matchedChain.chain)) return false;
+    const opCompact = String(text || '').trim().replace(/\s*(?:→|->|\\rightarrow)\s*/g, match => match.trim());
+    const escChain = matchedChain.chain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`${escChain}[\\s,，;；/]*${escChain}`).test(opCompact)) {
+        return false;
+    }
+    return true;
+}
+
 function isVerifiedRepeatedResolutionAxis(text, compact, context, duplicate) {
     if (!context.verifiedSourceCell || !Array.isArray(context.sourceTexts) || !context.sourceTexts.includes(text)
         || !/\bresolution\b/i.test(context.header?.[context.columnIndex] || '')) return false;
@@ -389,6 +426,7 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         const secondCopyEnd = doubled.index + doubled[1].length * 2;
         if (/\d$/.test(doubled[1]) && /[\d.]/.test(compact[secondCopyEnd] || '')) continue;
         if (isMultiplicativeDimensionChain(text, compact, doubled)) continue;
+        if (isArrowProgressionChain(text, compact, doubled)) continue;
         if (isVerifiedRepeatedResolutionAxis(text, compact, context, doubled)) continue;
         // 原文分别报告速度，以及体裁和真人吉他音色共享的跳过率。
         // 三个值在表格中按操作顺序各显示一次，不是粘贴重复。

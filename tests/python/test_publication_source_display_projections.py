@@ -454,6 +454,98 @@ class PublicationSourceDisplayTests(unittest.TestCase):
         with self.assertRaises(blog.PublishDataValidationError):
             blog._project_artifact_table_cell_tex_display(article, tampered)
 
+    def test_latexml_flattened_textcolor_and_botrule_projection_and_guards(self):
+        # 真实 Batch 1 封存表格案例：2611.37193 (\textcolorred/\textcolorblue) 与 2612.06005 (\botrule/\colrule)
+        positives = [
+            (r'\textcolorred15.68', '15.68'),
+            (r'\textcolorblue1.24', '1.24'),
+            (r'\textcolorred9.27', '9.27'),
+            (r'\textcolorblue0.56', '0.56'),
+            (r'\textcolorblue−3.21 dB', '−3.21 dB'),
+            (r'\textcolorred60.63%', '60.63%'),
+            (r'\botrule', ''),
+            ('  \\botrule  ', ''),
+            (r'\colruleEnvelopment', 'Envelopment'),
+            (r'\colrule IR Components', 'IR Components'),
+        ]
+        for raw, expected in positives:
+            with self.subTest(raw=raw):
+                actual = blog._project_reader_cell_tex_display(raw)
+                self.assertEqual(actual, expected)
+                self.assertEqual(blog._project_reader_cell_tex_display(actual), actual)
+                self.assertEqual(blog._reader_cell_comparison(actual), blog._reader_cell_comparison(raw))
+
+        # 严禁放行未知颜色名、带花括号颜色命令或真数学 TeX
+        negatives = [
+            r'\textcolorunknown15.68',
+            r'\textcolorblueExtra15.68',
+            r'\textcolor{red}{15.68}',
+            r'\bot',
+            r'\botrule_1',
+            r'\botrule{x}',
+            r'\frac{1}{2}',
+            r'\alpha',
+            r'\mathcal{L}',
+        ]
+        for raw in negatives:
+            with self.subTest(raw=raw):
+                actual = blog._project_reader_cell_tex_display(raw)
+                self.assertIn('\\', actual)
+                with self.assertRaises(blog.PublishDataValidationError):
+                    blog._assert_rendered_tables_have_no_bare_tex(f'| Metric | Value |\n| --- | --- |\n| A | {actual} |\n')
+
+        # 端到端表格投影与来源绑定校验：2611.37193 + 2612.06005
+        article = (
+            '#### 表 1 颜色高亮差异\n\n'
+            '| Pair | Layer | Group | Soft |\n'
+            '| --- | --- | --- | --- |\n'
+            '| 1 vs 8 | \\textcolorred15.68 | 0.00 | \\textcolorblue1.24 |\n'
+            '| 2 vs 8 | \\textcolorred9.27 | 0.00 | \\textcolorblue0.56 |\n\n'
+            '#### 表 2 声学组件结果\n\n'
+            '| \\colrule IR Components | Direct | Specular | Diffuse |\n'
+            '| --- | --- | --- | --- |\n'
+            '| \\colruleEnvelopment | 3.938 | 0.010 | 0.042 |\n'
+            '| \\botrule |  |  |  |\n'
+        )
+        plan = {
+            'tableBindings': [
+                {
+                    'tableIndex': 1,
+                    'sourceType': 'artifact_table',
+                    'sourceTableOrdinal': 3,
+                    'cellBindings': [
+                        {'renderedRow': 1, 'renderedColumn': 1, 'sourceText': r'\textcolorred15.68'},
+                        {'renderedRow': 1, 'renderedColumn': 3, 'sourceText': r'\textcolorblue1.24'},
+                        {'renderedRow': 2, 'renderedColumn': 1, 'sourceText': r'\textcolorred9.27'},
+                        {'renderedRow': 2, 'renderedColumn': 3, 'sourceText': r'\textcolorblue0.56'},
+                    ],
+                },
+                {
+                    'tableIndex': 2,
+                    'sourceType': 'artifact_table',
+                    'sourceTableOrdinal': 1,
+                    'cellBindings': [
+                        {'renderedRow': 0, 'renderedColumn': 0, 'sourceText': r'\colrule IR Components'},
+                        {'renderedRow': 1, 'renderedColumn': 0, 'sourceText': r'\colruleEnvelopment'},
+                        {'renderedRow': 2, 'renderedColumn': 0, 'sourceText': r'\botrule'},
+                    ],
+                },
+            ],
+        }
+        projected = blog._project_artifact_table_cell_tex_display(article, plan)
+        blog._assert_rendered_tables_have_no_bare_tex(projected)
+        self.assertIn('| 1 vs 8 | 15.68 | 0.00 | 1.24 |', projected)
+        self.assertIn('| 2 vs 8 | 9.27 | 0.00 | 0.56 |', projected)
+        self.assertIn('| IR Components | Direct | Specular | Diffuse |', projected)
+        self.assertIn('| Envelopment | 3.938 | 0.010 | 0.042 |', projected)
+        self.assertIn('|  |  |  |  |', projected)
+
+        # 篡改数值即使去掉 \textcolorred 后仍必须被来源绑定校验阻断
+        tampered = copy.deepcopy(plan)
+        tampered['tableBindings'][0]['cellBindings'][0]['sourceText'] = r'\textcolorred15.69'
+        with self.assertRaises(blog.PublishDataValidationError):
+            blog._project_artifact_table_cell_tex_display(article, tampered)
+
 
 if __name__ == '__main__':
     unittest.main()

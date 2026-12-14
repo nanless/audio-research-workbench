@@ -595,3 +595,130 @@ describe('Issue 5: reader-dom-span-projection resolves direct-rewrite arxiv-fres
         }
     });
 });
+
+describe('Batch 1 校验误报精准回归（数学权重、比较单位、架构箭头链）', () => {
+    function buildEmptyResourceIdentity(sourceText) {
+        const body = {
+            contract: 'api-reader-resource-identity-v1',
+            resources: [],
+            sourceTextSha256: crypto.createHash('sha256').update(sourceText).digest('hex')
+        };
+        return {
+            ...body,
+            identitySha256: crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex')
+        };
+    }
+
+    it('Area 2.1: 数学/DSP/标量引导权重不误报为开源模型权重，真模型权重发布声明仍严格阻断', () => {
+        const claims = require('../scripts/lib/reader-resource-claims.js');
+        const sourceText = 'We define a weighted average and compare MSE-optimal guidance weights against published guidance weights.';
+        const identity = buildEmptyResourceIdentity(sourceText);
+
+        // Positive cases (real Batch 1 excerpts from 2611.29996 & 2611.34801 + math/DSP weights)
+        const safeDraft = {
+            readerTitle: '引导权重与加权统计分析',
+            oneSentenceThesis: '论文分析不同标量权重对估计误差的影响。',
+            sections: [
+                {
+                    kind: 'method',
+                    body: '分子为加权求和，分母为可用权重求和，商经四舍五入取整。'
+                        + '\n\n#### 逐噪声的最优权重与已发布权重的反向落差\n'
+                        + '下图把每个模型对的均方误差最优权重与已发布权重连成一根竖线，分组覆盖图文生成、自动引导与类别条件等做法，横轴为模型与数据集分组，纵轴为权重数值，虚线为 1。'
+                        + '\n\n子图（c）用对数纵轴展示速度空间每隐变量坐标误差，已发布权重在全部 40 步都高于不引导情形，最高达 4 倍。'
+                        + '已发布权重远大于 1，则是把预测推离均值以补回缺失的方差。'
+                        + '\n\n滤波器可用的最优权重系数由最小二乘求得，注意力权重分布随频带变化。'
+                }
+            ],
+            implementationSpecs: {
+                training: '十一套模型均沿用各自发布采样器与默认步数，SD 3.5 Medium 用 Euler 40 步，已发布权重从 1 到 7.5 不等，方差匹配权重由闭式二次方程求解。'
+            }
+        };
+        assert.deepEqual(claims.readerResourceClaimIssues(safeDraft, identity, sourceText), []);
+
+        // Negative cases: genuine model/checkpoint weight availability claims MUST still be blocked
+        const mustReject = [
+            '本文模型权重已开源。',
+            '本文已发布权重。',
+            '预训练权重已发布在 HuggingFace。',
+            '微调权重当前可用，可直接加载推理。',
+            '已发布权重可在 GitHub 下载。',
+            '最优权重已开源可下载。',
+            '分子为加权求和，分母为可用权重求和，同时本文模型权重已公开。',
+            '模型权重从 1 到 7.5 不等且已发布。'
+        ];
+        for (const text of mustReject) {
+            const badDraft = {
+                readerTitle: '测试',
+                oneSentenceThesis: '测试。',
+                sections: [{ kind: 'method', body: text }]
+            };
+            const issues = claims.readerResourceClaimIssues(badDraft, identity, sourceText);
+            assert.ok(issues.length > 0, `真模型权重声明必须被阻断：${text}`);
+        }
+    });
+
+    it('Area 2.2: comparison_unit_missing 识别 pp 单位、TeX 下标层号与日历月份，仍拦截缺单位比较', () => {
+        const { findMissingComparisonUnits } = require('../scripts/editorial-quality.js');
+        const opts = { editorialProfile: 'structured-pipeline' };
+
+        // Positive cases (real Batch 1 excerpts from 2611.29871 & 2611.27215)
+        const safeSentences = [
+            '早期检查点显示，两种标准化在主 EER 上相差 0.15 至 0.18 pp，在 A14 EER 上相差 1.1 至 1.4 pp，说明输入归一方式本身会改变分数。',
+            '下表完整给出 XEUS 在 10 种测试条件下的最优层位置与 \\(L{10}\\) 的 EER 以及与最后一层和开发集选择层的配对差距，同时给出域外 A14 攻击的最优层与差距，是判断层漂移的核心证据。',
+            '下表给出 \\(L_{10}\\) 的 EER 与最后一层差距。',
+            '版本演进显示头部误差在收窄，领先系统错误率从 5 月与 6 月的 1.95% 降至 8 月的 0.53% 与 9 月的 0.44%，10 月 ARCAS 以 0.07% 接棒，相对上一代减少 84%。'
+        ];
+        for (const sentence of safeSentences) {
+            assert.deepEqual(findMissingComparisonUnits(sentence, opts), [], `不应误报 comparison_unit_missing：${sentence}`);
+        }
+
+        // Negative cases: truly unitless comparisons MUST still fail
+        const mustFail = [
+            '早期检查点显示，两种标准化在 A14 EER 上相差 1.1 至 1.4，说明输入归一方式本身会改变分数。',
+            '模型在主测试集上的 WER 提升了 1.2。',
+            '在 A14 EER 上相差 2.5。',
+            '领先系统错误率从 5 月的 1.95% 降至 8 月的 5.3。',
+            '模型 EER 从 12.4 降至 8.3。',
+            '该方案在主测试集上 1.1 vs 1.4 pp。'
+        ];
+        for (const sentence of mustFail) {
+            const findings = findMissingComparisonUnits(sentence, opts);
+            assert.ok(findings.length > 0, `缺单位比较必须被拦截：${sentence}`);
+        }
+    });
+
+    it('Area 2.3: reader-tables 允许合法 3+ 级架构箭头演进链并仍拦截粘连复写与截断箭头', () => {
+        const { findReaderTablePasteDuplication } = require('../scripts/lib/reader-tables.js');
+
+        // Positive cases (real Batch 1 2612.01910 + variants)
+        const safeCells = [
+            '8→16→16',
+            '24→48→64→64→96',
+            '64→128→128',
+            '16→16→32',
+            '8 -> 16 -> 16',
+            '64->128->128',
+            '8\\rightarrow 16\\rightarrow 16',
+            'Channels: 8→16→16'
+        ];
+        for (const cell of safeCells) {
+            assert.equal(findReaderTablePasteDuplication(cell), null, `合法箭头演进链不应误报：${cell}`);
+        }
+
+        // Negative cases: whole-cell pastes, truncated arrows, repeated chains, glued numbers MUST fail
+        const badCells = [
+            '→16→16',
+            '16→16→',
+            '8→16→16→',
+            '8→16→168→16→16',
+            '8→16→16 8→16→16',
+            '8→16→16, 8→16→16',
+            '8→123123',
+            '64→128→128/64→128→128'
+        ];
+        for (const cell of badCells) {
+            const err = findReaderTablePasteDuplication(cell);
+            assert.ok(err && /粘连复写/.test(err), `非法粘连/截断箭头必须拦截：${cell} -> ${err}`);
+        }
+    });
+});
