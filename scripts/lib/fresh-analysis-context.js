@@ -529,16 +529,23 @@ function withVerifiedBundleReaderAuthorSource(details, callback) {
 
 // 发布子进程无法继承 WeakMap。重新读取四份封存文件，而不是相信传入对象上的已验证标记。
 function withVerifiedBundleReaderAuthorFiles({ rootDir, arxivId, generation,
-    sourceManifestSha256, sourceSnapshotSha256 }, callback) {
+    sourceManifestSha256, sourceSnapshotSha256, snapshotMode = 'auto' }, callback) {
     if (typeof callback !== 'function' || !validSha(sourceManifestSha256)
-        || !validSha(sourceSnapshotSha256)) throw fail('作者发布重放需要完整的封存来源指纹。');
+        || !validSha(sourceSnapshotSha256)
+        || !['auto', 'daily', 'historical'].includes(snapshotMode)) {
+        throw fail('作者发布重放需要完整的封存来源指纹。');
+    }
     const stored = require('./fresh-arxiv-rewrite-source.js').readFreshArxivRewriteSource({
         rootDir, arxivId, generation
     });
     const details = buildSourceDetailsFromBundle(stored);
-    const matchesSnapshot = details.freshSourceDescriptor.sourceSnapshotSha256 === sourceSnapshotSha256
-        || (isHistoricalSealedSourceRoot(rootDir)
-            && historicalSourceSnapshotSha(stored.runtimeDetails) === sourceSnapshotSha256);
+    const matchesDailySnapshot = details.freshSourceDescriptor.sourceSnapshotSha256 === sourceSnapshotSha256;
+    const matchesHistoricalSnapshot = historicalSourceSnapshotSha(stored.runtimeDetails) === sourceSnapshotSha256;
+    const matchesSnapshot = snapshotMode === 'daily'
+        ? matchesDailySnapshot
+        : snapshotMode === 'historical'
+            ? (path.basename(path.resolve(rootDir || '')) === 'fetched-arxiv-sources' && matchesHistoricalSnapshot)
+            : (matchesDailySnapshot || (isHistoricalSealedSourceRoot(rootDir) && matchesHistoricalSnapshot));
     if (stored.sourceManifestSha256 !== sourceManifestSha256 || !matchesSnapshot) {
         throw fail('作者发布重放的四文件清单或来源快照不匹配。');
     }

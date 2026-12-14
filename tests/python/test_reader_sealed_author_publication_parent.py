@@ -137,5 +137,150 @@ fresh.withVerifiedBundleReaderAuthorFiles(input.source, details => {
             self.assertEqual(runtime_path.read_bytes(), damaged)
 
 
+class HistoricalSealedAuthorPublicationTest(unittest.TestCase):
+    def create_historical_sample(self, temporary_root, *, generation=2, with_source_version=False):
+        temporary_root = Path(temporary_root).resolve()
+        fetched_root = temporary_root / 'fetched-arxiv-sources'
+        out_path = temporary_root / 'historical-sample.json'
+        node_code = r'''
+const fs = require('node:fs');
+const cheerio = require('cheerio');
+const capturer = require('./scripts/lib/fresh-arxiv-rewrite-source.js');
+const deep = require('./scripts/deep-analyzer.js');
+const parser = require('./scripts/lib/reader-author-parser.js');
+const fresh = require('./scripts/lib/fresh-analysis-context.js');
+const daily = require('./scripts/lib/daily-fresh-source-plan.js');
+
+(async () => {
+    const cfg = JSON.parse(process.argv[1]);
+    const id = '2610.34567';
+    const expected = [{ name: 'Alice Brown', affiliations: ['University A'] }];
+    const html = '<html><head><meta name="citation_author" content="Alice Brown"><meta name="citation_author_institution" content="University A"></head><body><section>' + 'Methods, controlled observations, experiments and limitations. '.repeat(160) + '</section></body></html>';
+    const htmlText = cheerio.load(html).text();
+    const artifacts = deep.bindStructuredArtifactsToText(deep.parseArxivStructuredArtifactsFromHtml(html, id + 'v1', id), htmlText);
+    const readerAuthors = parser.parseArxivReaderAuthors(cheerio.load(html));
+    await capturer.captureFreshArxivRewriteSource({ rootDir: cfg.fetchedRoot, arxivId: id, generation: cfg.generation }, {
+        fetchText: cfg.withSourceVersion
+            ? async () => ({ source: 'unavailable', htmlAvailability: 'unavailable', htmlAttempts: 1, warnings: [] })
+            : async () => ({ title: 'Historical Paper Title', source: 'html', text: htmlText, sourceId: id + 'v1', url: 'https://arxiv.org/html/' + id + 'v1', structuredArtifacts: artifacts, readerAuthors }),
+        fetchPdf: cfg.withSourceVersion
+            ? async () => ({ bytes: Buffer.from('%PDF-1.7\nHistorical v1 fixture\n%%EOF\n'), url: 'https://arxiv.org/pdf/' + id + 'v1', sourceId: id + 'v1', currentPdfUnavailable: true, currentPdfStatus: 404 })
+            : async () => ({ bytes: Buffer.from('%PDF-1.7\nFixture\n%%EOF\n'), url: 'https://arxiv.org/pdf/' + id, sourceId: id }),
+        extractPdfText: async () => ({ text: 'Historical versioned PDF methods, experiments and limitations. '.repeat(160), title: 'Historical Versioned Title' })
+    });
+    const stored = capturer.readFreshArxivRewriteSource({ rootDir: cfg.fetchedRoot, arxivId: id, generation: cfg.generation });
+    const runtime = stored.runtimeDetails;
+    const sourceSha256 = stored.manifest.text.responseSha256;
+    const sourceSnapshotSha256 = fresh.historicalSourceSnapshotSha(runtime);
+    const proof = {
+        contract: 'fresh-source-analysis-v1',
+        runId: '22222222-2222-4222-8222-222222222222',
+        sourceSha256,
+        structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256,
+        sourceSnapshotSha256,
+        sourceGeneration: cfg.generation,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        ...(runtime.sourceVersion ? { sourceVersionIdentitySha256: runtime.sourceVersion.identitySha256 } : {}),
+        sourceOnly: true,
+        oldGeneratedTextIncluded: false
+    };
+    const paper = {
+        arxivId: id,
+        directPaperId: 'arxiv:' + id,
+        authors: expected.map(a => a.name),
+        sourceSha256,
+        freshRewriteProvenance: proof,
+        ...(runtime.sourceVersion ? { sourceVersion: structuredClone(runtime.sourceVersion) } : {}),
+        analysisManifest: {
+            contracts: { apiReaderArticle: 'beginner-researcher-v3' },
+            freshRewriteProvenance: structuredClone(proof),
+            sourceAcquisition: {
+                sourceSha256,
+                structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256,
+                modelTextSanitizationContract: 'model-text-unicode-scalars-v1'
+            },
+            stages: {
+                apiReaderArticle: {
+                    status: 'complete',
+                    structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256
+                }
+            }
+        }
+    };
+    fresh.withVerifiedBundleReaderAuthorFiles({
+        rootDir: cfg.fetchedRoot,
+        arxivId: id,
+        generation: cfg.generation,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        sourceSnapshotSha256,
+        snapshotMode: 'historical'
+    }, details => {
+        paper.apiReaderAuthors = parser.resolveVerifiedReaderAuthors(paper, details);
+    });
+    const stage = paper.analysisManifest.stages.apiReaderArticle;
+    stage.readerAuthorIdentitySha256 = paper.apiReaderAuthors.identitySha256;
+    stage.readerAuthorsSha256 = daily.stableHash(paper.apiReaderAuthors);
+    fs.writeFileSync(cfg.outPath, JSON.stringify({ paper, sourceText: runtime.text, sourceVersion: runtime.sourceVersion || null }));
+})().catch(err => { console.error(err); process.exit(1); });
+'''
+        result = subprocess.run(
+            ['node', '-e', node_code, json.dumps({
+                'fetchedRoot': str(fetched_root),
+                'generation': generation,
+                'withSourceVersion': with_source_version,
+                'outPath': str(out_path),
+            })],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(out_path.read_text(encoding='utf-8'))
+        paper = data['paper']
+        attach_source_bound_resource_claim_fixture(paper, data['sourceText'])
+        runtime_path = fetched_root / '2610.34567' / f'generation-{generation:06d}' / 'source-runtime.json'
+        return temporary_root, fetched_root, paper, runtime_path, data['sourceVersion']
+
+    def test_historical_fetched_arxiv_sources_end_to_end_including_source_version(self):
+        from unittest import mock
+        import blog_reader_binding_verifier as verifier
+
+        for with_source_version in (False, True):
+            with self.subTest(with_source_version=with_source_version):
+                with tempfile.TemporaryDirectory() as temporary_root:
+                    root, fetched_root, paper, runtime_path, expected_sv = self.create_historical_sample(
+                        temporary_root, generation=2, with_source_version=with_source_version,
+                    )
+                    before = runtime_path.read_bytes()
+                    with mock.patch.object(publisher, 'DAILY_FRESH_SOURCE_RUNS_DIR', root / 'daily-fresh-source-runs'):
+                        source_dir, details, is_daily = verifier._resolve_daily_or_historical_sealed_source_dir(
+                            paper, '2610.34567', paper['freshRewriteProvenance'],
+                            root_label='历史来源根目录', run_label='历史运行目录',
+                            validate_reuse=True, hooks=vars(publisher),
+                        )
+                    self.assertFalse(is_daily)
+                    self.assertEqual(source_dir, runtime_path.parent)
+                    self.assertEqual(details.get('sourceVersion'), expected_sv)
+                    self.assertIn('title', details)
+                    self.assertEqual(runtime_path.read_bytes(), before)
+
+                    # Tampering sourceVersion in details must fail closed in replay.
+                    tampered_details = copy.deepcopy(details)
+                    tampered_details['sourceVersion'] = {'contract': 'tampered'} if not with_source_version else None
+                    with self.assertRaisesRegex(publisher.PublishDataValidationError, '作者姓名或机构'):
+                        publisher._validate_current_model_text_reuse_for_publish(
+                            paper, tampered_details, '2610.34567', sealed_bundle_root=fetched_root,
+                        )
+
+                    # Mutating physical source-runtime.json must fail closed.
+                    runtime_path.write_bytes(before + b' ')
+                    with mock.patch.object(publisher, 'DAILY_FRESH_SOURCE_RUNS_DIR', root / 'daily-fresh-source-runs'):
+                        with self.assertRaises(publisher.PublishDataValidationError):
+                            verifier._resolve_daily_or_historical_sealed_source_dir(
+                                paper, '2610.34567', paper['freshRewriteProvenance'],
+                                root_label='历史来源根目录', run_label='历史运行目录',
+                                validate_reuse=True, hooks=vars(publisher),
+                            )
+                    self.assertEqual(runtime_path.read_bytes(), before + b' ')
+
+
 if __name__ == '__main__':
     unittest.main()

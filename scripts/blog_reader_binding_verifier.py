@@ -1482,7 +1482,10 @@ def _resolve_daily_or_historical_sealed_source_dir(
             'htmlAvailability': runtime.get('htmlAvailability'),
             'htmlAttempts': runtime.get('htmlAttempts'),
             'warnings': runtime.get('warnings'),
+            'sourceVersion': runtime.get('sourceVersion'),
         }
+        if 'title' in runtime:
+            details['title'] = runtime['title']
         if validate_reuse:
             _H._validate_current_model_text_reuse_for_publish(
                 paper, details, paper_id, sealed_bundle_root=source_dir.parent.parent,

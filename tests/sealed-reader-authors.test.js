@@ -257,3 +257,135 @@ test('真实长封存来源正常分析取样只记录局部警告，作者来�
     assert.equal(rawNetworkCalls, 0);
     assert.deepEqual(fs.readFileSync(runtimePath), sourceBytes);
 });
+
+async function historicalPublicationInput(t, { generation = 2, withSourceVersion = false } = {}) {
+    const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sealed-hist-authors-'));
+    t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+    const histRoot = path.join(folder, 'fetched-arxiv-sources');
+    const id = '2610.23456';
+    const runId = '11111111-1111-4111-8111-111111111111';
+    const html = '<html><head>' + expected.map(author => '<meta name="citation_author" content="' + author.name + '"><meta name="citation_author_institution" content="' + author.affiliations[0] + '">').join('') + '</head><body><section>' + 'Methods, controlled observations, experiments and limitations. '.repeat(160) + '</section></body></html>';
+    const htmlText = cheerio.load(html).text();
+    const structuredArtifacts = deep.bindStructuredArtifactsToText(deep.parseArxivStructuredArtifactsFromHtml(html, id + 'v1', id), htmlText);
+    const readerAuthors = parser.parseArxivReaderAuthors(cheerio.load(html));
+    const pdfText = 'Historical versioned PDF methods, experiments and limitations. '.repeat(160);
+    await capturer.captureFreshArxivRewriteSource({ rootDir: histRoot, arxivId: id, generation }, {
+        fetchText: withSourceVersion
+            ? async () => ({ source: 'unavailable', htmlAvailability: 'unavailable', htmlAttempts: 1, warnings: [] })
+            : async () => ({ title: 'Official historical title', source: 'html', text: htmlText, sourceId: id + 'v1', url: 'https://arxiv.org/html/' + id + 'v1', structuredArtifacts, readerAuthors }),
+        fetchPdf: withSourceVersion
+            ? async () => ({ bytes: Buffer.from('%PDF-1.7\nHistorical v1 fixture\n%%EOF\n'), url: 'https://arxiv.org/pdf/' + id + 'v1', sourceId: id + 'v1', currentPdfUnavailable: true, currentPdfStatus: 404 })
+            : async () => ({ bytes: Buffer.from('%PDF-1.7\nFixture\n%%EOF\n'), url: 'https://arxiv.org/pdf/' + id, sourceId: id }),
+        extractPdfText: async () => ({ text: pdfText, title: 'Historical v1 title' })
+    });
+    const stored = capturer.readFreshArxivRewriteSource({ rootDir: histRoot, arxivId: id, generation });
+    const runtime = stored.runtimeDetails;
+    const sourceSnapshotSha256 = fresh.historicalSourceSnapshotSha(runtime);
+    const sourceSha256 = stored.manifest.text.responseSha256;
+    const proof = {
+        contract: 'fresh-source-analysis-v1',
+        runId,
+        sourceSha256,
+        structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256,
+        sourceSnapshotSha256,
+        sourceGeneration: generation,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        ...(runtime.sourceVersion ? { sourceVersionIdentitySha256: runtime.sourceVersion.identitySha256 } : {}),
+        sourceOnly: true,
+        oldGeneratedTextIncluded: false
+    };
+    const paper = {
+        arxivId: id,
+        directPaperId: `arxiv:${id}`,
+        authors: expected.map(author => author.name),
+        sourceSha256,
+        freshRewriteProvenance: proof,
+        ...(runtime.sourceVersion ? { sourceVersion: structuredClone(runtime.sourceVersion) } : {}),
+        analysisManifest: {
+            contracts: { apiReaderArticle: 'beginner-researcher-v3' },
+            freshRewriteProvenance: structuredClone(proof),
+            sourceAcquisition: {
+                sourceSha256,
+                structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256
+            },
+            stages: {
+                apiReaderArticle: {
+                    status: 'complete',
+                    structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256
+                }
+            }
+        }
+    };
+    let dailySnapshotSha256;
+    const sourceDetails = fresh.withVerifiedBundleReaderAuthorFiles({
+        rootDir: histRoot,
+        arxivId: id,
+        generation,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        sourceSnapshotSha256,
+        snapshotMode: 'historical'
+    }, details => {
+        dailySnapshotSha256 = details.freshSourceDescriptor.sourceSnapshotSha256;
+        paper.apiReaderAuthors = parser.resolveVerifiedReaderAuthors(paper, details);
+        return structuredClone(details);
+    });
+    const stage = paper.analysisManifest.stages.apiReaderArticle;
+    stage.readerAuthorIdentitySha256 = paper.apiReaderAuthors.identitySha256;
+    stage.readerAuthorsSha256 = daily.stableHash(paper.apiReaderAuthors);
+    const runtimePath = path.join(histRoot, id, `generation-${String(generation).padStart(6, '0')}`, 'source-runtime.json');
+    return { input: { paper, sourceDetails, sealedBundleRoot: histRoot }, runtimePath, dailySnapshotSha256, histRoot };
+}
+
+test('历史 fetched-arxiv-sources 多代次与 sourceVersion 封存作者重放通过且拒绝篡改与跨模式混淆', async t => {
+    const htmlCase = await historicalPublicationInput(t, { generation: 2, withSourceVersion: false });
+    const beforeHtml = fs.readFileSync(htmlCase.runtimePath);
+    assert.deepEqual(runPrivateAuthorReplay(htmlCase.input), { status: 0, output: '{"verified":true}' });
+    assert.deepEqual(fs.readFileSync(htmlCase.runtimePath), beforeHtml);
+
+    const versionedCase = await historicalPublicationInput(t, { generation: 2, withSourceVersion: true });
+    assert.ok(versionedCase.input.sourceDetails.sourceVersion);
+    assert.deepEqual(runPrivateAuthorReplay(versionedCase.input), { status: 0, output: '{"verified":true}' });
+
+    const setProof = (value, patch) => {
+        Object.assign(value.paper.freshRewriteProvenance, patch);
+        Object.assign(value.paper.analysisManifest.freshRewriteProvenance, patch);
+    };
+    for (const mutate of [
+        value => { value.sealedBundleRoot = path.join(path.dirname(value.sealedBundleRoot), 'other-sources'); },
+        value => { value.sealedBundleRoot = `${value.sealedBundleRoot}/../fetched-arxiv-sources`; },
+        value => { setProof(value, { sourceGeneration: 0 }); },
+        value => { setProof(value, { sourceGeneration: -1 }); },
+        value => { setProof(value, { sourceGeneration: 1.5 }); },
+        value => { setProof(value, { sourceGeneration: 1 }); },
+        value => { setProof(value, { runId: 'not-a-uuid' }); },
+        value => { setProof(value, { sourceSnapshotSha256: versionedCase.dailySnapshotSha256 }); },
+        value => { setProof(value, { sourceManifestSha256: 'f'.repeat(64) }); },
+        value => { delete value.sourceDetails.sourceVersion; },
+        value => { value.sourceDetails.sourceVersion.selectedSourceId = '2610.23456v2'; },
+        value => { value.paper.analysisManifest.freshRewriteProvenance.sourceGeneration = 3; }
+    ]) {
+        const invalid = structuredClone(versionedCase.input);
+        mutate(invalid);
+        assert.equal(runPrivateAuthorReplay(invalid).output, '{"verified":false}');
+    }
+
+    // Reverse cross-mode confusion: historical snapshot SHA must be rejected on a daily sources root.
+    const dailyCase = await publicationInput(t);
+    const dailyWithHistSnap = structuredClone(dailyCase.input);
+    const fakeHistSnap = fresh.historicalSourceSnapshotSha({
+        paperId: `arxiv:${dailyCase.input.paper.arxivId}`,
+        source: dailyCase.input.sourceDetails.source,
+        sourceId: dailyCase.input.sourceDetails.sourceId,
+        text: dailyCase.input.sourceDetails.text,
+        structuredArtifacts: dailyCase.input.sourceDetails.structuredArtifacts
+    });
+    dailyWithHistSnap.paper.freshRewriteProvenance.sourceSnapshotSha256 = fakeHistSnap;
+    dailyWithHistSnap.paper.analysisManifest.freshRewriteProvenance.sourceSnapshotSha256 = fakeHistSnap;
+    assert.equal(runPrivateAuthorReplay(dailyWithHistSnap).output, '{"verified":false}');
+
+    // Physical tampering on disk must fail closed without mutating the file.
+    fs.appendFileSync(htmlCase.runtimePath, ' ');
+    const damaged = fs.readFileSync(htmlCase.runtimePath);
+    assert.equal(runPrivateAuthorReplay(htmlCase.input).output, '{"verified":false}');
+    assert.deepEqual(fs.readFileSync(htmlCase.runtimePath), damaged);
+});

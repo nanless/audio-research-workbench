@@ -38,20 +38,31 @@ function verifyInput(input) {
                     .map(key => [key, canonical(item[key])])) : item;
             return crypto.createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
         };
-        if (typeof sourceRoot !== 'string' || !path.isAbsolute(sourceRoot)
-            || path.basename(sourceRoot) !== 'sources'
+        const isValidRootString = typeof sourceRoot === 'string'
+            && !sourceRoot.includes('\0')
+            && path.isAbsolute(sourceRoot)
+            && path.resolve(sourceRoot) === sourceRoot;
+        const isDailyLayout = isValidRootString
+            && path.basename(sourceRoot) === 'sources'
+            && path.basename(path.dirname(sourceRoot)) === proof?.runId
+            && proof?.sourceGeneration === 1;
+        const isHistoricalLayout = isValidRootString
+            && path.basename(sourceRoot) === 'fetched-arxiv-sources'
+            && Number.isSafeInteger(proof?.sourceGeneration)
+            && proof.sourceGeneration >= 1;
+        if ((!isDailyLayout && !isHistoricalLayout)
             || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(String(proof?.runId || ''))
-            || path.basename(path.dirname(sourceRoot)) !== proof.runId
             || !/^\d{4}\.\d{4,5}$/.test(arxivId)
-            || !isFreshSourceProvenance(proof) || proof.sourceGeneration !== 1
+            || !isFreshSourceProvenance(proof)
             || proof.sourceOnly !== true || proof.oldGeneratedTextIncluded !== false
             || stable(proof) !== stable(input.paper?.analysisManifest?.freshRewriteProvenance)) {
             throw new Error('作者发布重放的论文、运行目录或来源证明不一致');
         }
         verified = require('./fresh-analysis-context.js').withVerifiedBundleReaderAuthorFiles({
-            rootDir: sourceRoot, arxivId, generation: 1,
+            rootDir: sourceRoot, arxivId, generation: proof.sourceGeneration,
             sourceManifestSha256: proof.sourceManifestSha256,
-            sourceSnapshotSha256: proof.sourceSnapshotSha256
+            sourceSnapshotSha256: proof.sourceSnapshotSha256,
+            snapshotMode: isHistoricalLayout ? 'historical' : 'daily'
         }, details => {
             const fields = ['text', 'source', 'sourceId', 'imageInfos', 'structuredArtifacts',
                 'readerAuthors', 'htmlAvailability', 'htmlAttempts', 'warnings'];
