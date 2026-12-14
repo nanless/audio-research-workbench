@@ -284,7 +284,7 @@ function assertCompletionOwnerUnchanged(runtimeRoot, processId, conferenceId, cu
         '当前完整state在操作中改变');
 }
 
-function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
+function verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { requireImageContentFailure = true } = {}) {
     const pages = new Map(generation.files.filter(row => ['paper', 'aggregate'].includes(row.kind))
         .map(row => [row.path, row]));
     need(SHA.test(batchSha256 || ''), '累计出版视图须显式绑定已结算完整的真实父审查 SHA');
@@ -297,9 +297,13 @@ function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
         && batch.pages.every(row => pages.get(row.path)?.sourceSha256 === row.sha256
             && typeof row.passed === 'boolean' && (row.passed
                 || (row.completed === true && row.protocol === protocol && SHA.test(row.failureSha256 || ''))))
-        && batch.pages.some(row => row.stage === 'image' && row.failureKind === 'content' && row.passed === false),
+        && (!requireImageContentFailure
+            || batch.pages.some(row => row.stage === 'image' && row.failureKind === 'content' && row.passed === false)),
         '累计出版视图须绑定已结算完整的真实父审查');
     return { ...record, filename };
+}
+function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
+    return verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { requireImageContentFailure: true });
 }
 
 function validateFailure(runtimeRoot, member) {
@@ -487,6 +491,10 @@ const BEFORE_PHASE_C_COMMIT = '90d3ec5ca7d5900d237b5e89f06b0effb61c3d61';
 const BEFORE_PHASE_C_MODULE_SHA = 'c4e39171ff0e7b63b032b865b3ee949301a069e1f548c9e014fae2b1e12a3557';
 const BEFORE_PHASE_C_CANONICAL_PDF_REPLAY_SHA = '7ba0a77998d2e35a975672bb4fe48cfd6388260e4edd864b522cbf0249608be1';
 const BEFORE_PHASE_C_RETAINED_SOURCE_REPLAY_SHA = 'b70035c8121571c03696de066e2dc268dfa64749ec62e132e1de99622340836c';
+const BEFORE_RETROACTIVE_UNIVERSE_FIX_COMMIT = 'be263ebbfc0d2c1027609df80c6252612f2da32c';
+const BEFORE_RETROACTIVE_UNIVERSE_FIX_MODULE_SHA = 'fe690611c5a2f97c24b0e4b46fa9762fdf3028d9f4771c64dfed36e7edad4eb5';
+const BEFORE_RETROACTIVE_UNIVERSE_FIX_CANONICAL_PDF_REPLAY_SHA = '7ba0a77998d2e35a975672bb4fe48cfd6388260e4edd864b522cbf0249608be1';
+const BEFORE_RETROACTIVE_UNIVERSE_FIX_RETAINED_SOURCE_REPLAY_SHA = '68795ee7577289631ecc4bf917663b1f6a8bfbea534be09479aef31e344819ec';
 const LEGACY_SOURCE_IMPLEMENTATION = Object.freeze({
     moduleSha256: '561b6f6539ca3c5e0b56098cfb90439e88c0174f176caf6888aa1250e4a88673',
     cliSha256: 'e4842546e5b4778e627f3e1aea0270e67548be36b00a7ac12c8e5ae2eb46c7f9',
@@ -519,6 +527,11 @@ function verifyCompatGitBlob(commit, relativePath, expectedSha256, message) {
 }
 function compatibleReplayImplementation(saved, live, cumulative) {
     const entries = new Map([
+        [BEFORE_RETROACTIVE_UNIVERSE_FIX_MODULE_SHA, {
+            commit: BEFORE_RETROACTIVE_UNIVERSE_FIX_COMMIT,
+            canonicalPdfReplaySha256: BEFORE_RETROACTIVE_UNIVERSE_FIX_CANONICAL_PDF_REPLAY_SHA,
+            retainedSourceReplaySha256: BEFORE_RETROACTIVE_UNIVERSE_FIX_RETAINED_SOURCE_REPLAY_SHA
+        }],
         [BEFORE_PHASE_C_MODULE_SHA, {
             commit: BEFORE_PHASE_C_COMMIT,
             canonicalPdfReplaySha256: BEFORE_PHASE_C_CANONICAL_PDF_REPLAY_SHA,
@@ -786,6 +799,94 @@ function replayMissingCacheWriteAllowed({ replay, history, baseView, repair, exi
         && proofShaMatches === true && pixelShaMatches === true
         && (Boolean(history) || baseView === true);
 }
+function verifyRetroactiveRootFailureExtras({
+    extraFailures,
+    failureDirectory,
+    selection,
+    expectedDerivation,
+    historicalOwner,
+    history,
+    descendantBatches,
+    runtimeRoot
+}) {
+    if (!Array.isArray(extraFailures) || extraFailures.length === 0) return null;
+    if (!expectedDerivation || typeof expectedDerivation !== 'object') return null;
+    try { selfHash(expectedDerivation, 'derivationSha256'); } catch (_) { return null; }
+    const ownerGeneration = historicalOwner?.value || history?.scope?.generation || null;
+    if (!ownerGeneration || !Array.isArray(ownerGeneration.files)) return null;
+    const ownerPagesByPath = new Map(ownerGeneration.files
+        .filter(row => row && row.kind === 'paper')
+        .map(row => [row.path, row]));
+    const touchedPaperIds = new Set([
+        ...(Array.isArray(selection.members) ? selection.members.map(member => member?.paperId) : []),
+        ...(Array.isArray(expectedDerivation.derivations) ? expectedDerivation.derivations.map(item => item?.paperId) : [])
+    ].filter(Boolean));
+    const witnessPins = [];
+    const witnesses = [...(descendantBatches || [])];
+    if (!historicalOwner && history?.scope?.reviewBatchSha256 && SHA.test(history.scope.reviewBatchSha256)) {
+        try {
+            const batchRecord = verifiedReviewBatch(
+                runtimeRoot,
+                ownerGeneration,
+                selection.reviewProtocolSha256,
+                history.scope.reviewBatchSha256,
+                { requireImageContentFailure: false }
+            );
+            witnessPins.push({ filename: batchRecord.filename, sha256: batchRecord.sha256 });
+            witnesses.push({
+                batch: batchRecord.value,
+                protocol: selection.reviewProtocolSha256,
+                declaredUniverse: new Set(Array.isArray(history.scope.declaredFailureShas)
+                    ? history.scope.declaredFailureShas.filter(sha => SHA.test(sha || ''))
+                    : [])
+            });
+        } catch (_) {
+            // Invalid or mismatched-protocol maintenance review batch cannot witness retroactive extras.
+        }
+    }
+    if (!witnesses.length) return null;
+    for (const extraSha of extraFailures) {
+        const extraFile = path.join(failureDirectory, extraSha + '.json');
+        const extraRaw = regular(extraFile);
+        const extra = readFailureSummary(failureDirectory, extraSha + '.json');
+        if (!extra || !extra.selfHashOk || !extra.headerOk || extra.passed !== false
+            || extra.stage !== 'image' || extra.failureKind !== 'content'
+            || extra.completed !== true || extra.protocol !== selection.reviewProtocolSha256
+            || extra.failureSha256 !== extraSha) {
+            return null;
+        }
+        // Invariant 1: Root view must not have modified this paper's page;
+        // the sealed generation owning this root view must still carry the exact same page bytes.
+        if (touchedPaperIds.has(extra.paperId)) return null;
+        const ownerPage = ownerPagesByPath.get(extra.path);
+        if (!ownerPage || ownerPage.paperId !== extra.paperId || ownerPage.sourceSha256 !== extra.sha256) {
+            return null;
+        }
+        // Invariant 2: A cryptographically verified post-root review batch under the same protocol must either:
+        //   (W1) witness this unchanged (path, sha256) as passed or transient (proving extraSha did not exist
+        //        yet when that post-root generation was reviewed under the same protocol), or
+        //   (W2) record extraSha on this unchanged (path, sha256) AND explicitly cover extraSha in its
+        //        declared universe / maintenance failure set.
+        const witnessed = witnesses.some(desc => {
+            if (!desc || desc.protocol !== selection.reviewProtocolSha256 || !Array.isArray(desc.batch?.pages)) {
+                return false;
+            }
+            const row = desc.batch.pages.find(page => page.path === extra.path && page.sha256 === extra.sha256);
+            if (!row) return false;
+            const nonContentOutcome = row.passed === true
+                || (row.passed === false && row.completed === true
+                    && row.protocol === selection.reviewProtocolSha256 && row.failureKind === 'transient');
+            const explicitlyCovered = row.passed === false && row.stage === 'image'
+                && row.failureKind === 'content' && row.completed === true
+                && row.protocol === selection.reviewProtocolSha256 && row.failureSha256 === extraSha
+                && desc.declaredUniverse instanceof Set && desc.declaredUniverse.has(extraSha);
+            return nonContentOutcome || explicitlyCovered;
+        });
+        if (!witnessed) return null;
+        witnessPins.push({ filename: extraFile, sha256: extraRaw.sha256 });
+    }
+    return witnessPins;
+}
 function operation(input, replay = false, maintenanceHandle = undefined, registerSourceRevalidation = false, historicalOwner = null, sharedContext = null) {
     const isNested = sharedContext !== null;
     const ctx = sharedContext || {
@@ -798,7 +899,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         ownerChecks: [],
         allPins: [],
         deferredCropTasks: [],
-        deferredLayers: []
+        deferredLayers: [],
+        descendantBatches: []
     };
     input = structuredClone(input); // Cache closures never depend on caller mutations.
     const hasNarrowTarget = input && (input.targetPaperId !== undefined || input.targetFigureOrdinal !== undefined);
@@ -858,9 +960,23 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         selfHash(previousView, 'viewSha256');
         parentBatch = cumulativeReviewBatch(runtimeRoot, base.value, selection.reviewProtocolSha256, selection.reviewBatchSha256);
         const owner = viewOwnerCompletion(runtimeRoot, base.value, ctx.completionCache);
-        const replayed = operation({ runtimeRoot, conferenceId, processId,
-            manifestPath: previousView.manifestPath, expectedGenerationSha256: previousView.baseGenerationSha256,
-            expectedDerivation: previousView.nodeDerivation }, true, undefined, false, base, ctx);
+        const descendantEntry = {
+            batch: parentBatch.value,
+            protocol: selection.reviewProtocolSha256,
+            baseGenerationSha256: selection.baseGenerationSha256,
+            declaredUniverse: new Set(Array.isArray(selection.imageFailureUniverse)
+                ? selection.imageFailureUniverse.map(record => record?.failureSha256).filter(sha => SHA.test(sha || ''))
+                : [])
+        };
+        ctx.descendantBatches.push(descendantEntry);
+        let replayed;
+        try {
+            replayed = operation({ runtimeRoot, conferenceId, processId,
+                manifestPath: previousView.manifestPath, expectedGenerationSha256: previousView.baseGenerationSha256,
+                expectedDerivation: previousView.nodeDerivation }, true, undefined, false, base, ctx);
+        } finally {
+            ctx.descendantBatches.pop();
+        }
         parent = { owner, ...replayed };
     } else need(!Object.hasOwn(selection, 'reviewBatchSha256'), '批次 SHA 仅用于累计父视图');
     const basePageRecords = new Map(base.value.files.filter(record => record.kind === 'paper')
@@ -918,12 +1034,46 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     };
     const entryFailureDirSnapshot = parentBatch ? null : snapshotFailureDirectory();
     const originalFailureSet = failureSet(entryFailureDirSnapshot);
-    need(Array.isArray(selection.imageFailureUniverse) && originalFailureSet.length >= 1
-        && new Set(originalFailureSet).size === originalFailureSet.length
-        && equal(selection.imageFailureUniverse.map(record => record.failureSha256).sort(), originalFailureSet),
-        '清单没有逐项记录原同协议完整图片拒稿universe');
+    const declaredFailureSet = Array.isArray(selection.imageFailureUniverse)
+        ? selection.imageFailureUniverse.map(record => record?.failureSha256).sort()
+        : [];
+    const liveFailureLookup = new Set(originalFailureSet);
+    const declaredFailureLookup = new Set(declaredFailureSet);
+    let retroactiveWitnessPins = [];
+    const exactUniverseMatch = Array.isArray(selection.imageFailureUniverse)
+        && originalFailureSet.length >= 1
+        && liveFailureLookup.size === originalFailureSet.length
+        && declaredFailureSet.length >= 1
+        && declaredFailureLookup.size === declaredFailureSet.length
+        && equal(declaredFailureSet, originalFailureSet);
+    if (!exactUniverseMatch) {
+        const subsetOfLive = Array.isArray(selection.imageFailureUniverse)
+            && !parentBatch && replay === true
+            && originalFailureSet.length >= 1
+            && liveFailureLookup.size === originalFailureSet.length
+            && declaredFailureSet.length >= 1
+            && declaredFailureLookup.size === declaredFailureSet.length
+            && declaredFailureSet.every(sha => liveFailureLookup.has(sha));
+        const extraFailures = subsetOfLive
+            ? originalFailureSet.filter(sha => !declaredFailureLookup.has(sha))
+            : [];
+        const verifiedPins = subsetOfLive && extraFailures.length > 0
+            ? verifyRetroactiveRootFailureExtras({
+                extraFailures,
+                failureDirectory,
+                selection,
+                expectedDerivation: input.expectedDerivation,
+                historicalOwner,
+                history,
+                descendantBatches: ctx.descendantBatches,
+                runtimeRoot
+            })
+            : null;
+        need(Array.isArray(verifiedPins), '清单没有逐项记录原同协议完整图片拒稿universe');
+        retroactiveWitnessPins = verifiedPins;
+    }
     const cropRoutes = new Set(), completePageRoutes = new Set();
-    const deferredRoutes = [], unresolvedRoutes = [], nonblockingObservations = [], routeEvidencePins = [];
+    const deferredRoutes = [], unresolvedRoutes = [], nonblockingObservations = [], routeEvidencePins = [...retroactiveWitnessPins];
     for (const entry of selection.imageFailureUniverse) {
         need(equal(Object.keys(entry).sort(), ['failureSha256', 'routes']), '拒稿universe含未知字段');
         const failureFile = path.join(failureDirectory, entry.failureSha256 + '.json');

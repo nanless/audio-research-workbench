@@ -930,11 +930,17 @@ function assertPublicationSourceIssuanceState(scope,physicalSha256) {
 function readMaintenancePublicationHistory(handle) {
     const scope=publicationHistoryHandles.get(handle);check(scope,'opaque maintenance history token required');
     scope.assertUnchanged();
+    const declaredFailureShas=[...new Set([
+        ...(Array.isArray(scope.batch.m.members)?scope.batch.m.members.map(row=>row?.failureSha256):[]),
+        ...(Array.isArray(scope.batch.m.imageClassifications)?scope.batch.m.imageClassifications.map(row=>row?.failureSha256):[])
+    ].filter(value=>SHA.test(value||'')))];
     return {purpose:'reader-maintenance-historical-publication-evidence',processId:scope.batch.m.processId,
         conferenceId:scope.generation.conferenceId,analysisRoot:scope.batch.analysisRoot,
         processDirectory:scope.batch.processDirectory,baselineState:structuredClone(scope.batch.baseline.value),
         baselineStateFileSha256:scope.batch.baseline.sha256,generation:structuredClone(scope.generation),
         generationFileSha256:scope.generationFileSha256,parents:structuredClone(scope.batch.parents),
+        reviewBatchSha256:SHA.test(scope.batch.m.reviewBatchSha256||'')?scope.batch.m.reviewBatchSha256:null,
+        declaredFailureShas,
         assertUnchanged:scope.assertUnchanged,
         assertIssuanceState:physicalSha256=>assertPublicationSourceIssuanceState(scope,physicalSha256)};
 }
