@@ -269,6 +269,52 @@ class PdfLayoutExtractTest(unittest.TestCase):
             with redirect_stdout(buffer):
                 self.assert_failure("必须是绝对路径", layout.main)
 
+    def test_extract_fallback_without_page_pngs_matches_backend_and_handles_ephemeral_png_cap(self):
+        import conference_extractor
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_pdf(
+                directory,
+                [["Figure 1: Spectrogram overview", "Alpha table 1"],
+                 ["Table 1: Benchmark metrics", "Beta formula y=x^2"]],
+            )
+            raw_bytes = path.read_bytes()
+            backend = conference_extractor.load_pypdf_backend()
+            backend_audit = backend.extract_visual_audit(raw_bytes, include_page_pngs=False)
+            baseline = layout.extract(path)
+
+            # 无像素单次遍历在普通 PDF 上必须与 conference_extractor 主后端逐字节等价（含 auditSha256）。
+            self.assertEqual(baseline["visualAudit"], backend_audit)
+            direct_fallback = layout.extract_visual_audit_without_page_pngs(
+                raw_bytes, baseline["backend"]["version"]
+            )
+            self.assertEqual(direct_fallback, backend_audit)
+
+            # 当 conference_extractor 触发 48 MiB PNG 预算上限时，extract 应单次成功并产出一致的 audit。
+            with mock.patch.object(conference_extractor, "MAX_VISUAL_AUDIT_BYTES", 100):
+                recovered = layout.extract(path)
+            self.assertEqual(recovered["visualAudit"], backend_audit)
+            self.assertEqual(recovered["textSha256"], baseline["textSha256"])
+            for page in recovered["visualAudit"]["pages"]:
+                self.assertNotIn("pngBase64", page)
+
+            # 实际序列化后的无像素 JSON 超出 MAX_DERIVED_BYTES 时仍必须拒绝。
+            with mock.patch.object(layout, "MAX_DERIVED_BYTES", 100):
+                with self.assertRaises(conference_extractor.ConferencePdfExtractionError):
+                    layout.extract_visual_audit_without_page_pngs(
+                        raw_bytes, baseline["backend"]["version"]
+                    )
+
+            # 加密 PDF 不可被绕过。
+            encrypted = Path(directory) / "locked.pdf"
+            encrypted.write_bytes(build_pdf(
+                [["locked"]], encryption=fitz.PDF_ENCRYPT_AES_256,
+                owner_pw="owner", user_pw="user"))
+            with self.assertRaises(conference_extractor.ConferencePdfExtractionError):
+                layout.extract_visual_audit_without_page_pngs(
+                    encrypted.read_bytes(), baseline["backend"]["version"]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,25 @@ from pathlib import Path
 
 import fitz
 
-from conference_extractor import PAGE_SEPARATOR, _stable_hash, load_pypdf_backend
+import conference_extractor
+from conference_extractor import (
+    ConferencePdfExtractionError,
+    MAX_DERIVED_BYTES,
+    MAX_PAGES,
+    PAGE_SEPARATOR,
+    VISUAL_RENDER_DPI,
+    _bbox,
+    _caption_candidate,
+    _formula_layout_candidates,
+    _header_for_request,
+    _json_safe_deep,
+    _normalize_page_text,
+    _quiet_pymupdf_output,
+    _stable_hash,
+    _visual_text,
+    load_pypdf_backend,
+    sha256_bytes,
+)
 from runtime_guard import require_external_runtime
 
 
@@ -75,16 +93,188 @@ def strip_pixels(audit: dict) -> dict:
     return result
 
 
+def extract_visual_audit_without_page_pngs(pdf_bytes: bytes, backend_version: str) -> dict:
+    """在 conference_extractor 触发无像素模式下的 48 MiB PNG 预算上限时，生成同构无像素视觉审计。
+
+    ``extract`` 永不保存页面 ``pngBase64``，每页 72 DPI PNG 仅用于计算 ``sha256`` 后即丢弃；
+    因此这里不套用给内嵌 base64 PNG 设定的 48 MiB 上限，但保留加密 PDF、页数上限与实际
+    序列化 JSON 体积（``MAX_DERIVED_BYTES``）三道护栏。
+    """
+    with _quiet_pymupdf_output():
+        document = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            if document.needs_pass:
+                raise ConferencePdfExtractionError("encrypted PDFs are unsupported")
+            if len(document) > MAX_PAGES:
+                raise ConferencePdfExtractionError(
+                    f"PDF page count exceeds limit ({MAX_PAGES}): {len(document)}"
+                )
+            pages = []
+            table_candidates = []
+            formula_candidates = []
+            figure_candidates = []
+            embedded_images = []
+            visual_bytes = 0
+            for page_number, page in enumerate(document, start=1):
+                pixmap = page.get_pixmap(matrix=None, dpi=VISUAL_RENDER_DPI, alpha=False)
+                png_bytes = pixmap.tobytes("png")
+                visual_bytes += len(png_bytes)
+                render_sha = sha256_bytes(png_bytes)
+                pages.append({
+                    "page": page_number,
+                    "mediaType": "image/png",
+                    "dpi": VISUAL_RENDER_DPI,
+                    "width": int(pixmap.width),
+                    "height": int(pixmap.height),
+                    "sha256": render_sha,
+                    "bytes": len(png_bytes),
+                })
+
+                for candidate in _formula_layout_candidates(page, None):
+                    formula_candidates.append({
+                        "page": page_number, "bbox": candidate["layout"]["bbox"],
+                        "text": "".join(g["text"] for g in candidate["layout"]["glyphs"]),
+                        "renderSha256": render_sha,
+                        "sourceRef": f"pdf://page/{page_number}/formula/{len(formula_candidates) + 1}",
+                        "status": "visual-only-no-tex", **candidate,
+                    })
+
+                for image_index, image in enumerate(page.get_images(full=True), start=1):
+                    xref = int(image[0])
+                    try:
+                        extracted = document.extract_image(xref)
+                        image_bytes = bytes(extracted["image"])
+                        embedded_images.append({
+                            "page": page_number,
+                            "ordinal": image_index,
+                            "xref": xref,
+                            "mediaType": str(extracted.get("ext", "bin")),
+                            "width": int(extracted.get("width", 0)),
+                            "height": int(extracted.get("height", 0)),
+                            "sha256": sha256_bytes(image_bytes),
+                            "bytes": len(image_bytes),
+                            "renderSha256": render_sha,
+                        })
+                    except Exception as exc:
+                        embedded_images.append({
+                            "page": page_number,
+                            "ordinal": image_index,
+                            "xref": xref,
+                            "mediaType": "unavailable",
+                            "width": 0,
+                            "height": 0,
+                            "sha256": "0" * 64,
+                            "bytes": 0,
+                            "renderSha256": render_sha,
+                            "error": type(exc).__name__,
+                        })
+
+                blocks = page.get_text("dict", sort=True).get("blocks", [])
+                for block in blocks:
+                    if block.get("type") != 0:
+                        continue
+                    for line in block.get("lines", []):
+                        line_text = _normalize_page_text(
+                            "".join(span.get("text", "") for span in line.get("spans", []))
+                        )
+                        caption = _caption_candidate(line_text)
+                        if caption:
+                            label, number = caption
+                            target = table_candidates if label == "table" else figure_candidates
+                            if any(item.get("number") == number for item in target):
+                                continue
+                            target.append({
+                                "page": page_number,
+                                "number": number,
+                                "bbox": _bbox(line.get("bbox", (0, 0, 0, 0))),
+                                "caption": _visual_text(line_text, 1000),
+                                "renderSha256": render_sha,
+                                "sourceRef": f"pdf://page/{page_number}/{label}/{number}",
+                                "status": "caption-detected",
+                            })
+
+                try:
+                    finder = page.find_tables()
+                    for table_index, table in enumerate(finder.tables, start=1):
+                        matrix = table.extract()
+                        rectangular = bool(matrix) and all(
+                            isinstance(row, list) and row and len(row) == len(matrix[0])
+                            and all(isinstance(cell, str) and cell.strip() for cell in row)
+                            for row in matrix
+                        )
+                        table_candidates.append({
+                            "page": page_number,
+                            "ordinal": table_index,
+                            "bbox": _bbox(table.bbox),
+                            "rows": len(matrix),
+                            "columns": len(matrix[0]) if matrix else 0,
+                            "matrixSha256": _stable_hash(matrix) if rectangular else None,
+                            "rawCells": matrix,
+                            "cellBboxes": [(_bbox(cell) if cell is not None else None)
+                                           for cell in table.cells],
+                            "status": "needs-review",
+                            "renderSha256": render_sha,
+                        })
+                except Exception as exc:
+                    table_candidates.append({
+                        "page": page_number,
+                        "ordinal": 1,
+                        "bbox": [0, 0, 0, 0],
+                        "rows": 0,
+                        "columns": 0,
+                        "matrixSha256": None,
+                        "status": "needs-review",
+                        "renderSha256": render_sha,
+                        "error": type(exc).__name__,
+                    })
+
+            body = {
+                **_header_for_request(None, "conference-pdf-visual-audit", "rendered-page-and-layout"),
+                "backend": {"name": "pymupdf", "version": backend_version},
+                "renderDpi": VISUAL_RENDER_DPI,
+                "pages": pages,
+                "embeddedImages": embedded_images,
+                "tableCandidates": table_candidates,
+                "formulaCandidates": formula_candidates,
+                "figureCandidates": figure_candidates,
+                "visualBytes": visual_bytes,
+                "limitations": [
+                    "PDF 没有作者原始 TeX；公式仅保存原页视觉证据和抽取文本，不转写为可发布 TeX。",
+                    "表格候选保留原始单元格和坐标，仅供复核；不得将启发式矩阵作为可发布原表。",
+                    "Figure/图片通过原页 PNG SHA 和 PDF 内嵌图片 SHA 绑定，未把坐标或曲线语义交给自动推断。",
+                ],
+            }
+            body = _json_safe_deep(body)
+            body["auditSha256"] = _stable_hash(body)
+        finally:
+            document.close()
+
+    serialized = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(serialized) > MAX_DERIVED_BYTES:
+        raise ConferencePdfExtractionError(
+            f"pixel-free visual audit JSON exceeds the derived artifact limit ({MAX_DERIVED_BYTES} bytes): actual {len(serialized)}"
+        )
+    return body
+
+
 def extract(path: Path) -> dict:
     data = read_pdf(path)
     backend = load_pypdf_backend()
     with contextlib.redirect_stdout(sys.stderr):
         pages = backend.extract_pages(data)
-        try:
-            visual = backend.extract_visual_audit(data, include_page_pngs=False)
-        except TypeError:
-            # 兼容外部测试注入的仅接收单参数的 extract_visual_audit double。
-            visual = strip_pixels(backend.extract_visual_audit(data))
+        if load_pypdf_backend is conference_extractor.load_pypdf_backend:
+            # 直接单次遍历生成无像素视觉审计，避免先跑满 48 MiB PNG 预算失败后再整本重渲染导致超时。
+            visual = extract_visual_audit_without_page_pngs(data, backend.version)
+        else:
+            try:
+                visual = backend.extract_visual_audit(data, include_page_pngs=False)
+            except TypeError:
+                # 兼容外部测试注入的仅接收单参数的 extract_visual_audit double。
+                visual = strip_pixels(backend.extract_visual_audit(data))
+            except ConferencePdfExtractionError as exc:
+                if "visual audit exceeds the derived artifact limit" not in str(exc):
+                    raise
+                visual = extract_visual_audit_without_page_pngs(data, backend.version)
     text = "".join(f"{page}{PAGE_SEPARATOR}" for page in pages)
     return {
         "contract": CONTRACT,
