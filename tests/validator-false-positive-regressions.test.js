@@ -16,6 +16,8 @@ const { normalizeReaderProseFormatting } = require('../scripts/lib/reader-prose-
 const readerFormat = require('../scripts/lib/reader-record-format.js');
 const directPages = require('../scripts/lib/historical-direct-page-staging.js');
 const { modelImageSourceBytes } = require('../scripts/lib/deep-image-pipeline.js');
+const { findReaderTablePasteDuplication } = require('../scripts/lib/reader-tables.js');
+const { findGluedDuplicate } = require('../scripts/table-check.js');
 
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -347,5 +349,58 @@ describe('Issue 3: linear base64 validation avoids RangeError stack overflow on 
                 error => error.code === 'READER_IMAGE_SOURCE_INTEGRITY'
             );
         }
+    });
+});
+
+describe('Issue 4: 3D/4D multiplicative spatial/voxel dimensions are not glued duplications (neurips2026-139123)', () => {
+    it('allows legitimate 3D/4D multiplicative dimension cells', () => {
+        const cleanCells = [
+            '3.0 × 3.0 × 3.0 mm3',
+            '0.8 × 0.8 × 0.8 mm3',
+            '3.0×3.0×3.0 mm³',
+            '3.0 × 3.0 × 3.0 mm^3',
+            '3.0×3.0×3.0',
+            '4 × 4 × 4',
+            '16 × 16 × 16',
+            '224 × 224 × 3',
+            '3.0 × 3.0 × 3.0 × 3.0',
+            '3.0 x 3.0 x 3.0 mm3',
+            'box 3.0 × 3.0 × 3.0 mm3',
+            '3.0 × 3.0 × 3.0 mm3 (0.8 × 0.8 × 0.8 mm3)'
+        ];
+        for (const cell of cleanCells) {
+            assert.equal(findReaderTablePasteDuplication(cell), null, `expected clean: ${cell}`);
+            assert.equal(findGluedDuplicate(cell), null, `table-check expected clean: ${cell}`);
+        }
+    });
+
+    it('still flags truncated operators, whole-cell/chain pastes, and genuine glued duplications', () => {
+        const mustFlag = [
+            '3.0×3.0×',
+            '3.0 × 3.0 × mm3',
+            '3.0 × 3.0 × 3.0 ×',
+            '3.0 × 3.0 × 3.0 mm3 3.0 × 3.0 × 3.0 mm3',
+            '3.0×3.0×3.0mm33.0×3.0×3.0mm3',
+            'Voxel 3.0 × 3.0 × 3.0 mm3 3.0 × 3.0 × 3.0 mm3',
+            'Voxel 3.0 × 3.0 × 3.0 mm3；3.0 × 3.0 × 3.0 mm3',
+            '16 × 16 × 16 16 × 16 × 16',
+            '16×16×1616×16×16',
+            '3.0 × 3.0 × 3.03.0',
+            '3.03.0 × 3.0',
+            '3.0 ×× 3.0 × 3.0',
+            '3.0 × 3.0 × 3.0 mm3mm3',
+            '12.3%12.3%',
+            '3.0mm3.0mm',
+            '10ms10ms',
+            '3.0 × 3.0 × 3.0 × 3.0 × 3.0 × 3.0'
+        ];
+        for (const cell of mustFlag) {
+            assert.match(
+                String(findReaderTablePasteDuplication(cell) || ''),
+                /粘连复写/,
+                `expected glued-duplication error: ${cell}`
+            );
+        }
+        assert.equal(findGluedDuplicate('3.03.0 × 3.0'), '3.03.0');
     });
 });

@@ -305,6 +305,39 @@ function hasSourceBoundNumericScalar(cell, context = {}, duplicate = null) {
         && sourceNumbers.has(match[0].replace(/,/g, '').replace(/−/g, '-').toLowerCase()));
 }
 
+function isMultiplicativeDimensionChain(text, compact, doubled) {
+    // 整个单元格完全复写（如 `3.0×3.0×3.0mm33.0×3.0×3.0mm3` 或 `16×16×1616×16×16`）直接拒绝。
+    if (/^(.{4,})\1$/.test(compact)) return false;
+    const prefixOp = /^(\d+(?:\.\d+)?)(×|x|\\times)$/.exec(doubled[1]);
+    if (!prefixOp) return false;
+    const op = prefixOp[2];
+    const escOp = op.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const scalar = '\\d+(?:\\.\\d+)?';
+    const before = compact.slice(0, doubled.index);
+    if (/(?:[\d.×]|\dx|\\times)$/.test(before)) return false;
+    // 匹配从 doubled.index 开始的完整 3D/4D 乘法尺寸链（3–4 个数值因子，同一乘号，
+    // 后接完整数值因子且无尾随乘号或粘连小数），避免将 `3.0 × 3.0 × 3.0 mm3` 里的
+    // 中缀重复 `3.0×3.0×` 误判为粘连复写；同时保留对 `3.0×3.0×` 截断形态的拦截。
+    const chainMatch = new RegExp(
+        `^(${scalar}(?:${escOp}${scalar}){2,3})(?![\\d.]|${escOp})`
+    ).exec(compact.slice(doubled.index));
+    if (!chainMatch) return false;
+    const chain = chainMatch[1];
+    const chainEnd = doubled.index + chain.length;
+    if (doubled.index + doubled[0].length >= chainEnd) return false;
+    const unitSuffix = /^(?:(?:mm|cm|dm|km|m|μm|µm|um|nm|in|ft|px|pixels?|voxels?)(?:\^?[23]|[²³])?)?/i
+        .exec(compact.slice(chainEnd))?.[0] || '';
+    if (compact.slice(chainEnd + unitSuffix.length).startsWith(chain)) return false;
+    const opCompact = String(text || '').trim()
+        .replace(/\s*(?:×|\\times|(?<=\d)\s*x\s*(?=\d))\s*/g, match => match.trim());
+    const escChain = chain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escUnit = unitSuffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`${escChain}(?:\\s*${escUnit})?[\\s,，;；/]*${escChain}`).test(opCompact)) {
+        return false;
+    }
+    return true;
+}
+
 function isVerifiedRepeatedResolutionAxis(text, compact, context, duplicate) {
     if (!context.verifiedSourceCell || !Array.isArray(context.sourceTexts) || !context.sourceTexts.includes(text)
         || !/\bresolution\b/i.test(context.header?.[context.columnIndex] || '')) return false;
@@ -355,6 +388,7 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         // 第二份仍在一个更长的小数 token 里时，不要当作重复放过。
         const secondCopyEnd = doubled.index + doubled[1].length * 2;
         if (/\d$/.test(doubled[1]) && /[\d.]/.test(compact[secondCopyEnd] || '')) continue;
+        if (isMultiplicativeDimensionChain(text, compact, doubled)) continue;
         if (isVerifiedRepeatedResolutionAxis(text, compact, context, doubled)) continue;
         // 原文分别报告速度，以及体裁和真人吉他音色共享的跳过率。
         // 三个值在表格中按操作顺序各显示一次，不是粘贴重复。
