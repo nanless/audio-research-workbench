@@ -991,16 +991,31 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         if (/(?:否定|反驳|证伪)[^。！？!?；;，,]{0,48}$/.test(prefix)) return false;
         // 限定当前肯定词之前的否定作用域；后续转折中的实际发布声明仍要核验。
         const currentAssertionPrefix = prefix.split(/(?:但是|然而|不过|事实上|却|(?<!不)但)/u).at(-1);
-        const hasDoubleNegation = /(?:并非|不是|并不是|否认|否定|反驳|证伪)[^。！？!?；;，,]{0,16}(?:未|没有|未曾|尚未|尚无|并无|暂无|未见|不存在)/u.test(currentAssertionPrefix);
+        const hasDoubleNegation = /(?:并非|不是|并不是|否认|否定|反驳|证伪)[^。！？!?；;，,]{0,16}(?:未|没有|未曾|尚未|暂未|还未|尚无|并无|暂无|未见|不存在)/u.test(currentAssertionPrefix);
         if (/(?:不能(?:据此)?(?:直接)?写成|未能(?:直接|可靠|独立|明确)?确认)[^。！？!?；;，,]{0,48}$/u
             .test(currentAssertionPrefix)) return true;
         if (/(?:无法确认|尚无法确认|未确认|未证明|未报告|不证明|不涉及|不讨论|不等于|不代表|不要(?:把|将|默认|声称|写|表示|推断|断言)|不能(?:据此)?(?:確認|确认|认定|推断|断言|宣告|说)|不能仅凭[^。！？!?；;，,]{1,28}就(?:确认|认定|推断|断言))[^。！？!?；;，,]{0,48}$/.test(prefix)) return true;
         // 「原文也没有声称代码模型数据已开源」「原文未披露自有仓库与可下载权重」
-        // 「均未随文公开为可下载版本」「当前尚无可验证的公开仓库」是闭合否定：
+        // 「均未随文公开为可下载版本」「当前尚无可验证的公开仓库」「代码尚未进入公开仓库」
+        // 「未见可确认可达的代码仓库」「未公开可下载权重」是闭合否定：
         // 否定动词或存在否定后接资源名词串不构成作者当前的开放声明，且受转折和双重否定守卫约束。
         if (!hasDoubleNegation && /(?:未|没有|未曾|尚未)(?:实际|独立|完整|可靠|明确|直接)?(?:发现|找到|看到|确认|证明|表明|显示|提供|给出|收到|声明|声称|绑定|验证|分配|设立|建立|开设|公布|披露)[^。！？!?；;，,]{0,48}$/.test(currentAssertionPrefix)) return true;
+        if (!hasDoubleNegation && /(?:未|没有|未曾|尚未|暂未|还未)(?:正式|实际|直接)?(?:进入|上传(?:至|到)?|提交(?:至|到)?|放入|放置(?:于|在|到)?|托管(?:于|在)?)(?:任何)?(?:官方|作者|本文)?(?:的)?$/u.test(currentAssertionPrefix)) return true;
+        const negatedCoordinatedResourceItem = '(?:(?:公开|开源|开放|可(?:下载|获取|访问|用|达))(?:的)?(?:源代码|代码仓库|模型权重|数据集|语料库|复现材料|代码|仓库|模型|权重|检查点|数据|链接|地址|系统|资源)[、或与和及]){0,2}';
+        if (!hasDoubleNegation && new RegExp(`(?:未|尚未|暂未|还未|并未|没有)(?:正式|实际|对外|随文)?(?:公开|开源|发布|开放)(?:任何)?(?:的)?${negatedCoordinatedResourceItem}$`, 'u').test(currentAssertionPrefix)) return true;
         if (!hasDoubleNegation && /(?:未|没有|未曾|尚未)随文(?:公开|发布|开放)(?:为)?[^。！？!?；;，,]{0,24}$/.test(currentAssertionPrefix)) return true;
-        if (!hasDoubleNegation && /(?:尚无|并无|暂无|未见|不存在)(?:任何)?(?:可验证|可核验|经验证|已验证)(?:的)?[^。！？!?；;，,]{0,36}$/.test(currentAssertionPrefix)) return true;
+        if (!hasDoubleNegation && /(?:尚无|并无|暂无|未见|不存在)(?:任何)?(?:可(?:验证|核验|确认|核实|查证)|经(?:验证|核验|确认)|已(?:验证|核验|确认))(?:的)?(?:(?!(?:已|现已|并|且|均已|都已))[^。！？!?；;，,]){0,36}$/u.test(currentAssertionPrefix)) return true;
+        if (!hasDoubleNegation && new RegExp(`(?:尚无|并无|暂无|未见|不存在)(?:任何)?(?:直接|明确|有效)?(?:的)?${negatedCoordinatedResourceItem}$`, 'u').test(currentAssertionPrefix)) return true;
+        // 「按请求可获取」「available upon reasonable request」表示受限申请获取，不是公开可用；
+        // 仅豁免非公开可用谓词，绝不覆盖「已开源/已公开/publicly available」或双重否定。
+        const matchText = segment.slice(matchIndex, matchEnd);
+        const afterMatch = segment.slice(matchEnd);
+        if (/^可(?:获取|下载|访问|用)$/u.test(matchText)
+            && !/(?:并非|不是|并不是|不再|无需|不必|不限于|不仅|不只)[^。！？!?；;，,]{0,16}$/u.test(currentAssertionPrefix)
+            && /(?:仅|只|需)?(?:按|依|经|应|凭|向作者|经作者|通过)(?:合理)?(?:请求|申请)(?:后|时|才|方)?$/u.test(currentAssertionPrefix)) return true;
+        if (/^(?:is|are|was|were)\s+available$/i.test(matchText)
+            && /^\s+(?:up)?on\s+(?:reasonable\s+)?request\b/i.test(afterMatch)
+            && !/\b(?:not\s+(?:only|merely|just)|publicly|open[- ]source(?:d)?)\b/i.test(currentAssertionPrefix)) return true;
         if (/需要补(?:充)?(?:的)?(?:验证|检查|步骤)(?:是|包括)?[^。！？!?；;，,]{0,36}$/.test(prefix)) return true;
         if (/(?:先|再|应|需)(?:单独|分别|实际)?(?:验证|核对|确认)[^。！？!?；;，,]{0,16}$/.test(prefix)) return true;
         if (/属于第三方[^。！？!?；;，,]{0,16}$/.test(prefix) && availableTypes.has('third_party')) return true;
@@ -1611,6 +1626,18 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 return true;
             }
         }
+        // (d) 评测/赛道参赛资格要求（如“所有参赛系统须使用经批准的开放权重模型，满足权重公开可得…四项条件”）
+        // 描述的是外部参赛系统的准入规则，而非本文自身模型权重已公开；严格限定于闭合规则跨度内，
+        // 拒绝任何第一方归属、已完成发布词、引述或撤回。
+        if (type === 'model' && !qualificationResource) {
+            const participantRule = /(?:(?:所有|各|任何)?(?:参赛|提交|参评)(?:系统|模型|队伍|团队|方案)|(?:赛道|竞赛|挑战赛|比赛|打榜)(?:资格|规则|要求|准入))[^。！？!?；;]{0,60}(?:须|需|必须|应|要|仅限|仅允许)(?:(?:使用|采用|选用|基于)[^。！？!?；;]{0,48}(?:开放权重|公开权重|开源)模型[，,]?\s*(?:并|且)?(?:须|需|必须|应)?)?(?:满足|符合)[^。！？!?；;]{0,160}(?:条件|要求|标准|准则|资格)(?=[，,。！？!?；;]|$)/gu;
+            for (const span of value.matchAll(participantRule)) {
+                if (!contains(span) || !safeRecoverySpan(span)) continue;
+                const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
+                return true;
+            }
+        }
         return false;
     };
     const hasUnqualifiedTypeAffirmative = (
@@ -1706,7 +1733,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             // “不能否认作者已开源/代码可下载”是肯定；省略归属者也不能
             // 由后面的普通否定或概念守卫吞掉，明确的缺失否定仍保留。
             const assertionPrefix = segment.slice(0, localMatchIndex);
-            if (/(?:不是|并非|并不是)(?:不能(?:证明|说明|确认)|不是|(?:未|尚未|并未|没有|尚无)(?:随文)?(?:公开|发布|开放|披露|可验证))[^。！？!?；;，,]{0,40}$/u.test(assertionPrefix)) return true;
+            if (/(?:不是|并非|并不是)(?:不能(?:证明|说明|确认)|不是|(?:未|尚未|暂未|还未|并未|没有|尚无|未见)(?:随文)?(?:公开|发布|开放|披露|进入|可验证|可确认))[^。！？!?；;，,]{0,40}$/u.test(assertionPrefix)) return true;
             if (/(?:不能|无法|不可|不应)(?:否认|否定)[^。！？!?；;，,]{0,16}(?:作者|本文|本论文|本研究|本工作)?[^。！？!?；;，,]{0,40}$/u.test(assertionPrefix)
                 && !/(?:尚未|并未|未曾|没有|未公开|未发布|未确认|未验证|未发现|未找到|不存在|尚无)/u.test(assertionPrefix)) return true;
             if (/(?:不能|无法|不可|不应)(?:说|声称|断言|认为)(?:证据)?不支持(?:作者|本文|本论文|本研究|本工作)?$/u.test(assertionPrefix)) return true;

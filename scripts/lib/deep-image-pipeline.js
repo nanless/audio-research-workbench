@@ -745,10 +745,14 @@ function buildImageContent(imageUrl, base64, detectedMime = '') {
  * 白底的 JPEG。来源 SHA 和请求负载 SHA 都会保留；输入解不开时，不会替换成别的像素或
  * URL。
  */
+function isValidBase64(value) {
+    return typeof value === 'string' && value.length % 4 === 0 && /^[A-Za-z0-9+/]*(?:==|=)?$/.test(value);
+}
+
 function modelImageSourceBytes(image) {
     if (image?.rawBytes !== undefined) return Buffer.from(image.rawBytes);
     const encoded = String(image?.base64 || '');
-    if (!encoded || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    if (!encoded || !isValidBase64(encoded)) {
         const error = new Error('图片 base64 为空或不规范');
         error.code = 'READER_IMAGE_SOURCE_INTEGRITY';
         error.retryable = false;

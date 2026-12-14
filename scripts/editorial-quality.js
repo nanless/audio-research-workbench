@@ -433,6 +433,7 @@ function maskStructuredNaturalNumerals(text, replacer) {
     return String(text ?? '')
         .replace(new RegExp(`${numLookbehind}(?:单|两|三|四|多)阶段`, 'gu'), replacer)
         .replace(new RegExp(`${numLookbehind}(?:单|双|两|三|多)段式`, 'gu'), replacer)
+        .replace(new RegExp(`${numLookbehind}(?:单|双|两|二|三|四|多)模态`, 'gu'), replacer)
         .replace(new RegExp(`${numLookbehind}(?:两|二)者`, 'gu'), replacer)
         .replace(new RegExp(`${numLookbehind}二次(?:开发|生成|方|型|复杂度|计算|开销|成本|规划|项|函数|插值|采样|重排|检索|利用|封装|训练|微调|校准|过滤|筛选)`, 'gu'), replacer)
         .replace(new RegExp(`(?<![保预残遗滞截停只仅共\\d零〇一二两三四五六七八九十百千万亿点之比乘:：负正])留一(?:会话|说话人|受试者|参与者|领域|场景|语种|方言|数据集|类别|样本|片段|通道|模态|交叉验证|验证|评估|测试|法)`, 'gu'), replacer)

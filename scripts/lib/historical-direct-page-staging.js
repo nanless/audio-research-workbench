@@ -727,6 +727,10 @@ async function withRenderWorkerPool(options, callback) {
     try { return await callback(pool); }
     finally { await pool.close(); }
 }
+function isValidBase64(value) {
+    // 线性扫描避免 V8 正则量词分组 (?:[A-Za-z0-9+/]{4})* 在数 MB 图片 base64 上触发栈溢出。
+    return typeof value === 'string' && value.length % 4 === 0 && /^[A-Za-z0-9+/]*(?:==|=)?$/.test(value);
+}
 function normalizeRendererResult(value, page) {
     const markdown = typeof value === 'string' ? value : value?.markdown;
     const assets = typeof value === 'string' ? [] : value?.assets;
@@ -734,7 +738,7 @@ function normalizeRendererResult(value, page) {
     return { markdown, assets: assets.map((asset, index) => {
         if (!asset || typeof asset.path !== 'string' || !/^static\/(?:images|data|client)\/papers\/[A-Za-z0-9._/-]+$/.test(asset.path)
             || path.posix.normalize(asset.path) !== asset.path || asset.path.split('/').includes('..')
-            || typeof asset.base64 !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.base64)) {
+            || !isValidBase64(asset.base64)) {
             fail(`页面 ${page.pageKey} 中索引为 ${index} 的资源路径或 base64 数据不安全：格式无效。`);
         }
         const bytes = Buffer.from(asset.base64, 'base64');

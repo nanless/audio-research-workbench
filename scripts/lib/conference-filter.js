@@ -667,11 +667,14 @@ function normalizeActor(value) {
     return { type: value.type, id: nonempty(value.id, 'decision actor.id', OWNER_RE) };
 }
 
+function isValidBase64(value) {
+    return typeof value === 'string' && value.length % 4 === 0 && /^[A-Za-z0-9+/]*(?:==|=)?$/.test(value);
+}
+
 function normalizeByteRecord(value, label, { nullable = false } = {}) {
     if (nullable && value === null) return null;
     exact(value, ['encoding', 'size', 'sha256', 'data'], label);
-    if (value.encoding !== 'base64' || typeof value.data !== 'string'
-        || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value.data)) {
+    if (value.encoding !== 'base64' || !isValidBase64(value.data)) {
         fail(`${label} 必须含规范的 base64 字节`);
     }
     const bytes = Buffer.from(value.data, 'base64');
