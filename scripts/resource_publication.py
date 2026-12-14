@@ -11,6 +11,70 @@ _LIMITED_LISTING_STATUSES = frozenset({
     "html_fallback",
 })
 
+_RESERVED_GITHUB_OWNERS = frozenset({
+    "user-attachments", "sponsors", "features", "topics", "settings", "orgs",
+    "marketplace", "apps", "about", "pricing", "login", "join", "site",
+    "security", "collections", "explore", "enterprise", "issues", "pulls",
+    "notifications", "users", "gitlab-org", "help", "public", "snippets", "groups",
+})
+
+_RESERVED_HF_PREFIXES = frozenset({
+    "spaces", "datasets", "collections", "papers", "docs", "blog", "tasks", "models",
+    "organizations", "join", "login", "signup", "pricing", "enterprise", "settings",
+    "inference-endpoints", "chat", "learn", "course", "posts", "evaluate", "api",
+    "new", "hub", "support", "terms-of-service", "privacy",
+})
+
+_SAFE_REPO_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_UNSAFE_ARTIFACT_URL_RE = re.compile(r"[\\\s\x00-\x1f\x7f]")
+
+
+def _is_safe_repo_seg(seg):
+    return bool(seg and _SAFE_REPO_SEG_RE.fullmatch(seg) and seg not in (".", "..") and not seg.endswith("."))
+
+
+def _is_supported_artifact_probe_url(raw_u):
+    raw = str(raw_u or "").strip()
+    if not raw or _UNSAFE_ARTIFACT_URL_RE.search(raw):
+        return False
+    if re.search(r"(?:^|/)\.\.(?:/|$|[?#])|%2[ef]|%5c", raw, flags=re.IGNORECASE):
+        return False
+    upgraded = re.sub(r"^http://", "https://", raw, flags=re.IGNORECASE)
+    try:
+        p = urlparse(upgraded)
+    except Exception:
+        return False
+    if p.scheme.lower() != "https" or not p.hostname or p.username or p.password or p.port is not None:
+        return False
+    host = p.hostname.lower()
+    segs = [s for s in p.path.split("/") if s]
+    if host in ("github.com", "www.github.com"):
+        if len(segs) < 2:
+            return False
+        if len(segs) > 2 and segs[2].lower() not in ("tree", "blob", "releases"):
+            return False
+        owner = segs[0]
+        repo = re.sub(r"\.git$", "", segs[1], flags=re.IGNORECASE)
+        return _is_safe_repo_seg(owner) and _is_safe_repo_seg(repo) and owner.lower() not in _RESERVED_GITHUB_OWNERS
+    if host in ("huggingface.co", "www.huggingface.co"):
+        if len(segs) < 2:
+            return False
+        first = segs[0].lower()
+        if first in ("datasets", "models"):
+            if len(segs) == 3 or (len(segs) >= 4 and segs[3].lower() == "tree"):
+                return _is_safe_repo_seg(segs[1]) and _is_safe_repo_seg(segs[2])
+            return False
+        if first in _RESERVED_HF_PREFIXES:
+            return False
+        if len(segs) == 2 or (len(segs) >= 3 and segs[2].lower() == "tree"):
+            return _is_safe_repo_seg(segs[0]) and _is_safe_repo_seg(segs[1])
+        return False
+    if host in ("zenodo.org", "www.zenodo.org"):
+        return len(segs) == 2 and segs[0].lower() in ("records", "record") and bool(re.fullmatch(r"\d{1,16}", segs[1]))
+    if host in ("doi.org", "dx.doi.org"):
+        return len(segs) == 2 and segs[0] == "10.5281" and bool(re.fullmatch(r"zenodo\.\d{1,16}", segs[1], flags=re.IGNORECASE))
+    return False
+
 
 def _norm_artifact_url(raw_u):
     raw = str(raw_u or "").strip()
@@ -135,6 +199,25 @@ def artifact_status(resource, stage):
         if not limited and probe.get("hasCodeFiles") is True and probe.get("readmeLinkedChecked") is True:
             return "not-observed"
         return "unknown"
+    if (
+        rtype in ("code", "model", "dataset")
+        and probe
+        and probe.get("ok") is True
+        and not limited
+        and (
+            probe.get("platform") in ("huggingface", "zenodo")
+            or (probe.get("platform") == "github" and rtype == "code")
+        )
+    ):
+        return "not-observed"
+    if (
+        rtype in ("code", "model", "dataset")
+        and not probe
+        and not matches
+        and raw_urls
+        and not any(_is_supported_artifact_probe_url(u) for u in raw_urls)
+    ):
+        return "unverified-host"
     return "unknown"
 
 

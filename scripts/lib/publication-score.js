@@ -30,8 +30,8 @@ function preflightPublication(identity, sourceText, probes, paperId) {
     const disputed = rows.filter(({fact}) => fact.status === 'review' && fact.files.length);
     if (disputed.length) return review('作者归属或发布时点与文件证据不一致', disputed);
     const incomplete = rows.filter(({fact,resource}) => Object.hasOwn(labels, fact.type)
-        && (['unknown','restricted','review'].includes(fact.status) || resource.availability === 'temporarily_unreachable'));
-    if (incomplete.length) return review('缺少同址文件证据、访问受控或暂时不可达', incomplete);
+        && (['unknown','review'].includes(fact.status) || resource.availability === 'temporarily_unreachable'));
+    if (incomplete.length) return review('缺少同址文件证据或暂时不可达', incomplete);
     return rows;
 }
 
@@ -59,6 +59,10 @@ function publicationScore(documentType, identity, sourceText, probes, promise, v
         : '原文明确承诺未来发布核心材料，当前尚未核实可用的核心文件。');
     if (rows.some(({fact}) => fact.status === 'demo'))
         return result('demo', '当时仅核实作者演示地址可访问，未据此认定代码、权重或数据已发布。');
+    if (rows.some(({fact}) => Object.hasOwn(labels, fact.type) && fact.status === 'restricted'))
+        return result('none', '当时核实到相关仓库为受控访问（需审批或权限），未据此认定代码、权重或数据已公开可用，不排除后续开放。');
+    if (rows.some(({fact}) => Object.hasOwn(labels, fact.type) && fact.status === 'unverified-host'))
+        return result('none', '当时仅核实外部链接或暂不支持文件级核验的地址可达，未据此认定代码、权重或数据文件已公开，不排除后续核实。');
     return result('none', '当时尚未核实可用的作者核心文件、演示或明确发布承诺，不排除后续发布。');
 }
 module.exports = { publicationScore, preflightPublication };

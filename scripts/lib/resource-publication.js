@@ -83,7 +83,7 @@ function publicationFacts(resource, probes = [], options = {}) {
         }
     }
     const disputed = attribution?.review === 'paired-model-release' || attribution?.review === 'attribution-change' ||
-        attribution?.mentions.some(m => m.deferred || (m.third && owner === 'author'));
+        attribution?.mentions.some(m => owner === 'author' && (m.deferred || m.third));
     let observedVia = null;
     let linkedUrl = null;
     let status;
@@ -124,6 +124,15 @@ function publicationFacts(resource, probes = [], options = {}) {
         } else {
             status = 'unknown';
         }
+    } else if (['code', 'model', 'dataset'].includes(resource.type)
+        && probe && probe.ok === true && !limited
+        && (probe.platform === 'huggingface' || probe.platform === 'zenodo'
+            || (probe.platform === 'github' && resource.type === 'code'))) {
+        status = 'not-observed';
+    } else if (['code', 'model', 'dataset'].includes(resource.type)
+        && !probe && matches.length === 0 && rawUrls.size > 0
+        && ![...rawUrls].some(u => require('./public-resource-probe').isSupportedArtifactProbeUrl(u))) {
+        status = 'unverified-host';
     } else {
         status = 'unknown';
     }

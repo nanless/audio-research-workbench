@@ -25,7 +25,7 @@ function hasNotReleasedContext(value) {
     return RESOURCE_NOT_RELEASED.test(stripComparativeClosedSourceContrast(value));
 }
 const THIRD_PARTY_RESOURCE = /\b(?:baselines?|third[- ]party|prior\s+work|previous\s+work|other\s+(?:authors?|researchers?|projects?)|from\s+an?\s+(?:publicly\s+|openly\s+)?(?:available|released|open[- ]source|pretrained|pre-trained)\b|we\s+(?:(?:also|directly|further|additionally|only|simply|mainly|primarily|first|instead)\s+){0,2}(?:use|used|utiliz(?:e|ed)|adopt(?:ed)?|reuse[d]?|build\s+on|base\s+our\s+[a-z-]+\s+on|download(?:ed|ing)?|load(?:ed|ing)?|compar(?:e[ds]?|ing)\s+(?:with|against)|(?:follow(?:ed|ing)?|employ(?:ed|ing)?|leverag(?:e[ds]?|ing)|obtain(?:ed|ing)?)\s+(?:the\s+(?:official|public(?:ly)?|open[- ]source(?:d)?|released|available|pre-?trained|existing|original|prior|baseline|third[- ]party)|an?\s+(?:official|public(?:ly)?|open[- ]source(?:d)?|released|available|pre-?trained|existing|original|prior|baseline|third[- ]party)|their\b|its\b|from\b)|implement(?:ed)?\s+[^.,;]{0,40}\s+(?:following|based\s+on)|initializ(?:e|ed)\s+[^.,;]{0,40}\s+from|(?:fine-?tun(?:e[ds]?|ing)|adapt(?:ed|ing)?)\s+(?!our\b|this\b)(?:(?:the|an?)\s+(?:(?:official|public(?:ly)?|open[- ]source(?:d)?|released|available|pre-?trained|existing|original|prior)\s+){1,3}|(?!the\b|an?\b|its\b|their\b)[a-z][a-z0-9._-]*(?:[’']s\s+|\s+(?:using|with|from|via)\s+))|evaluat(?:e[ds]?|ing)\s+(?:(?:(?:both|several|multiple|two|three|four|five|\d+)\s+)?(?:commercial\s+and\s+)?open[- ]source|(?!our\b|this\b|these\b|the\s+proposed\b)[^.,;]{1,50}\s+(?:using|with|via|from)\b)|run\s+its\s+public|partition(?:ed)?\s+[^.;]{0,120}\s+according\s+to)|our\s+(?:pipeline|system|method|framework|approach|architecture|model|implementation|baseline|setup|workflow|experiments?)\s+(?:uses?|utiliz(?:e[ds]?)|adopts?|reuses?|builds?\s+on|follows?|employs?|leverages?|loads?|relies\s+on|depends\s+on|incorporates?|integrates?)\s+(?:the|an?)\s+(?:official|public(?:ly)?|open[- ]source(?:d)?|released|available|pre-?trained|existing|original|prior)\b|(?:is|was|are|were)\s+implemented\s+(?:using|based\s+on)\s+(?:the\s+(?:official|public|open[- ]source|released)|an?\s+(?:public|open[- ]source|official|existing|prior))\b|(?:made\s+available|released)\s+by\s+the\s+authors\s+(?:is|are)\s+used)\b|(?:第三方|基线|已有工作|先前工作|其他作者|他人)/i;
-const RESOURCE_AFFIRMATIVE = /\b(?:(?:available|released|published|open[- ]source(?:d)?)(?:\b|(?=(?:(\d{1,2})\1|\d{1,2})\b))|public\b)|\b(?:is|are)\s+(?:publicly\s+|openly\s+)?hosted\s+(?:at|on)\b|\b(?:can\s+be|is|are)\s+(?:publicly\s+|openly\s+)?(?:found|accessed|downloaded)\s+(?:at|on|via)\b|\b(?:we|authors?)\s+(?:(?:have|has)\s+)?(?:(?:publicly|openly|also|freely|hereby|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b|\band\s+(?:(?:publicly|openly|also|freely|hereby|jointly)\s+){0,2}(?:release|provide|publish|share|open[- ]source)\s+our\b|(?:已|现已|公开|开源|发布|提供|可获取|可用)/i;
+const RESOURCE_AFFIRMATIVE = /\b(?:(?:available|released|published|open[- ]source(?:d)?)(?:\b|(?=(?:(\d{1,2})\1|\d{1,2})\b))|public\b)|\b(?:is|are)\s+(?:publicly\s+|openly\s+)?hosted\s+(?:at|on)\b|\b(?:can\s+be|is|are)\s+(?:publicly\s+|openly\s+)?(?:found|accessed|downloaded)\s+(?:at|on|via)\b|\b(?:we|authors?)\s+(?:(?:have|has)\s+)?(?:(?:publicly|openly|also|freely|hereby|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b|\b(?:we|authors?)\b[^.;]{0,180}\band\s+(?:(?:publicly|openly|also|freely|hereby|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b|\band\s+(?:(?:publicly|openly|also|freely|hereby|jointly)\s+){0,2}(?:release|provide|publish|share|open[- ]source)\s+our\b|(?:已|现已|公开|开源|发布|提供|可获取|可用)/i;
 const GENERIC_FIRST_PARTY_RESOURCE = /\b(?:resources?|materials?)\s+(?:for|from)\s+(?:this|our|the)\s+(?:study|work|paper|project)\s+(?:are|is)\s+(?:publicly\s+)?available\b|\b(?:we|the\s+authors?)\s+(?:(?:have|has)\s+)?(?:release[ds]?|provide[ds]?)\s+(?:the\s+)?(?:resources?|materials?)\b/i;
 const ATTACHED_FOOTNOTE_RESOURCE_LABEL = /\b\d{1,3}(?=(?:source[- ]code|codes?|codebase|implementation|software|repositor(?:y|ies)|repo|models?(?:\s+weights?)?|weights?|checkpoints?|data|datasets?|corpus|corpora|benchmarks?|demos?|demonstration|artifacts?|reproducibility|reproduction)\b)/gi;
 const TRAILING_FOOTNOTE_RESOURCE_LABEL = /(?<=\b(?:source[- ]code|codes?|codebase|implementation|software|repositor(?:y|ies)|repo|models?|weights?|checkpoints?|data|datasets?|corpus|corpora|benchmarks?|demos?|demonstration|artifacts?|reproducibility|reproduction|materials?))(?:(\d{1,2})\1|\d{1,3})\b/g;
@@ -796,6 +796,71 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
         const quote = source.slice(exactLabelStart, endWithSlash + closeParen);
         return { quote, facets: hostFacets };
     }
+    // 3. 文档页眉/摘要区的 Code / Models / Datasets / Submitted code 徽章（含 `Code — URL`、`Code: URL`、`Models: URL`、`Submitted code:\nURL`），
+    //    以及紧邻 LaTeXML 脚注标记后的 `Code: URL` / `Data: URL` 声明。
+    const facetBadgeOnLine = /(?:^|[.!?|$\s·•])(Submitted\s+code|Source[- ]code|Codebase|Code|Models?|Weights?|Checkpoints?|Datasets?|Data)\s*(?:[:：]\s*|[—–]\s*|\s+-\s+|\(\s*)$/i.exec(beforeOnLine);
+    const submittedCodePrevLine = !facetBadgeOnLine && beforeOnLine.trim() === '' && lineStart > 1
+        ? /(?:^|\n|[.!?]\s+)(Submitted\s+code\s*[:：])[ \t]*\r?$/i.exec(source.slice(Math.max(0, lineStart - 160), lineStart - 1))
+        : null;
+    const facetBadgeMatch = facetBadgeOnLine || submittedCodePrevLine;
+    if (facetBadgeMatch) {
+        const url = normalizePaperSourceRepositoryToken(token);
+        if (!url) return null;
+        const hostFacets = classifyRepositoryHostFacets(url);
+        if (!hostFacets) return null;
+        const rawLabel = facetBadgeMatch[1].trim();
+        const labelFacet = /^(?:submitted\s+code|source[- ]code|codebase|code)\b/i.test(rawLabel) ? 'code'
+            : /^(?:models?|weights?|checkpoints?)\b/i.test(rawLabel) ? 'model'
+            : 'dataset';
+        const hostCompatible = (labelFacet === 'code' && hostFacets.includes('code'))
+            || (labelFacet === 'model' && (hostFacets.includes('model') || hostFacets.includes('code')))
+            || (labelFacet === 'dataset' && (hostFacets.includes('dataset') || hostFacets.includes('code')));
+        if (!hostCompatible) return null;
+        const badgeFacets = [labelFacet];
+        if (hasFollowingResourceRetraction(source, end, badgeFacets, { demoPlatform })
+            || badgeFacets.some(facet => hasInlineTailRetraction(source, end, facet, { demoPlatform }))) return null;
+        let exactLabelStart;
+        let labelLineStart;
+        let prefixBeforeLabel;
+        if (facetBadgeOnLine) {
+            exactLabelStart = lineStart + beforeOnLine.lastIndexOf(facetBadgeOnLine[1]);
+            labelLineStart = lineStart;
+            prefixBeforeLabel = source.slice(lineStart, exactLabelStart).trim();
+        } else {
+            const prevSliceStart = Math.max(0, lineStart - 160);
+            exactLabelStart = prevSliceStart + submittedCodePrevLine.index + submittedCodePrevLine[0].indexOf(submittedCodePrevLine[1]);
+            labelLineStart = source.lastIndexOf('\n', exactLabelStart - 1) + 1;
+            prefixBeforeLabel = source.slice(labelLineStart, exactLabelStart).trim();
+        }
+        const footnotePrefixMatch = !inHeaderRegion && facetBadgeOnLine && !prefixBeforeLabel
+            ? /\.\d{1,3}[ \t]*\r?\n[ \t]*\d{1,3}[ \t]*\r?\n[ \t]*$/.exec(source.slice(Math.max(0, exactLabelStart - 32), exactLabelStart))
+            : null;
+        if (!inHeaderRegion && !footnotePrefixMatch) return null;
+        if (footnotePrefixMatch) {
+            const footnoteAnchor = exactLabelStart - footnotePrefixMatch[0].length;
+            const prevLineBreak = source.lastIndexOf('\n', Math.max(0, footnoteAnchor - 1));
+            const localIntro = source.slice(Math.max(0, prevLineBreak + 1, footnoteAnchor - 240), footnoteAnchor);
+            if (/\b(?:quotes?|quoted|states|stated|says?|said|writes?|wrote|reported|according\s+to|following|as\s+follows|other\s+authors?|et\s+al|documentation|announcement|this\s+sentence|excerpt|third[- ]party|baseline)\b|(?:引用|以下声明|其他作者|另一篇工作)/i.test(localIntro)
+                || hasExplicitResourceRetractionPredicate(localIntro)) {
+                return null;
+            }
+        }
+        if (hasScopedBadgeBlocker(exactLabelStart)) return null;
+        const explicitFirstPartyPrefix = /(?:^|\s)(?:our|this\s+(?:paper|work)(?:'s|’s)?)$/i.test(prefixBeforeLabel);
+        if (prefixBeforeLabel && !/(?:[.!?|$·•]\s*$|(?:^|\s)\/\s*$)/.test(prefixBeforeLabel)
+            && !explicitFirstPartyPrefix
+            && !/https?:\/\/[^)\s]+\)?\s*(?:\$?\|\$?|[·•,/])?\s*$/.test(prefixBeforeLabel)) {
+            return null;
+        }
+        if (isBlockedByPrecedingColonHeading(source, labelLineStart, prefixBeforeLabel, explicitFirstPartyPrefix)) {
+            return null;
+        }
+        if (hasPrecedingResourceRetractionOrDeferral(source, exactLabelStart, badgeFacets, { demoPlatform })) return null;
+        const endWithSlash = (beforeOnLine.trimEnd().endsWith('(') && source[end] === '/' && source[end + 1] === ')') ? end + 1 : end;
+        const closeParen = beforeOnLine.trimEnd().endsWith('(') && source[endWithSlash] === ')' ? 1 : 0;
+        const quote = source.slice(exactLabelStart, endWithSlash + closeParen);
+        return { quote, facets: badgeFacets };
+    }
     return null;
 }
 
@@ -1088,8 +1153,9 @@ function classifySingleClauseFirstPartyFacets(rawClause) {
         .replace(/([A-Za-z]{2,})-\r?\n[ \t]*([a-z]{2,})/g, '$1$2')
         .replace(/\bavail-\s*able\b/gi, 'available')
         .replace(/\s+/g, ' ').trim()
-        // 剥离行首编号小节标题（如 "6 Open Access Statement Our ..."）与行首脚注编号（如 "1All accompanying code..." / "1 1All ..."）。
+        // 剥离行首编号小节标题（如 "6 Open Access Statement Our ..."）、NeurIPS Checklist 前缀（"Justification: Our ..."）与行首脚注编号（如 "1All accompanying code..." / "1 1All ..."）。
         .replace(/^\d+(?:\.\d+)*\s+(?:Open\s+Access|Data\s+Availability|Code\s+Availability|Reproducibility|Availability|Artifact)(?:\s+Statement)?\s+(?=(?:Our|We|The\s+authors?|All|Code|Data|Dataset|This)\b)/i, '')
+        .replace(/^Justification\s*[:：]\s+(?=(?:Our|We|The\s+authors?|All|Code|Data|Dataset|Models?|Weights?|This)\b)/i, '')
         .replace(/^(?:\d{1,2}\s+){1,2}(?=[A-Z])/, '')
         .replace(/^\d{1,2}(?=(?:All|Our|The|We|Code|Data|Dataset|Benchmark|Model|Source|Accompanying|Full|Project)\b)/, '')
         .replace(ATTACHED_FOOTNOTE_RESOURCE_LABEL, '')
@@ -1110,6 +1176,10 @@ function classifySingleClauseFirstPartyFacets(rawClause) {
     const firstFacet = firstFacetHit ? firstFacetHit.index : Infinity;
     const firstFacetEnd = firstFacetHit ? (firstFacetHit.index + firstFacetHit[0].length) : Infinity;
     const prefix = Number.isFinite(firstFacet) ? facetSource.slice(0, firstFacet) : '';
+    const urlIdxEarly = facetSource.indexOf('[RESOURCE_URL]');
+    const clauseThroughUrlEarly = urlIdxEarly >= 0
+        ? facetSource.slice(0, urlIdxEarly + '[RESOURCE_URL]'.length)
+        : facetSource;
     // 明确命名的外部项目不能只因“code available”被归为作者资源。
     // 无归属前缀的“Code is available”保留；无法确认的命名主体按其他链接处理。
     const unknownSubject = prefix.replace(/\b(?:our|the|this|these|all|both|an?|and|we|authors?|have|has|work|paper|project|release|released|releases|provide|provided|provides|publish|published|publishes|share|shared|shares|open[- ]source(?:d)?|publicly|openly|also|freely|hereby|jointly|make|made|pre-?trained|trained|pruned|distilled|quantized|fine-?tun(?:e[ds]?|ing)|compressed|full|complete|official|accompanying|associated|corresponding|source|audio|speech|music|video|evaluation|training|inference|online|extraction|analysis|prompting|benchmark(?:ing)?|preprocessing|postprocessing|reproduction|reproducibility|experiment(?:al)?|implementation|scripts?|anonymized|clinician[- ]labell?ed|relevant)\b/gi, '')
@@ -1117,23 +1187,35 @@ function classifySingleClauseFirstPartyFacets(rawClause) {
     const prefixTrimmed = prefix.trim();
     const hasThirdPartyPossessive = /\b(?:their|his|her|its)\b/i.test(prefixTrimmed)
         || /\b(?:on|at|in|from|via)\s+their\b|\b(?:another|other)\s+(?:projects?|authors?|works?|repositor(?:y|ies))\b/i.test(facetSource);
-    const hasPrefixConsumptionVerb = /\b(?:uses?|used|using|utiliz(?:e[ds]?|ing)|adopt(?:s|ed|ing)?|reus(?:e[ds]?|ing)|builds?\s+on|download(?:s|ed|ing)?|obtain(?:s|ed|ing)?|load(?:s|ed|ing)?|evaluat(?:e[ds]?|ing)|compar(?:e[ds]?|ing)|follow(?:s|ed|ing)?|employ(?:s|ed|ing)?|leverag(?:e[ds]?|ing))\b/i.test(prefixTrimmed);
+    const hasPrefixConsumptionVerb = /(?<![A-Za-z-])\b(?:uses?|used|using|utiliz(?:e[ds]?|ing)|adopt(?:s|ed|ing)?|reus(?:e[ds]?|ing)|builds?\s+on|download(?:s|ed|ing)?|obtain(?:s|ed|ing)?|load(?:s|ed|ing)?|evaluat(?:e[ds]?|ing)|compar(?:e[ds]?|ing)|follow(?:s|ed|ing)?|employ(?:s|ed|ing)?|leverag(?:e[ds]?|ing))\b/i.test(prefixTrimmed);
+    const prefixHasProperNoun = /\b[A-Z][A-Za-z0-9._-]*\b/.test(prefixTrimmed.replace(/^(?:the|all|both|these|this)\b/i, '').trim());
+    const explicitForThisStudy = !prefixHasProperNoun
+        && /\bfor\s+(?:the|this|our)\s+(?:study|paper|work)\b/i.test(clauseThroughUrlEarly);
     const explicitAuthor = !hasThirdPartyPossessive && !hasPrefixConsumptionVerb && (
         /^(?:our\b|the\s+authors?[’']?\b|本文|本研究|我们|作者)/i.test(prefixTrimmed)
         || /^(?:we|the\s+authors?)\s+(?:(?:have|has)\s+)?(?:(?:also|hereby|publicly|openly|freely|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?|make|made)\b/i.test(prefixTrimmed)
+        || /^(?:we|the\s+authors?)\b[^.;]{0,180}\band\s+(?:(?:also|hereby|publicly|openly|freely|jointly)\s+){0,2}(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b/i.test(prefixTrimmed)
         || /^(?:we|the\s+authors?)\b[^,.;]{0,80}\bour$/i.test(prefixTrimmed)
+        || /^[A-Z][A-Za-z0-9._+-]*(?:\s+[A-Z0-9][A-Za-z0-9._+-]*){0,2}\s+(?:is|are)\s+our\b/.test(prefixTrimmed)
+        || explicitForThisStudy
     );
     if (hasThirdPartyPossessive) return ['third_party'];
     if (unknownSubject && !explicitAuthor) return ['third_party'];
     if (Number.isFinite(firstFacetEnd)) {
-        const urlIdx = facetSource.indexOf('[RESOURCE_URL]');
-        const clauseThroughUrl = urlIdx >= 0
-            ? facetSource.slice(0, urlIdx + '[RESOURCE_URL]'.length)
-            : facetSource;
+        const urlIdx = urlIdxEarly;
+        const clauseThroughUrl = clauseThroughUrlEarly;
         const postUrlTail = urlIdx >= 0
             ? facetSource.slice(urlIdx + '[RESOURCE_URL]'.length)
             : '';
-        if (INLINE_CITATION_RE.test(facetSource) || TRAILING_URL_CITATION_RE.test(facetSource)) {
+        if (TRAILING_URL_CITATION_RE.test(facetSource)) {
+            return ['third_party'];
+        }
+        const strippedTargetCorpusCitation = explicitAuthor
+            && /^(?:we|the\s+authors?)\b[^.;]{0,180}\b(?:release[ds]?|open[- ]source[ds]?|publish(?:ed|es)?|provide[ds]?)\b/i.test(prefixTrimmed)
+            ? facetSource.slice(0, firstFacet).replace(/\bfor\s+(?:the\s+)?[A-Z][A-Za-z0-9._-]*\s+\[\d+(?:\s*[-–,]\s*\d+)*\]/g, 'for [CORPUS]')
+                + facetSource.slice(firstFacet)
+            : facetSource;
+        if (INLINE_CITATION_RE.test(strippedTargetCorpusCitation)) {
             return ['third_party'];
         }
         if (!explicitAuthor && postUrlTail && POST_URL_BY_FROM_PROPER_RE.test(postUrlTail)) {
@@ -1143,7 +1225,10 @@ function classifySingleClauseFirstPartyFacets(rawClause) {
         const subjectBeforeVerb = predOrUrlMatch
             ? facetSource.slice(0, firstFacetEnd + predOrUrlMatch.index)
             : facetSource;
-        if (hasThirdPartyPostFacetOrCitation(clauseThroughUrl, firstFacetEnd, explicitAuthor, subjectBeforeVerb)) return ['third_party'];
+        const clauseForPostFacetCheck = strippedTargetCorpusCitation !== facetSource
+            ? strippedTargetCorpusCitation.slice(0, strippedTargetCorpusCitation.indexOf('[RESOURCE_URL]') + '[RESOURCE_URL]'.length)
+            : clauseThroughUrl;
+        if (hasThirdPartyPostFacetOrCitation(clauseForPostFacetCheck, firstFacetEnd, explicitAuthor, subjectBeforeVerb)) return ['third_party'];
     }
     const facets = facetMatches.map(item => item.type);
     if (facets.length) return facets;
@@ -1815,7 +1900,7 @@ function repositoryClassificationQuote(sourceText, start, end) {
     // Unpunctuated standalone section/appendix headings (e.g. "Data Availability\n", "Appendix A Implementation Details\n")
     // separate preceding headings from the actual release sentence so heading words never leak into subject/facet matching.
     // Deliberately excludes bare "Abstract" because footnoteBoundary handles document-top Abstract with verified author lines.
-    const beforeSectionHeadingRe = /(?:^|\n)[ \t]*(?:(?!(?:19|20)\d{2}\b)\d{1,2}(?:\.\d+)*\.?[ \t]+[A-Z][^\n.:;!?]{1,90}|(?:Appendix|APPENDIX)[ \t]+[A-Z0-9]+(?:\.\d+)*\.?(?:[ \t]+[^\n.:;!?]{1,90})?|[A-Z]\.\d+(?:\.\d+)*\.?[ \t]+[A-Z][^\n.:;!?]{1,90}|(?:Introduction|INTRODUCTION|Related\s+Work|RELATED\s+WORK|Background|BACKGROUND|Method(?:ology|s)?|METHOD(?:OLOGY|S)?|Experiments?|EXPERIMENTS?|Evaluation|EVALUATION|Results?|RESULTS?|Discussion|DISCUSSION|Conclusion(?:s)?|CONCLUSION(?:S)?|Acknowledgment(?:s)?|ACKNOWLEDGMENT(?:S)?|Acknowledgements?|ACKNOWLEDGEMENTS?|Limitations?|LIMITATIONS?|Ethics(?:\s+Statement)?|ETHICS(?:\s+STATEMENT)?|Broader\s+Impact|BROADER\s+IMPACT|Impact\s+Statement|IMPACT\s+STATEMENT|Reproducibility(?:\s+Statement)?|REPRODUCIBILITY(?:\s+STATEMENT)?|(?:Code|Data|Dataset|Model|Artifact|Resource|Software)(?:\s+(?:and|&|\/)\s+(?:Code|Data|Dataset|Model|Artifact|Resource|Software))*\s+Availability(?:\s+Statement)?|Availability(?:\s+Statement)?|Implementation\s+Details|Experimental\s+Setup|References|REFERENCES|Appendix|APPENDIX))[ \t]*\r?\n(?=[ \t]*(?![a-z])\S)/g;
+    const beforeSectionHeadingRe = /(?:^|\n)[ \t]*(?:(?!(?:19|20)\d{2}\b)\d{1,2}(?:\.\d+)*\.?[ \t]+[A-Z][^\n.:;!?]{1,90}|(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.?[ \t]+(?:Abstract|Introduction|Related\s+Work|Background|Method(?:ology|s)?|Approach|Experiments?|Evaluation|Results?|Discussion|Conclusion(?:s)?|Limitations?|Ethics(?:\s+Statement)?|Data\s+Availability|Code\s+Availability|Availability|Appendix|References|ABSTRACT|INTRODUCTION|RELATED\s+WORK|BACKGROUND|METHOD(?:OLOGY|S)?|APPROACH|EXPERIMENTS?|EVALUATION|RESULTS?|DISCUSSION|CONCLUSION(?:S)?|LIMITATIONS?|APPENDIX|REFERENCES)\b[^\n.:;!?]{0,60}|(?:Appendix|APPENDIX)[ \t]+[A-Z0-9]+(?:\.\d+)*\.?(?:[ \t]+[^\n.:;!?]{1,90})?|[A-Z]\.\d+(?:\.\d+)*\.?[ \t]+[A-Z][^\n.:;!?]{1,90}|(?:NeurIPS\s+Paper\s+Checklist|Paper\s+Checklist|Answer\s*[:：]\s*\[[^\]]+\]|Introduction|INTRODUCTION|Related\s+Work|RELATED\s+WORK|Background|BACKGROUND|Method(?:ology|s)?|METHOD(?:OLOGY|S)?|Experiments?|EXPERIMENTS?|Evaluation|EVALUATION|Results?|RESULTS?|Discussion|DISCUSSION|Conclusion(?:s)?|CONCLUSION(?:S)?|Acknowledgment(?:s)?|ACKNOWLEDGMENT(?:S)?|Acknowledgements?|ACKNOWLEDGEMENTS?|Limitations?|LIMITATIONS?|Ethics(?:\s+Statement)?|ETHICS(?:\s+STATEMENT)?|Broader\s+Impact|BROADER\s+IMPACT|Impact\s+Statement|IMPACT\s+STATEMENT|Reproducibility(?:\s+Statement)?|REPRODUCIBILITY(?:\s+STATEMENT)?|(?:Code|Data|Dataset|Model|Artifact|Resource|Software)(?:\s+(?:and|&|\/)\s+(?:Code|Data|Dataset|Model|Artifact|Resource|Software))*\s+Availability(?:\s+Statement)?|Availability(?:\s+Statement)?|Implementation\s+Details|Experimental\s+Setup|References|REFERENCES|Appendix|APPENDIX))[ \t]*\r?\n(?=[ \t]*(?![a-z])\S)/g;
     for (const hm of before.matchAll(beforeSectionHeadingRe)) {
         previousBoundaries.push(hm.index + hm[0].length - 1);
     }
@@ -1852,20 +1937,34 @@ function repositoryClassificationQuote(sourceText, start, end) {
         previousBoundaries.push(match.index + match[0].length - 1);
     }
     // Mid-sentence LaTeXML footnote splice: `<word>NN\n N\n The source code is available at ...`
-    // (e.g. `au11\n 1\n The source code is available at ...`, `interpretable11\n 1\n Code is available at ...`).
-    const midSentenceLatexMlFootnoteBoundary = /[A-Za-z.)](\d{1,2})\1[ \t]*\r?\n[ \t]*\1[ \t]*\r?\n[ \t]*(?=(?:(?:The|Our)\s+(?:[Ss]ource[- ]code|[Cc]odes?|[Cc]odebase|[Ii]mplementation|[Mm]odels?(?:\s+weights?)?|[Ww]eights?|[Cc]heckpoints?|[Dd]atasets?|[Bb]enchmarks?|(?:[Aa]udio\s+)?[Dd]emos?|[Pp]roject\s+page|[Aa]rtifacts?|[Rr]eproduction)|(?:Source[- ]code|Codes?|Codebase|Implementation|Models?(?:\s+weights?)?|Weights?|Checkpoints?|Datasets?|Benchmarks?|(?:Audio\s+)?Demos?|Project\s+page|Artifacts?|Reproduction))\b[^\n]*\b(?:is|are)\s+(?:publicly\s+|openly\s+)?(?:available|released|hosted|provided)\s+(?:at|on)\b|We\s+(?:have\s+)?(?:(?:also|publicly|openly|freely)\s+)?(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b)/gu;
+    // (e.g. `au11\n 1\n The source code is available at ...`, `interpretable11\n 1\n Code is available at ...`,
+    // `Crossfeed22\n 2\n Our code is publicly available at ...`, `AutoSQA-1k22\n 2\n The dataset can be found at ...`).
+    const midSentenceLatexMlFootnoteBoundary = /[A-Za-z.)](\d{1,2})\1[ \t]*\r?\n[ \t]*\1[ \t]*\r?\n[ \t]*(?=(?:(?:The|Our)\s+(?:[Ss]ource[- ]code|[Cc]odes?|[Cc]odebase|[Ii]mplementation|[Mm]odels?(?:\s+weights?)?|[Ww]eights?|[Cc]heckpoints?|[Dd]ata|[Dd]atasets?|[Bb]enchmarks?|(?:[Aa]udio\s+)?[Dd]emos?|[Pp]roject\s+page|[Aa]rtifacts?|[Rr]eproduction)|(?:Source[- ]code|Codes?|Codebase|Implementation|Models?(?:\s+weights?)?|Weights?|Checkpoints?|Data|Datasets?|Benchmarks?|(?:Audio\s+)?Demos?|Project\s+page|Artifacts?|Reproduction))\b[^\n]*\b(?:(?:is|are)\s+(?:publicly\s+|openly\s+)?(?:available|released|hosted|provided)|can\s+be\s+(?:publicly\s+|openly\s+)?(?:found|accessed|downloaded))\s+(?:at|on)\b|We\s+(?:have\s+)?(?:(?:also|publicly|openly|freely)\s+)?(?:release[ds]?|provide[ds]?|publish(?:ed|es)?|share[ds]?|open[- ]source[ds]?)\b)/gu;
     for (const match of before.matchAll(midSentenceLatexMlFootnoteBoundary)) {
         const absoluteBoundary = start - before.length + match.index;
         const paragraphStart = source.lastIndexOf('\n\n', absoluteBoundary);
-        const introStart = paragraphStart < 0 ? 0 : paragraphStart + 2;
-        const introText = source.slice(introStart, absoluteBoundary);
-        if (RESOURCE_NOT_RELEASED.test(introText)
-            || /\b(?:quotes?|quoted|states|stated|says?|said|writes?|wrote|reported|according\s+to|following|as\s+follows|authors?|et\s+al|documentation|announcement|this\s+sentence|excerpt|mentioned|noted|claimed|describes?|provides?|contains)\b|(?:引用|以下声明|其他作者|另一篇工作)/i.test(introText)) {
+        const fullParaStart = paragraphStart < 0 ? 0 : paragraphStart + 2;
+        const fullParaText = source.slice(fullParaStart, absoluteBoundary);
+        const prevLineBreak = source.lastIndexOf('\n', Math.max(0, absoluteBoundary - 1));
+        const localIntroText = source.slice(Math.max(fullParaStart, prevLineBreak + 1, absoluteBoundary - 260), absoluteBoundary);
+        const paraSentences = fullParaText.split(/(?<=[.!?。])\s+|\r?\n+/);
+        const hasParaResourceRetraction = paraSentences.some(sent => {
+            const s = sent.trim();
+            if (!s) return false;
+            const mentionsOwnResource = /\b(?:our|the|this)\s+(?:source[- ]code|codes?|codebase|implementation|models?|weights?|checkpoints?|datasets?|benchmarks?|repositor(?:y|ies)|repo|resources?|artifacts?|demos?)\b|\b(?:we|authors?)\b[^.!?\n]{0,60}\b(?:release[ds]?|open[- ]source(?:d)?|publish(?:ed)?)\b/i.test(s);
+            return mentionsOwnResource && (RESOURCE_NOT_RELEASED.test(s) || hasExplicitResourceRetractionPredicate(s));
+        });
+        const hasParaQuoteAttribution = /\b(?:quotes?|quoted|quotation|following\s+(?:statement|declaration|excerpt|abstract|announcement|resource)|(?:states?|stated|says?|said|writes?|wrote|noted|mentioned|reported)\s+the\s+following|(?:quotes?|quoted|states?|stated|says?|said|writes?|wrote|describes?)\s+[^.\n]{0,40}\bas\s+follows\b|(?:other|previous|prior|baseline)\s+authors?|documentation\s+contains|contains\s+this\s+sentence|this\s+(?:resource\s+)?(?:statement|declaration|paragraph|excerpt)|provides?\s+the\s+following|provided\s+this\s+paragraph|wrote\s+that|claimed\s+this)\b|(?:引用|以下声明|其他作者|另一篇工作)/i.test(fullParaText);
+        const localMentionsResource = RESOURCE_FACET_SPECS.some(([, re]) => re.test(localIntroText))
+            || /\b(?:release[ds]?|open[- ]source(?:d)?|public(?:ly)?|available|weights?|checkpoints?)\b/i.test(localIntroText);
+        if (hasParaResourceRetraction || hasParaQuoteAttribution
+            || (localMentionsResource && (RESOURCE_NOT_RELEASED.test(localIntroText) || hasExplicitResourceRetractionPredicate(localIntroText)))
+            || /\b(?:quotes?|quoted|states|stated|says?|said|writes?|wrote|reported|according\s+to|following|as\s+follows|other\s+authors?|et\s+al|documentation|announcement|this\s+sentence|excerpt|mentioned|noted|claimed|describes?|contains|provides?\s+(?:this\s+example|resources|another\s+author|other\s+authors?))\b|(?:引用|以下声明|其他作者|另一篇工作)/i.test(localIntroText)) {
             continue;
         }
         previousBoundaries.push(match.index + match[0].length - 1);
     }
-    const afterSectionOrCaptionBreak = /(?:\n(?:(?!(?:19|20)\d{2}\b)\d{1,2}(?:\.\d+)*\.?\s+[A-Z]|[A-Z]\.\d+\s+[A-Z]|(?:Abstract|ABSTRACT|Introduction|INTRODUCTION|Related\s+Work|RELATED\s+WORK|Background|BACKGROUND|Method(?:ology|s)?|METHOD(?:OLOGY|S)?|Experiments?|EXPERIMENTS?|Evaluation|EVALUATION|Results?|RESULTS?|Conclusion(?:s)?|CONCLUSION(?:S)?|References|REFERENCES|Appendix|APPENDIX|Index\s+Terms|INDEX\s+TERMS|Keywords|KEYWORDS)\b|(?:Figure|Fig\.?|Table|Tab\.?|FIGURE|TABLE)\s+\d+\s*[:.]|\d{1,3}\n(?:Figure|Fig\.?|Table|Tab\.?|\d{1,2}\s+[A-Z]|Introduction|Abstract))|\s+(?:Index\s+Terms|INDEX\s+TERMS|Keywords|KEYWORDS)\s*[—–:-])/.exec(after);
+    const afterSectionOrCaptionBreak = /(?:\n(?:(?!(?:19|20)\d{2}\b)\d{1,2}(?:\.\d+)*\.?\s+[A-Z]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.?[ \t]+(?:Introduction|Related\s+Work|Background|Method(?:ology|s)?|Approach|Experiments?|Evaluation|Results?|Discussion|Conclusion(?:s)?|References|Appendix|INTRODUCTION|RELATED\s+WORK|BACKGROUND|METHOD(?:OLOGY|S)?|EXPERIMENTS?|EVALUATION|RESULTS?|DISCUSSION|CONCLUSION(?:S)?|REFERENCES|APPENDIX)\b|[A-Z]\.\d+\s+[A-Z]|(?:Abstract|ABSTRACT|Introduction|INTRODUCTION|Related\s+Work|RELATED\s+WORK|Background|BACKGROUND|Method(?:ology|s)?|METHOD(?:OLOGY|S)?|Experiments?|EXPERIMENTS?|Evaluation|EVALUATION|Results?|RESULTS?|Conclusion(?:s)?|CONCLUSION(?:S)?|References|REFERENCES|Appendix|APPENDIX|Index\s+Terms|INDEX\s+TERMS|Keywords|KEYWORDS)\b|(?:Figure|Fig\.?|Table|Tab\.?|FIGURE|TABLE)\s+\d+\s*[:.]|\d{1,3}\n(?:Figure|Fig\.?|Table|Tab\.?|\d{1,2}\s+[A-Z]|Introduction|Abstract))|\s+(?:Index\s+Terms|INDEX\s+TERMS|Keywords|KEYWORDS)\s*[—–:-])/.exec(after);
     const nextBoundaries = [after.indexOf('. '), after.indexOf('.\n'), after.indexOf('。'), after.indexOf('！'),
         after.indexOf('？'), after.indexOf(';'), after.indexOf('；'), after.indexOf('\n\n'),
         afterSectionOrCaptionBreak ? afterSectionOrCaptionBreak.index : -1]
@@ -2209,6 +2308,50 @@ function authorAvailabilityTableMatch(source, token, quoteOnly = false) {
     return matches.length === 1 ? matches[0] : null;
 }
 
+// 成对同组织 Hugging Face 模型发布句（如 "The model weights ... are publicly released.\n Offline Model: <hf1>\n Streaming Model: <hf2>"
+// 或 "Both released models ... We name models as the Hugging Face repositories do.11\n 1\n <hf1> and <hf2>"）。
+// 仅保留包含完整发布句与两条同组织模型链接的连续原文子串，不从共同组织名或文件列表推断归属。
+function pairedModelReleaseMatch(source, token, pos) {
+    if (!token || /\r?\n/.test(token)) return null;
+    const url = normalizePaperSourceRepositoryToken(token);
+    if (!url || !/^https:\/\/huggingface\.co\/[^/]+\/[^/]+$/.test(url)
+        || !classifyRepositoryHostFacets(url)?.includes('model')) return null;
+    if (/^References[ \t]*\r?$/m.test(source.slice(0, pos))) return null;
+    const end = advanceEndPastUrlSuffix(source, pos + token.length);
+    if (hasBlockingAttributionOrQuoteContext(source, pos, end)) return null;
+    const start = Math.max(0, pos - 2400);
+    const window = source.slice(start, pos + token.length + 400);
+    const links = /https:\/\/huggingface\.co\/([\w.-]+)\/[\w.-]*[\w-](?=[ \t\r\n]|\.(?:\s|$)|$)/g;
+    const candidates = [...window.matchAll(links)];
+    const index = candidates.findIndex(m => start + m.index === pos && m[0] === token);
+    if (index < 0) return null;
+    for (const left of [index - 1, index]) {
+        const a = candidates[left], b = candidates[left + 1];
+        if (!a || !b || a[1] !== b[1] || a[0] === b[0]) continue;
+        const other = left === index ? b : a;
+        if (!classifyRepositoryHostFacets(other[0])?.includes('model')) continue;
+        const join = window.slice(a.index + a[0].length, b.index);
+        const lead = window.slice(0, a.index);
+        const labels = /(?:^|(?<=[.!?\n])\s*)(?:the |our )?model weights\b[^.!?\n]{0,180}\bare (?:publicly )?released\.\s*(offline|streaming) model:\s*$/i.exec(lead);
+        const nextLabel = /^\s*(offline|streaming) model:\s*$/i.exec(join);
+        const footnote = /\b(?:we|our) [^.!?\n]{0,120}\bmodels?\b[^.!?\n]{0,120}\.(\d{1,3})\1?\s+\1\s+$/i.exec(lead);
+        let release;
+        if (labels && nextLabel && labels[1].toLowerCase() !== nextLabel[1].toLowerCase()) release = labels;
+        if (footnote && /\bhugging\s*face\b/i.test(footnote[0]) && /\brepositories\b/i.test(footnote[0])
+            && /^\s+and\s+$/i.test(join)) {
+            release = /(?:^|(?<=[.!?\n])\s*)(?:both|the two) released models\b/i.exec(lead);
+        }
+        if (!release || (release.index === 0 && start > 0)) continue;
+        const quote = window.slice(release.index, b.index + b[0].length).trimStart();
+        if (hasNotReleasedContext(quote) || THIRD_PARTY_RESOURCE.test(quote)
+            || /\b(?:references|bibliography|third party|their|provided by)\b/i.test(quote)) continue;
+        if (hasFollowingResourceRetraction(source, end, ['model'])
+            || hasInlineTailRetraction(source, end, 'model')) continue;
+        return { quote, facets: ['model'] };
+    }
+    return null;
+}
+
 function paperSourceResourceQuote(sourceText, sourceToken) {
     const source = String(sourceText || '');
     const token = String(sourceToken || '');
@@ -2219,6 +2362,7 @@ function paperSourceResourceQuote(sourceText, sourceToken) {
         || authorProvidedCodeRepositoryQuote(source, token, start)
         || presentedLibraryRepositoryQuote(source, token, start)
         || standaloneReleaseBlockMatch(source, token, start)?.quote
+        || pairedModelReleaseMatch(source, token, start)?.quote
         || conciseAuthorResourceBadgeMatch(source, token, start)?.quote
         || authorFirstPartyDemoQuote(source, token, start)
         || paperHeaderIdentityRepositoryMatch(source, token, start)?.quote
@@ -2240,16 +2384,8 @@ function resourceClassificationIsCurrent(resource, sourceText) {
     const start = token ? findTokenWithUrlBoundary(source, token) : -1;
     if (start < 0) return true;
     if (resource.type === 'third_party') {
-        return !authorAvailabilityTableMatch(source, token)
-            && !numberedCodeDatasetReleaseCandidates(source).some(candidate => candidate.sourceToken === token)
-            && !authorAudioExamplesContext(source, token, start)
-            && !authorProvidedCodeRepositoryQuote(source, token, start)
-            && !presentedLibraryRepositoryQuote(source, token, start)
-            && !standaloneReleaseBlockMatch(source, token, start)
-            && !conciseAuthorResourceBadgeMatch(source, token, start)
-            && !authorFirstPartyDemoQuote(source, token, start)
-            && !paperHeaderIdentityRepositoryMatch(source, token, start)
-            && !paperIdentityReleaseClauseMatch(source, token, start);
+        const currentFacets = paperSourceResourceFacets(source, token);
+        return currentFacets.length === 1 && currentFacets[0] === 'third_party';
     }
     return paperSourceResourceFacets(source, token).includes(resource.type);
 }
@@ -2268,6 +2404,8 @@ function paperSourceResourceFacets(sourceText, sourceToken) {
     if (start >= 0) {
         const releaseBlock = standaloneReleaseBlockMatch(source, token, start);
         if (releaseBlock) return releaseBlock.facets;
+        const pairedModel = pairedModelReleaseMatch(source, token, start);
+        if (pairedModel) return pairedModel.facets;
         const badge = conciseAuthorResourceBadgeMatch(source, token, start);
         if (badge) return badge.facets;
         if (authorFirstPartyDemoQuote(source, token, start)) return ['demo'];
@@ -2679,7 +2817,7 @@ function compareResourceAttribution({ paperId, sourceText, sourceSha256, resourc
         pos = start + token.length;
         const line = sourceText.slice(0, start).split('\n').length;
         const lead = sourceText.slice(Math.max(0, start - 400), start);
-        const clause = lead.split(/(?:[.!?。；;]\s+|\n\n|https?:\/\/\S+\s+)/u).at(-1).trim();
+        const clause = lead.split(/(?:[.!?。；;](?:\d{1,3})?\s+(?:\d{1,3}\s+)?|\n\n|https?:\/\/\S+\s+)/u).at(-1).trim();
         const footnote = clause.match(/(?:^|\n)\s*(\d{1,3})\s*(?:\n|$)/u)?.[1] || null;
         const tail = sourceText.slice(pos, pos + 180).split(/[。；;]|\.\s|\n/)[0];
         const context = clause + ' ' + tail;

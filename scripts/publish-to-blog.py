@@ -6387,7 +6387,7 @@ def _paper_resource_badges(paper, parsed_analysis=None, api_reader=None):
             from resource_publication import artifact_status
             stages = (paper.get('analysisManifest') or {}).get('stages') or {}
             evidence = artifact_status(item, stages.get('demoLinkScan') or {})
-            if evidence in ('placeholder', 'restricted', 'not-observed'):
+            if evidence in ('placeholder', 'restricted', 'not-observed', 'unverified-host'):
                 continue
             if (stages.get('scoringAudit') or {}).get('stabilityResolution', {}).get('history') and evidence == 'unknown':
                 continue

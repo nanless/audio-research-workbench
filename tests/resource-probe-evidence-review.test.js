@@ -646,7 +646,7 @@ describe('Fix 3: GitHub Releases, README-linked HF/Zenodo probing, and JS/Python
             8
         );
 
-        // 2. Linked GATED HF weights -> restricted -> preflightPublication throws PUBLICATION_EVIDENCE_REVIEW
+        // 2. Linked GATED HF weights -> restricted -> non-blocking honest degradation: 0 credit for model (partial score 6.0 from open code only)
         const linkedGatedProbe = {
             ...baseGhProbe,
             linkedArtifactProbes: [{
@@ -659,9 +659,14 @@ describe('Fix 3: GitHub Releases, README-linked HF/Zenodo probing, and JS/Python
             }]
         };
         assert.equal(publicationFacts(modelRes, [linkedGatedProbe]).status, 'restricted');
-        assert.throws(
-            () => preflightPublication({ resources: [codeRes, modelRes], sourceTextSha256: srcHash }, srcText, [linkedGatedProbe]),
-            { code: 'PUBLICATION_EVIDENCE_REVIEW' }
+        assert.equal(
+            publicationScore('方法研究', { resources: [codeRes, modelRes], sourceTextSha256: srcHash }, srcText, [linkedGatedProbe], null, () => true).score,
+            6
+        );
+        // Restricted model alone without open code gets 0 open-source score
+        assert.equal(
+            publicationScore('方法研究', { resources: [modelRes], sourceTextSha256: srcHash }, srcText, [linkedGatedProbe], null, () => true).score,
+            0
         );
 
         // 3. Linked FAILED HF probe -> unknown -> preflightPublication throws PUBLICATION_EVIDENCE_REVIEW

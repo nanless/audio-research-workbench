@@ -5,13 +5,20 @@ const { publicationFacts } = require('../scripts/lib/resource-publication');
 const { publicationScore } = require('../scripts/lib/publication-score');
 const policy = require('../config/scoring-rubric.json').publicationPolicy;
 const hash = require('node:crypto').createHash('sha256').update('source').digest('hex');
-const item = (type, availability='available') => ({ type, originalUrl:'https://example.org/'+type, availability });
+const item = (type, availability='available') => ({
+    type,
+    originalUrl: type === 'model' ? 'https://huggingface.co/AudioLab/Model'
+        : type === 'dataset' ? 'https://huggingface.co/datasets/AudioLab/Data'
+        : type === 'code' ? 'https://github.com/AudioLab/Code'
+        : 'https://example.org/' + type,
+    availability
+});
 const probe = r => ({url:r.originalUrl, ok:true, hasCodeFiles:r.type==='code',
     hasDatasetFiles:r.type==='dataset',hasWeightFiles:r.type==='model'});
 function decide(resources, type='方法研究', promise=null, probes=resources.map(probe)) {
     return publicationScore(type, {resources,sourceTextSha256:hash}, 'source', probes,promise,()=>true);
 }
-test('按资源状态裁决，承诺、试听与占位不能互换',()=>{
+test('按资源状态裁决，承诺、试听、受控、未支持主机与占位不能互换',()=>{
     assert.equal(decide([item('demo')]).score,1.5);
     for (const type of ['third_party','reproduction']) assert.equal(decide([item(type)]).score,0);
     assert.equal(decide([item('demo','unavailable')]).score,0);
@@ -19,9 +26,29 @@ test('按资源状态裁决，承诺、试听与占位不能互换',()=>{
     const empty=[{...probe(item('code')),hasCodeFiles:false,placeholderSuspected:true}];
     assert.equal(decide([item('code')],'方法研究',null,empty).score,0);
     assert.equal(decide([item('code')],'方法研究',{},empty).score,3);
-    for (const probes of [[],[{...empty[0],treeTruncated:true}], [{...probe(item('code')),gated:true}]])
+    // Supported host with missing probe or truncated tree still fails closed with PUBLICATION_EVIDENCE_REVIEW
+    for (const probes of [[],[{...empty[0],treeTruncated:true}],[{...probe(item('code')),ok:false}]])
         assert.throws(()=>decide([item('code')],'方法研究',null,probes),{code:'PUBLICATION_EVIDENCE_REVIEW'});
+    assert.throws(()=>decide([item('code','temporarily_unreachable')],'方法研究',null,[]),{code:'PUBLICATION_EVIDENCE_REVIEW'});
     assert.equal(publicationFacts(item('code'), [probe(item('model'))]).status,'unknown');
+    // Restricted (gated) repo degrades honestly without crashing: 0 open-source score credit
+    const gatedRes = decide([item('code')],'方法研究',null,[{...probe(item('code')),gated:true}]);
+    assert.equal(gatedRes.score,0);
+    assert.match(gatedRes.reason,/受控访问/);
+    assert.equal(decide([item('code')],'方法研究',{},[{...probe(item('code')),gated:true}]).score,3);
+    // Unsupported external host (e.g. github.io / modelscope / anonymous.4open.science / HF collections) degrades honestly: 0 credit
+    for (const url of [
+        'https://yuxinokk.github.io/MIME',
+        'https://anonymous.4open.science/r/vibrics-523B/',
+        'https://modelscope.cn/models/Org/Model',
+        'https://huggingface.co/collections/org/suite'
+    ]) {
+        const res = { type: 'code', originalUrl: url, availability: 'available' };
+        assert.equal(publicationFacts(res, []).status, 'unverified-host');
+        const out = decide([res], '方法研究', null, []);
+        assert.equal(out.score, 0);
+        assert.match(out.reason, /暂不支持文件级核验/);
+    }
 });
 test('七类核心集合和文档证据决定档位，数据集不代替评测代码',()=>{
     assert.equal(decide([item('dataset')],'数据集与基准').score,6);

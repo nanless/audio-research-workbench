@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const probe = require('../scripts/lib/public-resource-probe');
 const { publicationFacts } = require('../scripts/lib/resource-publication');
-const { preflightPublication } = require('../scripts/lib/publication-score');
+const { preflightPublication, publicationScore } = require('../scripts/lib/publication-score');
 
 const first = 'https://huggingface.co/Lab/Small-ASR-CTC';
 const second = 'https://huggingface.co/Lab/Small-ASR-RNNT';
@@ -64,10 +64,14 @@ test('NeMo 包按完整后缀识别。受控仓库即使有权重也不能认作
         assert.deepEqual(result.weightExtensions,['.nemo']);
         assert.match(probe.formatArtifactProbeEvidenceBlock([result]), /检出\(\.nemo\)/);
         assert.equal(publicationFacts(item,[result]).status,gated ? 'restricted' : 'files-observed');
-        if (gated) assert.throws(() => preflightPublication({sourceTextSha256:hash('x'),resources:[item]},
-            'x',[result]),{code:'PUBLICATION_EVIDENCE_REVIEW'});
+        if (gated) {
+            const scored = publicationScore('方法研究', {sourceTextSha256:hash('x'),resources:[item]}, 'x', [result], null, () => true);
+            assert.equal(scored.score, 0);
+            assert.match(scored.reason, /受控访问/);
+        }
     }
     const negative = await inspect(false,['README.nemo.md','model.nemo.txt','nemo','nemo/config.json']);
     assert.equal(negative.hasWeightFiles,false);
-    assert.equal(publicationFacts(item,[negative]).status,'unknown');
+    assert.equal(publicationFacts(item,[negative]).status,'not-observed');
+    assert.equal(publicationScore('方法研究', {sourceTextSha256:hash('x'),resources:[item]}, 'x', [negative], null, () => true).score, 0);
 });

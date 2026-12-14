@@ -1305,7 +1305,7 @@ async function probeHuggingFaceSpaceStatus(spaceUrl, options = {}) {
 const ARTIFACT_SPDX_LICENSE_RE = /^[A-Za-z0-9.+-]{1,64}$/;
 const ARTIFACT_WEIGHT_FILE_RE = /\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf|nemo)$/i;
 const ARTIFACT_CODE_FILE_RE = /(?:^|\/)(?:Makefile|CMakeLists\.txt|Dockerfile)$|\.(?:py|ipynb|cpp|cc|c|cu|h|hpp|hxx|m|jl|java|r|swift|kt|scala|lua|rs|go|ts|js|sh|yaml|yml|toml)$/i;
-const ARTIFACT_DATASET_FILE_RE = /\.(?:wav|flac|mp3|ogg|opus|m4a|parquet|jsonl|csv|tsv|tar|gz|tgz|zip|7z|hdf5|h5|arrow|npy|npz|scp|ark)$/i;
+const ARTIFACT_DATASET_FILE_RE = /\.(?:wav|flac|mp3|ogg|opus|m4a|aac|aiff|aif|wma|mp4|mkv|webm|avi|mov|m4v|parquet|jsonl|csv|tsv|tar|gz|tgz|zip|7z|hdf5|h5|arrow|npy|npz|scp|ark)$/i;
 const ARTIFACT_URL_UNSAFE_CHARS_RE = /[\\\s\u0000-\u001f\u007f]/;
 const ALLOWED_ARTIFACT_PLATFORMS = new Set(['github', 'huggingface', 'zenodo']);
 const ALLOWED_HF_RESOURCE_KINDS = new Set(['model', 'dataset']);
@@ -1316,6 +1316,8 @@ const ARTIFACT_PROBE_TIMEOUT_MS = 10000;
 const ARTIFACT_PROBE_MAX_BYTES = 256 * 1024;
 const ARTIFACT_PROBE_MAX_BYTES_HARD_CAP = 4 * 1024 * 1024;
 const GITHUB_TREE_PROBE_MAX_BYTES = 4 * 1024 * 1024;
+const HF_METADATA_PROBE_MAX_BYTES = 4 * 1024 * 1024;
+const ZENODO_METADATA_PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const GITHUB_HTML_PROBE_MAX_BYTES = 1024 * 1024;
 const MAX_GITHUB_SUBDIR_PROBES = 6;
 const MAX_GITHUB_HTML_SUBDIR_PROBES = 4;
@@ -1427,12 +1429,23 @@ function parseValidGitHubRepoUrl(rawUrl) {
             || RESERVED_REPO_OWNERS.has(owner.toLowerCase())) {
             return null;
         }
+        let treeRef = '';
+        let subpath = '';
+        if (segments.length >= 5 && segments[2].toLowerCase() === 'tree') {
+            const candidateRef = segments[3];
+            const subSegments = segments.slice(4);
+            if (isSafeRepoPathSegment(candidateRef) && subSegments.every(isSafeRepoPathSegment)) {
+                treeRef = candidateRef;
+                subpath = subSegments.join('/');
+            }
+        }
         return {
             owner,
             repo,
             repoId: `${owner}/${repo}`,
             canonicalUrl: `https://github.com/${owner}/${repo}`,
-            normalizedHref: parsed.href
+            normalizedHref: parsed.href,
+            ...(treeRef && subpath ? { treeRef, subpath } : {})
         };
     } catch (_) {
         return null;
@@ -1526,6 +1539,17 @@ function parseValidZenodoRecordUrl(rawUrl) {
     } catch (_) {
         return null;
     }
+}
+
+function isSupportedArtifactProbeUrl(rawUrl) {
+    const raw = String(rawUrl || '').trim();
+    if (!raw) return false;
+    const upgraded = raw.replace(/^http:\/\//i, 'https://');
+    return Boolean(
+        parseValidGitHubRepoUrl(upgraded)
+        || parseValidHuggingFaceResourceUrl(upgraded)
+        || parseValidZenodoRecordUrl(upgraded)
+    );
 }
 
 function normalizeArtifactProbeUrl(rawUrl) {
@@ -2106,8 +2130,13 @@ async function probeGitHubReadmeLinkedArtifacts(parsed, defaultBranch, requested
     if (!parsed?.owner || !parsed?.repo) {
         return { readmeLinkedChecked: false, linkedArtifactProbes: [] };
     }
-    const branchCandidates = [...new Set([defaultBranch, 'main', 'master'].filter(Boolean))];
-    const fileCandidates = ['README.md', 'readme.md'];
+    const branchCandidates = [...new Set([parsed.treeRef, defaultBranch, 'main', 'master'].filter(Boolean))];
+    const encodedSubpath = parsed.subpath
+        ? parsed.subpath.split('/').map(encodeURIComponent).join('/')
+        : '';
+    const fileCandidates = encodedSubpath
+        ? [`${encodedSubpath}/README.md`, `${encodedSubpath}/readme.md`, 'README.md', 'readme.md']
+        : ['README.md', 'readme.md'];
     const rawConfig = {
         allowedHosts: new Set(['raw.githubusercontent.com']),
         allowedPathPrefixes: [`/${parsed.owner}/${parsed.repo}/`],
@@ -2307,6 +2336,63 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
             needRootFallback = true;
         }
 
+        // Monorepo subdirectory URL (e.g. github.com/org/repo/tree/main/SubProject):
+        // when the whole-repo recursive tree is truncated, inspect the linked subdirectory directly.
+        if (treeTruncated && parsed.subpath && !treeRateLimited) {
+            const subRef = parsed.treeRef || defaultBranch;
+            const encodedSubRef = encodeURIComponent(subRef);
+            const encodedSubpath = parsed.subpath.split('/').map(encodeURIComponent).join('/');
+            const subRootUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/contents/${encodedSubpath}?ref=${encodedSubRef}`;
+            const subRootRes = await fetchHostLockedJsonApi(subRootUrl, apiConfig, options);
+            if (subRootRes.rateLimited) {
+                treeRateLimited = true;
+            } else if (subRootRes.ok && Array.isArray(subRootRes.json)) {
+                const subRootFiles = subRootRes.json
+                    .filter(entry => entry && entry.type === 'file')
+                    .map(entry => String(entry.path || entry.name || ''));
+                const subRootDirs = subRootRes.json
+                    .filter(entry => entry && entry.type === 'dir')
+                    .map(entry => String(entry.path || '').trim())
+                    .filter(Boolean);
+                let subSignals = collectArtifactFileSignals(subRootFiles);
+                let subUnvisited = subRootRes.json.length >= 1000;
+                if (subRootDirs.length > MAX_GITHUB_SUBDIR_PROBES) {
+                    subUnvisited = true;
+                }
+                for (const dirPath of subRootDirs.slice(0, MAX_GITHUB_SUBDIR_PROBES)) {
+                    const encodedDir = dirPath.split('/').map(encodeURIComponent).join('/');
+                    const childRes = await fetchHostLockedJsonApi(
+                        `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/contents/${encodedDir}?ref=${encodedSubRef}`,
+                        apiConfig,
+                        options
+                    );
+                    if (childRes.rateLimited) {
+                        treeRateLimited = true;
+                        subUnvisited = true;
+                        break;
+                    }
+                    if (!childRes.ok || !Array.isArray(childRes.json)) {
+                        subUnvisited = true;
+                        continue;
+                    }
+                    if (childRes.json.length >= 1000 || childRes.json.some(entry => entry && entry.type === 'dir')) {
+                        subUnvisited = true;
+                    }
+                    const childFiles = childRes.json
+                        .filter(entry => entry && entry.type === 'file')
+                        .map(entry => String(entry.path || entry.name || ''));
+                    subSignals = mergeArtifactSignals(subSignals, collectArtifactFileSignals(childFiles), { additiveCount: true });
+                }
+                signals = mergeArtifactSignals(signals, subSignals);
+                if (!subUnvisited && !treeRateLimited) {
+                    treeTruncated = false;
+                    fileListingStatus = 'complete';
+                    needRootFallback = false;
+                    placeholderSuspected = !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles;
+                }
+            }
+        }
+
         if (needRootFallback) {
             const contentsUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/contents`;
             const contentsRes = await fetchHostLockedJsonApi(contentsUrl, apiConfig, options);
@@ -2447,7 +2533,8 @@ async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
     }
     const res = await fetchHostLockedJsonApi(parsed.apiUrl, {
         allowedHosts: new Set(['huggingface.co', 'www.huggingface.co']),
-        allowedPathPrefixes: [parsed.allowedPathPrefix]
+        allowedPathPrefixes: [parsed.allowedPathPrefix],
+        maxBytes: HF_METADATA_PROBE_MAX_BYTES
     }, options);
     if (!res.ok) {
         return {
@@ -2544,7 +2631,8 @@ async function probeZenodoRecordMetadata(zenodoUrl, options = {}) {
     }
     const res = await fetchHostLockedJsonApi(parsed.apiUrl, {
         allowedHosts: new Set(['zenodo.org', 'www.zenodo.org']),
-        allowedPathPrefixes: ['/api/records/']
+        allowedPathPrefixes: ['/api/records/'],
+        maxBytes: ZENODO_METADATA_PROBE_MAX_BYTES
     }, options);
     if (!res.ok) {
         return {
@@ -2742,6 +2830,9 @@ async function supplementMissingArtifactProbes(verifiedReaderResources, existing
             return true;
         }
         if (existing.platform === 'github') {
+            if (existing.treeTruncated === true && Boolean(parseValidGitHubRepoUrl(entry.url)?.subpath)) {
+                return true;
+            }
             const missingModel = entry.requestedTypes.has('model') && existing.hasWeightFiles !== true;
             const missingDataset = entry.requestedTypes.has('dataset') && existing.hasDatasetFiles !== true;
             if ((missingModel || missingDataset) && existing.readmeLinkedChecked !== true) {
@@ -5046,6 +5137,7 @@ module.exports = {
     parseValidGitHubRepoUrl,
     parseValidHuggingFaceResourceUrl,
     parseValidZenodoRecordUrl,
+    isSupportedArtifactProbeUrl,
     isBoundedSourceTokenAt,
     normalizeArtifactProbeUrl,
     extractArtifactProbeCandidateUrls,

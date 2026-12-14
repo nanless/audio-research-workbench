@@ -18,7 +18,7 @@ def _load_publish_to_blog():
 
 class PublicationTests(unittest.TestCase):
     def test_does_not_promote_a_page_to_a_release(self):
-        r = {"type": "code", "originalUrl": "https://example.org/repo", "availability": "available"}
+        r = {"type": "code", "originalUrl": "https://github.com/AudioLab/Repo", "availability": "available"}
         probe = {"url": r["originalUrl"], "ok": True, "placeholderSuspected": True}
         for changes, expected in [({}, "placeholder"), ({"treeTruncated": True}, "unknown"),
                                   ({"fileListingStatus": "html_fallback"}, "unknown"),
@@ -26,9 +26,29 @@ class PublicationTests(unittest.TestCase):
                                   ({"fileListingStatus": "rate_limited"}, "unknown"),
                                   ({"fileListingStatus": "failed"}, "unknown"),
                                   ({"hasCodeFiles": True}, "files-observed"),
-                                  ({"url": "https://example.org/other"}, "unknown"),
+                                  ({"url": "https://github.com/AudioLab/Other"}, "unknown"),
                                   ({"gated": True}, "restricted")]:
             self.assertEqual(artifact_status(r, {"artifactProbes": [{**probe, **changes}]}), expected)
+        # Unsupported external hosts degrade honestly to unverified-host instead of unknown
+        for url in (
+            "https://yuxinokk.github.io/MIME",
+            "https://anonymous.4open.science/r/vibrics-523B/",
+            "https://modelscope.cn/models/HikariDawn/CodecOPSD-H3-Ref2VA",
+            "https://huggingface.co/collections/tencent/wemm-video",
+            "https://example.org/repo",
+        ):
+            self.assertEqual(
+                artifact_status({"type": "code", "originalUrl": url, "availability": "available"}, {"artifactProbes": []}),
+                "unverified-host",
+            )
+        # Completely inspected HF/Zenodo probe with no matching artifact files -> not-observed
+        self.assertEqual(
+            artifact_status(
+                {"type": "dataset", "originalUrl": "https://huggingface.co/datasets/Org/EmptyData", "availability": "available"},
+                {"artifactProbes": [{"platform": "huggingface", "resourceKind": "dataset", "canonicalUrl": "https://huggingface.co/datasets/Org/EmptyData", "ok": True, "hasDatasetFiles": False}]},
+            ),
+            "not-observed",
+        )
 
     def test_canonical_url_matching_parity(self):
         cases = [
@@ -175,6 +195,37 @@ class PublicationTests(unittest.TestCase):
         badges_linked = pub._paper_resource_badges(base_paper)
         self.assertEqual(badges_linked["hasModelOrData"], True)
         self.assertEqual(badges_linked["text"], "💻 🤗")
+
+        # Restricted and unverified-host resources MUST NOT receive 💻 or 🤗 badges
+        restricted_and_unverified_paper = {
+            "parsed": {},
+            "apiReaderResources": {
+                "resources": [
+                    {"type": "dataset", "originalUrl": "https://huggingface.co/datasets/SCLBD/Mega-MMDF", "availability": "available"},
+                    {"type": "code", "originalUrl": "https://yuxinokk.github.io/MIME", "availability": "available"},
+                    {"type": "model", "originalUrl": "https://huggingface.co/collections/tencent/wemm-video", "availability": "available"},
+                    {"type": "code", "originalUrl": "https://anonymous.4open.science/r/vibrics-523B/", "availability": "available"},
+                ]
+            },
+            "analysisManifest": {
+                "stages": {
+                    "demoLinkScan": {
+                        "artifactProbes": [{
+                            "platform": "huggingface",
+                            "resourceKind": "dataset",
+                            "canonicalUrl": "https://huggingface.co/datasets/SCLBD/Mega-MMDF",
+                            "ok": True,
+                            "gated": True,
+                            "hasDatasetFiles": True,
+                        }]
+                    }
+                }
+            },
+        }
+        badges_none = pub._paper_resource_badges(restricted_and_unverified_paper)
+        self.assertEqual(badges_none["hasCode"], False)
+        self.assertEqual(badges_none["hasModelOrData"], False)
+        self.assertEqual(badges_none["text"], "-")
 
         # .nemo weight extension is displayed in rendered resource section
         nemo_resources = [{
