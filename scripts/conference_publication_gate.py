@@ -1429,7 +1429,8 @@ def inspect_html(markdown, rendered, image_records, image_base, *, require_title
     def _katex_healed_formula(raw_formula):
         healed = raw_formula
         for src, dst in (
-            ('∥', r'\parallel'), ('′', "'"), ('µ', r'\mu'), ('∆', r'\Delta'),
+            ('∥', r'\parallel'), ('‖', r'\|'), ('′', "'"), ('’', "'"), ('，', ','),
+            ('µ', r'\mu'), ('∆', r'\Delta'),
             ('∅', r'\emptyset'), ('⊤', r'\top'), ('⋆', r'\star'), ('√', r'\surd'), ('–', '-'),
         ):
             healed = healed.replace(src, dst)

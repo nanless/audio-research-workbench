@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
-from conference_publication_gate import Page  # noqa: E402
+from conference_publication_gate import Page, inspect_html  # noqa: E402
 from markdown_hugo_gate import math_and_emphasis_issues  # noqa: E402
 
 
@@ -47,6 +47,60 @@ class ConferencePublicationGateStartEndTagTest(unittest.TestCase):
         body_html = ''.join(page.body_html)
         issues = math_and_emphasis_issues(body_html, 'HTML', rendered_html=True)
         self.assertTrue(any('$' in msg for msg in issues), f'Expected bare $ issue, got: {issues}')
+
+    def test_katex_healed_unicode_norm_apostrophe_and_fullwidth_comma_pass(self):
+        # Regression test matching audio-research-portal render_katex_formula.html:
+        # Unicode U+2016 (‖ -> \|), U+2019 (’ -> '), and U+FF0C (， -> ,) healed
+        # during KaTeX SSR error fallback must match source inline formulas.
+        md = (
+            '---\n'
+            'title: "Test"\n'
+            'date: 2026-12-14\n'
+            '---\n\n'
+            r'距离 \(‖VAD_{r}−VAD_{target}‖\)、隐状态 \(h’_t\) 与相似度 \(sim(f_{c}(x)，y_{x})≥τ\)。'
+            '\n'
+        )
+        html_doc = (
+            '<!doctype html><html><head><title>Test</title>'
+            '<link rel="canonical" href="https://example.com/posts/test/"/>'
+            '<link rel="stylesheet" href="https://example.com/css/katex.min.css"/></head><body>'
+            '<h1>Test</h1>'
+            '<div class="post-content"><p>'
+            '距离 <span class="katex"><span class="katex-mathml"><math>'
+            r'<semantics><annotation encoding="application/x-tex">\| VAD_{r}−VAD_{target} \|</annotation></semantics>'
+            '</math></span><span class="katex-html">x</span></span>、'
+            '隐状态 <span class="katex"><span class="katex-mathml"><math>'
+            '<semantics><annotation encoding="application/x-tex">h\'_t</annotation></semantics>'
+            '</math></span><span class="katex-html">x</span></span> 与'
+            '相似度 <span class="katex"><span class="katex-mathml"><math>'
+            r'<semantics><annotation encoding="application/x-tex">sim(f_{c}(x), y_{x})≥τ</annotation></semantics>'
+            '</math></span><span class="katex-html">x</span></span>。'
+            '</p></div></body></html>'
+        )
+        inspect_html(md, html_doc, [], 'https://example.com/images')
+
+    def test_katex_mutated_formula_still_fails(self):
+        md = (
+            '---\n'
+            'title: "Test"\n'
+            'date: 2026-12-14\n'
+            '---\n\n'
+            r'距离 \(‖VAD_{r}−VAD_{target}‖\)。'
+            '\n'
+        )
+        html_doc = (
+            '<!doctype html><html><head><title>Test</title>'
+            '<link rel="canonical" href="https://example.com/posts/test/"/>'
+            '<link rel="stylesheet" href="https://example.com/css/katex.min.css"/></head><body>'
+            '<h1>Test</h1>'
+            '<div class="post-content"><p>'
+            '距离 <span class="katex"><span class="katex-mathml"><math>'
+            r'<semantics><annotation encoding="application/x-tex">\| OTHER \|</annotation></semantics>'
+            '</math></span></span>。'
+            '</p></div></body></html>'
+        )
+        with self.assertRaisesRegex(ValueError, 'HTML 公式内容丢失/被 Markdown 改写'):
+            inspect_html(md, html_doc, [], 'https://example.com/images')
 
 
 if __name__ == '__main__':
