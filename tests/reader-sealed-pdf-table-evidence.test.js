@@ -17,6 +17,29 @@ test('新PDF证据在真实来源作用域外不可伪造或泄漏', () => {
     assert.throws(() => fresh.assertSealedFourFileArxivRoot('/tmp/untrusted/sources'), /current daily/);
 });
 
+test('PDF-only 四文件封存来源不安装 HTML 表格精确坐标作用域，查询 evidence 返回 null 且不抛错', () => {
+    const fresh = require('../scripts/lib/fresh-analysis-context');
+    const origScope = fresh.isSealedFourFileArxivScope;
+    const origResolve = fresh.resolveActiveSealedFourFileArxivBundle;
+    const fakeTable = { ordinal: 1, sourceDomSha256: 'b'.repeat(64) };
+    const fakeArtifacts = { sourceKind: 'pdf_text', tables: [fakeTable] };
+    fresh.isSealedFourFileArxivScope = () => true;
+    fresh.resolveActiveSealedFourFileArxivBundle = () => ({
+        source: { source: 'pdf', structuredArtifacts: fakeArtifacts },
+        expectation: { rootDir: '/tmp/unused', arxivId: '2612.17710', generation: 1 }
+    });
+    try {
+        const result = pdf.withArtifacts(fakeArtifacts, '2612.17710', () => ({
+            ev: pdf.evidence(fakeTable),
+            cell: pdf.displayCell(fakeTable, 0, 0)
+        }));
+        assert.deepEqual(result, { ev: null, cell: null });
+    } finally {
+        fresh.isSealedFourFileArxivScope = origScope;
+        fresh.resolveActiveSealedFourFileArxivBundle = origResolve;
+    }
+});
+
 test('真实四封存来源的四个完整表精确重放，错SHA/删数/变格/跨作用域拒绝', { skip: !actualRoot }, async () => {
     const daily = require('../scripts/lib/daily-fresh-source-plan');
     const fresh = require('../scripts/lib/fresh-analysis-context');

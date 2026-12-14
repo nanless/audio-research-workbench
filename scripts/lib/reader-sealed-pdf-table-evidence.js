@@ -99,7 +99,7 @@ function withArtifacts(artifacts, paperId, callback) {
     const fresh = require('./fresh-analysis-context');
     if (!fresh.isSealedFourFileArxivScope()) return callback();
     const bundle = fresh.resolveActiveSealedFourFileArxivBundle(paperId);
-    if (!bundle) return callback();
+    if (!bundle || bundle.source?.source !== 'html') return callback();
     if (!isDeepStrictEqual(bundle.source.structuredArtifacts, artifacts)) throw new Error('PDF grid artifacts differ from the current sealed source');
     const current = scope.getStore();
     const representation = proofFormat.header(FAMILY);

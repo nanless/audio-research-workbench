@@ -158,8 +158,9 @@ function mergeSectionByTitle(analysis, title, newContent) {
     if (range) {
         const eol = analysis.slice(range.start, range.contentStart).endsWith('\r\n') ? '\r\n' : '\n';
         const leader = analysis[range.contentStart - 1] === '\n' ? '' : eol;
+        const leadingBlank = leader === '' && cleanContent ? (range.raw.match(/^(?:[ \t]*\r?\n)+/)?.[0] || '') : '';
         const separator = range.raw.match(/(?:\r?\n[ \t]*)+$/)?.[0] || (range.end < analysis.length ? eol + eol : '');
-        return analysis.slice(0, range.contentStart) + leader + cleanContent + separator + analysis.slice(range.end);
+        return analysis.slice(0, range.contentStart) + leader + leadingBlank + cleanContent + separator + analysis.slice(range.end);
     }
     if (normalizeAnalysisSectionTitle(title) === PAPER_EVALUATION_TITLE) {
         const bounds = findSectionBounds(analysis, title);

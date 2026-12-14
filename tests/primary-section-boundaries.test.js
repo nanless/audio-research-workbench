@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { sectionRanges, changedProtectedSections, extractAnalysisSection } = require('../scripts/lib/analysis-section-titles');
 const { mergeSectionByTitle, extractSectionByTitle } = require('../scripts/lib/public-resource-probe');
 const { parseAnalysis } = require('../scripts/utils');
-const { emptyAnalysisSections, REQUIRED_ANALYSIS_SECTIONS: titles, validateTopLevelSectionContract } = require('../scripts/analysis-contract');
+const { emptyAnalysisSections, REQUIRED_ANALYSIS_SECTIONS: titles, validateTopLevelSectionContract, hashAnalysisWithMaskedCoreSummary } = require('../scripts/analysis-contract');
 const { validAnalysisText } = require('./valid-analysis-fixture');
 const clean = validAnalysisText().replace('## 毒舌点评', '## 论文评价');
 
@@ -35,4 +35,17 @@ test('table repair may not silently rewrite an unrelated chapter', () => {
     const t = mergeSectionByTitle(clean,'实验结果','正确结果。');
     assert.deepEqual(changedProtectedSections(clean,t,['实验表格: 列数'],titles),[]);
     assert.deepEqual(changedProtectedSections(clean,mergeSectionByTitle(t,'细节详述','新增设备。'),['实验表格: 列数'],titles),['细节详述']);
+});
+
+test('mergeSectionByTitle preserves leading blank line after ## 核心摘要 so masked structure hash stays invariant', () => {
+    const withBlank = clean.replace('## 核心摘要\n', '## 核心摘要\n\n');
+    const merged = mergeSectionByTitle(withBlank, '核心摘要', '**问题与瓶颈：** 更新后的核心摘要正文。');
+    assert.match(merged, /## 核心摘要\n\n\*\*问题与瓶颈：\*\* 更新后的核心摘要正文。/);
+    assert.equal(hashAnalysisWithMaskedCoreSummary(merged), hashAnalysisWithMaskedCoreSummary(withBlank));
+    // 无前导空行时不凭空插入空行，保持单换行原样。
+    const mergedNoBlank = mergeSectionByTitle(clean, '核心摘要', '**问题与瓶颈：** 单换行核心摘要。');
+    assert.match(mergedNoBlank, /## 核心摘要\n\*\*问题与瓶颈：\*\* 单换行核心摘要。/);
+    assert.equal(hashAnalysisWithMaskedCoreSummary(mergedNoBlank), hashAnalysisWithMaskedCoreSummary(clean));
+    // 空内容仍按空节处理。
+    assert.deepEqual(emptyAnalysisSections(mergeSectionByTitle(withBlank, '核心摘要', '')), ['核心摘要']);
 });
