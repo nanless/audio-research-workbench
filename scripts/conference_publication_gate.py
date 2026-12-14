@@ -1434,6 +1434,7 @@ def inspect_html(markdown, rendered, image_records, image_base, *, require_title
             ('∅', r'\emptyset'), ('⊤', r'\top'), ('⋆', r'\star'), ('√', r'\surd'), ('–', '-'),
         ):
             healed = healed.replace(src, dst)
+        healed = re.sub(r'(\d)%', r'\1\\%', healed)
         healed = re.sub(r'([\u4e00-\u9fff]+)', r'\\text{\1}', healed)
         # PDF 文本层会把重音放在基字母之后（如 ``sˆint``），Hugo 展示侧会按
         # TeX 重音命令把它重排；比较渲染结果时用同一规则还原，避免把可渲染
