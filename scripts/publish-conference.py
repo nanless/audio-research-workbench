@@ -52,6 +52,35 @@ AGGREGATE_ROOT = RUNTIME / 'conference-aggregates'
 PUBLICATION_ROOT = RUNTIME / 'conference-publications'
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
 SHA_RE = re.compile(r'^[0-9a-f]{64}$')
+VERSIONED_ARXIV_PDF_URL_RE = re.compile(r'^https://arxiv\.org/pdf/\d{4}\.\d{4,5}v[1-9]\d*\.pdf$')
+
+
+def is_versioned_arxiv_pdf_url(value):
+    return isinstance(value, str) and bool(VERSIONED_ARXIV_PDF_URL_RE.fullmatch(value))
+
+
+def _is_arxiv_hostname(url):
+    try:
+        hostname = (urlsplit(str(url or '')).hostname or '').lower()
+    except ValueError:
+        return False
+    return hostname == 'arxiv.org' or hostname.endswith('.arxiv.org')
+
+
+def _strip_bound_versioned_arxiv_pdf_urls(text, bound_pdf_urls, *, allow_page_fragment=False):
+    residual = str(text or '')
+    for url in bound_pdf_urls:
+        if not is_versioned_arxiv_pdf_url(url):
+            continue
+        pattern = re.escape(url)
+        if allow_page_fragment:
+            pattern += r'(?:#page=[1-9]\d*)?'
+        residual = re.sub(
+            rf'(^|[\s("\'\[<]){pattern}(?=$|[\s)"\'\]>])',
+            r'\1',
+            residual,
+        )
+    return residual
 
 
 from git_publication_primitives import (
@@ -1040,6 +1069,7 @@ def process_bundle(conference_id, process_id):
     image_files = []
     seen_targets = set()
     seen_image_targets = set()
+    verified_arxiv_pdf_urls = set()
     for paper_id, item in sorted(items.items()):
         proof = item.get('pageProof')
         if not isinstance(proof, dict):
@@ -1064,11 +1094,28 @@ def process_bundle(conference_id, process_id):
         _validate_paper_tag_format(manifest)
         text = page_bytes.decode('utf-8')
         validate_staged_authors(manifest, text, author_proofs[paper_id])
+        publication = manifest.get('publication')
+        record_url = publication.get('recordUrl') if isinstance(publication, dict) else None
+        pdf_url = publication.get('pdfUrl') if isinstance(publication, dict) else None
+        if _is_arxiv_hostname(record_url):
+            raise ConferencePublicationError(f'论文页面 recordUrl 不得为 arXiv 主机: {paper_id}')
+        if _is_arxiv_hostname(pdf_url) and not is_versioned_arxiv_pdf_url(pdf_url):
+            raise ConferencePublicationError(f'论文页面 pdfUrl 必须为严格带版本号的 arXiv PDF URL: {paper_id}')
+        if record_url and pdf_url and record_url == pdf_url:
+            raise ConferencePublicationError(f'论文页面 recordUrl 与 pdfUrl 不得相同: {paper_id}')
+        record_fm_match = re.search(r'^paper_digest_conference_record_url:\s*(.+)$', text, re.MULTILINE)
+        if record_fm_match and _is_arxiv_hostname(record_fm_match.group(1).strip().strip('"\'')):
+            raise ConferencePublicationError(f'论文页面 frontmatter recordUrl 不得为 arXiv 主机: {paper_id}')
+        bound_arxiv_pdf_url = pdf_url if is_versioned_arxiv_pdf_url(pdf_url) else None
+        if bound_arxiv_pdf_url:
+            verified_arxiv_pdf_urls.add(bound_arxiv_pdf_url)
+        residual_text = _strip_bound_versioned_arxiv_pdf_urls(
+            text, [bound_arxiv_pdf_url] if bound_arxiv_pdf_url else [], allow_page_fragment=True)
         required = [f'paper_digest_paper_id: "{paper_id}"',
                     'paper_digest_source_kind: conference',
                     f'paper_digest_conference_id: "{conference_id}"']
         if not text.startswith('---\n') or any(marker not in text for marker in required) \
-                or 'paper_digest_arxiv_id' in text or 'arxiv.org' in text.lower():
+                or 'paper_digest_arxiv_id' in text or 'arxiv.org' in residual_text.lower():
             raise ConferencePublicationError(f'论文页面身份或 arXiv 隔离门禁失败: {paper_id}')
         if page_path in seen_targets or page_path == aggregate_target:
             raise ConferencePublicationError(f'会议目标路径重复: {page_path}')
@@ -1139,10 +1186,12 @@ def process_bundle(conference_id, process_id):
             )
 
     aggregate_text = aggregate_bytes.decode('utf-8')
+    residual_aggregate_text = _strip_bound_versioned_arxiv_pdf_urls(
+        aggregate_text, sorted(verified_arxiv_pdf_urls), allow_page_fragment=False)
     if not aggregate_text.startswith('---\n') \
             or 'paper_digest_page_type: index' not in aggregate_text \
             or f'conference-{conference_id}' not in aggregate_text \
-            or 'paper_digest_arxiv_id' in aggregate_text or 'arxiv.org' in aggregate_text.lower():
+            or 'paper_digest_arxiv_id' in aggregate_text or 'arxiv.org' in residual_aggregate_text.lower():
         raise ConferencePublicationError('会议汇总页面身份或 arXiv 隔离门禁失败')
     files.append({'kind': 'aggregate', 'paperId': None, 'path': aggregate_target,
                   'sourcePath': str(aggregate_md),

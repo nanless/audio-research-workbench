@@ -48,6 +48,7 @@ CONFERENCE_IMAGE_BASE_URL = os.environ.get(
 ).rstrip('/')
 ARXIV_URL_PATTERN = r'https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/[^\s<>)]+'
 ARXIV_URL_RE = re.compile(ARXIV_URL_PATTERN, re.IGNORECASE)
+VERSIONED_ARXIV_PDF_URL_RE = re.compile(r'^https://arxiv\.org/pdf/\d{4}\.\d{4,5}v[1-9]\d*\.pdf$')
 REPOSITORY_HOSTS = {'github.com', 'gitlab.com', 'huggingface.co', 'modelscope.cn'}
 REQUIRED_ANALYSIS_SECTIONS = (
     '评分', '机器摘要', '标签', '作者与机构', '论文评价', '核心摘要', '方法概述和架构',
@@ -76,7 +77,11 @@ def reader_record_sha(value, label):
     return stable_sha(value)
 
 
-def public_https(value, label, *, conference_only=False):
+def is_versioned_arxiv_pdf_url(value):
+    return isinstance(value, str) and bool(VERSIONED_ARXIV_PDF_URL_RE.fullmatch(value))
+
+
+def public_https(value, label, *, conference_only=False, allow_versioned_arxiv_pdf=False):
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f'{label} 必须是非空 HTTPS URL')
     parsed = urlsplit(value)
@@ -95,10 +100,12 @@ def public_https(value, label, *, conference_only=False):
                                           for item in labels)
     # 网址片段用于页面内定位，例如 #demo 或 #code，不会发送给网络服务器。
     # 资源网址通过下方检查后，可以保留片段并生成可点击链接。
+    arxiv_blocked = conference_only and (
+        hostname == 'arxiv.org' or hostname.endswith('.arxiv.org')
+    ) and not (allow_versioned_arxiv_pdf and is_versioned_arxiv_pdf_url(value))
     if parsed.scheme != 'https' or parsed.username or parsed.password or port \
             or not hostname or literal or hostname == 'localhost' or hostname.endswith('.localhost') \
-            or not valid_dns or (conference_only and (
-                hostname == 'arxiv.org' or hostname.endswith('.arxiv.org'))):
+            or not valid_dns or arxiv_blocked:
         raise ValueError(f'{label} 必须是公开会议 HTTPS URL')
     return value
 
@@ -5127,7 +5134,8 @@ def render_packet(packet):
             or not protocols.has_valid_header(publication, 'conference-official-publication'):
         raise ValueError('会议论文的标题、摘要、解读标题、核心观点、排名、文档类型或评分说明为空，或发布记录格式及规则不符合要求。')
     record_url = public_https(publication.get('recordUrl'), 'official record URL', conference_only=True)
-    pdf_url = public_https(publication.get('pdfUrl'), 'official PDF URL', conference_only=True)
+    pdf_url = public_https(publication.get('pdfUrl'), 'official PDF URL',
+                           conference_only=True, allow_versioned_arxiv_pdf=True)
     if publication != paper.get('conferencePublication') or record_url == pdf_url:
         raise ValueError('会议论文的发布记录与论文中保存的记录不一致，或官方记录地址与 PDF 地址相同。')
     if capabilities == WEAK and packet.get('formulaEvidence'):
@@ -5156,29 +5164,44 @@ def render_packet(packet):
     valid_track = raw_track if raw_track and len(raw_track) <= 500 and not re.search(r'[\x00-\x1f\x7f]', raw_track) else ''
     plain_title = publisher.plain_title_for_publish(title)
     plain_one_sentence = publisher.plain_title_for_publish(one_sentence)
+    is_arxiv_preprint_pdf = is_versioned_arxiv_pdf_url(pdf_url)
+    pdf_link_label = 'arXiv 预印本 PDF' if is_arxiv_preprint_pdf else '官方 PDF'
+    source_link_line = f'会议来源：[官方记录]({record_url}) · [{pdf_link_label}]({pdf_url})'
     header_meta_lines = [
         f'> 会议身份：`{paper_id}`',
         *([f'> DOI：`{valid_doi}`'] if valid_doi else []),
         *([f'> Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
-        f'> 会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
+        f'> {source_link_line}',
     ]
     source_notices = []
-    if capabilities == WEAK:
-        source_notices.append('⚠️ 来源为会议 PDF 提取的正文；表格、公式和论文图片均不可用，本文不会据此重建这些结构。')
-    if short_proceedings:
-        source_notices.append('ℹ️ 这是会议论文集中的短篇 PDF；正文较短，但分析使用封存的完整 PDF 文本，未降级为摘要。')
-    if capabilities == PDF_VISUAL:
-        source_notices.append('来源为官方会议 PDF；图片依据原页像素，表格数字依据原文引用。PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
-    elif capabilities == PDF_VISUAL_TABLES:
-        source_notices.append('来源为官方会议 PDF（布局增强抽取）；表格结构与图片依据原页抽取与像素核验，PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
-    elif capabilities == FULL:
-        source_notices.append('✅ 来源为官方会议 PDF；表格和公式来自 PDF 抽取结果，论文图片依据原页像素。PDF 公式以原页区域图片展示，未冒称作者原始 TeX；未成功恢复的结构不作推断。')
+    if is_arxiv_preprint_pdf:
+        if capabilities == WEAK:
+            source_notices.append('⚠️ 本页全文来自与会议录标题严格精确匹配的带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）；表格、公式和论文图片均不可用，本文不会据此重建这些结构。')
+        if short_proceedings:
+            source_notices.append('ℹ️ 这是会议论文集中的短篇论文（来源为严格精确匹配的带版本号 arXiv 预印本 PDF，非出版商最终版 camera-ready PDF）；正文较短，但分析使用封存的完整 PDF 文本，未降级为摘要。')
+        if capabilities == PDF_VISUAL:
+            source_notices.append('来源为与会议录标题严格精确匹配的带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）；图片依据原页像素，表格数字依据原文引用。PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+        elif capabilities == PDF_VISUAL_TABLES:
+            source_notices.append('来源为与会议录标题严格精确匹配的带版本号 arXiv 预印本 PDF（布局增强抽取，非出版商最终版 camera-ready PDF）；表格结构与图片依据原页抽取与像素核验，PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+        elif capabilities == FULL:
+            source_notices.append('✅ 来源为与会议录标题严格精确匹配的带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）；表格和公式来自 PDF 抽取结果，论文图片依据原页像素。PDF 公式以原页区域图片展示，未冒称作者原始 TeX；未成功恢复的结构不作推断。')
+    else:
+        if capabilities == WEAK:
+            source_notices.append('⚠️ 来源为会议 PDF 提取的正文；表格、公式和论文图片均不可用，本文不会据此重建这些结构。')
+        if short_proceedings:
+            source_notices.append('ℹ️ 这是会议论文集中的短篇 PDF；正文较短，但分析使用封存的完整 PDF 文本，未降级为摘要。')
+        if capabilities == PDF_VISUAL:
+            source_notices.append('来源为官方会议 PDF；图片依据原页像素，表格数字依据原文引用。PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+        elif capabilities == PDF_VISUAL_TABLES:
+            source_notices.append('来源为官方会议 PDF（布局增强抽取）；表格结构与图片依据原页抽取与像素核验，PDF 文字层不视为原始 TeX，未可靠恢复的结构不作推断。')
+        elif capabilities == FULL:
+            source_notices.append('✅ 来源为官方会议 PDF；表格和公式来自 PDF 抽取结果，论文图片依据原页像素。PDF 公式以原页区域图片展示，未冒称作者原始 TeX；未成功恢复的结构不作推断。')
     source_notice_lines = [f'*{" ".join(source_notices)}*', ''] if source_notices else []
     header_shown_metadata = {
         f'评分：{complete_score}',
         f'{score_label} | 文档类型：{document_type}',
         f'会议身份：`{paper_id}`',
-        f'会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
+        source_link_line,
         *([f'DOI：`{valid_doi}`'] if valid_doi else []),
         *([f'Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
     }
@@ -5241,13 +5264,13 @@ def render_packet(packet):
              f'{score_label} | 文档类型：{document_type}', '', '## 👥 作者与机构', '']
     lines.extend([presentation['authorBlock']])
     implementation_specs_block = publisher._render_api_reader_implementation_specs(paper.get('apiReaderPlan'))
-    specs_lines = (['## ⚙️ 关键实现与复现规格', '', implementation_specs_block, '']
+    specs_lines = (['## ⚙️ 关键实现与复现规格', '', hide_arxiv_links(implementation_specs_block), '']
                    if implementation_specs_block else [])
     candidate_metadata_lines = [
         f'- 评分：{complete_score}',
         f'- {score_label} | 文档类型：{document_type}',
         f'- 会议身份：`{paper_id}`',
-        f'- 会议来源：[官方记录]({record_url}) · [官方 PDF]({pdf_url})',
+        f'- {source_link_line}',
         *([f'- DOI：`{valid_doi}`'] if valid_doi else []),
         *([f'- Track：{publisher.markdown_title_for_publish(valid_track)}'] if valid_track else []),
     ]
@@ -5264,7 +5287,7 @@ def render_packet(packet):
         '</details>',
         '',
     ] if metadata_lines else [])
-    rendered_article = article.strip()
+    rendered_article = hide_arxiv_links(article.strip())
     rendered_formula_lines = list(formula_lines)
     if hasattr(publisher, 'sanitize_katex_unsupported_commands'):
         rendered_article = publisher.sanitize_katex_unsupported_commands(rendered_article)
@@ -5272,15 +5295,14 @@ def render_packet(packet):
             publisher.sanitize_katex_unsupported_commands(item) if isinstance(item, str) else item
             for item in rendered_formula_lines
         ]
-    lines.extend(['', '## 📌 核心摘要', '', presentation['summary'], '', '## 🔗 开源与复现资源', '',
-                  presentation['resourceBlock'], '', '## 🧭 深度解读', '', rendered_article, '',
+    lines.extend(['', '## 📌 核心摘要', '', hide_arxiv_links(presentation['summary']), '', '## 🔗 开源与复现资源', '',
+                  hide_arxiv_links(presentation['resourceBlock']), '', '## 🧭 深度解读', '', rendered_article, '',
                   *rendered_formula_lines,
                   *specs_lines,
                   *metadata_details,
-                  '## ⚖️ 评分明细', '', presentation['scoringBlock'], ''])
+                  '## ⚖️ 评分明细', '', hide_arxiv_links(presentation['scoringBlock']), ''])
     lines.extend(['---', '', f'[← 返回 {conference["id"]} 论文汇总]({packet["aggregateUrl"]})', ''])
-    lines[-1:] = [hide_arxiv_links(line) for line in lines[-1:]]
-    markdown = collapse_consecutive_blank_lines(repair_formula_delimiters(hide_arxiv_links('\n'.join(lines))))
+    markdown = collapse_consecutive_blank_lines(repair_formula_delimiters('\n'.join(lines)))
     sanitized = publisher.sanitize_markdown_for_publish(markdown)
     return {'markdown': sanitized, 'assets': assets}
 

@@ -60,11 +60,24 @@ function storedFormat(value, name, tagField = 'contract') {
     return codec.format(value[tagField], name, value.schemaFingerprint);
 }
 const currentHeader = name => codec.recordHeader(codec.contract(name), name);
-function publicHttps(value, label, { identitySafe = false, conferenceOnly = false, normalize = false } = {}) {
+const VERSIONED_ARXIV_PDF_URL_RE = /^https:\/\/arxiv\.org\/pdf\/\d{4}\.\d{4,5}v[1-9]\d*\.pdf$/;
+function isVersionedArxivPdfUrl(value) {
+    return typeof value === 'string' && VERSIONED_ARXIV_PDF_URL_RE.test(value);
+}
+function stripBoundVersionedArxivPdfUrl(markdown, boundPdfUrl) {
+    if (!isVersionedArxivPdfUrl(boundPdfUrl)) return String(markdown || '');
+    const escaped = boundPdfUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return String(markdown || '').replace(
+        new RegExp(`(?<=^|[\\s("'\\[<])${escaped}(?:#page=[1-9]\\d*)?(?=$|[\\s)"'\\]>])`, 'g'),
+        ''
+    );
+}
+function publicHttps(value, label, { identitySafe = false, conferenceOnly = false, allowVersionedArxivPdf = false, normalize = false } = {}) {
     if (identitySafe) {
         try {
             const normalized = identityApi.validateOfficialUrl(value, label);
-            if (conferenceOnly && /(^|\.)arxiv\.org$/i.test(new URL(normalized).hostname)) {
+            if (conferenceOnly && /(^|\.)arxiv\.org$/i.test(new URL(normalized).hostname)
+                && !(allowVersionedArxivPdf && isVersionedArxivPdfUrl(normalized))) {
                 fail(`${label} 必须是符合会议页面要求的公网 HTTPS 地址。`);
             }
             return normalized;
@@ -75,12 +88,14 @@ function publicHttps(value, label, { identitySafe = false, conferenceOnly = fals
     try { parsed = new URL(value); } catch { fail(`${label} 不是有效的网址。`); }
     // 片段是浏览器端的锚点（例如论文页面里的 #demo、#code 小节），
     // 不会发给网络，因此可以安全地留在对外发布的可点击资源标识里。
+    const arxivBlocked = conferenceOnly && /(^|\.)arxiv\.org$/i.test(parsed.hostname)
+        && !(allowVersionedArxivPdf && isVersionedArxivPdfUrl(value));
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname
         || parsed.port || !parsed.hostname.includes('.')
         || parsed.hostname === 'localhost' || parsed.hostname.endsWith('.localhost')
         || parsed.hostname.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(parsed.hostname)
         || !parsed.hostname.split('.').every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))
-        || (conferenceOnly && /(^|\.)arxiv\.org$/i.test(parsed.hostname))) fail(`${label} 必须是符合会议页面要求的公网 HTTPS 地址。`);
+        || arxivBlocked) fail(`${label} 必须是符合会议页面要求的公网 HTTPS 地址。`);
     if (parsed.href !== value && !normalize) fail(`${label} 必须使用网址解析后得到的规范形式。`);
     return parsed.href;
 }
@@ -90,7 +105,7 @@ function getPublicationUrls(paper) {
     if (!value || typeof value !== 'object' || Array.isArray(value)
         || Object.keys(value).sort().join('\0') !== [...Object.keys(header), 'pdfUrl', 'recordUrl'].sort().join('\0')) fail('会议论文的发布记录无效；必须包含规定的格式声明、记录网址和 PDF 网址。');
     const recordUrl = publicHttps(value.recordUrl, 'official record URL', { identitySafe: true, conferenceOnly: true });
-    const pdfUrl = publicHttps(value.pdfUrl, 'official PDF URL', { conferenceOnly: true });
+    const pdfUrl = publicHttps(value.pdfUrl, 'official PDF URL', { conferenceOnly: true, allowVersionedArxivPdf: true });
     if (recordUrl === pdfUrl) fail('官方论文记录网址与 PDF 网址必须不同。');
     return { ...header, recordUrl, pdfUrl };
 }
@@ -744,7 +759,8 @@ function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementati
     if (!rendered || typeof rendered.markdown !== 'string' || !rendered.markdown.trim() || !Array.isArray(rendered.assets)) {
         fail('generic renderer failed or emitted invalid conference assets');
     }
-    if (JSON.stringify(rendered).includes('paper_digest_arxiv_id') || /arxiv\.org/i.test(rendered.markdown)) {
+    const residualMarkdown = stripBoundVersionedArxivPdfUrl(rendered.markdown, loaded.publication.pdfUrl);
+    if (JSON.stringify(rendered).includes('paper_digest_arxiv_id') || /arxiv\.org/i.test(residualMarkdown)) {
         fail('arXiv identity leaked into conference renderer output');
     }
     const sidecarNames = ['citation.json', 'citation.bib', 'citation.ris', 'rethink-context.json'];
@@ -1779,16 +1795,17 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         lines.push('封存的官方 PDF 相同时，论文详情只展开一次。标题编号对应代表记录在排行榜中的名次，其他会议记录的链接列在同一条目下。', '');
     }
     const recordId = item => md(item.paperId.split(':').at(-1));
+    const pdfLinkLabel = url => (isVersionedArxivPdfUrl(url) ? 'arXiv 预印本 PDF' : '官方 PDF');
     for (const [item, ...otherRecords] of paperGroups.values()) {
         const sourceLabel = otherRecords.length ? `会议来源（${recordId(item)}）` : '会议来源';
         lines.push(`### ${item.rank}. [${md(item.readerTitle)}](${item.url})`, '',
             `> 英文题目：*[${md(item.title)}](${item.url})*`, '',
             tagPresentationByPaperId.get(item.paperId).trimEnd(), '', `评分：${readerDisplayByPaperId.get(item.paperId).scoreLine}`, '',
             `排名：${md(item.rankBucket)} | 文档类型：${md(item.documentType)}`, '',
-            `${sourceLabel}：[官方记录](${item.officialRecordUrl}) · [官方 PDF](${item.officialPdfUrl})`, '');
+            `${sourceLabel}：[官方记录](${item.officialRecordUrl}) · [${pdfLinkLabel(item.officialPdfUrl)}](${item.officialPdfUrl})`, '');
         if (otherRecords.length) {
             lines.push('同一论文的其他会议记录', '', ...otherRecords.map(record =>
-                `- ${recordId(record)}（排行榜第 ${record.rank} 名） · [单篇解读](${record.url}) · [官方记录](${record.officialRecordUrl}) · [官方 PDF](${record.officialPdfUrl})`), '');
+                `- ${recordId(record)}（排行榜第 ${record.rank} 名） · [单篇解读](${record.url}) · [官方记录](${record.officialRecordUrl}) · [${pdfLinkLabel(record.officialPdfUrl)}](${record.officialPdfUrl})`), '');
         }
         const extraResourceLines = item.resources
             .filter(resource => !readerRecordByPaperId.get(item.paperId).resources.includes(resource))
@@ -1845,5 +1862,5 @@ module.exports = { CONTRACT, AGGREGATE_CONTRACT, ASSIGNMENT_CONTRACT, PROJECTION
     repairFormulaDelimiters, repairCurrencyDollars, repairTechnicalNotationAsterisks,
     repairStatisticalSignificanceStars, repairUnpairedMarkdownStars, repairDollarMath,
     stagePaper, loadStage, loadStageAndCompleted, loadPreservedStage, aggregateConference, aggregateConferenceParallel, aggregateHierarchy, hierarchyLines, conceptHref,
-    md, withConferenceBlogBasePath,
+    md, withConferenceBlogBasePath, isVersionedArxivPdfUrl,
     repairConferenceImageUrls, repairCaptionQuotedGlossLinks, repairPreservedPage };

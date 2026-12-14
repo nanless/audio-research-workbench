@@ -956,6 +956,61 @@ class ConferencePageRenderTest(unittest.TestCase):
         self.assertNotIn('<summary>📎 论文与评分元数据</summary>', md)
         self.assertNotIn('\n\n\n', md)
 
+    def test_versioned_arxiv_preprint_pdf_renders_honestly_while_hiding_body_arxiv_links_and_rejecting_invalid_urls(self):
+        arxiv_pdf = 'https://arxiv.org/pdf/2605.12345v2.pdf'
+        record_url = 'https://neurips.cc/virtual/2026/oral/1001'
+        for capabilities, expected_notice_fragment in (
+            (MODULE.WEAK, '带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）'),
+            (MODULE.PDF_VISUAL, '带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）'),
+            (MODULE.PDF_VISUAL_TABLES, '带版本号 arXiv 预印本 PDF（布局增强抽取，非出版商最终版 camera-ready PDF）'),
+            (MODULE.FULL, '带版本号 arXiv 预印本 PDF（非出版商最终版 camera-ready PDF）'),
+        ):
+            with self.subTest(capabilities=capabilities):
+                packet = self.packet()
+                packet['capabilities'] = dict(capabilities)
+                publication = {
+                    'contract': 'conference-official-publication-v1',
+                    'recordUrl': record_url,
+                    'pdfUrl': arxiv_pdf,
+                }
+                packet['publication'] = dict(publication)
+                packet['paper']['conferencePublication'] = dict(publication)
+                stray_article = '### 复现条件\n\n扩展讨论见 [预印本](https://arxiv.org/abs/2605.99999) 与 https://arxiv.org/pdf/2605.88888.pdf。'
+                stray_sha = hashlib.sha256(stray_article.encode()).hexdigest()
+                packet['paper']['apiReaderArticle'] = stray_article
+                packet['paper']['apiReaderArticleSha256'] = stray_sha
+                packet['paper']['analysisManifest']['stages']['apiReaderArticle']['articleSha256'] = stray_sha
+                packet['paper']['parsed']['summary'] = '摘要提及 https://arxiv.org/abs/2605.77777 的基线。'
+                packet['paper']['parsed']['scoringReason'] = '评分说明引用 https://arxiv.org/abs/2605.66666。'
+
+                md = MODULE.render_packet(packet)['markdown']
+                self.assertIn(f'paper_digest_conference_record_url: "{record_url}"', md)
+                self.assertIn(f'paper_digest_conference_pdf_url: "{arxiv_pdf}"', md)
+                self.assertIn(f'paper_digest_workbench_pdf_url: "{arxiv_pdf}"', md)
+                self.assertIn(f'> 会议来源：[官方记录]({record_url}) · [arXiv 预印本 PDF]({arxiv_pdf})', md)
+                self.assertNotIn(f'[官方 PDF]({arxiv_pdf})', md)
+                self.assertIn(expected_notice_fragment, md)
+                self.assertIn('（预印本链接未在会议页展示）', md)
+                for leaked in ('2605.99999', '2605.88888', '2605.77777', '2605.66666', 'paper_digest_arxiv_id'):
+                    self.assertNotIn(leaked, md)
+
+        # Negative URLs MUST all fail closed
+        for field, bad_url in (
+            ('pdfUrl', 'https://arxiv.org/pdf/2605.12345.pdf'),
+            ('pdfUrl', 'https://arxiv.org/pdf/2605.12345v0.pdf'),
+            ('pdfUrl', 'https://arxiv.org/abs/2605.12345v2'),
+            ('pdfUrl', 'https://www.arxiv.org/pdf/2605.12345v2.pdf'),
+            ('pdfUrl', 'https://arxiv.org/pdf/2605.12345v2.pdf?dl=1'),
+            ('recordUrl', 'https://arxiv.org/abs/2605.12345v2'),
+            ('recordUrl', 'https://arxiv.org/pdf/2605.12345v2.pdf'),
+        ):
+            with self.subTest(field=field, bad_url=bad_url):
+                bad = self.packet()
+                bad['publication'][field] = bad_url
+                bad['paper']['conferencePublication'] = dict(bad['publication'])
+                with self.assertRaisesRegex(ValueError, '会议 HTTPS'):
+                    MODULE.render_packet(bad)
+
 
 if __name__ == '__main__':
     unittest.main()

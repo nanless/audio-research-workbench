@@ -10,6 +10,7 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const recovery = require('./conference-process-recovery.js');
 const { writeImmutableFile } = require('./immutable-file.js');
+const { isVersionedArxivPdfUrl } = require('./official-conference-acquisition-extended.js');
 const promptTextVersions = require('./prompt-contracts.js');
 const codec = require('./protocol-codec');
 const { recordHeaderFor } = require('./workflow-record-format');
@@ -849,7 +850,8 @@ function prepareOneSourceExtraction(context, member, deps, createdAt, { replay: 
         `official PDF for ${member.paperId}`, deps.discovery.MAX_PDF_BYTES);
     if (sha256(pdfLoaded.bytes) !== candidate.sha256) throw new Error(`论文 ${member.paperId} 的官方 PDF 哈希与发现记录不一致。`);
     const pdfProvenanceKind = String(replay.metadataRecord.pdfUrl || '').includes('ICMC2026_proceedings_')
-        ? 'conference-proceedings' : 'official-pdf';
+        ? 'conference-proceedings'
+        : (isVersionedArxivPdfUrl(replay.metadataRecord?.pdfUrl) ? 'local-confirmed-copy' : 'official-pdf');
     exactFile(path.join(root, names.metadata), metadataBytes); exactFile(path.join(root, names.pdf), pdfLoaded.bytes);
     let upgradedFrom = null;
     const previousReceipt = path.join(root, names.receipt);

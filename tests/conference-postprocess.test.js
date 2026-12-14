@@ -1422,3 +1422,97 @@ test('blocked 分配读取故障保留原 EIO，不删除记录或生成页面',
     assert.equal(fs.existsSync(path.join(directory, 'page.md')), false);
     assert.equal(fs.existsSync(path.join(directory, 'manifest.json')), false);
 });
+
+test('版本化 arXiv 预印本 PDF 通过会议后处理与汇总并如实标注，非法 arXiv URL 或正文泄漏一律拒绝', t => {
+    const f = fixture(t);
+    const stagingRoot = path.join(f.root, 'staging');
+    const aggregateRoot = path.join(f.root, 'aggregate');
+    const arxivPdfUrl = 'https://arxiv.org/pdf/2605.12345v2.pdf';
+    const paperOne = f.runs.get(f.one).analysis.papers[0];
+    paperOne.conferencePublication.recordUrl = 'https://neurips.cc/virtual/2026/oral/1001';
+    paperOne.conferencePublication.pdfUrl = arxivPdfUrl;
+
+    const deps = {
+        ...f.dependencies,
+        render: packet => {
+            const pdf = packet.publication.pdfUrl;
+            const label = api.isVersionedArxivPdfUrl(pdf) ? 'arXiv 预印本 PDF' : '官方 PDF';
+            return {
+                markdown: [
+                    '---',
+                    `paper_digest_paper_id: "${packet.paper_id}"`,
+                    `paper_digest_conference_record_url: "${packet.publication.recordUrl}"`,
+                    `paper_digest_conference_pdf_url: "${pdf}"`,
+                    '---',
+                    '',
+                    `> 会议来源：[官方记录](${packet.publication.recordUrl}) · [${label}](${pdf})`,
+                    '',
+                    `区域 1 · [查看论文原页](${pdf}#page=4)`,
+                    '',
+                    packet.paper.parsed.summary,
+                    ''
+                ].join('\n'),
+                assets: []
+            };
+        }
+    };
+
+    const options = {
+        analysisRoot: 'ignored',
+        executionIds: [f.one, f.two],
+        tagCatalogPath: TAG_CATALOG_PATH,
+        stagingRoot,
+        aggregateRoot,
+        planHandle: f.planHandle,
+        sourceRoot: f.sourceRoot
+    };
+    const stagedOne = api.stagePaper({ ...options, executionId: f.one, apply: true }, deps);
+    assert.equal(stagedOne.status, 'staged');
+    api.stagePaper({ ...options, executionId: f.two, apply: true }, deps);
+
+    const agg = api.aggregateConference(options, deps);
+    assert.equal(agg.manifest.members.length, 2);
+    assert.match(agg.manifest.markdown, /\[官方记录\]\(https:\/\/neurips\.cc\/virtual\/2026\/oral\/1001\) · \[arXiv 预印本 PDF\]\(https:\/\/arxiv\.org\/pdf\/2605\.12345v2\.pdf\)/);
+    assert.doesNotMatch(agg.manifest.markdown, /\[官方 PDF\]\(https:\/\/arxiv\.org\/pdf\/2605\.12345v2\.pdf\)/);
+    assert.match(agg.manifest.markdown, /\[官方 PDF\]\(https:\/\/ieeexplore\.ieee\.org\/stamp\/stamp\.jsp\?arnumber=102\)/);
+
+    // Negative: unversioned, /abs/, subdomain, query string, and arxiv recordUrl all fail closed
+    for (const [field, badUrl] of [
+        ['pdfUrl', 'https://arxiv.org/pdf/2605.12345.pdf'],
+        ['pdfUrl', 'https://arxiv.org/pdf/2605.12345v0.pdf'],
+        ['pdfUrl', 'https://arxiv.org/abs/2605.12345v2'],
+        ['pdfUrl', 'https://www.arxiv.org/pdf/2605.12345v2.pdf'],
+        ['pdfUrl', 'https://arxiv.org/pdf/2605.12345v2.pdf?download=1'],
+        ['recordUrl', 'https://arxiv.org/abs/2605.12345v2'],
+        ['recordUrl', 'https://arxiv.org/pdf/2605.12345v2.pdf']
+    ]) {
+        const cloned = structuredClone(f.runs.get(f.one));
+        cloned.analysis.papers[0].conferencePublication[field] = badUrl;
+        assert.throws(
+            () => api.stagePaper(
+                { ...options, executionId: f.one, apply: false },
+                { ...deps, loadConferenceAnalysis: () => structuredClone(cloned) }
+            ),
+            /符合会议页面要求的公网 HTTPS 地址|网址要求|不同/,
+            `${field}=${badUrl}`
+        );
+    }
+
+    // Negative: stray arXiv URLs or paper_digest_arxiv_id in rendered markdown still fail closed
+    for (const leaked of [
+        `---\npaper_digest_paper_id: "x"\n---\n参见 https://arxiv.org/abs/2605.12345v2`,
+        `---\npaper_digest_paper_id: "x"\n---\n参见 https://arxiv.org/pdf/2605.12345v3.pdf`,
+        `---\npaper_digest_paper_id: "x"\n---\n参见 https://arxiv.org/pdf/2605.12345v2.pdf?x=1`,
+        `---\npaper_digest_paper_id: "x"\n---\n参见 https://arxiv.org/pdf/2605.12345v2.pdf#other`,
+        `---\npaper_digest_arxiv_id: "2605.12345"\n---\n正文`
+    ]) {
+        assert.throws(
+            () => api.stagePaper(
+                { ...options, executionId: f.one, apply: false },
+                { ...deps, render: () => ({ markdown: leaked, assets: [] }) }
+            ),
+            /arXiv identity/,
+            leaked
+        );
+    }
+});

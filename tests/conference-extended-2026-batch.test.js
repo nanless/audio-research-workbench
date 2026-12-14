@@ -1469,3 +1469,320 @@ test('speed upgrades: extended concurrency 1..16, concurrent ACL multi-volume fe
     // 4 directories (root, responses, pdfs, receipts) verified once each (<= 5 realpathSync calls total, not O(N))
     assert.ok(realpathCalls <= 5, `expected cached realpathSync calls <= 5, got ${realpathCalls}`);
 });
+
+test('versioned arXiv PDF mode acquires, downloads via arxivOriginGate (official-arxiv-pdf-http, 0600), verifies, and discovers across neurips/acmmm/icmr/icme/slt-2026', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-arxiv-matched-');
+    const { ArxivOriginGate } = require('../scripts/lib/arxiv-origin-gate.js');
+
+    // 1. NeurIPS 2026 + ACM MM 2026 + ICMR 2026 + ICME 2026 with strict exact-title + surname-overlap arxivMatch
+    const cases = [
+        {
+            providerId: 'neurips-2026',
+            paper: {
+                id: 'neurips26-7001',
+                forumId: 'AbCdEf_7001',
+                recordUrl: 'https://neurips.cc/virtual/2026/oral/7001',
+                pdfUrl: 'https://arxiv.org/pdf/2605.12345v2.pdf',
+                title: 'Unified Speech-to-Music: Foundation Models',
+                authors: ['Alice Zhang', 'Bob Li'],
+                abstract: 'Speech and music foundation model.',
+                track: 'Oral',
+                pdfFile: 'neurips26-7001.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2605.12345v2',
+                    arxivTitle: 'unified speech to music foundation models',
+                    arxivAuthors: ['A. Zhang', 'Carol Wang']
+                }
+            }
+        },
+        {
+            providerId: 'acmmm-2026',
+            paper: {
+                id: 'acmmm26-7002',
+                doi: '10.1145/3767308.3767901',
+                recordUrl: 'https://dl.acm.org/doi/10.1145/3767308.3767901',
+                pdfUrl: 'https://arxiv.org/pdf/2606.23456v1.pdf',
+                title: 'Spatial Audio Scene Graph Generation',
+                authors: ['Mei Chen', 'David Kim'],
+                pdfFile: 'acmmm26-7002.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2606.23456v1',
+                    arxivTitle: 'Spatial Audio Scene Graph Generation.',
+                    arxivAuthors: ['Chen, Mei', 'Other Author']
+                }
+            }
+        },
+        {
+            providerId: 'icmr-2026',
+            paper: {
+                id: 'icmr26-7003',
+                doi: '10.1145/3805622.3805703',
+                recordUrl: 'https://dl.acm.org/doi/abs/10.1145/3805622.3805703',
+                pdfUrl: 'https://arxiv.org/pdf/2604.34567v3.pdf',
+                title: 'Cross-Modal Audio Retrieval at Scale',
+                authors: ['Hao Wu'],
+                pdfFile: 'icmr26-7003.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2604.34567v3',
+                    arxivTitle: 'Cross-Modal Audio Retrieval at Scale',
+                    arxivAuthors: ['Hao Wu', 'Lin Zhou']
+                }
+            }
+        },
+        {
+            providerId: 'icme-2026',
+            paper: {
+                id: 'icme26-7004',
+                arnumber: '10997004',
+                recordUrl: 'https://ieeexplore.ieee.org/document/10997004',
+                pdfUrl: 'https://arxiv.org/pdf/2603.45678v1.pdf',
+                title: 'Low-Bitrate Neural Speech Coding',
+                authors: ['José Müller'],
+                pdfFile: 'icme26-7004.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2603.45678v1',
+                    arxivTitle: 'Low Bitrate Neural Speech Coding',
+                    arxivAuthors: ['Jose Muller']
+                }
+            }
+        }
+    ];
+
+    for (const { providerId, paper } of cases) {
+        const dir = path.join(tmpRoot, providerId);
+        fs.mkdirSync(path.join(dir, 'responses'), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(dir, 'responses/proceedings.json'), JSON.stringify({ papers: [paper] }), { mode: 0o600 });
+
+        const cat = await acqExt.acquireCatalog({ providerId, outputRoot: dir, apply: true });
+        assert.equal(cat.papers, 1, providerId);
+        const storedMetadata = JSON.parse(fs.readFileSync(path.join(dir, 'metadata.json'), 'utf8'));
+        assert.deepEqual(Object.keys(storedMetadata.papers[0]).sort(), [...acqExt.PAPER_FIELDS].sort(), `${providerId} must keep exact 9 PAPER_FIELDS`);
+        assertAllPapersMeetIdentityContract(storedMetadata.papers);
+
+        const gate = new ArxivOriginGate({ maxConcurrency: 2 });
+        let gateRunCount = 0;
+        let rateLimitRecorded = 0;
+        const origRun = gate.run.bind(gate);
+        const origRecord = gate.recordRateLimitResponse.bind(gate);
+        gate.run = (...args) => { gateRunCount += 1; return origRun(...args); };
+        gate.recordRateLimitResponse = (...args) => { rateLimitRecorded += 1; return origRecord(...args); };
+
+        let fetchCalls = 0;
+        const dl = await acqExt.downloadPapers(
+            { providerId, outputRoot: dir, apply: true, retries: 1 },
+            {
+                arxivOriginGate: gate,
+                sleep: async () => {},
+                retryBaseDelayMs: 0,
+                fetch: async url => {
+                    fetchCalls += 1;
+                    assert.equal(url, paper.pdfUrl);
+                    if (providerId === 'neurips-2026' && fetchCalls === 1) {
+                        return makeResponse(429, 'rate limited', 'text/plain', { 'retry-after': '1' });
+                    }
+                    return makeResponse(200, SAMPLE_PDF, 'application/pdf');
+                }
+            }
+        );
+        assert.equal(dl.complete, true, providerId);
+        assert.equal(dl.downloaded, 1, providerId);
+        assert.ok(gateRunCount >= 1, `${providerId} must route arxiv.org through arxivOriginGate`);
+        if (providerId === 'neurips-2026') {
+            assert.equal(rateLimitRecorded, 1);
+            assert.equal(fetchCalls, 2);
+        }
+
+        const pdfPath = path.join(dir, 'pdfs', `${paper.id}.pdf`);
+        assert.equal(fs.lstatSync(pdfPath).mode & 0o777, 0o600, `${providerId} PDF must be 0600`);
+        const receipt = JSON.parse(fs.readFileSync(path.join(dir, 'receipts', `${paper.id}.json`), 'utf8'));
+        assert.equal(receipt.acquisitionMode, 'official-arxiv-pdf-http', providerId);
+        assert.equal(receipt.requestedUrl, paper.pdfUrl);
+        assert.equal(receipt.finalUrl, paper.pdfUrl);
+
+        const ver = acqExt.verifyAcquisition({ providerId, outputRoot: dir });
+        assert.equal(ver.complete, true, providerId);
+
+        const disc = discovery.discoverConference({
+            adapter: 'official-proceedings',
+            year: 2026,
+            conferenceId: providerId,
+            metadataFile: path.join(dir, 'metadata.json'),
+            pdfRoot: dir,
+            acquisitionRoot: dir
+        });
+        assert.equal(disc.manifest.members.length, 1, providerId);
+        assert.equal(disc.manifest.members[0].match.kind, 'exact', providerId);
+    }
+
+    // 2. SLT 2026 with shared attend.ieee.org/slt-2026/program recordUrl across 2 papers + authorSource: 'arxiv-exact-title-match'
+    const sltDir = path.join(tmpRoot, 'slt-2026-arxiv');
+    fs.mkdirSync(path.join(sltDir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(sltDir, 'responses/proceedings.json'), JSON.stringify({
+        papers: [
+            {
+                id: 'slt26-prog-001',
+                recordUrl: 'https://attend.ieee.org/slt-2026/program',
+                pdfUrl: 'https://arxiv.org/pdf/2609.10001v1.pdf',
+                title: 'Streaming Spoken Language Understanding',
+                authors: ['Yan Liu', 'Kenji Sato'],
+                pdfFile: 'slt26-prog-001.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2609.10001v1',
+                    arxivTitle: 'Streaming Spoken Language Understanding',
+                    arxivAuthors: ['Yan Liu', 'Kenji Sato'],
+                    authorSource: 'arxiv-exact-title-match'
+                }
+            },
+            {
+                id: 'slt26-prog-002',
+                recordUrl: 'https://attend.ieee.org/slt-2026/program',
+                pdfUrl: 'https://arxiv.org/pdf/2609.10002v2.pdf',
+                title: 'Code-Switching ASR with Prosody Prompts',
+                authors: ['Priya Nair'],
+                pdfFile: 'slt26-prog-002.pdf',
+                arxivMatch: {
+                    arxivVersionedId: '2609.10002v2',
+                    arxivTitle: 'Code Switching ASR with Prosody Prompts',
+                    arxivAuthors: ['Priya Nair'],
+                    authorSource: 'arxiv-exact-title-match'
+                }
+            }
+        ]
+    }), { mode: 0o600 });
+    const sltCat = await acqExt.acquireCatalog({ providerId: 'slt-2026', outputRoot: sltDir, apply: true });
+    assert.equal(sltCat.papers, 2);
+    const sltDl = await acqExt.downloadPapers(
+        { providerId: 'slt-2026', outputRoot: sltDir, apply: true },
+        {
+            arxivOriginGate: new ArxivOriginGate({ maxConcurrency: 2 }),
+            sleep: async () => {},
+            fetch: async () => makeResponse(200, SAMPLE_PDF, 'application/pdf')
+        }
+    );
+    assert.equal(sltDl.complete, true);
+    assert.equal(sltDl.downloaded, 2);
+    assert.equal(acqExt.verifyAcquisition({ providerId: 'slt-2026', outputRoot: sltDir }).complete, true);
+    const sltDisc = discovery.discoverConference({
+        adapter: 'official-proceedings',
+        year: 2026,
+        conferenceId: 'slt-2026',
+        metadataFile: path.join(sltDir, 'metadata.json'),
+        pdfRoot: sltDir,
+        acquisitionRoot: sltDir
+    });
+    assert.equal(sltDisc.manifest.members.length, 2);
+    assert.ok(sltDisc.manifest.members.every(m => m.match.kind === 'exact'));
+});
+
+test('versioned arXiv PDF mode fails closed on unversioned/abs/query/recordUrl/mismatched title/0 author overlap/tampered receipt', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-arxiv-neg-');
+    const neurips = acqExt.providerFor('neurips-2026');
+    const acmmm = acqExt.providerFor('acmmm-2026');
+    const slt = acqExt.providerFor('slt-2026');
+    const waspaa = acqExt.providerFor('waspaa-2025');
+
+    // URL validation negatives
+    for (const badPdf of [
+        'https://arxiv.org/pdf/2605.12345.pdf',
+        'https://arxiv.org/pdf/2605.12345v0.pdf',
+        'https://arxiv.org/abs/2605.12345v1',
+        'https://arxiv.org/pdf/2605.12345v1.pdf?download=1',
+        'https://export.arxiv.org/pdf/2605.12345v1.pdf',
+        'https://www.arxiv.org/pdf/2605.12345v1.pdf'
+    ]) {
+        assert.equal(acqExt.isVersionedArxivPdfUrl(badPdf), false, badPdf);
+        assert.throws(() => acqExt.validateUrlForProvider(neurips, badPdf, 'pdf'), /白名单|查询参数|版本号/, badPdf);
+        assert.throws(() => acqExt.validateUrlForProvider(acmmm, badPdf, 'pdf'), /白名单|查询参数|版本号/, badPdf);
+        assert.throws(() => acqExt.validateUrlForProvider(slt, badPdf, 'pdf'), /白名单|查询参数|版本号/, badPdf);
+    }
+
+    // arxiv.org NEVER allowed as recordUrl on any of the 5 providers
+    for (const id of ['neurips-2026', 'acmmm-2026', 'icmr-2026', 'icme-2026', 'slt-2026']) {
+        const prov = acqExt.providerFor(id);
+        assert.throws(() => acqExt.validateUrlForProvider(prov, 'https://arxiv.org/abs/2605.12345v1', 'record'), /主机不在白名单中/, id);
+        assert.throws(() => acqExt.validateUrlForProvider(prov, 'https://arxiv.org/pdf/2605.12345v1.pdf', 'record'), /主机不在白名单中/, id);
+    }
+
+    // SLT cross-host recordUrl rejected & non-opted-in IEEE provider (waspaa-2025) still rejects arxiv.org
+    assert.throws(() => acqExt.validateUrlForProvider(slt, 'https://attend.ieee.org/document/10990001', 'record'), /路径不符合白名单/);
+    assert.throws(() => acqExt.validateUrlForProvider(slt, 'https://ieeexplore.ieee.org/slt-2026/program', 'record'), /路径不符合白名单/);
+    assert.throws(() => acqExt.validateUrlForProvider(waspaa, 'https://arxiv.org/pdf/2605.12345v1.pdf', 'pdf'), /主机不在白名单中/);
+
+    // Manifest arxivMatch negatives
+    const validBase = {
+        id: 'neurips26-neg-1',
+        recordUrl: 'https://neurips.cc/virtual/2026/oral/9001',
+        pdfUrl: 'https://arxiv.org/pdf/2605.12345v1.pdf',
+        title: 'Neural Audio Codec with Residual Vector Quantization',
+        authors: ['Alice Zhang', 'Bob Li'],
+        arxivMatch: {
+            arxivVersionedId: '2605.12345v1',
+            arxivTitle: 'Neural Audio Codec with Residual Vector Quantization',
+            arxivAuthors: ['Alice Zhang']
+        }
+    };
+    // 1. Missing arxivMatch
+    const noMatch = structuredClone(validBase);
+    delete noMatch.arxivMatch;
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [noMatch] }, neurips), /必须提供 arxivMatch/);
+
+    // 2. arxivVersionedId mismatch
+    const wrongId = structuredClone(validBase);
+    wrongId.arxivMatch.arxivVersionedId = '2605.12345v2';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [wrongId] }, neurips), /pdfUrl 与 arxivMatch\.arxivVersionedId 不一致/);
+
+    // 3. Mismatched title (zero fuzzy/cross-title allowance)
+    const wrongTitle = structuredClone(validBase);
+    wrongTitle.arxivMatch.arxivTitle = 'Neural Audio Codec with Residual Vector Quantization Extended';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [wrongTitle] }, neurips), /严格规范化后不一致/);
+
+    // 4. Zero author surname overlap
+    const zeroOverlap = structuredClone(validBase);
+    zeroOverlap.arxivMatch.arxivAuthors = ['Carol Smith', 'David Patel'];
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [zeroOverlap] }, neurips), /姓氏重叠/);
+
+    // 5. authorSource: 'arxiv-exact-title-match' requires exact authors equality
+    const badAuthorSource = structuredClone(validBase);
+    badAuthorSource.authors = ['Alice Zhang'];
+    badAuthorSource.arxivMatch.arxivAuthors = ['Alice Zhang', 'Extra Author'];
+    badAuthorSource.arxivMatch.authorSource = 'arxiv-exact-title-match';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [badAuthorSource] }, neurips), /完全一致/);
+
+    // 6. ACM normalizedDoi !== recordDoi still rejected when using versioned arXiv PDF
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [{
+            id: 'acmmm26-bad-doi',
+            doi: '10.1145/3767308.3767999',
+            recordUrl: 'https://dl.acm.org/doi/10.1145/3767308.3767001',
+            pdfUrl: 'https://arxiv.org/pdf/2605.12345v1.pdf',
+            title: 'Exact Title Match',
+            authors: ['Alice Zhang'],
+            arxivMatch: {
+                arxivVersionedId: '2605.12345v1',
+                arxivTitle: 'Exact Title Match',
+                arxivAuthors: ['Alice Zhang']
+            }
+        }]
+    }, acmmm), /doi 与 recordUrl 不一致/);
+
+    // 7. Tampered acquisitionMode ('local-sealed-pdf' instead of 'official-arxiv-pdf-http') or 0644 PDF permissions fail replay
+    const tamperDir = path.join(tmpRoot, 'neurips-tamper');
+    fs.mkdirSync(path.join(tamperDir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(tamperDir, 'responses/proceedings.json'), JSON.stringify({ papers: [validBase] }), { mode: 0o600 });
+    await acqExt.acquireCatalog({ providerId: 'neurips-2026', outputRoot: tamperDir, apply: true });
+    await acqExt.downloadPapers(
+        { providerId: 'neurips-2026', outputRoot: tamperDir, apply: true },
+        { sleep: async () => {}, fetch: async () => makeResponse(200, SAMPLE_PDF, 'application/pdf') }
+    );
+    const pdfPath = path.join(tamperDir, 'pdfs', 'neurips26-neg-1.pdf');
+    fs.chmodSync(pdfPath, 0o644);
+    assert.throws(() => acqExt.verifyAcquisition({ providerId: 'neurips-2026', outputRoot: tamperDir }), /0600/);
+    fs.chmodSync(pdfPath, 0o600);
+    const receiptPath = path.join(tamperDir, 'receipts', 'neurips26-neg-1.json');
+    const tamperedReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+    tamperedReceipt.acquisitionMode = 'local-sealed-pdf';
+    const { receiptSha256: _rSha, ...rCore } = tamperedReceipt;
+    tamperedReceipt.receiptSha256 = acqExt.stableHash(rCore);
+    fs.writeFileSync(receiptPath, `${JSON.stringify(tamperedReceipt, null, 2)}\n`, { mode: 0o600 });
+    assert.throws(() => acqExt.verifyAcquisition({ providerId: 'neurips-2026', outputRoot: tamperDir }), /绑定不匹配/);
+});

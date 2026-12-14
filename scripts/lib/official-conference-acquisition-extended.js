@@ -22,6 +22,7 @@ const net = require('node:net');
 const path = require('node:path');
 const cheerio = require('cheerio');
 const { writeImmutableFile, recoverImmutableFileLink } = require('./immutable-file.js');
+const { sharedArxivOriginGate } = require('./arxiv-origin-gate.js');
 
 const EXTENDED_CATALOG_RECEIPT_CONTRACT = 'official-conference-catalog-receipt-extended';
 const EXTENDED_PDF_RECEIPT_CONTRACT = 'official-conference-pdf-receipt-extended';
@@ -35,6 +36,8 @@ const MAX_JSON_PAGES = 40;
 const SHA_RE = /^[a-f0-9]{64}$/;
 const ID_RE = /^[A-Za-z0-9._-]{1,200}$/;
 const DOI_RE = /^10\.\d{4,9}\/[A-Za-z0-9._;()/:+-]{2,160}$/;
+const ARXIV_VERSIONED_ID_RE = /^\d{4}\.\d{4,5}v[1-9]\d*$/;
+const ARXIV_VERSIONED_PDF_PATH_RE = /^\/pdf\/\d{4}\.\d{4,5}v[1-9]\d*\.pdf$/;
 const PAPER_FIELDS = Object.freeze(['abstract', 'authors', 'doi', 'id', 'pdfFile', 'pdfUrl', 'recordUrl', 'title', 'track']);
 const TEMP_FILE_RE = /^\..+\.[a-f0-9]{16}\.[1-9]\d*\.[a-f0-9-]{36}\.tmp$/;
 const ISO_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
@@ -183,6 +186,112 @@ function normalizePaperRecord(raw, index) {
     return record;
 }
 
+function isVersionedArxivPdfUrl(value) {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed !== value) return false;
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch (_) {
+        return false;
+    }
+    return parsed.protocol === 'https:'
+        && parsed.hostname.toLowerCase() === 'arxiv.org'
+        && !parsed.username && !parsed.password && !parsed.port
+        && !parsed.search && !parsed.hash
+        && ARXIV_VERSIONED_PDF_PATH_RE.test(parsed.pathname)
+        && parsed.toString() === trimmed;
+}
+
+function normalizeStrictTitleForArxivMatch(value) {
+    return cleanText(value)
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function normalizeAuthorSurname(name) {
+    const cleaned = cleanText(name);
+    if (!cleaned) return '';
+    const primary = cleaned.includes(',') ? cleaned.split(',')[0].trim() : cleaned;
+    const tokens = primary
+        .normalize('NFKD')
+        .replace(/\p{M}+/gu, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s-]+/gu, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+    if (!tokens.length) return '';
+    const suffixes = new Set(['jr', 'sr', 'ii', 'iii', 'iv', 'v', 'phd', 'md']);
+    while (tokens.length > 1 && suffixes.has(tokens.at(-1))) {
+        tokens.pop();
+    }
+    const last = tokens.at(-1) || '';
+    return last.replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function validateArxivMatchForLocalManifest(provider, item, paperLabel, pdfUrl) {
+    const match = item.arxivMatch;
+    if (!match || typeof match !== 'object' || Array.isArray(match)) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 使用版本化 arXiv PDF 时必须提供 arxivMatch 对象`);
+    }
+    const arxivVersionedId = cleanText(match.arxivVersionedId || '');
+    if (!ARXIV_VERSIONED_ID_RE.test(arxivVersionedId)) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 arxivMatch.arxivVersionedId 格式无效：${arxivVersionedId}`);
+    }
+    const expectedPdfUrl = `https://arxiv.org/pdf/${arxivVersionedId}.pdf`;
+    if (pdfUrl !== expectedPdfUrl) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 pdfUrl 与 arxivMatch.arxivVersionedId 不一致`);
+    }
+    if (typeof match.arxivTitle !== 'string' || !cleanText(match.arxivTitle)) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 缺少有效的 arxivMatch.arxivTitle`);
+    }
+    const normalizedItemTitle = normalizeStrictTitleForArxivMatch(item.title);
+    const normalizedArxivTitle = normalizeStrictTitleForArxivMatch(match.arxivTitle);
+    if (!normalizedItemTitle || !normalizedArxivTitle || normalizedItemTitle !== normalizedArxivTitle) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的标题与 arxivMatch.arxivTitle 严格规范化后不一致`);
+    }
+    if (!Array.isArray(match.arxivAuthors) || match.arxivAuthors.length === 0
+        || match.arxivAuthors.some(author => typeof author !== 'string' || !cleanText(author))) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 arxivMatch.arxivAuthors 必须是非空字符串数组`);
+    }
+    const cleanArxivAuthors = [...new Set(match.arxivAuthors.map(cleanText).filter(Boolean))];
+    if (cleanArxivAuthors.length === 0) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 arxivMatch.arxivAuthors 不能为空`);
+    }
+    const rawItemAuthors = Array.isArray(item.authors) ? item.authors : [];
+    const cleanItemAuthors = [...new Set(rawItemAuthors.map(cleanText).filter(Boolean))];
+    const rawAuthorSource = match.authorSource !== undefined && match.authorSource !== null
+        ? cleanText(match.authorSource)
+        : (item.authorSource !== undefined && item.authorSource !== null ? cleanText(item.authorSource) : '');
+    if (rawAuthorSource) {
+        if (rawAuthorSource !== 'arxiv-exact-title-match') {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 authorSource 不受支持：${rawAuthorSource}`);
+        }
+        if (cleanItemAuthors.length !== cleanArxivAuthors.length
+            || cleanItemAuthors.some((author, idx) => author !== cleanArxivAuthors[idx])) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 标记为 authorSource=arxiv-exact-title-match 时，authors 必须与 arxivMatch.arxivAuthors 完全一致`);
+        }
+        return;
+    }
+    if (cleanItemAuthors.length === 0) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 缺少作者信息，无法核验与 arXiv 作者姓氏重叠`);
+    }
+    const itemSurnames = new Set(cleanItemAuthors.map(normalizeAuthorSurname).filter(Boolean));
+    const arxivSurnames = new Set(cleanArxivAuthors.map(normalizeAuthorSurname).filter(Boolean));
+    let sharedSurnames = 0;
+    for (const surname of itemSurnames) {
+        if (arxivSurnames.has(surname)) sharedSurnames += 1;
+    }
+    if (sharedSurnames < 1) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的作者与 arxivMatch.arxivAuthors 缺少已核验的姓氏重叠`);
+    }
+}
+
 const ZENODO_PDF_PATH_RE = /^\/(?:(?:api\/)?records\/\d+\/files\/[^/?#]+\.pdf(?:\/content)?|api\/files\/[A-Za-z0-9-]+\/[^/?#]+\.pdf)$/i;
 
 function makeAclVolumeProvider(id, year, volumeSlug, trackLabel) {
@@ -305,9 +414,14 @@ const EXTENDED_PROVIDERS = Object.freeze({
         conference: Object.freeze({ id: 'slt-2026', year: 2026 }),
         parser: 'ieee-local-manifest',
         indexUrl: 'https://ieeexplore.ieee.org/xpl/conhome/1001802/all-proceedings',
-        allowedHosts: Object.freeze(['ieeexplore.ieee.org']),
-        recordPath: /^\/document\/[1-9]\d*\/?$/,
+        allowedHosts: Object.freeze(['ieeexplore.ieee.org', 'attend.ieee.org', 'arxiv.org']),
+        recordHosts: Object.freeze(['ieeexplore.ieee.org', 'attend.ieee.org']),
+        pdfHosts: Object.freeze(['ieeexplore.ieee.org', 'arxiv.org']),
+        recordPath: /^\/(?:document\/[1-9]\d*\/?|slt-2026\/program\/?)$/,
         pdfPath: /^\/stamp\/stamp\.jsp$/,
+        alternatePdfAuthorities: Object.freeze([
+            Object.freeze({ host: 'arxiv.org', path: ARXIV_VERSIONED_PDF_PATH_RE })
+        ]),
         defaultTrack: 'SLT 2026'
     }),
 
@@ -383,11 +497,14 @@ const EXTENDED_PROVIDERS = Object.freeze({
         conference: Object.freeze({ id: 'neurips-2026', year: 2026 }),
         parser: 'openreview-local-manifest',
         indexUrl: 'https://neurips.cc/static/virtual/data/neurips-2026-orals-posters.json',
-        allowedHosts: Object.freeze(['neurips.cc', 'openreview.net']),
+        allowedHosts: Object.freeze(['neurips.cc', 'openreview.net', 'arxiv.org']),
         recordHosts: Object.freeze(['neurips.cc']),
-        pdfHosts: Object.freeze(['openreview.net']),
+        pdfHosts: Object.freeze(['openreview.net', 'arxiv.org']),
         recordPath: /^\/virtual\/2026\/(?:oral|spotlight|poster)\/\d+$/,
         pdfPath: /^\/pdf$/,
+        alternatePdfAuthorities: Object.freeze([
+            Object.freeze({ host: 'arxiv.org', path: ARXIV_VERSIONED_PDF_PATH_RE })
+        ]),
         defaultTrack: 'NeurIPS 2026'
     }),
     'neurips-2025': Object.freeze({
@@ -402,27 +519,42 @@ const EXTENDED_PROVIDERS = Object.freeze({
         conference: Object.freeze({ id: 'icme-2026', year: 2026 }),
         parser: 'ieee-local-manifest',
         indexUrl: 'https://ieeexplore.ieee.org/xpl/conhome/1000483/all-proceedings',
-        allowedHosts: Object.freeze(['ieeexplore.ieee.org']),
+        allowedHosts: Object.freeze(['ieeexplore.ieee.org', 'arxiv.org']),
+        recordHosts: Object.freeze(['ieeexplore.ieee.org']),
+        pdfHosts: Object.freeze(['ieeexplore.ieee.org', 'arxiv.org']),
         recordPath: /^\/document\/[1-9]\d*\/?$/,
         pdfPath: /^\/stamp\/stamp\.jsp$/,
+        alternatePdfAuthorities: Object.freeze([
+            Object.freeze({ host: 'arxiv.org', path: ARXIV_VERSIONED_PDF_PATH_RE })
+        ]),
         defaultTrack: 'ICME 2026'
     }),
     'acmmm-2026': Object.freeze({
         conference: Object.freeze({ id: 'acmmm-2026', year: 2026 }),
         parser: 'acm-local-manifest',
         indexUrl: 'https://dl.acm.org/doi/proceedings/10.1145/3767308',
-        allowedHosts: Object.freeze(['dl.acm.org']),
+        allowedHosts: Object.freeze(['dl.acm.org', 'arxiv.org']),
+        recordHosts: Object.freeze(['dl.acm.org']),
+        pdfHosts: Object.freeze(['dl.acm.org', 'arxiv.org']),
         recordPath: /^\/doi\/(?:abs\/)?10\.1145\/3767308\.\d+$/,
         pdfPath: /^\/doi\/pdf\/10\.1145\/3767308\.\d+$/,
+        alternatePdfAuthorities: Object.freeze([
+            Object.freeze({ host: 'arxiv.org', path: ARXIV_VERSIONED_PDF_PATH_RE })
+        ]),
         defaultTrack: 'ACM MM 2026'
     }),
     'icmr-2026': Object.freeze({
         conference: Object.freeze({ id: 'icmr-2026', year: 2026 }),
         parser: 'acm-local-manifest',
         indexUrl: 'https://dl.acm.org/doi/proceedings/10.1145/3805622',
-        allowedHosts: Object.freeze(['dl.acm.org']),
+        allowedHosts: Object.freeze(['dl.acm.org', 'arxiv.org']),
+        recordHosts: Object.freeze(['dl.acm.org']),
+        pdfHosts: Object.freeze(['dl.acm.org', 'arxiv.org']),
         recordPath: /^\/doi\/(?:abs\/)?10\.1145\/3805622\.\d+$/,
         pdfPath: /^\/doi\/pdf\/10\.1145\/3805622\.\d+$/,
+        alternatePdfAuthorities: Object.freeze([
+            Object.freeze({ host: 'arxiv.org', path: ARXIV_VERSIONED_PDF_PATH_RE })
+        ]),
         defaultTrack: 'ACM ICMR 2026'
     })
 });
@@ -489,6 +621,12 @@ function validateUrlForProvider(provider, rawUrl, kind) {
         if (provider.recordPath && !provider.recordPath.test(parsed.pathname)) {
             fail(`官方 record 路径不符合白名单：${parsed.pathname}`);
         }
+        if (host === 'attend.ieee.org' && !/^\/slt-2026\/program\/?$/.test(parsed.pathname)) {
+            fail(`官方 record 路径不符合白名单：${host}${parsed.pathname}`);
+        }
+        if (host === 'ieeexplore.ieee.org' && !/^\/document\/[1-9]\d*\/?$/.test(parsed.pathname)) {
+            fail(`官方 record 路径不符合白名单：${host}${parsed.pathname}`);
+        }
     } else if (kind === 'api') {
         if (!provider.apiPath || !provider.apiPath.test(parsed.pathname)) {
             fail(`官方 API 路径不符合契约：${parsed.pathname}`);
@@ -531,8 +669,10 @@ function validateUrlForProvider(provider, rawUrl, kind) {
             fail(`官方 PDF 主机不在白名单中：${host}（允许：${provider.pdfHosts.join(', ')}）`);
         }
         if (Array.isArray(provider.alternatePdfAuthorities) && provider.alternatePdfAuthorities.length > 0) {
-            const primaryHost = provider.recordHosts ? provider.recordHosts[0] : provider.allowedHosts[0];
-            const matchesPrimary = host === primaryHost && (!provider.pdfPath || provider.pdfPath.test(parsed.pathname));
+            const primaryPdfHost = provider.pdfHosts
+                ? provider.pdfHosts[0]
+                : (provider.recordHosts ? provider.recordHosts[0] : provider.allowedHosts[0]);
+            const matchesPrimary = host === primaryPdfHost && (!provider.pdfPath || provider.pdfPath.test(parsed.pathname));
             const matchesAlternate = provider.alternatePdfAuthorities.some(authority => (
                 host === authority.host && authority.path.test(parsed.pathname)
             ));
@@ -542,12 +682,19 @@ function validateUrlForProvider(provider, rawUrl, kind) {
         } else if (provider.pdfPath && !provider.pdfPath.test(parsed.pathname)) {
             fail(`官方 PDF 路径不符合白名单：${parsed.pathname}`);
         }
-        if (provider.parser === 'ieee-local-manifest') {
+        if (host === 'arxiv.org') {
+            if (parsed.search) {
+                fail(`arXiv 版本化 PDF URL 不得包含查询参数：${cleaned}`);
+            }
+            if (!ARXIV_VERSIONED_PDF_PATH_RE.test(parsed.pathname)) {
+                fail(`arXiv PDF URL 必须使用带版本号的规范路径 /pdf/<id>v<n>.pdf：${cleaned}`);
+            }
+        } else if (provider.parser === 'ieee-local-manifest' && host === 'ieeexplore.ieee.org') {
             const arnumber = parsed.searchParams.get('arnumber') || '';
             if (!/^[1-9]\d*$/.test(arnumber) || parsed.search !== `?arnumber=${arnumber}`) {
                 fail(`IEEE 官方 PDF URL 必须包含规范的 ?arnumber=<digits>：${cleaned}`);
             }
-        } else if (provider.parser === 'openreview-local-manifest') {
+        } else if (provider.parser === 'openreview-local-manifest' && host === 'openreview.net') {
             const forumId = parsed.searchParams.get('id') || '';
             if (!/^[A-Za-z0-9_-]{6,128}$/.test(forumId) || parsed.search !== `?id=${forumId}`) {
                 fail(`OpenReview 官方 PDF URL 必须包含规范的 ?id=<forumId>：${cleaned}`);
@@ -677,13 +824,11 @@ async function fetchOfficialExtended({ provider, url, kind, maxBytes, timeoutMs 
         : DEFAULT_FETCH_RETRY_BASE_DELAY_MS;
     const sleep = dependencies.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
     const randomFn = dependencies.random || Math.random;
+    const arxivGate = dependencies.arxivOriginGate || sharedArxivOriginGate;
 
     for (let attempt = 0; attempt <= totalRetries; attempt += 1) {
         let current = requestedUrl;
         const redirects = [];
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        timer.unref?.();
         let transientRetry = null;
         try {
             for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -692,71 +837,106 @@ async function fetchOfficialExtended({ provider, url, kind, maxBytes, timeoutMs 
                     : (kind === 'api' || kind === 'json-index')
                         ? 'application/json'
                         : 'text/html,application/xhtml+xml';
-                const response = await fetchImpl(current, {
-                    method: 'GET',
-                    redirect: 'manual',
-                    ...(dispatcher ? { dispatcher } : {}),
-                    signal: controller.signal,
-                    headers: {
-                        Accept: accept,
-                        'User-Agent': 'audio-research-workbench-official-conference/2.0'
+                const hopHost = new URL(current).hostname.toLowerCase();
+                const executeHop = async () => {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
+                    timer.unref?.();
+                    try {
+                        const response = await fetchImpl(current, {
+                            method: 'GET',
+                            redirect: 'manual',
+                            ...(dispatcher ? { dispatcher } : {}),
+                            signal: controller.signal,
+                            headers: {
+                                Accept: accept,
+                                'User-Agent': 'audio-research-workbench-official-conference/2.0'
+                            }
+                        });
+                        if ([301, 302, 303, 307, 308].includes(response.status)) {
+                            await response.body?.cancel?.();
+                            return {
+                                outcome: 'redirect',
+                                status: response.status,
+                                location: response.headers?.get?.('location')
+                            };
+                        }
+                        if (response.status !== 200) {
+                            if (hopHost === 'arxiv.org' && (response.status === 429 || response.status === 403)) {
+                                arxivGate.recordRateLimitResponse(response.headers);
+                            }
+                            const retryAfterMs = parseRetryAfterMs(response.headers);
+                            await response.body?.cancel?.();
+                            return {
+                                outcome: 'http-error',
+                                status: response.status,
+                                retryAfterMs
+                            };
+                        }
+                        const contentType = String(response.headers?.get?.('content-type') || '').trim();
+                        const contentTypeParts = contentType
+                            ? contentType.split(',').map(part => part.trim()).filter(Boolean)
+                            : [];
+                        const contentTypeRe = kind === 'pdf'
+                            ? /^(?:application\/pdf|application\/octet-stream)(?:\s*;|$)/iu
+                            : (kind === 'api' || kind === 'json-index')
+                                ? /^(?:application\/json|application\/vnd\.zenodo\.v1\+json)(?:\s*;|$)/iu
+                                : /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/iu;
+                        const okContentType = contentTypeParts.length > 0
+                            && contentTypeParts.every(part => contentTypeRe.test(part));
+                        if (!okContentType) {
+                            await response.body?.cancel?.();
+                            fail(`官方 ${kind} 响应 Content-Type 无效：${contentType || '(empty)'}`);
+                        }
+                        const buf = await readResponseBytes(response, maxBytes, `官方 ${kind} 响应`);
+                        return {
+                            outcome: 'ok',
+                            status: response.status,
+                            contentType,
+                            bytes: buf
+                        };
+                    } finally {
+                        clearTimeout(timer);
                     }
-                });
-                if ([301, 302, 303, 307, 308].includes(response.status)) {
-                    await response.body?.cancel?.();
+                };
+                const hopResult = hopHost === 'arxiv.org'
+                    ? await arxivGate.run(executeHop, sleep)
+                    : await executeHop();
+                if (hopResult.outcome === 'redirect') {
                     if (hop >= MAX_REDIRECTS) fail('官方响应超过重定向上限');
-                    const location = response.headers?.get?.('location');
-                    if (!location) fail('官方重定向缺少 Location 头');
+                    if (!hopResult.location) fail('官方重定向缺少 Location 头');
                     let resolved;
                     try {
-                        resolved = new URL(location, current).toString();
+                        resolved = new URL(hopResult.location, current).toString();
                     } catch (_) {
-                        fail(`官方重定向目标不是合法 URL：${location}`);
+                        fail(`官方重定向目标不是合法 URL：${hopResult.location}`);
                     }
                     const nextUrl = validateUrlForProvider(provider, resolved, kind);
                     if (kind === 'index' && !isAllowedIndexRedirectTarget(requestedUrl, nextUrl)) {
                         fail(`官方 index 重定向偏离固定入口：期望 ${requestedUrl}，实际 ${nextUrl}`);
                     }
-                    redirects.push({ status: response.status, from: current, to: nextUrl });
+                    redirects.push({ status: hopResult.status, from: current, to: nextUrl });
                     current = nextUrl;
                     continue;
                 }
-                if (response.status !== 200) {
-                    const retryAfterMs = parseRetryAfterMs(response.headers);
-                    await response.body?.cancel?.();
-                    if (TRANSIENT_HTTP_STATUSES.has(response.status) && attempt < totalRetries) {
-                        transientRetry = { retryAfterMs };
+                if (hopResult.outcome === 'http-error') {
+                    if (TRANSIENT_HTTP_STATUSES.has(hopResult.status) && attempt < totalRetries) {
+                        transientRetry = { retryAfterMs: hopResult.retryAfterMs };
                         break;
                     }
-                    fail(`official ${kind} returned HTTP ${response.status}`);
+                    fail(`official ${kind} returned HTTP ${hopResult.status}`);
                 }
-                const contentType = String(response.headers?.get?.('content-type') || '').trim();
-                const contentTypeParts = contentType
-                    ? contentType.split(',').map(part => part.trim()).filter(Boolean)
-                    : [];
-                const contentTypeRe = kind === 'pdf'
-                    ? /^(?:application\/pdf|application\/octet-stream)(?:\s*;|$)/iu
-                    : (kind === 'api' || kind === 'json-index')
-                        ? /^(?:application\/json|application\/vnd\.zenodo\.v1\+json)(?:\s*;|$)/iu
-                        : /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/iu;
-                const okContentType = contentTypeParts.length > 0
-                    && contentTypeParts.every(part => contentTypeRe.test(part));
-                if (!okContentType) {
-                    await response.body?.cancel?.();
-                    fail(`官方 ${kind} 响应 Content-Type 无效：${contentType || '(empty)'}`);
-                }
-                const buf = await readResponseBytes(response, maxBytes, `官方 ${kind} 响应`);
-                if (kind === 'pdf' && buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+                if (kind === 'pdf' && hopResult.bytes.subarray(0, 5).toString('ascii') !== '%PDF-') {
                     fail('官方 PDF 响应缺少 %PDF- 文件头');
                 }
                 const observedAt = (dependencies.now || (() => new Date().toISOString()))();
                 return {
-                    bytes: buf,
+                    bytes: hopResult.bytes,
                     requestedUrl,
                     finalUrl: current,
                     redirects,
-                    responseStatus: response.status,
-                    contentType,
+                    responseStatus: hopResult.status,
+                    contentType: hopResult.contentType,
                     observedAt
                 };
             }
@@ -773,8 +953,6 @@ async function fetchOfficialExtended({ provider, url, kind, maxBytes, timeoutMs 
                     .replace(/[^A-Za-z0-9_.: -]/g, '').slice(0, 160);
                 fail(`official ${kind} request failed: ${reason}`);
             }
-        } finally {
-            clearTimeout(timer);
         }
         if (transientRetry) {
             const delayMs = computeJitteredRetryDelayMs(attempt, retryBaseDelayMs, randomFn, transientRetry.retryAfterMs);
@@ -1602,6 +1780,9 @@ function parseIeeeLocalManifest(manifestJson, provider) {
             fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 arnumber 或规范的官方 pdfUrl`);
         }
         const pdfUrl = validateUrlForProvider(provider, rawPdfUrl, 'pdf');
+        if (isVersionedArxivPdfUrl(pdfUrl)) {
+            validateArxivMatchForLocalManifest(provider, item, rawId || idx + 1, pdfUrl);
+        }
         const rawPdfFile = cleanText(item.pdfFile || (rawId ? `pdfs/${rawId}.pdf` : ''));
         const normalizedPdfFile = rawPdfFile
             ? (rawPdfFile.startsWith('pdfs/') ? rawPdfFile : `pdfs/${rawPdfFile}`)
@@ -1663,12 +1844,18 @@ function parseAcmLocalManifest(manifestJson, provider) {
             fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 doi 或规范的官方 pdfUrl`);
         }
         const pdfUrl = validateUrlForProvider(provider, rawPdfUrl, 'pdf');
+        const arxivPdf = isVersionedArxivPdfUrl(pdfUrl);
+        if (arxivPdf) {
+            validateArxivMatchForLocalManifest(provider, item, rawId || idx + 1, pdfUrl);
+        }
         const recordDoiMatch = /^\/doi\/(?:abs\/)?(.+)$/.exec(new URL(recordUrl).pathname);
-        const pdfDoiMatch = /^\/doi\/pdf\/(.+)$/.exec(new URL(pdfUrl).pathname);
         const recordDoi = recordDoiMatch ? recordDoiMatch[1] : null;
-        const pdfDoi = pdfDoiMatch ? pdfDoiMatch[1] : null;
-        if (recordDoi && pdfDoi && recordDoi !== pdfDoi) {
-            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 recordUrl 与 pdfUrl DOI 不一致`);
+        if (!arxivPdf) {
+            const pdfDoiMatch = /^\/doi\/pdf\/(.+)$/.exec(new URL(pdfUrl).pathname);
+            const pdfDoi = pdfDoiMatch ? pdfDoiMatch[1] : null;
+            if (recordDoi && pdfDoi && recordDoi !== pdfDoi) {
+                fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 recordUrl 与 pdfUrl DOI 不一致`);
+            }
         }
         if (normalizedDoi && recordDoi && normalizedDoi !== recordDoi) {
             fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 doi 与 recordUrl 不一致`);
@@ -1735,7 +1922,11 @@ function parseOpenreviewLocalManifest(manifestJson, provider) {
             fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 forumId 或规范的官方 pdfUrl`);
         }
         const pdfUrl = validateUrlForProvider(provider, rawPdfUrl, 'pdf');
-        if (rawForumId) {
+        const arxivPdf = isVersionedArxivPdfUrl(pdfUrl);
+        if (arxivPdf) {
+            validateArxivMatchForLocalManifest(provider, item, rawId || idx + 1, pdfUrl);
+        }
+        if (rawForumId && !arxivPdf) {
             const urlForumId = new URL(pdfUrl).searchParams.get('id');
             if (urlForumId !== rawForumId) {
                 fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 forumId 与 pdfUrl 不一致`);
@@ -2380,7 +2571,8 @@ function replayPdfReceiptWithDigest(replayed, paper, verifiedDirs = null) {
         fail(`论文 ${paper.id} 缺少 PDF 文件或 PDF receipt`);
     }
     const localManifest = isLocalManifestParser(replayed.provider.parser);
-    const requireMode0600 = !localManifest;
+    const arxivHttpPdf = localManifest && isVersionedArxivPdfUrl(paper.pdfUrl);
+    const requireMode0600 = !localManifest || arxivHttpPdf;
     const pdfLoaded = readStableFile(pdfPath, `${paper.id} PDF`, MAX_PDF_BYTES, { requireMode0600, verifiedDirs });
     if (pdfLoaded.bytes.subarray(0, 5).toString('ascii') !== '%PDF-') {
         fail(`论文 ${paper.id} 的 PDF 缺少 %PDF- 文件头`);
@@ -2392,7 +2584,9 @@ function replayPdfReceiptWithDigest(replayed, paper, verifiedDirs = null) {
         'paperId', 'pdfBytes', 'pdfFile', 'pdfSha256', 'providerId',
         'receiptSha256', 'redirects', 'requestedUrl', 'responseStatus'
     ], `${paper.id} PDF receipt`);
-    const expectedMode = localManifest ? 'local-sealed-pdf' : 'official-http-pdf';
+    const expectedMode = arxivHttpPdf
+        ? 'official-arxiv-pdf-http'
+        : (localManifest ? 'local-sealed-pdf' : 'official-http-pdf');
     const acceptedPdfContracts = new Set([
         EXTENDED_PDF_RECEIPT_CONTRACT,
         'official-conference-pdf-receipt-v2'
@@ -2412,7 +2606,7 @@ function replayPdfReceiptWithDigest(replayed, paper, verifiedDirs = null) {
         fail(`论文 ${paper.id} PDF receipt 身份、会议、元数据或 PDF 绑定不匹配`);
     }
     validateObservedAt(receipt.observedAt, `${paper.id} PDF receipt observedAt`);
-    if (expectedMode === 'official-http-pdf') {
+    if (expectedMode === 'official-http-pdf' || expectedMode === 'official-arxiv-pdf-http') {
         validateRedirectChain(replayed.provider, receipt.requestedUrl, receipt.finalUrl, receipt.redirects, 'pdf', `${paper.id} PDF receipt`);
     } else {
         validateUrlForProvider(replayed.provider, receipt.requestedUrl, 'pdf');
@@ -2495,7 +2689,9 @@ async function downloadPapers(
         }
         attempted += 1;
 
-        if (isLocalManifestParser(replayed.provider.parser)) {
+        const localManifest = isLocalManifestParser(replayed.provider.parser);
+        const arxivHttpPdf = localManifest && isVersionedArxivPdfUrl(paper.pdfUrl);
+        if (localManifest && !arxivHttpPdf) {
             if (!hasPdf) {
                 fail(`${providerId} 为本地清单模式，请先放置官方 PDF 至 ${pdfPath}`);
             }
@@ -2530,7 +2726,7 @@ async function downloadPapers(
         }, dependencies), sample);
         const pdfStatus = writeExclusiveOrCompare(pdfPath, fetched.bytes, `${paper.id} PDF`, MAX_PDF_BYTES, verifiedDirs);
         const receipt = buildPdfReceipt(replayed.provider, paper, replayed.metadataSha256, {
-            acquisitionMode: 'official-http-pdf',
+            acquisitionMode: arxivHttpPdf ? 'official-arxiv-pdf-http' : 'official-http-pdf',
             pdfBytes: fetched.bytes,
             requestedUrl: fetched.requestedUrl,
             finalUrl: fetched.finalUrl,
@@ -2729,6 +2925,10 @@ module.exports = {
     MAX_PDF_BYTES,
     EXTENDED_PROVIDERS,
     LOCAL_MANIFEST_PARSERS,
+    ARXIV_VERSIONED_PDF_PATH_RE,
+    isVersionedArxivPdfUrl,
+    normalizeStrictTitleForArxivMatch,
+    normalizeAuthorSurname,
     isLocalManifestParser,
     hasProvider,
     providerFor,

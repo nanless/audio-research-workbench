@@ -1811,6 +1811,143 @@ class RepoRenameAndHardeningTest(unittest.TestCase):
             self.assertTrue(any(title == 'Paper 1' and '来源图注说明' in note for title, note in seen_chunk_notes))
             self.assertIn(('Summary', {img_url: 'f' * 64}), seen_verified)
 
+    def test_process_bundle_allows_bound_versioned_arxiv_pdf_and_blocks_leaks_and_invalid_urls(self):
+        conference_id = 'neurips-2026'
+        process_id = '11111111-1111-4111-8111-111111111111'
+        run_id = '22222222-2222-4222-8222-222222222222'
+        paper_id = 'conference:neurips:2026:conference-paper-id:neurips26-1001'
+        record_url = 'https://neurips.cc/virtual/2026/oral/1001'
+        arxiv_pdf = 'https://arxiv.org/pdf/2605.12345v2.pdf'
+
+        def build_bundle_env(page_md, agg_md, *, pub_record_url=record_url, pub_pdf_url=arxiv_pdf):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            base = Path(tmp.name).resolve()
+            proc_root = base / 'conference-processes'
+            page_root = base / 'conference-page-staging'
+            agg_root = base / 'conference-aggregates'
+
+            page_dir = page_root / run_id / 'reg' / 'impl'
+            page_dir.mkdir(parents=True)
+            page_bytes = page_md.encode('utf-8')
+            (page_dir / 'page.md').write_bytes(page_bytes)
+            page_manifest_body = {
+                'status': 'complete',
+                'paperId': paper_id,
+                'analysisExecutionId': run_id,
+                'pagePath': 'content/posts/conference-neurips-2026-1001.md',
+                'contentSha256': M.sha_bytes(page_bytes),
+                'publication': {
+                    'contract': 'conference-official-publication-v1',
+                    'recordUrl': pub_record_url,
+                    'pdfUrl': pub_pdf_url,
+                },
+                'assets': [],
+            }
+            page_manifest_sha = M.stable(page_manifest_body)
+            page_manifest = {**page_manifest_body, 'manifestSha256': page_manifest_sha}
+            (page_dir / 'manifest.json').write_text(json.dumps(page_manifest), encoding='utf-8')
+
+            agg_dir = agg_root / conference_id / 'agg1'
+            agg_dir.mkdir(parents=True)
+            agg_bytes = agg_md.encode('utf-8')
+            (agg_dir / 'aggregate.md').write_bytes(agg_bytes)
+            agg_manifest_body = {
+                'status': 'complete',
+                'conferenceId': conference_id,
+                'aggregateId': 'agg1',
+                'pagePath': f'content/posts/conference-{conference_id}.md',
+                'markdown': agg_md,
+                'markdownSha256': M.sha_bytes(agg_bytes),
+            }
+            agg_manifest_sha = M.stable(agg_manifest_body)
+            agg_manifest = {**agg_manifest_body, 'manifestSha256': agg_manifest_sha}
+            (agg_dir / 'manifest.json').write_text(json.dumps(agg_manifest), encoding='utf-8')
+
+            proc_dir = proc_root / process_id
+            proc_dir.mkdir(parents=True)
+            completion_body = {
+                'processId': process_id,
+                'authority': {'conferenceId': conference_id},
+            }
+            completion_sha = M.stable(completion_body)
+            completion = {**completion_body, 'receiptSha256': completion_sha}
+            (proc_dir / 'completion-receipt.json').write_text(json.dumps(completion), encoding='utf-8')
+            state = {
+                'processId': process_id,
+                'status': 'complete',
+                'authority': {'conferenceId': conference_id},
+                'completionReceiptSha256': completion_sha,
+                'items': {
+                    paper_id: {
+                        'status': 'complete',
+                        'analysisRunId': run_id,
+                        'pageProof': {
+                            'contentSha256': M.sha_bytes(page_bytes),
+                            'manifestSha256': page_manifest_sha,
+                        },
+                    },
+                },
+                'aggregate': {
+                    'aggregateId': 'agg1',
+                    'pagePath': f'content/posts/conference-{conference_id}.md',
+                    'markdownSha256': M.sha_bytes(agg_bytes),
+                    'manifestSha256': agg_manifest_sha,
+                },
+            }
+            (proc_dir / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+            return proc_root, page_root, agg_root
+
+        valid_page = (
+            '---\n'
+            f'paper_digest_paper_id: "{paper_id}"\n'
+            'paper_digest_source_kind: conference\n'
+            f'paper_digest_conference_id: "{conference_id}"\n'
+            f'paper_digest_conference_record_url: "{record_url}"\n'
+            f'paper_digest_conference_pdf_url: "{arxiv_pdf}"\n'
+            '---\n\n'
+            f'> 会议来源：[官方记录]({record_url}) · [arXiv 预印本 PDF]({arxiv_pdf})\n\n'
+            f'区域 1 · [查看论文原页]({arxiv_pdf}#page=5)\n'
+        )
+        valid_agg = (
+            '---\n'
+            'paper_digest_page_type: index\n'
+            f'title: "conference-{conference_id}"\n'
+            '---\n\n'
+            f'会议来源：[官方记录]({record_url}) · [arXiv 预印本 PDF]({arxiv_pdf})\n'
+        )
+
+        def run_bundle(page_md, agg_md, **kw):
+            proc_root, page_root, agg_root = build_bundle_env(page_md, agg_md, **kw)
+            with mock.patch.object(M, 'PROCESS_ROOT', proc_root), \
+                    mock.patch.object(M, 'PAGE_ROOT', page_root), \
+                    mock.patch.object(M, 'AGGREGATE_ROOT', agg_root), \
+                    mock.patch.object(M, 'verify_process_author_sources', return_value={paper_id: {}}), \
+                    mock.patch.object(M, 'validate_staged_authors'), \
+                    mock.patch.object(M, '_validate_paper_tag_format'), \
+                    mock.patch.object(M, '_validate_aggregate_tag_format'):
+                return M.process_bundle(conference_id, process_id)
+
+        # Positive: bound versioned arXiv PDF + #page fragment on paper page and exact bound URL on aggregate pass
+        result = run_bundle(valid_page, valid_agg)
+        self.assertEqual(len(result['files']), 2)
+
+        # Negatives: stray links, paper_digest_arxiv_id, unversioned pdfUrl, arxiv recordUrl, aggregate leak all fail closed
+        negative_cases = [
+            ('stray_abs_in_page', valid_page + '\nhttps://arxiv.org/abs/2605.12345v2\n', valid_agg, {}),
+            ('other_version_in_page', valid_page + '\nhttps://arxiv.org/pdf/2605.12345v3.pdf\n', valid_agg, {}),
+            ('query_on_bound_in_page', valid_page + f'\n{arxiv_pdf}?x=1\n', valid_agg, {}),
+            ('arxiv_id_fm_in_page', valid_page.replace('---\n\n', 'paper_digest_arxiv_id: "2605.12345"\n---\n\n'), valid_agg, {}),
+            ('unversioned_manifest_pdf', valid_page, valid_agg, {'pub_pdf_url': 'https://arxiv.org/pdf/2605.12345.pdf'}),
+            ('arxiv_manifest_record', valid_page, valid_agg, {'pub_record_url': 'https://arxiv.org/abs/2605.12345v2'}),
+            ('stray_url_in_aggregate', valid_page, valid_agg + '\nhttps://arxiv.org/pdf/2605.99999v1.pdf\n', {}),
+            ('page_fragment_in_aggregate', valid_page, valid_agg + f'\n{arxiv_pdf}#page=2\n', {}),
+        ]
+        for label, p_md, a_md, kw in negative_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(M.ConferencePublicationError):
+                    run_bundle(p_md, a_md, **kw)
+
 
 if __name__ == '__main__':
     unittest.main()
