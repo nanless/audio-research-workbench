@@ -18,6 +18,8 @@ const directPages = require('../scripts/lib/historical-direct-page-staging.js');
 const { modelImageSourceBytes } = require('../scripts/lib/deep-image-pipeline.js');
 const { findReaderTablePasteDuplication } = require('../scripts/lib/reader-tables.js');
 const { findGluedDuplicate } = require('../scripts/table-check.js');
+const domSpan = require('../scripts/lib/reader-dom-span-projection.js');
+const directContext = require('../scripts/lib/direct-rewrite-analysis-context.js');
 
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -402,5 +404,194 @@ describe('Issue 4: 3D/4D multiplicative spatial/voxel dimensions are not glued d
             );
         }
         assert.equal(findGluedDuplicate('3.03.0 × 3.0'), '3.03.0');
+    });
+});
+
+describe('Issue 5: reader-dom-span-projection resolves direct-rewrite arxiv-fresh-fetch provenance (2612.05214)', () => {
+    function buildDirectSpanFixture() {
+        const sourceText = 'HTML table with Vowels colspan label row and measurements.';
+        const sourceSha256 = sha(sourceText);
+        const headerSha = sha('header-cell');
+        const labelSha = sha('vowels-colspan-cell');
+        const valSha = sha('data-cell');
+        const tableDomSha = sha('source-table-1');
+        const table = {
+            ordinal: 1,
+            recoveryStatus: 'complete',
+            sourceDomSha256: tableDomSha,
+            matrix: [
+                ['Class', 'Precision', 'Recall', 'F1'],
+                ['Vowels', 'Vowels', 'Vowels', 'Vowels'],
+                ['/a/', '91.2', '90.4', '90.8']
+            ],
+            cells: [
+                { row: 0, column: 0, rowspan: 1, colspan: 1, text: 'Class', sourceDomSha256: headerSha },
+                { row: 0, column: 1, rowspan: 1, colspan: 1, text: 'Precision', sourceDomSha256: headerSha },
+                { row: 0, column: 2, rowspan: 1, colspan: 1, text: 'Recall', sourceDomSha256: headerSha },
+                { row: 0, column: 3, rowspan: 1, colspan: 1, text: 'F1', sourceDomSha256: headerSha },
+                { row: 1, column: 0, rowspan: 1, colspan: 4, text: 'Vowels', sourceDomSha256: labelSha },
+                { row: 2, column: 0, rowspan: 1, colspan: 1, text: '/a/', sourceDomSha256: valSha },
+                { row: 2, column: 1, rowspan: 1, colspan: 1, text: '91.2', sourceDomSha256: valSha },
+                { row: 2, column: 2, rowspan: 1, colspan: 1, text: '90.4', sourceDomSha256: valSha },
+                { row: 2, column: 3, rowspan: 1, colspan: 1, text: '90.8', sourceDomSha256: valSha }
+            ]
+        };
+        const structuredArtifacts = {
+            sourceKind: 'arxiv_html',
+            flattenedTextSha256: sourceSha256,
+            payloadSha256: sha('artifacts-payload'),
+            tables: [table]
+        };
+        const renderedTable = {
+            header: ['Class', 'Precision', 'Recall', 'F1'],
+            rows: [
+                ['Vowels', '', '', ''],
+                ['/a/', '91.2', '90.4', '90.8']
+            ]
+        };
+        const cellBindings = [
+            { renderedRow: 0, renderedColumn: 0, sourceRow: 0, sourceColumn: 0, renderedText: 'Class', sourceText: 'Class', sourceDomSha256: headerSha },
+            { renderedRow: 0, renderedColumn: 1, sourceRow: 0, sourceColumn: 1, renderedText: 'Precision', sourceText: 'Precision', sourceDomSha256: headerSha },
+            { renderedRow: 0, renderedColumn: 2, sourceRow: 0, sourceColumn: 2, renderedText: 'Recall', sourceText: 'Recall', sourceDomSha256: headerSha },
+            { renderedRow: 0, renderedColumn: 3, sourceRow: 0, sourceColumn: 3, renderedText: 'F1', sourceText: 'F1', sourceDomSha256: headerSha },
+            { renderedRow: 1, renderedColumn: 0, sourceRow: 1, sourceColumn: 0, renderedText: 'Vowels', sourceText: 'Vowels', sourceDomSha256: labelSha },
+            { renderedRow: 1, renderedColumn: 1, sourceRow: 1, sourceColumn: 1, renderedText: '', sourceText: 'Vowels', sourceDomSha256: labelSha },
+            { renderedRow: 1, renderedColumn: 2, sourceRow: 1, sourceColumn: 2, renderedText: '', sourceText: 'Vowels', sourceDomSha256: labelSha },
+            { renderedRow: 1, renderedColumn: 3, sourceRow: 1, sourceColumn: 3, renderedText: '', sourceText: 'Vowels', sourceDomSha256: labelSha },
+            { renderedRow: 2, renderedColumn: 0, sourceRow: 2, sourceColumn: 0, renderedText: '/a/', sourceText: '/a/', sourceDomSha256: valSha },
+            { renderedRow: 2, renderedColumn: 1, sourceRow: 2, sourceColumn: 1, renderedText: '91.2', sourceText: '91.2', sourceDomSha256: valSha },
+            { renderedRow: 2, renderedColumn: 2, sourceRow: 2, sourceColumn: 2, renderedText: '90.4', sourceText: '90.4', sourceDomSha256: valSha },
+            { renderedRow: 2, renderedColumn: 3, sourceRow: 2, sourceColumn: 3, renderedText: '90.8', sourceText: '90.8', sourceDomSha256: valSha }
+        ];
+        const binding = {
+            tableIndex: 1,
+            sourceType: 'artifact_table',
+            sourceTableOrdinal: 1,
+            sourceTableDomSha256: tableDomSha,
+            cellBindings
+        };
+        const apiReaderPlan = { tableBindings: [binding], formulaBindings: [] };
+        const planSha256 = stableFingerprint(apiReaderPlan);
+        const runId = 'acc4cbea-0eef-48da-ae2e-791ada375dbf';
+        const sourceSnapshotSha256 = sha('source-snapshot');
+        const sourceManifestSha256 = sha('source-manifest');
+        const provenance = {
+            contract: 'fresh-source-analysis-v1',
+            runId,
+            sourceSha256,
+            structuredArtifactsSha256: structuredArtifacts.payloadSha256,
+            sourceSnapshotSha256,
+            sourceGeneration: 1,
+            sourceManifestSha256,
+            sourceOnly: true,
+            oldGeneratedTextIncluded: false
+        };
+        const paper = {
+            directPaperId: 'arxiv:2612.05214',
+            arxivId: '2612.05214',
+            sourceSha256,
+            apiReaderPlan,
+            apiReaderPlanSha256: planSha256,
+            freshRewriteProvenance: structuredClone(provenance),
+            analysisManifest: {
+                freshRewriteProvenance: structuredClone(provenance),
+                sourceAcquisition: {
+                    sourceSha256,
+                    structuredArtifactsSha256: structuredArtifacts.payloadSha256
+                },
+                stages: {
+                    apiReaderArticle: { planSha256 }
+                }
+            }
+        };
+        const sourceDetails = {
+            paperId: 'arxiv:2612.05214',
+            source: 'html',
+            sourceId: '2612.05214',
+            text: sourceText,
+            structuredArtifacts
+        };
+        const scopeIdentity = {
+            paperId: 'arxiv:2612.05214',
+            runId,
+            route: 'arxiv-fresh-fetch',
+            sourceDetails,
+            sourceSha256,
+            structuredArtifactsSha256: structuredArtifacts.payloadSha256,
+            sourceSnapshotSha256,
+            sourceGeneration: 1,
+            sourceManifestSha256,
+            readerAttemptsDir: path.join(os.tmpdir(), 'direct-span-test-attempts')
+        };
+        return { paper, binding, renderedTable, blankCell: cellBindings[5], scopeIdentity };
+    }
+
+    it('accepts blank colspan continuation cells inside active direct-rewrite arxiv-fresh-fetch scope', () => {
+        const { paper, binding, renderedTable, blankCell, scopeIdentity } = buildDirectSpanFixture();
+        const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+            domSpan.withSavedPaper(paper, () =>
+                domSpan.savedCellMatches(paper, binding, blankCell, '', renderedTable)
+            )
+        );
+        assert.equal(ok, true);
+    });
+
+    it('fails closed on provenance mismatch, non-html source, wrong route, cross-paper, or deleted value', () => {
+        // 1. Provenance runId mismatch
+        {
+            const { paper, binding, renderedTable, blankCell, scopeIdentity } = buildDirectSpanFixture();
+            paper.freshRewriteProvenance.runId = '11111111-1111-4111-8111-111111111111';
+            paper.analysisManifest.freshRewriteProvenance.runId = '11111111-1111-4111-8111-111111111111';
+            const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+                domSpan.withSavedPaper(paper, () =>
+                    domSpan.savedCellMatches(paper, binding, blankCell, '', renderedTable)
+                )
+            );
+            assert.equal(ok, false);
+        }
+        // 2. Non-HTML source
+        {
+            const { paper, binding, renderedTable, blankCell, scopeIdentity } = buildDirectSpanFixture();
+            scopeIdentity.sourceDetails.source = 'pdf';
+            const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+                domSpan.withSavedPaper(paper, () =>
+                    domSpan.savedCellMatches(paper, binding, blankCell, '', renderedTable)
+                )
+            );
+            assert.equal(ok, false);
+        }
+        // 3. Cross-paper mismatch
+        {
+            const { paper, binding, renderedTable, blankCell, scopeIdentity } = buildDirectSpanFixture();
+            paper.directPaperId = 'arxiv:2612.99999';
+            const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+                domSpan.withSavedPaper(paper, () =>
+                    domSpan.savedCellMatches(paper, binding, blankCell, '', renderedTable)
+                )
+            );
+            assert.equal(ok, false);
+        }
+        // 4. Deleted numeric cell must NEVER pass as blank colspan
+        {
+            const { paper, binding, renderedTable, scopeIdentity } = buildDirectSpanFixture();
+            const numCell = binding.cellBindings[9]; // 91.2
+            const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+                domSpan.withSavedPaper(paper, () =>
+                    domSpan.savedCellMatches(paper, binding, numCell, '', renderedTable)
+                )
+            );
+            assert.equal(ok, false);
+        }
+        // 5. Provenance differs between paper and analysisManifest
+        {
+            const { paper, binding, renderedTable, blankCell, scopeIdentity } = buildDirectSpanFixture();
+            paper.analysisManifest.freshRewriteProvenance.sourceGeneration = 2;
+            const ok = directContext.withDirectRewriteAnalysisSource(scopeIdentity, () =>
+                domSpan.withSavedPaper(paper, () =>
+                    domSpan.savedCellMatches(paper, binding, blankCell, '', renderedTable)
+                )
+            );
+            assert.equal(ok, false);
+        }
     });
 });

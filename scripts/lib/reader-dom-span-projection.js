@@ -19,10 +19,20 @@ function sealedArtifacts(paper) {
             if (!resolved) return null;
             source = resolved.source;
         }
-        const descriptor = source?.freshSourceDescriptor, acquisition = paper.analysisManifest?.sourceAcquisition;
+        let descriptor = source?.freshSourceDescriptor;
+        if (!descriptor) {
+            const direct = require('./direct-rewrite-analysis-context');
+            const directCtx = direct.getDirectRewriteAnalysisContext();
+            if (directCtx && directCtx.route === 'arxiv-fresh-fetch') {
+                descriptor = direct.getDirectSourceRecord(paper);
+            }
+        }
+        const acquisition = paper.analysisManifest?.sourceAcquisition;
         if (!descriptor || source.source !== 'html' || !source.structuredArtifacts || paper.sourceSha256 !== descriptor.sourceSha256
             || acquisition?.sourceSha256 !== descriptor.sourceSha256
             || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
+            || (source.structuredArtifacts.payloadSha256 !== undefined
+                && source.structuredArtifacts.payloadSha256 !== descriptor.structuredArtifactsSha256)
             || source.structuredArtifacts.flattenedTextSha256 !== descriptor.sourceSha256
             || ['runId', 'sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
                 .some(key => provenance[key] !== descriptor[key])) return null;
