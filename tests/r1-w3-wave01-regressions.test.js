@@ -31,7 +31,7 @@ function initGitRepo(dir, remoteUrl = 'https://github.com/nanless/audio-research
 // =========================================================================
 test('R1-W3: official-conference-acquisition-extended 允许 Zenodo ?download=1 PDF 且对 429/503/网络错误有界重试', async () => {
     const ext = require('../scripts/lib/official-conference-acquisition-extended.js');
-    const ismir = ext.providerFor('ismir-2026');
+    const ismir = ext.providerFor('smc-2026');
 
     const zenodoDownloadUrl = 'https://zenodo.org/records/1234567/files/paper-01.pdf?download=1';
     assert.equal(ext.validateUrlForProvider(ismir, zenodoDownloadUrl, 'pdf'), zenodoDownloadUrl);

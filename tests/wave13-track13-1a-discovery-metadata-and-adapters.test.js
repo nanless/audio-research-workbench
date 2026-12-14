@@ -466,13 +466,13 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
 
     // 3. CLI parseArgs recognizes v2 providers cleanly
     const parsedCli = acqCli.parseArgs(
-        ['catalog', '--provider', 'ismir-2026', '--conference-id', 'ismir-2026', '--year', '2026', '--dry-run'],
+        ['catalog', '--provider', 'smc-2026', '--conference-id', 'smc-2026', '--year', '2026', '--dry-run'],
         { acquisitionRoot: tmpRoot }
     );
-    assert.equal(parsedCli.providerId, 'ismir-2026');
+    assert.equal(parsedCli.providerId, 'smc-2026');
 
     // 4. End-to-end Zenodo JSON (/api/files/<uuid> URL + >8 MiB PDF + retry recovery) -> verify -> conference-discovery!
-    const ismirDir = path.join(tmpRoot, 'ismir-2026');
+    const ismirDir = path.join(tmpRoot, 'smc-2026');
     const zenodoPage1 = {
         hits: {
             hits: [{
@@ -521,30 +521,30 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
         sleep: async () => {}
     };
 
-    const catRes = await acqV2.acquireCatalog({ providerId: 'ismir-2026', outputRoot: ismirDir, apply: true }, depsWithCachedDispatcher);
+    const catRes = await acqV2.acquireCatalog({ providerId: 'smc-2026', outputRoot: ismirDir, apply: true }, depsWithCachedDispatcher);
     assert.equal(catRes.papers, 1);
     assert.equal(dispatcherClosed, false);
 
     const dlRes = await acqV2.downloadPapers(
-        { providerId: 'ismir-2026', outputRoot: ismirDir, apply: true, retries: 1 },
+        { providerId: 'smc-2026', outputRoot: ismirDir, apply: true, retries: 1 },
         depsWithCachedDispatcher
     );
     assert.equal(dlRes.downloaded, 1);
     assert.equal(pdfAttempts, 2);
     assert.equal(dispatcherClosed, false);
 
-    const verifyRes = acqV2.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir });
+    const verifyRes = acqV2.verifyAcquisition({ providerId: 'smc-2026', outputRoot: ismirDir });
     assert.equal(verifyRes.complete, true);
 
     const discovered = discovery.discoverConference({
         adapter: 'official-proceedings',
         year: 2026,
-        conferenceId: 'ismir-2026',
+        conferenceId: 'smc-2026',
         metadataFile: path.join(ismirDir, 'metadata.json'),
         pdfRoot: ismirDir,
         acquisitionRoot: ismirDir
     });
-    assert.equal(discovered.manifest.acquisitionReceipt.providerId, 'ismir-2026');
+    assert.equal(discovered.manifest.acquisitionReceipt.providerId, 'smc-2026');
     assert.equal(discovered.manifest.members[0].match.kind, 'exact');
 
     const catalogFile = path.join(ismirDir, 'candidate.json');
@@ -556,7 +556,7 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
     // Tampering #1: stray unexpected file in pdfs/ MUST fail closed
     const rogueFile = path.join(ismirDir, 'pdfs', 'rogue.pdf');
     fs.writeFileSync(rogueFile, Buffer.from('%PDF-1.7\n'), { mode: 0o600 });
-    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir }), /不允许/);
+    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'smc-2026', outputRoot: ismirDir }), /不允许/);
     fs.unlinkSync(rogueFile);
 
     // Tampering #2: cross-provider PDF receipt swap MUST fail closed
@@ -567,7 +567,7 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
     const { receiptSha256: _oldSha, ...swappedCore } = swapped;
     swapped.receiptSha256 = acqV2.stableHash(swappedCore);
     fs.writeFileSync(pdfReceiptPath, Buffer.from(`${JSON.stringify(swapped, null, 2)}\n`), { mode: 0o600 });
-    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir }), /不匹配/);
+    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'smc-2026', outputRoot: ismirDir }), /不匹配/);
 
     // Tampering #3: broken redirect chain (redirects: [] but finalUrl !== requestedUrl) MUST fail closed
     const brokenChain = JSON.parse(origPdfReceipt.toString('utf8'));
@@ -575,7 +575,7 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
     const { receiptSha256: _oldSha2, ...brokenCore } = brokenChain;
     brokenChain.receiptSha256 = acqV2.stableHash(brokenCore);
     fs.writeFileSync(pdfReceiptPath, Buffer.from(`${JSON.stringify(brokenChain, null, 2)}\n`), { mode: 0o600 });
-    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir }), /重定向链|finalUrl/);
+    assert.throws(() => acqV2.verifyAcquisition({ providerId: 'smc-2026', outputRoot: ismirDir }), /重定向链|finalUrl/);
     fs.writeFileSync(pdfReceiptPath, origPdfReceipt, { mode: 0o600 });
 
     // 4b. NeurIPS 2026 301 trailing-slash redirect passes cleanly

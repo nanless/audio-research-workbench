@@ -271,7 +271,17 @@ const EXTENDED_PROVIDERS = Object.freeze({
         ]),
         defaultTrack: 'Audio-AAAI 2026'
     }),
-    'ismir-2026': makeZenodoProvider('ismir-2026', 2026, 'ismir'),
+    'ismir-2026': Object.freeze({
+        conference: Object.freeze({ id: 'ismir-2026', year: 2026 }),
+        parser: 'ismir-program-json',
+        indexUrl: 'https://ismir2026program.ismir.net/papers.json',
+        allowedHosts: Object.freeze(['ismir2026program.ismir.net', 'drive.usercontent.google.com']),
+        recordHosts: Object.freeze(['ismir2026program.ismir.net']),
+        pdfHosts: Object.freeze(['drive.usercontent.google.com']),
+        recordPath: /^\/poster_\d+\.html$/,
+        pdfPath: /^\/download$/,
+        defaultTrack: 'ISMIR 2026'
+    }),
     'waspaa-2025': Object.freeze({
         conference: Object.freeze({ id: 'waspaa-2025', year: 2025 }),
         parser: 'ieee-local-manifest',
@@ -405,7 +415,9 @@ function validateUrlForProvider(provider, rawUrl, kind) {
     const cleaned = assertCanonicalPublicHttpsUrl(rawUrl, `official ${kind} URL`, {
         allowQuery: kind === 'api'
             || allowIndexQuery
-            || (kind === 'pdf' && (provider.parser === 'ieee-local-manifest' || provider.parser === 'zenodo-json'))
+            || (kind === 'pdf' && (provider.parser === 'ieee-local-manifest'
+                || provider.parser === 'zenodo-json'
+                || provider.parser === 'ismir-program-json'))
     });
     const parsed = new URL(cleaned);
     const host = parsed.hostname.toLowerCase();
@@ -489,6 +501,11 @@ function validateUrlForProvider(provider, rawUrl, kind) {
         } else if (provider.parser === 'zenodo-json') {
             if (parsed.search && parsed.search !== '?download=1') {
                 fail(`Zenodo 官方 PDF URL 仅允许空查询或 ?download=1：${cleaned}`);
+            }
+        } else if (provider.parser === 'ismir-program-json') {
+            const fileId = parsed.searchParams.get('id') || '';
+            if (!/^[A-Za-z0-9_-]{10,120}$/.test(fileId) || parsed.search !== `?id=${fileId}&export=download`) {
+                fail(`ISMIR 官方 PDF URL 必须包含规范的 ?id=<fileId>&export=download：${cleaned}`);
             }
         }
     } else {
@@ -1182,6 +1199,47 @@ function parsePmlrCatalogHtml(htmlText, provider = EXTENDED_PROVIDERS['audio-aaa
 }
 
 /**
+ * 解析 ISMIR 2026 官方程序站 JSON（https://ismir2026program.ismir.net/papers.json）。
+ */
+function parseIsmirProgramJson(jsonInput, provider = EXTENDED_PROVIDERS['ismir-2026']) {
+    const rows = typeof jsonInput === 'string' ? JSON.parse(jsonInput) : jsonInput;
+    if (!Array.isArray(rows)) fail(`${provider.conference.id} ISMIR 程序 JSON 必须是数组`);
+    const byId = new Map();
+    for (const row of rows) {
+        const rawId = String(row?.id ?? '').trim();
+        if (!/^\d+$/.test(rawId)) fail(`${provider.conference.id} ISMIR 论文 ID 无效：${rawId}`);
+        const content = row?.content && typeof row.content === 'object' ? row.content : {};
+        const id = `ismir${provider.conference.year}-${rawId}`;
+        const title = cleanText(content.title);
+        if (!title) fail(`${provider.conference.id} 论文 ${id} 缺少标题`);
+        const authors = (Array.isArray(content.authors) ? content.authors : [])
+            .map(cleanText)
+            .filter(Boolean);
+        const abstract = stripHtmlTags(content.abstract || '');
+        const recordUrl = validateUrlForProvider(
+            provider, `https://ismir${provider.conference.year}program.ismir.net/poster_${rawId}.html`, 'record'
+        );
+        const rawPdfPath = cleanText(content.pdf_path || '');
+        const gdriveMatch = /^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,120})\/(?:preview|view)$/.exec(rawPdfPath);
+        if (!gdriveMatch) {
+            fail(`${provider.conference.id} 论文 ${id} 缺少有效的官方 PDF 链接：${rawPdfPath}`);
+        }
+        const pdfUrl = validateUrlForProvider(
+            provider, `https://drive.usercontent.google.com/download?id=${gdriveMatch[1]}&export=download`, 'pdf'
+        );
+        const track = cleanText(provider.defaultTrack || `ISMIR ${provider.conference.year}`);
+        const record = normalizePaperRecord({
+            id, title, authors, abstract, doi: null, track, recordUrl, pdfUrl, pdfFile: `pdfs/${id}.pdf`
+        }, byId.size);
+        if (byId.has(id)) fail(`${provider.conference.id} 存在重复论文编号：${id}`);
+        byId.set(id, record);
+    }
+    const papers = [...byId.values()].sort((a, b) => compareCodePoints(a.id, b.id));
+    if (papers.length === 0) fail(`${provider.conference.id} ISMIR JSON 目录未解析出任何有效论文`);
+    return { conference: { ...provider.conference }, papers };
+}
+
+/**
  * 解析 ECCV 官方虚拟会议 JSON（eccv.ecva.net/static/virtual/data/eccv-2026-orals-posters.json）。
  */
 function parseEccvVirtualJson(jsonInput, provider = EXTENDED_PROVIDERS['eccv-2026']) {
@@ -1817,7 +1875,7 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
         });
         const htmlText = new TextDecoder('utf-8', { fatal: true }).decode(fetched.bytes);
         metadata = SINGLE_HTML_PARSERS[provider.parser](htmlText, provider);
-    } else if (provider.parser === 'eccv-virtual-json') {
+    } else if (provider.parser === 'eccv-virtual-json' || provider.parser === 'ismir-program-json') {
         const fetched = await fetchOfficialExtended({
             provider, url: provider.indexUrl, kind: 'json-index', maxBytes: MAX_INDEX_BYTES
         }, dependencies);
@@ -1836,7 +1894,9 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
             responseStatus: fetched.responseStatus,
             observedAt: fetched.observedAt
         });
-        metadata = parseEccvVirtualJson(parsedJson, provider);
+        metadata = provider.parser === 'ismir-program-json'
+            ? parseIsmirProgramJson(parsedJson, provider)
+            : parseEccvVirtualJson(parsedJson, provider);
     } else if (provider.parser === 'zenodo-json') {
         const pages = [];
         const seenUrls = new Set();
@@ -1925,7 +1985,7 @@ function validateResponseEntry(provider, entry, index, paths) {
     }
     const kind = provider.parser === 'zenodo-json'
         ? 'api'
-        : provider.parser === 'eccv-virtual-json'
+        : (provider.parser === 'eccv-virtual-json' || provider.parser === 'ismir-program-json')
             ? 'json-index'
             : 'index';
     validateRedirectChain(provider, entry.requestedUrl, entry.finalUrl, entry.redirects, kind, `responses[${index}]`);
@@ -2008,14 +2068,16 @@ function replayCatalog(providerId, outputRoot) {
         }
         const htmlText = new TextDecoder('utf-8', { fatal: true }).decode(rawResponses[0].bytes);
         replayedMetadata = SINGLE_HTML_PARSERS[provider.parser](htmlText, provider);
-    } else if (provider.parser === 'eccv-virtual-json') {
+    } else if (provider.parser === 'eccv-virtual-json' || provider.parser === 'ismir-program-json') {
         if (rawResponses.length !== 1 || rawResponses[0].entry.file !== 'responses/index.json'
             || rawResponses[0].entry.requestedUrl !== provider.indexUrl) {
             fail(`${providerId} JSON 目录必须绑定唯一的 responses/index.json`);
         }
         const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(rawResponses[0].bytes);
         rejectDuplicateJsonKeys(jsonText, `${providerId} index.json`);
-        replayedMetadata = parseEccvVirtualJson(JSON.parse(jsonText), provider);
+        replayedMetadata = provider.parser === 'ismir-program-json'
+            ? parseIsmirProgramJson(JSON.parse(jsonText), provider)
+            : parseEccvVirtualJson(JSON.parse(jsonText), provider);
     } else if (provider.parser === 'zenodo-json') {
         if (rawResponses.length > MAX_JSON_PAGES) {
             fail(`${providerId} Zenodo 分页数量超过上限 ${MAX_JSON_PAGES}`);
@@ -2429,6 +2491,7 @@ module.exports = {
     parseZenodoRecordsPages,
     parseIscaCatalogHtml,
     parsePmlrCatalogHtml,
+    parseIsmirProgramJson,
     parseEccvVirtualJson,
     parseCvfCatalogHtml,
     parseIjcaiCatalogHtml,

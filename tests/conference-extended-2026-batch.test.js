@@ -168,7 +168,8 @@ test('zenodo-json stopBeforeYear stops safely on smc-2026, encodes PDF URLs, and
     const provider = acqExt.providerFor('smc-2026');
     assert.equal(provider.stopBeforeYear, true);
     assert.match(provider.indexUrl, /communities=smc&size=25&sort=mostrecent/);
-    assert.match(acqExt.providerFor('ismir-2026').indexUrl, /communities=ismir&size=25&sort=mostrecent/);
+    assert.equal(acqExt.providerFor('ismir-2026').parser, 'ismir-program-json');
+    assert.equal(acqExt.providerFor('ismir-2026').indexUrl, 'https://ismir2026program.ismir.net/papers.json');
 
     const page2Url = 'https://zenodo.org/api/records?communities=smc&page=2&size=25&sort=mostrecent';
     const page3Url = 'https://zenodo.org/api/records?communities=smc&page=3&size=25&sort=mostrecent';
@@ -1036,4 +1037,50 @@ test('adversarial hardening: cross-volume redirects, Zenodo query/backfill/0-aut
     assert.equal(aclNested.papers.length, 2);
     assert.deepEqual(aclNested.papers[0].authors, ['Alice One']);
     assert.deepEqual(aclNested.papers[1].authors, ['Bob Two']);
+});
+
+test('ismir-program-json parses ISMIR 2026 program JSON, enforces Drive PDF query contract, and integrates with discovery', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-ismir-');
+    const provider = acqExt.providerFor('ismir-2026');
+    const ismirDir = path.join(tmpRoot, 'ismir-2026');
+    const sampleJson = [
+        {
+            id: 3,
+            content: {
+                title: 'Off-Manifold Robustness in Synthesizer Inversion',
+                authors: ['Ben Hayes'],
+                abstract: 'Generative synthesizer inversion via flow matching.',
+                pdf_path: 'https://drive.google.com/file/d/1iYlovqiPXqwZKlBfYJmrIMXKNu8KNbuY/preview'
+            }
+        }
+    ];
+    const parsed = acqExt.parseIsmirProgramJson(sampleJson, provider);
+    assert.equal(parsed.papers.length, 1);
+    assert.equal(parsed.papers[0].id, 'ismir2026-3');
+    assert.equal(parsed.papers[0].recordUrl, 'https://ismir2026program.ismir.net/poster_3.html');
+    assert.equal(parsed.papers[0].pdfUrl, 'https://drive.usercontent.google.com/download?id=1iYlovqiPXqwZKlBfYJmrIMXKNu8KNbuY&export=download');
+
+    assert.throws(
+        () => acqExt.validateUrlForProvider(provider, 'https://drive.usercontent.google.com/download?id=1iYlovqiPXqwZKlBfYJmrIMXKNu8KNbuY&export=download&extra=1', 'pdf'),
+        /必须包含规范的/
+    );
+    assert.throws(
+        () => acqExt.parseIsmirProgramJson([{ id: 4, content: { title: 'Bad PDF', authors: ['A'], pdf_path: 'https://evil.example/a.pdf' } }], provider),
+        /缺少有效的官方 PDF 链接/
+    );
+
+    const deps = {
+        fetch: async url => {
+            if (url === provider.indexUrl) return makeResponse(200, JSON.stringify(sampleJson), 'application/json');
+            if (url === parsed.papers[0].pdfUrl) return makeResponse(200, Buffer.from('%PDF-1.4\nismir-3\n%%EOF\n'), 'application/octet-stream');
+            return makeResponse(404, 'not found', 'text/plain');
+        },
+        detectProxy: () => 'http://127.0.0.1:7890',
+        createDispatcher: () => ({})
+    };
+    const cat = await acqExt.acquireCatalog({ providerId: 'ismir-2026', outputRoot: ismirDir, apply: true }, deps);
+    assert.equal(cat.papers, 1);
+    const dl = await acqExt.downloadPapers({ providerId: 'ismir-2026', outputRoot: ismirDir, apply: true }, deps);
+    assert.equal(dl.downloaded, 1);
+    assert.equal(acqExt.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir }).complete, true);
 });
