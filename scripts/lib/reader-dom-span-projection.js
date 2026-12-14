@@ -15,12 +15,9 @@ function sealedArtifacts(paper) {
         const provenance = paper.freshRewriteProvenance;
         if (!provenance || !isDeepStrictEqual(provenance, paper.analysisManifest?.freshRewriteProvenance)) return null;
         if (!source) {
-            const Config = require('../config');
-            if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(provenance.runId || '')) return null;
-            const runDir = path.join(Config.FILES.dailyFreshSourceRunsDir, provenance.runId);
-            const run = require('./reader-proof-read-scope').readReaderProofJson(path.join(runDir, 'run.json')).value;
-            if (!fresh.isDailySourceRun(run)) return null;
-            source = fresh.readFreshSource(runDir, paper, { runId: run.runId, sourceExpectations: run.sourceExpectations });
+            const resolved = fresh.readVerifiedSealedArxivSource(paper, provenance, { optional: true });
+            if (!resolved) return null;
+            source = resolved.source;
         }
         const descriptor = source?.freshSourceDescriptor, acquisition = paper.analysisManifest?.sourceAcquisition;
         if (!descriptor || source.source !== 'html' || !source.structuredArtifacts || paper.sourceSha256 !== descriptor.sourceSha256

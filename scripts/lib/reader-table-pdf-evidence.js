@@ -256,17 +256,14 @@ function assertSavedScientificDomBindings(paper) {
         || !isDeepStrictEqual(provenance, paper.analysisManifest?.freshRewriteProvenance)
         || !/^[a-f0-9-]{36}$/.test(provenance.runId || '')) throw new Error('Scientific DOM display lacks the actual sealed source');
     const fresh = require('./fresh-analysis-context');
-    const runDir = path.join(require('../config').FILES.dailyFreshSourceRunsDir, provenance.runId);
-    const run = require('./reader-proof-read-scope').readReaderProofJson(path.join(runDir, 'run.json')).value;
-    if (!fresh.isDailySourceRun(run)) throw new Error('Scientific DOM display run contract differs');
-    const source = fresh.readFreshSource(runDir, paper, { runId: run.runId, sourceExpectations: run.sourceExpectations });
-    const descriptor = source.freshSourceDescriptor, acquisition = paper.analysisManifest?.sourceAcquisition;
-    if (paper.sourceSha256 !== descriptor.sourceSha256 || acquisition?.sourceSha256 !== descriptor.sourceSha256
-        || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
-        || ['runId', 'sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
-            .some(key => provenance[key] !== descriptor[key])
-        || !savedPlanPayloadMatches(paper.apiReaderPlan,
-            require('../deep-analyzer').readerStructuredSourcePayload(source.structuredArtifacts)))
+    const resolved = fresh.readVerifiedSealedArxivSource(paper, provenance, {
+        missingError: 'Scientific DOM display lacks the actual sealed source',
+        runContractError: 'Scientific DOM display run contract differs',
+        mismatchError: 'Scientific DOM display four-source identity differs'
+    });
+    const source = resolved.source;
+    if (!savedPlanPayloadMatches(paper.apiReaderPlan,
+        require('../deep-analyzer').readerStructuredSourcePayload(source.structuredArtifacts)))
         throw new Error('Scientific DOM display four-source identity differs');
     for (const binding of marked) {
         const tables = source.structuredArtifacts.tables.filter(table => table.ordinal === binding.sourceTableOrdinal);
@@ -336,25 +333,22 @@ function withSavedPaperInRepresentation(paper, callback) {
         throw new Error('Compiled PDF selection requires its original independent full-grid evidence');
     }
     if (!bindings.some(binding => binding.sealedPdfTableEvidence !== undefined)) return legacy.withSavedPaper(paper, callback);
-    const provenance = paper.freshRewriteProvenance, acquisition = paper.analysisManifest?.sourceAcquisition;
+    const provenance = paper.freshRewriteProvenance;
     if (!provenance || !isDeepStrictEqual(provenance, paper.analysisManifest?.freshRewriteProvenance)
         || !isFreshSourceProvenance(provenance)
         || !/^[a-f0-9-]{36}$/.test(provenance.runId || '')) throw new Error('Sealed PDF grid lacks the actual daily source provenance');
-    const fresh = require('./fresh-analysis-context'), Config = require('../config');
-    const runDir = path.join(Config.FILES.dailyFreshSourceRunsDir, provenance.runId);
-    const run = require('./reader-proof-read-scope').readReaderProofJson(path.join(runDir, 'run.json')).value;
-    if (!fresh.isDailySourceRun(run)) throw new Error('Sealed PDF grid run contract differs');
-    const source = fresh.readFreshSource(runDir, paper, { runId: run.runId, sourceExpectations: run.sourceExpectations });
-    const descriptor = source.freshSourceDescriptor;
-    if (source.source !== 'html' || paper.sourceSha256 !== descriptor.sourceSha256
-        || acquisition?.sourceSha256 !== descriptor.sourceSha256
-        || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
-        || ['runId', 'sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
-            .some(key => provenance[key] !== descriptor[key])
+    const fresh = require('./fresh-analysis-context');
+    const resolved = fresh.readVerifiedSealedArxivSource(paper, provenance, {
+        missingError: 'Sealed PDF grid lacks the actual daily source provenance',
+        runContractError: 'Sealed PDF grid run contract differs',
+        mismatchError: 'Sealed PDF grid saved HTML payload or four-source descriptor differs'
+    });
+    const source = resolved.source, descriptor = resolved.descriptor;
+    if (source.source !== 'html'
         || paper.apiReaderPlan.structuredSourcePayload !== require('../deep-analyzer').readerStructuredSourcePayload(source.structuredArtifacts))
         throw new Error('Sealed PDF grid saved HTML payload or four-source descriptor differs');
-    const results = grid.deriveBundle({ rootDir: path.join(runDir, 'sources'), arxivId: descriptor.paperId,
-        generation: descriptor.sourceGeneration, sourceManifestSha256: descriptor.sourceManifestSha256,
+    const results = grid.deriveBundle({ rootDir: resolved.bundleRoot, arxivId: resolved.arxivId,
+        generation: resolved.generation, sourceManifestSha256: descriptor.sourceManifestSha256,
         sourceSnapshotSha256: descriptor.sourceSnapshotSha256 });
     const proofs = new Map(results.filter(result => result.eligible).map(result => [result.sourceTableOrdinal, result.evidence]));
     return saved.run({ artifacts: source.structuredArtifacts, proofs, selectionBindings: new WeakMap() }, () => {

@@ -410,18 +410,14 @@ function withSavedPaper(paper, callback) {
     if (!possible) return callback();
     const fresh = require('./fresh-analysis-context'), provenance = paper.freshRewriteProvenance;
     if (!isFreshSourceProvenance(provenance) || !/^[a-f0-9-]{36}$/.test(provenance.runId || '')) return callback();
-    const runDir = require('node:path').join(require('../config').FILES.dailyFreshSourceRunsDir,provenance.runId);
-    const runFile = require('node:path').join(runDir,'run.json');
-    if (!require('node:fs').existsSync(runFile)) return callback();
-    const run = require('./reader-proof-read-scope').readReaderProofJson(runFile).value;
-    if (!fresh.isDailySourceRun(run) || run.runId !== provenance.runId) return callback();
+    const resolved = fresh.readVerifiedSealedArxivSource(paper, provenance, {
+        optional: true,
+        mismatchError: 'DOM column saved source or payload differs'
+    });
+    if (!resolved) return callback();
     if (!require('node:util').isDeepStrictEqual(provenance,paper.analysisManifest?.freshRewriteProvenance)) throw new Error('DOM column saved provenance differs');
-    const source = fresh.readFreshSource(runDir,paper,{runId:run.runId,sourceExpectations:run.sourceExpectations});
-    const d=source.freshSourceDescriptor, acquisition=paper.analysisManifest?.sourceAcquisition, stage=paper.analysisManifest?.stages?.apiReaderArticle;
-    if (paper.sourceSha256 !== d.sourceSha256 || acquisition?.sourceSha256 !== d.sourceSha256
-        || acquisition.structuredArtifactsSha256 !== d.structuredArtifactsSha256
-        || stage?.structuredArtifactsSha256 !== d.structuredArtifactsSha256 || stage.sourceBindingsSourceTextSha256 !== d.sourceSha256
-        || ['runId','sourceSha256','structuredArtifactsSha256','sourceSnapshotSha256','sourceGeneration','sourceManifestSha256'].some(key=>provenance[key]!==d[key])
+    const source = resolved.source, d = resolved.descriptor, stage = paper.analysisManifest?.stages?.apiReaderArticle;
+    if (stage?.structuredArtifactsSha256 !== d.structuredArtifactsSha256 || stage.sourceBindingsSourceTextSha256 !== d.sourceSha256
         || plan.structuredSourcePayload !== deep.readerStructuredSourcePayload(source.structuredArtifacts)) throw new Error('DOM column saved source or payload differs');
     const context={paper,artifacts:source.structuredArtifacts,sourceText:source.text,
         expectation:{sourceManifestSha256:d.sourceManifestSha256,sourceSnapshotSha256:d.sourceSnapshotSha256}};

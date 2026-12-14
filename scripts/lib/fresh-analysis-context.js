@@ -721,10 +721,112 @@ function freshReaderAttemptsDirectory(requestedDirectory) {
     return expected;
 }
 
+function readVerifiedSealedArxivSource(paper, provenance, {
+    missingError = 'Sealed arXiv source lacks the actual sealed provenance',
+    runContractError = 'Sealed arXiv source run contract differs',
+    mismatchError = 'Sealed arXiv source payload or descriptor differs',
+    optional = false
+} = {}) {
+    if (!provenance || !isFreshSourceProvenance(provenance)
+        || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(provenance.runId || '')) {
+        if (optional) return null;
+        throw new Error(missingError);
+    }
+    const configFiles = require('../config.js').FILES;
+    const runDir = path.join(configFiles.dailyFreshSourceRunsDir, provenance.runId);
+    const runFile = path.join(runDir, 'run.json');
+    let hasDailyRunFile = false;
+    try {
+        fs.lstatSync(runFile);
+        hasDailyRunFile = true;
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    const acquisition = paper?.analysisManifest?.sourceAcquisition;
+    if (hasDailyRunFile) {
+        const run = require('./reader-proof-read-scope.js').readReaderProofJson(runFile).value;
+        if (!isDailySourceRun(run) || run.runId !== provenance.runId) {
+            if (optional) return null;
+            throw new Error(runContractError);
+        }
+        const source = readFreshSource(runDir, paper, { runId: run.runId, sourceExpectations: run.sourceExpectations });
+        const descriptor = source?.freshSourceDescriptor;
+        if (!descriptor || paper.sourceSha256 !== descriptor.sourceSha256
+            || acquisition?.sourceSha256 !== descriptor.sourceSha256
+            || acquisition.structuredArtifactsSha256 !== descriptor.structuredArtifactsSha256
+            || ['runId', 'sourceSha256', 'structuredArtifactsSha256', 'sourceSnapshotSha256', 'sourceGeneration', 'sourceManifestSha256']
+                .some(key => provenance[key] !== descriptor[key])) {
+            throw new Error(mismatchError);
+        }
+        return {
+            kind: 'daily',
+            runDir,
+            bundleRoot: path.join(runDir, 'sources'),
+            arxivId: descriptor.paperId,
+            generation: descriptor.sourceGeneration,
+            source,
+            descriptor
+        };
+    }
+    const arxivId = String(paper?.arxivId || paper?.directPaperId || '').replace(/^arxiv:/i, '').replace(/v\d+$/i, '');
+    const activeBundle = isSealedFourFileArxivScope() ? resolveActiveSealedFourFileArxivBundle(arxivId) : null;
+    const historicalRoot = (activeBundle && activeBundle.kind === 'historical'
+        && activeBundle.generation === provenance.sourceGeneration
+        && activeBundle.sourceManifestSha256 === provenance.sourceManifestSha256)
+        ? activeBundle.rootDir
+        : configFiles.freshArxivFetchedSourcesDir;
+    const sourceApi = require('./fresh-arxiv-rewrite-source.js');
+    if (!historicalRoot || !/^\d{4}\.\d{4,5}$/.test(arxivId)
+        || !Number.isSafeInteger(provenance.sourceGeneration) || provenance.sourceGeneration < 1
+        || !sourceApi.generationExists(historicalRoot, arxivId, provenance.sourceGeneration)) {
+        if (optional) return null;
+        throw new Error(missingError);
+    }
+    const stored = sourceApi.readFreshArxivRewriteSource({
+        rootDir: historicalRoot, arxivId, generation: provenance.sourceGeneration
+    });
+    const runtime = stored.runtimeDetails;
+    const historicalSnapshotSha = historicalSourceSnapshotSha(runtime);
+    if (stored.sourceManifestSha256 !== provenance.sourceManifestSha256
+        || stored.manifest.text.responseSha256 !== provenance.sourceSha256
+        || runtime?.structuredArtifacts?.payloadSha256 !== provenance.structuredArtifactsSha256
+        || historicalSnapshotSha !== provenance.sourceSnapshotSha256
+        || paper.sourceSha256 !== provenance.sourceSha256
+        || acquisition?.sourceSha256 !== provenance.sourceSha256
+        || acquisition?.structuredArtifactsSha256 !== provenance.structuredArtifactsSha256) {
+        throw new Error(mismatchError);
+    }
+    const descriptor = {
+        runId: provenance.runId,
+        paperId: arxivId,
+        sourceGeneration: provenance.sourceGeneration,
+        sourceManifestSha256: stored.sourceManifestSha256,
+        sourceSha256: stored.manifest.text.responseSha256,
+        structuredArtifactsSha256: runtime.structuredArtifacts.payloadSha256,
+        sourceSnapshotSha256: historicalSnapshotSha
+    };
+    const source = {
+        source: runtime.source || stored.manifest.text.source || 'html',
+        text: runtime.text,
+        structuredArtifacts: runtime.structuredArtifacts,
+        freshSourceDescriptor: descriptor
+    };
+    return {
+        kind: 'historical',
+        runDir: null,
+        bundleRoot: path.resolve(historicalRoot),
+        arxivId,
+        generation: provenance.sourceGeneration,
+        source,
+        descriptor
+    };
+}
+
 module.exports = { CONTRACT, DAILY_SOURCE_RUN_CONTRACT, isBundleDescriptor, isOriginalCacheDescriptor, isDailySourceRun, isFreshSourceProvenance, isBundleExpectation,
     withFreshAnalysisContext, getFreshAnalysisContext, isDailyFreshSourceScope,
     isSealedFourFileArxivScope, isDailySealedSourceRoot, isHistoricalSealedSourceRoot, assertSealedFourFileArxivRoot,
     historicalSourceSnapshotSha, prepareVerifiedHistoricalBundleAuthorSource, resolveActiveSealedFourFileArxivBundle,
+    readVerifiedSealedArxivSource,
     getSavedAnalysisRecoveryPermission,
     readFreshSource, hasVerifiedBundleAuthorSource, readVerifiedBundleReaderAuthors, withVerifiedBundleReaderAuthorSource, withVerifiedBundleReaderAuthorFiles, resolveFreshSource, fetchFreshSource, freshAnalysisIdentity, assertFreshPaper,
     withFreshPaperContext, attachFreshSourceRecord, freshReaderAttemptsDirectory };

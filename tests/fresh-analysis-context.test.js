@@ -293,3 +293,86 @@ test('当前 Reader 候选只写本次运行目录，并拒绝未绑定本次来
         await assert.rejects(deep.analyzePaperDeep({ arxivId: f.id, analysis: 'previous date generated text' }), /分析结果或阶段清单的来源记录缺失，或与本次运行的来源记录不一致/);
     });
 });
+
+test('readVerifiedSealedArxivSource 在日更目录不存在时严格核验历史四源目录并拒绝篡改', async t => {
+    const f = fixture(t);
+    const histRoot = path.join(f.directory, 'fetched-arxiv-sources');
+    const dailyRoot = path.join(f.directory, 'missing-daily-runs');
+    const prevDaily = Config.FILES.dailyFreshSourceRunsDir;
+    const prevHist = Config.FILES.freshArxivFetchedSourcesDir;
+    t.after(() => {
+        Config.FILES.dailyFreshSourceRunsDir = prevDaily;
+        Config.FILES.freshArxivFetchedSourcesDir = prevHist;
+    });
+    Config.FILES.dailyFreshSourceRunsDir = dailyRoot;
+    Config.FILES.freshArxivFetchedSourcesDir = histRoot;
+
+    const written = await freshSource.captureFreshArxivRewriteSource({
+        rootDir: histRoot,
+        arxivId: f.id,
+        generation: 1
+    }, {
+        fetchText: async id => ({
+            text: f.text,
+            source: 'html',
+            sourceId: id,
+            url: `https://arxiv.org/html/${id}`,
+            fetchedAt: '2026-12-14T00:00:01.000Z',
+            imageInfos: [],
+            structuredArtifacts: f.artifacts,
+            readerAuthors: { authors: [] },
+            htmlAvailability: 'available',
+            htmlAttempts: 1,
+            warnings: []
+        }),
+        fetchPdf: async id => ({
+            bytes: Buffer.from(`%PDF-1.4\nhistorical ${id}\n%%EOF\n`),
+            url: `https://arxiv.org/pdf/${id}.pdf`,
+            fetchedAt: '2026-12-14T00:00:02.000Z'
+        })
+    });
+    const stored = freshSource.readFreshArxivRewriteSource({ rootDir: histRoot, arxivId: f.id, generation: 1 });
+    const snapshotSha = fresh.historicalSourceSnapshotSha(stored.runtimeDetails);
+    const provenance = {
+        contract: 'fresh-source-analysis-v1',
+        runId: '11111111-1111-4111-8111-111111111111',
+        sourceGeneration: 1,
+        sourceManifestSha256: written.sourceManifestSha256,
+        sourceSha256: stored.manifest.text.responseSha256,
+        structuredArtifactsSha256: stored.runtimeDetails.structuredArtifacts.payloadSha256,
+        sourceSnapshotSha256: snapshotSha,
+        sourceOnly: true,
+        oldGeneratedTextIncluded: false
+    };
+    const paper = {
+        arxivId: f.id,
+        sourceSha256: provenance.sourceSha256,
+        freshRewriteProvenance: provenance,
+        analysisManifest: {
+            freshRewriteProvenance: structuredClone(provenance),
+            sourceAcquisition: {
+                sourceSha256: provenance.sourceSha256,
+                structuredArtifactsSha256: provenance.structuredArtifactsSha256
+            }
+        }
+    };
+
+    const resolved = fresh.readVerifiedSealedArxivSource(paper, provenance);
+    assert.equal(resolved.kind, 'historical');
+    assert.equal(resolved.bundleRoot, path.resolve(histRoot));
+    assert.equal(resolved.arxivId, f.id);
+    assert.equal(resolved.source.text, f.text);
+
+    assert.throws(
+        () => fresh.readVerifiedSealedArxivSource(paper, { ...provenance, sourceSnapshotSha256: '0'.repeat(64) }),
+        /differs/
+    );
+    assert.throws(
+        () => fresh.readVerifiedSealedArxivSource(paper, { ...provenance, sourceManifestSha256: 'f'.repeat(64) }),
+        /differs/
+    );
+    assert.equal(
+        fresh.readVerifiedSealedArxivSource({ ...paper, arxivId: '2611.99999' }, provenance, { optional: true }),
+        null
+    );
+});

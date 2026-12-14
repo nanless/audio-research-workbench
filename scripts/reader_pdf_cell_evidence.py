@@ -793,9 +793,17 @@ def verify_saved_bindings(paper, runtime_root):
     provenance=paper.get('freshRewriteProvenance')
     need(isinstance(provenance,dict) and provenance==paper.get('analysisManifest',{}).get('freshRewriteProvenance'),'论文与阶段封存来源证明不同')
     paper_id=re.sub(r'v\d+$','',str(paper.get('arxivId','')).removeprefix('arxiv:'))
-    need(re.fullmatch(r'\d{4}\.\d{4,5}',paper_id) and re.fullmatch(r'[a-fA-F0-9-]{36}',provenance.get('runId','')) and provenance.get('sourceGeneration')==1,'封存论文或运行身份非法')
+    gen=provenance.get('sourceGeneration')
+    need(re.fullmatch(r'\d{4}\.\d{4,5}',paper_id) and re.fullmatch(r'[a-fA-F0-9-]{36}',provenance.get('runId','')) and isinstance(gen,int) and not isinstance(gen,bool) and gen>=1,'封存论文或运行身份非法')
     artifacts=json.loads(paper['apiReaderPlan']['structuredSourcePayload'])
-    proofs=derive({'paperId':paper_id,'sourceDirectory':str(Path(runtime_root)/provenance['runId']/'sources'/paper_id/'generation-000001'),'provenance':provenance,'artifacts':artifacts})
+    gen_name=f'generation-{gen:06d}'
+    daily_source_dir=Path(runtime_root)/provenance['runId']/'sources'/paper_id/gen_name
+    source_dir=daily_source_dir
+    if not daily_source_dir.exists() and not daily_source_dir.is_symlink():
+        historical_dir=Path(runtime_root).parent/'fetched-arxiv-sources'/paper_id/gen_name
+        if historical_dir.exists():
+            source_dir=historical_dir
+    proofs=derive({'paperId':paper_id,'sourceDirectory':str(source_dir),'provenance':provenance,'artifacts':artifacts})
     result={}
     for binding in marked:
         matches=[t for t in artifacts['tables'] if t['ordinal']==binding.get('sourceTableOrdinal')]

@@ -1230,11 +1230,9 @@ def _reader_pdf_page_asset(paper, figure, resource, original_pixels, *, hooks: M
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             raise _H.PublishDataValidationError('PDF 整页派生图片缺少本篇日更封存来源。')
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, 'PDF 图片来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, 'PDF 图片来源运行目录')
-        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-        directory = run_dir / 'sources' / paper_id / 'generation-000001'
+        directory, _details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='PDF 图片来源根目录', run_label='PDF 图片来源运行目录',
+        )
         sources = {name: _H._daily_fresh_read_private_file(directory / name,
                    f'PDF 图片 {name}', 512 * 1024 * 1024) for name in (
                        'source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')}
@@ -1377,6 +1375,119 @@ def _reader_pdf_crop_resource(paper, plan, figure, structured_sha, source_sha, *
         if len(matches) != 1:
             raise _H.PublishDataValidationError('PDF 裁切论文图与原始来源坐标、图注或位置不一致。')
         return matches[0]
+
+
+def _resolve_daily_or_historical_sealed_source_dir(
+        paper, paper_id, proof, *, root_label, run_label, optional=False, validate_reuse=True, hooks: Mapping | None = None):
+    """Authenticate either daily-fresh-source-runs/<run_id> or fetched-arxiv-sources/<paper_id>/generation-NNNNNN."""
+    with _hooks_scope(hooks):
+        run_id = proof.get('runId')
+        if not isinstance(run_id, str) or not re.fullmatch(
+                r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
+            if optional:
+                return None, None, False
+            raise _H.PublishDataValidationError(f'{paper_id} 缺少有效的封存来源运行标识。')
+        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
+        if run_dir.is_symlink():
+            raise _H.PublishDataValidationError(f'{run_label}不能是符号链接。')
+        if run_dir.exists():
+            _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, root_label)
+            _H._daily_fresh_safe_directory(run_dir, run_label)
+            if validate_reuse:
+                _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+                details = None
+            else:
+                _, details = _H._daily_fresh_read_bundle_source_identity(run_dir, paper_id, proof, paper)
+            return run_dir / 'sources' / paper_id / 'generation-000001', details, True
+        gen = proof.get('sourceGeneration')
+        manifest_sha = proof.get('sourceManifestSha256')
+        source_sha = proof.get('sourceSha256')
+        snapshot_sha = proof.get('sourceSnapshotSha256')
+        expected_art_sha = proof.get('structuredArtifactsSha256')
+        if (type(gen) is not int or gen < 1
+                or not isinstance(manifest_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', manifest_sha)
+                or not isinstance(source_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', source_sha)
+                or not isinstance(snapshot_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', snapshot_sha)
+                or not isinstance(expected_art_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_art_sha)):
+            if optional:
+                return None, None, False
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源缺少有效的世代或哈希证明。')
+        analysis_manifest = paper.get('analysisManifest')
+        if (not isinstance(analysis_manifest, dict)
+                or analysis_manifest.get('freshRewriteProvenance') != proof
+                or paper.get('sourceSha256') != source_sha):
+            if optional:
+                return None, None, False
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源证明未闭合到分析清单。')
+        fetched_root = _H.DAILY_FRESH_SOURCE_RUNS_DIR.parent / 'fetched-arxiv-sources'
+        paper_dir = fetched_root / paper_id
+        source_dir = paper_dir / f'generation-{gen:06d}'
+        if optional and not source_dir.exists() and not source_dir.is_symlink():
+            return None, None, False
+        for directory, label in (
+                (fetched_root, f'历史{root_label}'),
+                (paper_dir, f'历史{paper_id}来源目录'),
+                (source_dir, f'历史{paper_id}世代目录'),
+        ):
+            _H._daily_fresh_safe_directory(directory, label)
+        entries = sorted(item.name for item in source_dir.iterdir())
+        if entries != ['source-manifest.json', 'source-runtime.json', 'source.pdf', 'source.txt']:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源目录文件集合不完整或包含多余文件。')
+        manifest_bytes = _H._daily_fresh_read_private_file(source_dir / 'source-manifest.json', '历史封存来源清单', 1024 * 1024)
+        if hashlib.sha256(manifest_bytes).hexdigest() != manifest_sha:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源清单 SHA 不一致。')
+        try:
+            manifest = json.loads(manifest_bytes.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源清单 JSON 无效。') from exc
+        if (not isinstance(manifest, dict) or manifest.get('arxivId') != paper_id
+                or manifest.get('generation') != gen):
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存来源清单与论文或世代不匹配。')
+        text_bytes = _H._daily_fresh_read_private_file(source_dir / 'source.txt', '历史封存正文', 64 * 1024 * 1024)
+        runtime_bytes = _H._daily_fresh_read_private_file(source_dir / 'source-runtime.json', '历史封存运行元数据', 64 * 1024 * 1024)
+        pdf_bytes = _H._daily_fresh_read_private_file(source_dir / 'source.pdf', '历史封存 PDF 原文件', 512 * 1024 * 1024)
+        if (hashlib.sha256(text_bytes).hexdigest() != source_sha
+                or manifest.get('text', {}).get('responseSha256') != source_sha
+                or manifest.get('runtimeMetadata', {}).get('responseSha256') != hashlib.sha256(runtime_bytes).hexdigest()
+                or manifest.get('pdf', {}).get('responseSha256') != hashlib.sha256(pdf_bytes).hexdigest()
+                or not pdf_bytes.startswith(b'%PDF-')):
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存四文件哈希与清单声明不一致。')
+        try:
+            runtime = json.loads(runtime_bytes.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存运行元数据 JSON 无效。') from exc
+        artifacts = runtime.get('structuredArtifacts') if isinstance(runtime, dict) else None
+        if not isinstance(artifacts, dict) or artifacts.get('payloadSha256') != expected_art_sha:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存结构化来源 SHA 不一致。')
+        text_manifest = manifest.get('text') or {}
+        snapshot_obj = {
+            'paperId': runtime.get('paperId'),
+            'source': text_manifest.get('source'),
+            'sourceId': text_manifest.get('sourceId'),
+            'textSha256': source_sha,
+            'structuredArtifacts': artifacts,
+        }
+        if runtime.get('sourceVersion'):
+            snapshot_obj['sourceVersion'] = runtime['sourceVersion']
+        computed_snapshot = _H._stable_json_sha256(snapshot_obj)
+        if computed_snapshot != snapshot_sha:
+            raise _H.PublishDataValidationError(f'{paper_id} 历史封存快照 SHA 与来源证明不一致。')
+        details = {
+            'text': text_bytes.decode('utf-8'),
+            'source': text_manifest.get('source'),
+            'sourceId': text_manifest.get('sourceId'),
+            'imageInfos': runtime.get('imageInfos'),
+            'structuredArtifacts': artifacts,
+            'readerAuthors': {'authors': []} if runtime.get('readerAuthors') is None else runtime.get('readerAuthors'),
+            'htmlAvailability': runtime.get('htmlAvailability'),
+            'htmlAttempts': runtime.get('htmlAttempts'),
+            'warnings': runtime.get('warnings'),
+        }
+        if validate_reuse:
+            _H._validate_current_model_text_reuse_for_publish(
+                paper, details, paper_id, sealed_bundle_root=source_dir.parent.parent,
+            )
+        return source_dir, details, False
 
 
 def _read_authenticated_historical_arxiv_pdf_bytes(paper, paper_id, proof, *, hooks: Mapping | None = None):
@@ -1670,8 +1781,10 @@ def _reader_html_blank_span_keys(paper, article, rendered_tables, *, hooks: Mapp
         node = shutil.which('node')
         if not node:
             raise _H.PublishDataValidationError('HTML 合并分类行来源重放需要 Node.js')
+        daily_run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / str(proof.get('runId'))
+        sealed_root = (daily_run_dir / 'sources') if daily_run_dir.exists() else (_H.DAILY_FRESH_SOURCE_RUNS_DIR.parent / 'fetched-arxiv-sources')
         payload = _H._daily_fresh_compact_json_bytes({'paper': paper, 'article': article,
-            'sealedBundleRoot': str(_H.DAILY_FRESH_SOURCE_RUNS_DIR / str(proof.get('runId')) / 'sources')})
+            'sealedBundleRoot': str(sealed_root)})
         if len(payload) > 128 * 1024 * 1024:
             raise _H.PublishDataValidationError('HTML 合并分类行来源重放输入超过上限')
         cli = _H.SHARED_SCRIPTS_DIR / 'lib' / 'reader-dom-span-replay-cli.js'
@@ -1796,12 +1909,11 @@ def _verify_reader_scientific_dom_bindings(paper, *, hooks: Mapping | None = Non
         if not is_fresh_source_provenance(proof) or not isinstance(run_id, str) or not re.fullmatch(
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             raise _H.PublishDataValidationError('科学计数显示缺少真实封存来源。')
-        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, '科学计数来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, '科学计数运行目录')
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-        _, runtime = _H._daily_fresh_read_canonical_json(run_dir / 'sources' / paper_id / 'generation-000001' / 'source-runtime.json',
+        source_dir, _details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='科学计数来源根目录', run_label='科学计数运行目录',
+        )
+        _, runtime = _H._daily_fresh_read_canonical_json(source_dir / 'source-runtime.json',
             '科学计数结构化来源', 64 * 1024 * 1024)
         source = paper['analysisManifest']['sourceAcquisition']
         artifacts = _H._reader_source_payload_artifacts(paper['apiReaderPlan'].get('structuredSourcePayload'),
@@ -1865,11 +1977,10 @@ def _read_reader_sealed_pdf_grid_source(paper, *, hooks: Mapping | None = None):
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             raise _H.PublishDataValidationError('独立 PDF 表格证明缺少受控封存运行。')
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, '独立 PDF 来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, '独立 PDF 来源运行目录')
-        _, details = _H._daily_fresh_read_bundle_source_identity(run_dir, paper_id, proof, paper)
-        source_dir = run_dir / 'sources' / paper_id / 'generation-000001'
+        source_dir, details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='独立 PDF 来源根目录', run_label='独立 PDF 来源运行目录',
+            validate_reuse=False,
+        )
         return marked, source_dir, details, paper_id
 
 
@@ -1982,11 +2093,10 @@ def _verify_reader_sealed_pdf_quote_bindings(paper, *, scientific_capabilities=N
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             raise _H.PublishDataValidationError('独立 PDF 引文缺少受控封存运行。')
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, '独立 PDF 来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, '独立 PDF 来源运行目录')
-        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-        source_dir = run_dir / 'sources' / paper_id / 'generation-000001'
+        source_dir, _details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='独立 PDF 来源根目录', run_label='独立 PDF 来源运行目录',
+        )
+        run_dir = (_H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id) if _is_daily else source_dir.parent.parent
         _, runtime = _H._daily_fresh_read_canonical_json(source_dir / 'source-runtime.json',
             '独立 PDF 引文来源元数据', 64 * 1024 * 1024)
         source = paper['analysisManifest']['sourceAcquisition']
@@ -2394,16 +2504,25 @@ def _reader_dom_column_unit_coverage(paper, rendered, binding, *, hooks: Mapping
         if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             return set()
         run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        if not (run_dir / 'run.json').exists():
-            return set()
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, 'DOM列单位来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, 'DOM列单位运行目录')
-        _, run = _H._daily_fresh_read_canonical_json(run_dir / 'run.json', 'DOM列单位运行清单', 64 * 1024 * 1024)
-        if not is_daily_source_run(run) or run.get('runId') != run_id:
-            return set()
-        paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-        source_dir = run_dir / 'sources' / paper_id / 'generation-000001'
+        if (run_dir / 'run.json').exists():
+            _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, 'DOM列单位来源根目录')
+            _H._daily_fresh_safe_directory(run_dir, 'DOM列单位运行目录')
+            _, run = _H._daily_fresh_read_canonical_json(run_dir / 'run.json', 'DOM列单位运行清单', 64 * 1024 * 1024)
+            if not is_daily_source_run(run) or run.get('runId') != run_id:
+                return set()
+            paper_id = _H._daily_fresh_normalized_paper_id(paper)
+            _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+            source_dir = run_dir / 'sources' / paper_id / 'generation-000001'
+        else:
+            try:
+                paper_id = _H._daily_fresh_normalized_paper_id(paper)
+            except _H.PublishDataValidationError:
+                return set()
+            source_dir, _details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+                paper, paper_id, proof, root_label='DOM列单位来源根目录', run_label='DOM列单位运行目录', optional=True,
+            )
+            if source_dir is None:
+                return set()
         _, runtime = _H._daily_fresh_read_canonical_json(source_dir / 'source-runtime.json', 'DOM列单位结构化来源', 64 * 1024 * 1024)
         source = paper['analysisManifest']['sourceAcquisition']
         artifacts = _H._reader_source_payload_artifacts(paper['apiReaderPlan'].get('structuredSourcePayload'), source['structuredArtifactsSha256'], paper['sourceSha256'])
@@ -2437,12 +2556,10 @@ def _reader_sealed_pdf_column_unit_coverage(paper, rendered, binding, *, hooks: 
         if not isinstance(run_id, str) or not re.fullmatch(
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
             raise _H.PublishDataValidationError('列单位缺少封存来源运行。')
-        run_dir = _H.DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _H._daily_fresh_safe_directory(_H.DAILY_FRESH_SOURCE_RUNS_DIR, '列单位来源根目录')
-        _H._daily_fresh_safe_directory(run_dir, '列单位来源运行目录')
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
-        _H._daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
-        source_dir = run_dir / 'sources' / paper_id / 'generation-000001'
+        source_dir, _details, _is_daily = _resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='列单位来源根目录', run_label='列单位来源运行目录',
+        )
         _, runtime = _H._daily_fresh_read_canonical_json(source_dir / 'source-runtime.json',
             '列单位结构化来源', 64 * 1024 * 1024)
         source = paper['analysisManifest']['sourceAcquisition']
