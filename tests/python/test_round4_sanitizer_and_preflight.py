@@ -77,17 +77,19 @@ class Round4SanitizerAndPreflightTests(unittest.TestCase):
             '---\n'
             'title: "\\\\upphi and \\\\sg in frontmatter"\n'
             '---\n\n'
-            '正文公式 \\(\\upphi + \\sg(x) + \\CrossAttn(Q,K)\\)。\n'
-            '行内代码 `\\upphi \\sg \\Softmax` 不可改。\n'
+            '正文公式 \\(\\upphi + \\sg(x) + \\CrossAttn(Q,K)\\)，以及 \\((A,⊥,A,B)\\) 与 \\(1-p_{j}(⊥)\\)。\n'
+            '纯中文正文中的 ⊥ 不应改写，行内代码 `\\upphi \\sg \\Softmax \\((A,⊥)\\)` 不可改。\n'
             '```latex\n'
-            '\\uptheta + \\GELU(x)\n'
+            '\\uptheta + \\GELU(x) + ⊥\n'
             '```\n'
         )
         out = publish_common.sanitize_katex_unsupported_commands(sample)
         self.assertIn('title: "\\\\upphi and \\\\sg in frontmatter"', out)
         self.assertIn('\\(\\phi + \\operatorname{sg}(x) + \\operatorname{CrossAttn}(Q,K)\\)', out)
-        self.assertIn('`\\upphi \\sg \\Softmax`', out)
-        self.assertIn('```latex\n\\uptheta + \\GELU(x)\n```', out)
+        self.assertIn('\\((A,\\bot,A,B)\\) 与 \\(1-p_{j}(\\bot)\\)', out)
+        self.assertIn('纯中文正文中的 ⊥ 不应改写', out)
+        self.assertIn('`\\upphi \\sg \\Softmax \\((A,⊥)\\)`', out)
+        self.assertIn('```latex\n\\uptheta + \\GELU(x) + ⊥\n```', out)
 
     def test_conference_inspect_html_enforces_math_fallback_for_new_dates_and_masks_non_currency_dollars(self):
         import protocol_codec as protocols

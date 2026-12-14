@@ -6617,6 +6617,14 @@ def _replace_katex_unsupported_segment(segment):
     # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
     for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
         segment = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', segment)
+    # KaTeX 0.19.1 不接受数学定界符内的原始 Unicode ⊥ (U+22A5)，会整式退回 math-fallback
+    # （如 2612.18572 的 \(1-p_{j}(⊥)\)）；仅在 \(...\)/\[...\]/$$...$$ 内映射为 \bot，正文与代码块不受影响。
+    if '⊥' in segment:
+        segment = re.sub(
+            r'(\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)',
+            lambda m: re.sub(r'⊥(?=[A-Za-z])', r'\\bot ', m.group(1)).replace('⊥', r'\bot'),
+            segment,
+        )
     return segment
 
 
@@ -6652,7 +6660,7 @@ def sanitize_katex_unsupported_commands(text):
                 fence = None
                 out_lines.append(line)
                 continue
-        if fence is not None or '\\' not in line:
+        if fence is not None or ('\\' not in line and '⊥' not in line):
             out_lines.append(line)
             continue
         line_end = line_start + len(line)
