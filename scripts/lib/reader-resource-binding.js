@@ -1322,7 +1322,7 @@ function isDistinctivePaperIdentityName(rawName) {
     if (slug.length < 4 || PAPER_IDENTITY_STOPWORDS.has(slug)) return false;
     if (words.length === 1 && /^[a-z]+$/.test(name) && name.length < 6) return false;
     if (words.every(word => PAPER_IDENTITY_STOPWORDS.has(canonicalIdentitySlug(word)))) return false;
-    if (/^(?:icassp|interspeech|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|aaai|ijcai|dcase|ismir|waspaa|asru|slt|eusipco|ieee|acm)(?:20\d{2})?$/i.test(slug)) {
+    if (/^(?:icassp|interspeech|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|aaai|ijcai|dcase|ismir|waspaa|asru|slt|eusipco|acmmm|icmr|icme|ieee|acm)(?:20\d{2})?$/i.test(slug)) {
         return false;
     }
     return true;

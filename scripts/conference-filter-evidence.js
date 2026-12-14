@@ -7,7 +7,7 @@ const Config = require('./config.js');
 const discovery = require('./lib/conference-discovery.js');
 const evidence = require('./lib/conference-filter-evidence.js');
 
-const USAGE = 'Use plan|apply|status|verify --catalog NAME.json --report NAME.json --run UUID [--limit 1..500 | --all --expected-total N] [apply: --concurrency 1..6] [apply: --evidence-mode text-only|full]';
+const USAGE = `Use plan|apply|status|verify --catalog NAME.json --report NAME.json --run UUID [--limit 1..500 | --all --expected-total N] [apply: --concurrency 1..${evidence.MAX_CONCURRENCY}] [apply: --evidence-mode text-only|full]`;
 
 function parseArgs(argv) {
     const [command, ...rest] = argv;

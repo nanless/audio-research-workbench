@@ -593,6 +593,11 @@ test('命令行要求显式的来源身份和年份，只用配置的运行时�
         '--year', '2026', '--apply', '--concurrency', '6'], { acquisitionRoot: root }), /concurrency/u);
     assert.throws(() => cli.parseArgs(['download', '--provider', 'odyssey-2026', '--conference-id', 'odyssey-2026',
         '--year', '2026', '--apply', '--retries', '6'], { acquisitionRoot: root }), /retries/u);
+    const extendedParallel = cli.parseArgs(['download', '--provider', 'emnlp-2026', '--conference-id', 'emnlp-2026',
+        '--year', '2026', '--apply', '--concurrency', '16', '--retries', '2'], { acquisitionRoot: root });
+    assert.equal(extendedParallel.concurrency, 16);
+    assert.throws(() => cli.parseArgs(['download', '--provider', 'emnlp-2026', '--conference-id', 'emnlp-2026',
+        '--year', '2026', '--apply', '--concurrency', '17'], { acquisitionRoot: root }), /concurrency/u);
 });
 
 

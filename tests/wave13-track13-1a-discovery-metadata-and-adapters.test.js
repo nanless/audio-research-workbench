@@ -448,20 +448,20 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
     assert.equal(emnlp.papers[0].id, '2026.emnlp-main.12');
     assert.equal(paperIdentity.validateOfficialUrl(emnlp.papers[0].recordUrl, 'emnlp'), emnlp.papers[0].recordUrl);
 
-    // 2. NeurIPS 2026 proceedings.neurips.cc HTML parser (queryless canonical URL passes paper-identity!)
+    // 2. NeurIPS 2025 proceedings.neurips.cc HTML parser (queryless canonical URL passes paper-identity!)
     const neuripsHtml = `
       <ul>
         <li class="conference">
-          <a title="paper title" href="/paper_files/paper/2026/hash/abc123def456-Abstract-Conference.html">Neural Audio World Models</a>
+          <a title="paper title" href="/paper_files/paper/2025/hash/abc123def456-Abstract-Conference.html">Neural Audio World Models</a>
           <i>Lin Chen, Mei Wang</i>
         </li>
       </ul>
     `;
-    const neurips = acqV2.parseNeuripsProceedingsHtml(neuripsHtml, acqV2.providerFor('neurips-2026'));
+    const neurips = acqV2.parseNeuripsProceedingsHtml(neuripsHtml, acqV2.providerFor('neurips-2025'));
     assert.equal(neurips.papers.length, 1);
     assert.equal(neurips.papers[0].id, 'abc123def456');
-    assert.equal(neurips.papers[0].recordUrl, 'https://proceedings.neurips.cc/paper_files/paper/2026/hash/abc123def456-Abstract-Conference.html');
-    assert.equal(neurips.papers[0].pdfUrl, 'https://proceedings.neurips.cc/paper_files/paper/2026/file/abc123def456-Paper-Conference.pdf');
+    assert.equal(neurips.papers[0].recordUrl, 'https://proceedings.neurips.cc/paper_files/paper/2025/hash/abc123def456-Abstract-Conference.html');
+    assert.equal(neurips.papers[0].pdfUrl, 'https://proceedings.neurips.cc/paper_files/paper/2025/file/abc123def456-Paper-Conference.pdf');
     assert.equal(paperIdentity.validateOfficialUrl(neurips.papers[0].recordUrl, 'neurips'), neurips.papers[0].recordUrl);
 
     // 3. CLI parseArgs recognizes v2 providers cleanly
@@ -578,14 +578,14 @@ test('Track 13.1A: official-conference-acquisition-extended handles >8 MiB PDFs,
     assert.throws(() => acqV2.verifyAcquisition({ providerId: 'smc-2026', outputRoot: ismirDir }), /重定向链|finalUrl/);
     fs.writeFileSync(pdfReceiptPath, origPdfReceipt, { mode: 0o600 });
 
-    // 4b. NeurIPS 2026 301 trailing-slash redirect passes cleanly
-    const neuripsDir = path.join(tmpRoot, 'neurips-2026');
-    const neuripsRes = await acqV2.acquireCatalog({ providerId: 'neurips-2026', outputRoot: neuripsDir, apply: true }, {
+    // 4b. NeurIPS 2025 301 trailing-slash redirect passes cleanly
+    const neuripsDir = path.join(tmpRoot, 'neurips-2025');
+    const neuripsRes = await acqV2.acquireCatalog({ providerId: 'neurips-2025', outputRoot: neuripsDir, apply: true }, {
         fetch: async url => {
-            if (url === 'https://proceedings.neurips.cc/paper_files/paper/2026') {
+            if (url === 'https://proceedings.neurips.cc/paper_files/paper/2025') {
                 return {
                     status: 301,
-                    headers: { get: k => k.toLowerCase() === 'location' ? '/paper_files/paper/2026/' : null },
+                    headers: { get: k => k.toLowerCase() === 'location' ? '/paper_files/paper/2025/' : null },
                     body: { async cancel() {} }
                 };
             }

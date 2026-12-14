@@ -11,9 +11,9 @@ const timing = require('./conference-timing');
  *   新增对下列 2025/2026 音频/语音/音乐及通用 AI/NLP/CV 核心会议的支持：
  *   - 垂直音频/语音/音乐：DCASE 2026、SMC 2026、AVSP 2026、MLCSLM 2026、WOCHAT 2026、ISCA DC 2026、
  *     SIGDIAL 2026、IWSDS 2026、SIGUL 2026、SPEAKABLE 2026、SALMA 2026、ImpactSpeech 2026、
- *     NLP4MusA 2026、TrustAudio 2026、Audio-AAAI 2026（PMLR v312）、ISMIR 2026、WASPAA 2025、ASRU 2025
- *   - 通用 AI/NLP/CV：EMNLP 2026、ECCV 2026、LREC 2026、WACV 2026、IJCAI 2026、
- *     AACL 2026、CoNLL 2026、*SEM 2026、NeurIPS 2026
+ *     NLP4MusA 2026、TrustAudio 2026、Audio-AAAI 2026（PMLR v312）、ISMIR 2026、WASPAA 2025、ASRU 2025、SLT 2026
+ *   - 通用 AI/NLP/CV/多媒体：EMNLP 2026、ECCV 2026、LREC 2026、WACV 2026、IJCAI 2026、
+ *     AACL 2026、CoNLL 2026、*SEM 2026、NeurIPS 2026（OpenReview 本地清单）、NeurIPS 2025、ICME 2026、ACM MM 2026、ACM ICMR 2026
  */
 
 const crypto = require('node:crypto');
@@ -25,6 +25,7 @@ const { writeImmutableFile, recoverImmutableFileLink } = require('./immutable-fi
 
 const EXTENDED_CATALOG_RECEIPT_CONTRACT = 'official-conference-catalog-receipt-extended';
 const EXTENDED_PDF_RECEIPT_CONTRACT = 'official-conference-pdf-receipt-extended';
+const EXTENDED_MAX_CONCURRENCY = 16;
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 const MAX_PDF_BYTES = 256 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 1024 * 1024;
@@ -300,6 +301,15 @@ const EXTENDED_PROVIDERS = Object.freeze({
         pdfPath: /^\/stamp\/stamp\.jsp$/,
         defaultTrack: 'ASRU 2025'
     }),
+    'slt-2026': Object.freeze({
+        conference: Object.freeze({ id: 'slt-2026', year: 2026 }),
+        parser: 'ieee-local-manifest',
+        indexUrl: 'https://ieeexplore.ieee.org/xpl/conhome/1001802/all-proceedings',
+        allowedHosts: Object.freeze(['ieeexplore.ieee.org']),
+        recordPath: /^\/document\/[1-9]\d*\/?$/,
+        pdfPath: /^\/stamp\/stamp\.jsp$/,
+        defaultTrack: 'SLT 2026'
+    }),
 
     // ===== General AI / NLP / CV =====
     'emnlp-2026': Object.freeze({
@@ -371,11 +381,49 @@ const EXTENDED_PROVIDERS = Object.freeze({
     'starsem-2026': makeAclVolumeProvider('starsem-2026', 2026, 'starsem-conference', '*SEM 2026'),
     'neurips-2026': Object.freeze({
         conference: Object.freeze({ id: 'neurips-2026', year: 2026 }),
+        parser: 'openreview-local-manifest',
+        indexUrl: 'https://neurips.cc/static/virtual/data/neurips-2026-orals-posters.json',
+        allowedHosts: Object.freeze(['neurips.cc', 'openreview.net']),
+        recordHosts: Object.freeze(['neurips.cc']),
+        pdfHosts: Object.freeze(['openreview.net']),
+        recordPath: /^\/virtual\/2026\/(?:oral|spotlight|poster)\/\d+$/,
+        pdfPath: /^\/pdf$/,
+        defaultTrack: 'NeurIPS 2026'
+    }),
+    'neurips-2025': Object.freeze({
+        conference: Object.freeze({ id: 'neurips-2025', year: 2025 }),
         parser: 'neurips-proceedings-html',
-        indexUrl: 'https://proceedings.neurips.cc/paper_files/paper/2026',
+        indexUrl: 'https://proceedings.neurips.cc/paper_files/paper/2025',
         allowedHosts: Object.freeze(['proceedings.neurips.cc']),
-        recordPath: /^\/paper_files\/paper\/2026\/hash\/[A-Za-z0-9]+-Abstract-[A-Za-z0-9_]+\.html$/,
-        pdfPath: /^\/paper_files\/paper\/2026\/file\/[A-Za-z0-9]+-Paper-[A-Za-z0-9_]+\.pdf$/
+        recordPath: /^\/paper_files\/paper\/2025\/hash\/[A-Za-z0-9]+-Abstract-[A-Za-z0-9_]+\.html$/,
+        pdfPath: /^\/paper_files\/paper\/2025\/file\/[A-Za-z0-9]+-Paper-[A-Za-z0-9_]+\.pdf$/
+    }),
+    'icme-2026': Object.freeze({
+        conference: Object.freeze({ id: 'icme-2026', year: 2026 }),
+        parser: 'ieee-local-manifest',
+        indexUrl: 'https://ieeexplore.ieee.org/xpl/conhome/1000483/all-proceedings',
+        allowedHosts: Object.freeze(['ieeexplore.ieee.org']),
+        recordPath: /^\/document\/[1-9]\d*\/?$/,
+        pdfPath: /^\/stamp\/stamp\.jsp$/,
+        defaultTrack: 'ICME 2026'
+    }),
+    'acmmm-2026': Object.freeze({
+        conference: Object.freeze({ id: 'acmmm-2026', year: 2026 }),
+        parser: 'acm-local-manifest',
+        indexUrl: 'https://dl.acm.org/doi/proceedings/10.1145/3767308',
+        allowedHosts: Object.freeze(['dl.acm.org']),
+        recordPath: /^\/doi\/(?:abs\/)?10\.1145\/3767308\.\d+$/,
+        pdfPath: /^\/doi\/pdf\/10\.1145\/3767308\.\d+$/,
+        defaultTrack: 'ACM MM 2026'
+    }),
+    'icmr-2026': Object.freeze({
+        conference: Object.freeze({ id: 'icmr-2026', year: 2026 }),
+        parser: 'acm-local-manifest',
+        indexUrl: 'https://dl.acm.org/doi/proceedings/10.1145/3805622',
+        allowedHosts: Object.freeze(['dl.acm.org']),
+        recordPath: /^\/doi\/(?:abs\/)?10\.1145\/3805622\.\d+$/,
+        pdfPath: /^\/doi\/pdf\/10\.1145\/3805622\.\d+$/,
+        defaultTrack: 'ACM ICMR 2026'
     })
 });
 
@@ -416,6 +464,7 @@ function validateUrlForProvider(provider, rawUrl, kind) {
         allowQuery: kind === 'api'
             || allowIndexQuery
             || (kind === 'pdf' && (provider.parser === 'ieee-local-manifest'
+                || provider.parser === 'openreview-local-manifest'
                 || provider.parser === 'zenodo-json'
                 || provider.parser === 'ismir-program-json'))
     });
@@ -497,6 +546,11 @@ function validateUrlForProvider(provider, rawUrl, kind) {
             const arnumber = parsed.searchParams.get('arnumber') || '';
             if (!/^[1-9]\d*$/.test(arnumber) || parsed.search !== `?arnumber=${arnumber}`) {
                 fail(`IEEE 官方 PDF URL 必须包含规范的 ?arnumber=<digits>：${cleaned}`);
+            }
+        } else if (provider.parser === 'openreview-local-manifest') {
+            const forumId = parsed.searchParams.get('id') || '';
+            if (!/^[A-Za-z0-9_-]{6,128}$/.test(forumId) || parsed.search !== `?id=${forumId}`) {
+                fail(`OpenReview 官方 PDF URL 必须包含规范的 ?id=<forumId>：${cleaned}`);
             }
         } else if (provider.parser === 'zenodo-json') {
             if (parsed.search && parsed.search !== '?download=1') {
@@ -1465,7 +1519,7 @@ function parseIjcaiCatalogHtml(htmlText, provider = EXTENDED_PROVIDERS['ijcai-20
 /**
  * 解析 NeurIPS 官方论文集页面 HTML（proceedings.neurips.cc，严格无查询串 canonical URL）。
  */
-function parseNeuripsProceedingsHtml(htmlText, provider = EXTENDED_PROVIDERS['neurips-2026']) {
+function parseNeuripsProceedingsHtml(htmlText, provider = EXTENDED_PROVIDERS['neurips-2025']) {
     const $ = cheerio.load(String(htmlText || ''));
     const byId = new Map();
     const year = provider.conference.year;
@@ -1578,24 +1632,194 @@ function parseIeeeLocalManifest(manifestJson, provider) {
     return { conference: { ...provider.conference }, papers };
 }
 
-function safeDirectory(directory, label, create) {
+/**
+ * 解析并校验 ACM DL 本地 proceedings.json 离线清单（ACM MM / ACM ICMR 等防爬虫会议）。
+ */
+function parseAcmLocalManifest(manifestJson, provider) {
+    const parsed = typeof manifestJson === 'string' ? JSON.parse(manifestJson) : manifestJson;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.papers)) {
+        fail(`${provider.conference.id} 本地 proceedings.json 缺少 papers 数组`);
+    }
+    const byId = new Map();
+    const seenPdfFiles = new Set();
+    for (let idx = 0; idx < parsed.papers.length; idx += 1) {
+        const item = parsed.papers[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            fail(`${provider.conference.id} 清单第 ${idx + 1} 条不是合法对象`);
+        }
+        const normalizedDoi = item.doi !== undefined && item.doi !== null ? normalizeDoi(item.doi) : null;
+        const rawId = cleanText(item.id || (normalizedDoi ? normalizedDoi.replace(/[^A-Za-z0-9._-]+/g, '-') : ''));
+        const rawRecordUrl = item.recordUrl
+            ? cleanText(item.recordUrl)
+            : (normalizedDoi ? `https://dl.acm.org/doi/${normalizedDoi}` : '');
+        if (!rawRecordUrl) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 doi 或规范的官方 recordUrl`);
+        }
+        const recordUrl = validateUrlForProvider(provider, rawRecordUrl, 'record');
+        const rawPdfUrl = item.pdfUrl
+            ? cleanText(item.pdfUrl)
+            : (normalizedDoi ? `https://dl.acm.org/doi/pdf/${normalizedDoi}` : '');
+        if (!rawPdfUrl) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 doi 或规范的官方 pdfUrl`);
+        }
+        const pdfUrl = validateUrlForProvider(provider, rawPdfUrl, 'pdf');
+        const recordDoiMatch = /^\/doi\/(?:abs\/)?(.+)$/.exec(new URL(recordUrl).pathname);
+        const pdfDoiMatch = /^\/doi\/pdf\/(.+)$/.exec(new URL(pdfUrl).pathname);
+        const recordDoi = recordDoiMatch ? recordDoiMatch[1] : null;
+        const pdfDoi = pdfDoiMatch ? pdfDoiMatch[1] : null;
+        if (recordDoi && pdfDoi && recordDoi !== pdfDoi) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 recordUrl 与 pdfUrl DOI 不一致`);
+        }
+        if (normalizedDoi && recordDoi && normalizedDoi !== recordDoi) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 doi 与 recordUrl 不一致`);
+        }
+        const rawPdfFile = cleanText(item.pdfFile || (rawId ? `pdfs/${rawId}.pdf` : ''));
+        const normalizedPdfFile = rawPdfFile
+            ? (rawPdfFile.startsWith('pdfs/') ? rawPdfFile : `pdfs/${rawPdfFile}`)
+            : null;
+        if (!normalizedPdfFile || !/^pdfs\/[A-Za-z0-9._-]+\.pdf$/i.test(normalizedPdfFile) || normalizedPdfFile.includes('..')) {
+            fail(`${provider.conference.id} 清单中的 pdfFile 不合法：${rawPdfFile}`);
+        }
+        if (seenPdfFiles.has(normalizedPdfFile)) {
+            fail(`${provider.conference.id} 清单存在重复的 pdfFile 绑定：${normalizedPdfFile}`);
+        }
+        seenPdfFiles.add(normalizedPdfFile);
+        const normalized = normalizePaperRecord({
+            id: rawId,
+            title: item.title,
+            authors: item.authors,
+            abstract: item.abstract || '',
+            doi: normalizedDoi,
+            track: item.track || provider.defaultTrack,
+            recordUrl,
+            pdfUrl,
+            pdfFile: normalizedPdfFile
+        }, idx);
+        if (byId.has(normalized.id)) fail(`${provider.conference.id} 清单存在重复论文 ID：${normalized.id}`);
+        byId.set(normalized.id, normalized);
+    }
+    const papers = [...byId.values()].sort((a, b) => compareCodePoints(a.id, b.id));
+    if (papers.length === 0) fail(`${provider.conference.id} 本地 proceedings.json 不能为空`);
+    return { conference: { ...provider.conference }, papers };
+}
+
+/**
+ * 解析并校验 OpenReview / 官方虚拟站本地 proceedings.json 离线清单（如 NeurIPS 2026）。
+ */
+function parseOpenreviewLocalManifest(manifestJson, provider) {
+    const parsed = typeof manifestJson === 'string' ? JSON.parse(manifestJson) : manifestJson;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.papers)) {
+        fail(`${provider.conference.id} 本地 proceedings.json 缺少 papers 数组`);
+    }
+    const byId = new Map();
+    const seenPdfFiles = new Set();
+    for (let idx = 0; idx < parsed.papers.length; idx += 1) {
+        const item = parsed.papers[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            fail(`${provider.conference.id} 清单第 ${idx + 1} 条不是合法对象`);
+        }
+        const rawForumId = item.forumId !== undefined && item.forumId !== null ? cleanText(item.forumId) : '';
+        if (rawForumId && !/^[A-Za-z0-9_-]{6,128}$/.test(rawForumId)) {
+            fail(`${provider.conference.id} 清单第 ${idx + 1} 条 forumId 非法：${rawForumId}`);
+        }
+        const rawId = cleanText(item.id || rawForumId);
+        const rawRecordUrl = cleanText(item.recordUrl || '');
+        if (!rawRecordUrl) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供规范的官方 recordUrl`);
+        }
+        const recordUrl = validateUrlForProvider(provider, rawRecordUrl, 'record');
+        const rawPdfUrl = item.pdfUrl
+            ? cleanText(item.pdfUrl)
+            : (rawForumId ? `https://openreview.net/pdf?id=${rawForumId}` : '');
+        if (!rawPdfUrl) {
+            fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 必须提供 forumId 或规范的官方 pdfUrl`);
+        }
+        const pdfUrl = validateUrlForProvider(provider, rawPdfUrl, 'pdf');
+        if (rawForumId) {
+            const urlForumId = new URL(pdfUrl).searchParams.get('id');
+            if (urlForumId !== rawForumId) {
+                fail(`${provider.conference.id} 清单论文 ${rawId || idx + 1} 的 forumId 与 pdfUrl 不一致`);
+            }
+        }
+        const rawPdfFile = cleanText(item.pdfFile || (rawId ? `pdfs/${rawId}.pdf` : ''));
+        const normalizedPdfFile = rawPdfFile
+            ? (rawPdfFile.startsWith('pdfs/') ? rawPdfFile : `pdfs/${rawPdfFile}`)
+            : null;
+        if (!normalizedPdfFile || !/^pdfs\/[A-Za-z0-9._-]+\.pdf$/i.test(normalizedPdfFile) || normalizedPdfFile.includes('..')) {
+            fail(`${provider.conference.id} 清单中的 pdfFile 不合法：${rawPdfFile}`);
+        }
+        if (seenPdfFiles.has(normalizedPdfFile)) {
+            fail(`${provider.conference.id} 清单存在重复的 pdfFile 绑定：${normalizedPdfFile}`);
+        }
+        seenPdfFiles.add(normalizedPdfFile);
+        const normalized = normalizePaperRecord({
+            id: rawId,
+            title: item.title,
+            authors: item.authors,
+            abstract: item.abstract || '',
+            doi: item.doi || null,
+            track: item.track || provider.defaultTrack,
+            recordUrl,
+            pdfUrl,
+            pdfFile: normalizedPdfFile
+        }, idx);
+        if (byId.has(normalized.id)) fail(`${provider.conference.id} 清单存在重复论文 ID：${normalized.id}`);
+        byId.set(normalized.id, normalized);
+    }
+    const papers = [...byId.values()].sort((a, b) => compareCodePoints(a.id, b.id));
+    if (papers.length === 0) fail(`${provider.conference.id} 本地 proceedings.json 不能为空`);
+    return { conference: { ...provider.conference }, papers };
+}
+
+const LOCAL_MANIFEST_PARSERS = Object.freeze({
+    'ieee-local-manifest': parseIeeeLocalManifest,
+    'acm-local-manifest': parseAcmLocalManifest,
+    'openreview-local-manifest': parseOpenreviewLocalManifest
+});
+
+function isLocalManifestParser(parser) {
+    return Object.prototype.hasOwnProperty.call(LOCAL_MANIFEST_PARSERS, parser);
+}
+
+function safeDirectory(directory, label, create, verifiedDirs = null) {
     if (typeof directory !== 'string' || !path.isAbsolute(directory) || path.resolve(directory) !== directory) {
         fail(`${label} 必须是规范化的绝对路径`);
+    }
+    if (!create && verifiedDirs) {
+        const cached = verifiedDirs.get(directory);
+        if (cached) {
+            let stat;
+            try {
+                stat = fs.lstatSync(directory);
+            } catch (error) {
+                verifiedDirs.delete(directory);
+                if (error?.code === 'ENOENT') fail(`${label} 不存在`);
+                fail(`${label} 目录检查失败：${error.code || error.message}`);
+            }
+            if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== cached.dev || stat.ino !== cached.ino) {
+                verifiedDirs.delete(directory);
+                fail(`${label} 目录不安全或为符号链接`);
+            }
+            return directory;
+        }
     }
     if (!fs.existsSync(directory)) {
         if (!create) fail(`${label} 不存在`);
         const parent = path.dirname(directory);
-        safeDirectory(parent, `${label} parent`, false);
+        safeDirectory(parent, `${label} parent`, false, verifiedDirs);
         fs.mkdirSync(directory, { mode: 0o700 });
     }
     const stat = fs.lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(directory) !== directory) {
         fail(`${label} 目录不安全或为符号链接`);
     }
+    if (verifiedDirs) {
+        verifiedDirs.set(directory, { dev: stat.dev, ino: stat.ino });
+    }
     return directory;
 }
 
-function plannedRoot(outputRoot) {
+function plannedRoot(outputRoot, verifiedDirs = null) {
     if (typeof outputRoot !== 'string' || !path.isAbsolute(outputRoot)
         || path.resolve(outputRoot) !== outputRoot || outputRoot === path.parse(outputRoot).root) {
         fail('outputRoot 必须是规范化的绝对非根路径');
@@ -1606,12 +1830,12 @@ function plannedRoot(outputRoot) {
         if (parent === cursor) fail('outputRoot 没有可安全使用的已有祖先目录');
         cursor = parent;
     }
-    safeDirectory(cursor, 'outputRoot existing ancestor', false);
+    safeDirectory(cursor, 'outputRoot existing ancestor', false, verifiedDirs);
     return outputRoot;
 }
 
-function acquisitionPaths(outputRoot, create = false) {
-    const root = plannedRoot(outputRoot);
+function acquisitionPaths(outputRoot, create = false, verifiedDirs = null) {
+    const root = plannedRoot(outputRoot, verifiedDirs);
     if (create && !fs.existsSync(root)) {
         const missing = [];
         let cursor = root;
@@ -1621,10 +1845,10 @@ function acquisitionPaths(outputRoot, create = false) {
         }
         for (const dir of missing.reverse()) {
             fs.mkdirSync(dir, { mode: 0o700 });
-            safeDirectory(dir, 'outputRoot', false);
+            safeDirectory(dir, 'outputRoot', false, verifiedDirs);
         }
     }
-    safeDirectory(root, 'outputRoot', false);
+    safeDirectory(root, 'outputRoot', false, verifiedDirs);
     const paths = {
         root,
         responses: path.join(root, 'responses'),
@@ -1635,13 +1859,13 @@ function acquisitionPaths(outputRoot, create = false) {
     };
     for (const [dir, label] of [[paths.responses, 'responses'], [paths.pdfs, 'pdfs'], [paths.receipts, 'receipts']]) {
         if (create && !fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o700 });
-        if (create || fs.existsSync(dir)) safeDirectory(dir, label, false);
+        if (create || fs.existsSync(dir)) safeDirectory(dir, label, false, verifiedDirs);
     }
     return paths;
 }
 
-function readStableFile(filename, label, maxBytes, { requireMode0600 = true } = {}) {
-    const parent = safeDirectory(path.dirname(filename), `${label} parent`, false);
+function readStableFile(filename, label, maxBytes, { requireMode0600 = true, verifiedDirs = null } = {}) {
+    const parent = safeDirectory(path.dirname(filename), `${label} parent`, false, verifiedDirs);
     const absolute = path.resolve(filename);
     if (path.dirname(absolute) !== parent) fail(`${label} 路径超出其父目录`);
     let fd;
@@ -1730,10 +1954,10 @@ function resolveSafeResponsePath(paths, relFile) {
     return full;
 }
 
-function rejectInterruptedTemporaryFiles(directories) {
+function rejectInterruptedTemporaryFiles(directories, verifiedDirs = null) {
     for (const dir of directories) {
         if (!fs.existsSync(dir)) continue;
-        safeDirectory(dir, '抓取目录', false);
+        safeDirectory(dir, '抓取目录', false, verifiedDirs);
         for (const entry of fs.readdirSync(dir)) {
             if (TEMP_FILE_RE.test(entry)) {
                 fail(`发现未完成写入的临时文件：${path.join(dir, entry)}`);
@@ -1742,9 +1966,9 @@ function rejectInterruptedTemporaryFiles(directories) {
     }
 }
 
-function writeExclusiveOrCompare(filename, bytes, label, maxBytes) {
+function writeExclusiveOrCompare(filename, bytes, label, maxBytes, verifiedDirs = null) {
     const status = writeImmutableFile(filename, bytes, message => fail(`${label}：${message}`));
-    const stored = readStableFile(filename, label, maxBytes, { requireMode0600: true });
+    const stored = readStableFile(filename, label, maxBytes, { requireMode0600: true, verifiedDirs });
     if (!stored.bytes.equals(Buffer.from(bytes))) {
         fail(`拒绝覆盖内容不同的 ${label}`);
     }
@@ -1836,12 +2060,13 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
     let metadata;
 
     if (hasMultiVolumes) {
-        const htmlList = [];
-        for (let idx = 0; idx < provider.indexUrls.length; idx += 1) {
-            const volUrl = provider.indexUrls[idx];
-            const fetched = await fetchOfficialExtended({
+        const fetchedVolumes = await Promise.all(provider.indexUrls.map((volUrl, idx) => (
+            fetchOfficialExtended({
                 provider, url: volUrl, kind: 'index', maxBytes: MAX_INDEX_BYTES
-            }, dependencies);
+            }, dependencies).then(fetched => ({ idx, fetched }))
+        )));
+        const htmlList = [];
+        for (const { idx, fetched } of fetchedVolumes) {
             const rel = `responses/vol-${String(idx + 1).padStart(3, '0')}.html`;
             writeExclusiveOrCompare(path.join(paths.root, rel), fetched.bytes, `${providerId} volume ${idx + 1} HTML`, MAX_INDEX_BYTES);
             responseEntries.push({
@@ -1935,7 +2160,7 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
             fail(`${providerId} Zenodo 分页超过上限 ${MAX_JSON_PAGES} 页，拒绝封存不完整目录`);
         }
         metadata = parseZenodoRecordsPages(pages, provider);
-    } else if (provider.parser === 'ieee-local-manifest') {
+    } else if (isLocalManifestParser(provider.parser)) {
         const localFile = path.join(paths.responses, 'proceedings.json');
         if (!fs.existsSync(localFile)) {
             fail(`${providerId} 需要先放置官方 proceedings.json 至 ${localFile}`);
@@ -1951,7 +2176,7 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
             responseStatus: 200,
             observedAt: (dependencies.now || (() => new Date().toISOString()))()
         });
-        metadata = parseIeeeLocalManifest(loaded.value, provider);
+        metadata = LOCAL_MANIFEST_PARSERS[provider.parser](loaded.value, provider);
     } else {
         fail(`不支持的扩展解析器类型：${provider.parser}`);
     }
@@ -1972,7 +2197,7 @@ async function acquireCatalog({ providerId, outputRoot, apply = false } = {}, de
     };
 }
 
-function validateResponseEntry(provider, entry, index, paths) {
+function validateResponseEntry(provider, entry, index, paths, verifiedDirs = null) {
     exact(entry, ['bytes', 'file', 'finalUrl', 'observedAt', 'redirects', 'requestedUrl', 'responseStatus', 'sha256'], `responses[${index}]`);
     const full = resolveSafeResponsePath(paths, entry.file);
     if (!SHA_RE.test(entry.sha256 || '') || !Number.isSafeInteger(entry.bytes) || entry.bytes < 1) {
@@ -1989,21 +2214,22 @@ function validateResponseEntry(provider, entry, index, paths) {
             ? 'json-index'
             : 'index';
     validateRedirectChain(provider, entry.requestedUrl, entry.finalUrl, entry.redirects, kind, `responses[${index}]`);
-    const requireMode0600 = provider.parser !== 'ieee-local-manifest';
-    const loaded = readStableFile(full, entry.file, MAX_INDEX_BYTES, { requireMode0600 });
+    const requireMode0600 = !isLocalManifestParser(provider.parser);
+    const loaded = readStableFile(full, entry.file, MAX_INDEX_BYTES, { requireMode0600, verifiedDirs });
     if (loaded.sha256 !== entry.sha256 || loaded.size !== entry.bytes) {
         fail(`${provider.conference.id} 原始响应文件 SHA 或长度不一致：${entry.file}`);
     }
     return { entry, bytes: loaded.bytes };
 }
 
-function replayCatalog(providerId, outputRoot) {
+function replayCatalog(providerId, outputRoot, verifiedDirs = null) {
+    const dirCache = verifiedDirs || new Map();
     const provider = providerFor(providerId);
-    const paths = acquisitionPaths(outputRoot, false);
+    const paths = acquisitionPaths(outputRoot, false, dirCache);
     if (!fs.existsSync(paths.catalogReceiptFile) || !fs.existsSync(paths.metadataFile)) {
         fail(`${providerId} 缺少 catalog.receipt.json 或 metadata.json`);
     }
-    const receiptLoaded = readCanonicalJson(paths.catalogReceiptFile, `${providerId} catalog.receipt.json`, MAX_RECEIPT_BYTES);
+    const receiptLoaded = readCanonicalJson(paths.catalogReceiptFile, `${providerId} catalog.receipt.json`, MAX_RECEIPT_BYTES, { verifiedDirs: dirCache });
     const receipt = receiptLoaded.value;
     exact(receipt, [
         'conference', 'contract', 'implementationSha256', 'metadataFile',
@@ -2034,7 +2260,7 @@ function replayCatalog(providerId, outputRoot) {
     if (!Array.isArray(receipt.responses) || receipt.responses.length === 0) {
         fail(`${providerId} catalog.receipt.json 必须至少包含一条原始响应记录`);
     }
-    const rawResponses = receipt.responses.map((entry, idx) => validateResponseEntry(provider, entry, idx, paths));
+    const rawResponses = receipt.responses.map((entry, idx) => validateResponseEntry(provider, entry, idx, paths, dirCache));
     const expectedFiles = new Set(receipt.responses.map(e => path.basename(e.file)));
     if (expectedFiles.size !== receipt.responses.length) {
         fail(`${providerId} catalog.receipt.json 包含重复响应文件路径`);
@@ -2116,18 +2342,18 @@ function replayCatalog(providerId, outputRoot) {
             }
         }
         replayedMetadata = parseZenodoRecordsPages(parsedPages, provider);
-    } else if (provider.parser === 'ieee-local-manifest') {
+    } else if (isLocalManifestParser(provider.parser)) {
         if (rawResponses.length !== 1 || rawResponses[0].entry.file !== 'responses/proceedings.json') {
             fail(`${providerId} 本地清单必须绑定唯一的 responses/proceedings.json`);
         }
         const text = new TextDecoder('utf-8', { fatal: true }).decode(rawResponses[0].bytes);
         rejectDuplicateJsonKeys(text, `${providerId} proceedings.json`);
-        replayedMetadata = parseIeeeLocalManifest(JSON.parse(text), provider);
+        replayedMetadata = LOCAL_MANIFEST_PARSERS[provider.parser](JSON.parse(text), provider);
     } else {
         fail(`不支持的扩展解析器：${provider.parser}`);
     }
 
-    const storedMetadataLoaded = readCanonicalJson(paths.metadataFile, `${providerId} metadata.json`, MAX_INDEX_BYTES);
+    const storedMetadataLoaded = readCanonicalJson(paths.metadataFile, `${providerId} metadata.json`, MAX_INDEX_BYTES, { verifiedDirs: dirCache });
     if (storedMetadataLoaded.sha256 !== receipt.metadataSha256) {
         fail(`${providerId} metadata.json SHA 与 catalog.receipt.json 不一致`);
     }
@@ -2147,25 +2373,26 @@ function replayCatalog(providerId, outputRoot) {
     };
 }
 
-function replayPdfReceiptWithDigest(replayed, paper) {
+function replayPdfReceiptWithDigest(replayed, paper, verifiedDirs = null) {
     const pdfPath = resolveSafePdfPath(replayed.paths, paper);
     const receiptPath = path.join(replayed.paths.receipts, `${paper.id}.json`);
     if (!fs.existsSync(pdfPath) || !fs.existsSync(receiptPath)) {
         fail(`论文 ${paper.id} 缺少 PDF 文件或 PDF receipt`);
     }
-    const requireMode0600 = replayed.provider.parser !== 'ieee-local-manifest';
-    const pdfLoaded = readStableFile(pdfPath, `${paper.id} PDF`, MAX_PDF_BYTES, { requireMode0600 });
+    const localManifest = isLocalManifestParser(replayed.provider.parser);
+    const requireMode0600 = !localManifest;
+    const pdfLoaded = readStableFile(pdfPath, `${paper.id} PDF`, MAX_PDF_BYTES, { requireMode0600, verifiedDirs });
     if (pdfLoaded.bytes.subarray(0, 5).toString('ascii') !== '%PDF-') {
         fail(`论文 ${paper.id} 的 PDF 缺少 %PDF- 文件头`);
     }
-    const receiptLoaded = readCanonicalJson(receiptPath, `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES);
+    const receiptLoaded = readCanonicalJson(receiptPath, `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES, { verifiedDirs });
     const receipt = receiptLoaded.value;
     exact(receipt, [
         'acquisitionMode', 'contract', 'finalUrl', 'metadataSha256', 'observedAt',
         'paperId', 'pdfBytes', 'pdfFile', 'pdfSha256', 'providerId',
         'receiptSha256', 'redirects', 'requestedUrl', 'responseStatus'
     ], `${paper.id} PDF receipt`);
-    const expectedMode = replayed.provider.parser === 'ieee-local-manifest' ? 'local-sealed-pdf' : 'official-http-pdf';
+    const expectedMode = localManifest ? 'local-sealed-pdf' : 'official-http-pdf';
     const acceptedPdfContracts = new Set([
         EXTENDED_PDF_RECEIPT_CONTRACT,
         'official-conference-pdf-receipt-v2'
@@ -2203,8 +2430,8 @@ function replayPdfReceiptWithDigest(replayed, paper) {
     return { receipt, receiptFileSha256: receiptLoaded.sha256 };
 }
 
-function replayPdfReceipt(replayed, paper) {
-    return replayPdfReceiptWithDigest(replayed, paper).receipt;
+function replayPdfReceipt(replayed, paper, verifiedDirs = null) {
+    return replayPdfReceiptWithDigest(replayed, paper, verifiedDirs).receipt;
 }
 
 async function downloadPapers(
@@ -2212,19 +2439,15 @@ async function downloadPapers(
     dependencies = {}
 ) {
     if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1)) fail('limit 必须是正整数');
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 5) fail('concurrency 必须是 1 到 5 的整数');
-    if (!Number.isSafeInteger(retries) || retries < 0 || retries > 5) fail('retries 必须是 0 到 5 的整数');
-    const replayed = replayCatalog(providerId, outputRoot);
-    const downloadable = replayed.metadata.papers.filter(p => p.pdfUrl !== null && p.pdfFile !== null);
-    if (apply) {
-        for (const paper of downloadable) {
-            recoverImmutableFileLink(resolveSafePdfPath(replayed.paths, paper), fail, MAX_PDF_BYTES);
-            recoverImmutableFileLink(path.join(replayed.paths.receipts, `${paper.id}.json`), fail, MAX_RECEIPT_BYTES);
-        }
-        rejectInterruptedTemporaryFiles([replayed.paths.pdfs, replayed.paths.receipts]);
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > EXTENDED_MAX_CONCURRENCY) {
+        fail(`concurrency 必须是 1 到 ${EXTENDED_MAX_CONCURRENCY} 的整数`);
     }
-    const before = acquisitionStatus({ providerId, outputRoot });
+    if (!Number.isSafeInteger(retries) || retries < 0 || retries > 5) fail('retries 必须是 0 到 5 的整数');
+    const verifiedDirs = new Map();
+    const replayed = replayCatalog(providerId, outputRoot, verifiedDirs);
+    const downloadable = replayed.metadata.papers.filter(p => p.pdfUrl !== null && p.pdfFile !== null);
     if (!apply) {
+        const before = acquisitionStatus({ providerId, outputRoot });
         return {
             command: 'download',
             mode: 'dry-run',
@@ -2238,13 +2461,19 @@ async function downloadPapers(
             retries
         };
     }
+    for (const paper of downloadable) {
+        recoverImmutableFileLink(resolveSafePdfPath(replayed.paths, paper), fail, MAX_PDF_BYTES);
+        recoverImmutableFileLink(path.join(replayed.paths.receipts, `${paper.id}.json`), fail, MAX_RECEIPT_BYTES);
+    }
+    rejectInterruptedTemporaryFiles([replayed.paths.pdfs, replayed.paths.receipts], verifiedDirs);
 
     let created = 0;
     let reused = 0;
+    let verifiedCount = 0;
     let attempted = 0;
     let cursor = 0;
     let firstError = null;
-    const sleep = dependencies.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const unattempted = [];
 
     async function processPaper(paper) {
         const pdfPath = resolveSafePdfPath(replayed.paths, paper);
@@ -2255,18 +2484,22 @@ async function downloadPapers(
             fail(`${paper.id} 的 receipt 存在，却缺少对应 PDF`);
         }
         if (hasPdf && hasReceipt) {
-            replayPdfReceipt(replayed, paper);
+            replayPdfReceipt(replayed, paper, verifiedDirs);
             reused += 1;
+            verifiedCount += 1;
             return;
         }
-        if (limit !== null && attempted >= limit) return;
+        if (limit !== null && attempted >= limit) {
+            unattempted.push(paper);
+            return;
+        }
         attempted += 1;
 
-        if (replayed.provider.parser === 'ieee-local-manifest') {
+        if (isLocalManifestParser(replayed.provider.parser)) {
             if (!hasPdf) {
                 fail(`${providerId} 为本地清单模式，请先放置官方 PDF 至 ${pdfPath}`);
             }
-            const loadedPdf = readStableFile(pdfPath, `${paper.id} local PDF`, MAX_PDF_BYTES, { requireMode0600: false });
+            const loadedPdf = readStableFile(pdfPath, `${paper.id} local PDF`, MAX_PDF_BYTES, { requireMode0600: false, verifiedDirs });
             if (loadedPdf.bytes.subarray(0, 5).toString('ascii') !== '%PDF-') {
                 fail(`论文 ${paper.id} 的本地 PDF 缺少 %PDF- 文件头`);
             }
@@ -2279,31 +2512,23 @@ async function downloadPapers(
                 responseStatus: 200,
                 observedAt: (dependencies.now || (() => new Date().toISOString()))()
             });
-            writeExclusiveOrCompare(receiptPath, prettyBytes(receipt), `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES);
-            replayPdfReceipt(replayed, paper);
+            writeExclusiveOrCompare(receiptPath, prettyBytes(receipt), `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES, verifiedDirs);
+            replayPdfReceipt(replayed, paper, verifiedDirs);
             created += 1;
+            verifiedCount += 1;
             return;
         }
 
-        let fetched;
-        for (let attempt = 0; ; attempt += 1) {
-            const sample = timing.downloadIdentity(replayed.provider.conference, paper, dependencies);
-            if (sample) sample.attempt = attempt + 1;
-            try {
-                fetched = await timing.measure('download', () => fetchOfficialExtended({
-                    provider: replayed.provider,
-                    url: paper.pdfUrl,
-                    kind: 'pdf',
-                    maxBytes: MAX_PDF_BYTES
-                }, dependencies), sample);
-                break;
-            } catch (error) {
-                const transient = /request failed|request timed out|HTTP (?:429|5\d\d)/u.test(String(error?.message || ''));
-                if (!transient || attempt >= retries) throw error;
-                await timing.measure('download_backoff', () => sleep(Math.min(8000, 500 * (2 ** attempt))), sample);
-            }
-        }
-        const pdfStatus = writeExclusiveOrCompare(pdfPath, fetched.bytes, `${paper.id} PDF`, MAX_PDF_BYTES);
+        const sample = timing.downloadIdentity(replayed.provider.conference, paper, dependencies);
+        if (sample) sample.attempt = 1;
+        const fetched = await timing.measure('download', () => fetchOfficialExtended({
+            provider: replayed.provider,
+            url: paper.pdfUrl,
+            kind: 'pdf',
+            maxBytes: MAX_PDF_BYTES,
+            maxRetries: retries
+        }, dependencies), sample);
+        const pdfStatus = writeExclusiveOrCompare(pdfPath, fetched.bytes, `${paper.id} PDF`, MAX_PDF_BYTES, verifiedDirs);
         const receipt = buildPdfReceipt(replayed.provider, paper, replayed.metadataSha256, {
             acquisitionMode: 'official-http-pdf',
             pdfBytes: fetched.bytes,
@@ -2313,10 +2538,11 @@ async function downloadPapers(
             responseStatus: fetched.responseStatus,
             observedAt: fetched.observedAt
         });
-        writeExclusiveOrCompare(receiptPath, prettyBytes(receipt), `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES);
-        replayPdfReceipt(replayed, paper);
+        writeExclusiveOrCompare(receiptPath, prettyBytes(receipt), `${paper.id} PDF receipt`, MAX_RECEIPT_BYTES, verifiedDirs);
+        replayPdfReceipt(replayed, paper, verifiedDirs);
         if (pdfStatus === 'created') created += 1;
         else reused += 1;
+        verifiedCount += 1;
     }
 
     async function worker() {
@@ -2333,7 +2559,26 @@ async function downloadPapers(
 
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     if (firstError) throw firstError;
-    const after = acquisitionStatus({ providerId, outputRoot });
+
+    let partialCount = 0;
+    let missingCount = 0;
+    if (limit !== null && unattempted.length > 0) {
+        for (const paper of unattempted) {
+            const pdfPath = resolveSafePdfPath(replayed.paths, paper);
+            const receiptPath = path.join(replayed.paths.receipts, `${paper.id}.json`);
+            const hasPdf = fs.existsSync(pdfPath);
+            const hasReceipt = fs.existsSync(receiptPath);
+            if (hasPdf && hasReceipt) {
+                replayPdfReceipt(replayed, paper, verifiedDirs);
+                verifiedCount += 1;
+            } else if (hasPdf || hasReceipt) {
+                partialCount += 1;
+            } else {
+                missingCount += 1;
+            }
+        }
+    }
+
     return {
         command: 'download',
         mode: 'apply',
@@ -2342,9 +2587,9 @@ async function downloadPapers(
         downloaded: created,
         reused,
         total: downloadable.length,
-        verified: after.pdfVerified,
-        missing: after.missingCount,
-        complete: after.complete,
+        verified: verifiedCount,
+        missing: missingCount,
+        complete: missingCount === 0 && partialCount === 0,
         concurrency,
         retries
     };
@@ -2352,7 +2597,8 @@ async function downloadPapers(
 
 function acquisitionStatus({ providerId, outputRoot }) {
     const provider = providerFor(providerId);
-    plannedRoot(outputRoot);
+    const verifiedDirs = new Map();
+    plannedRoot(outputRoot, verifiedDirs);
     if (!fs.existsSync(outputRoot)) {
         return {
             command: 'status',
@@ -2367,7 +2613,7 @@ function acquisitionStatus({ providerId, outputRoot }) {
             complete: false
         };
     }
-    const replayed = replayCatalog(providerId, outputRoot);
+    const replayed = replayCatalog(providerId, outputRoot, verifiedDirs);
     const withPdf = replayed.metadata.papers.filter(p => p.pdfUrl !== null && p.pdfFile !== null);
     let verifiedPdfs = 0;
     let partialCount = 0;
@@ -2378,7 +2624,7 @@ function acquisitionStatus({ providerId, outputRoot }) {
         const hasPdf = fs.existsSync(pdfPath);
         const hasReceipt = fs.existsSync(receiptPath);
         if (hasPdf && hasReceipt) {
-            replayPdfReceipt(replayed, paper);
+            replayPdfReceipt(replayed, paper, verifiedDirs);
             verifiedPdfs += 1;
         } else if (hasPdf || hasReceipt) {
             partialCount += 1;
@@ -2401,13 +2647,14 @@ function acquisitionStatus({ providerId, outputRoot }) {
 }
 
 function verifyAcquisition({ providerId, outputRoot }) {
-    const replayed = replayCatalog(providerId, outputRoot);
+    const verifiedDirs = new Map();
+    const replayed = replayCatalog(providerId, outputRoot, verifiedDirs);
     rejectInterruptedTemporaryFiles([
         replayed.paths.root,
         replayed.paths.responses,
         replayed.paths.pdfs,
         replayed.paths.receipts
-    ]);
+    ], verifiedDirs);
     const expectedResponses = new Set(replayed.receipt.responses.map(e => path.basename(e.file)));
     for (const entry of fs.readdirSync(replayed.paths.responses, { withFileTypes: true })) {
         if (!entry.isFile() || entry.isSymbolicLink() || !expectedResponses.has(entry.name)) {
@@ -2433,7 +2680,7 @@ function verifyAcquisition({ providerId, outputRoot }) {
         if (!hasPdf || !hasReceipt) {
             fail(`${paper.id} 的 PDF 与 receipt 只存在一半`);
         }
-        const replayedReceipt = replayPdfReceiptWithDigest(replayed, paper);
+        const replayedReceipt = replayPdfReceiptWithDigest(replayed, paper, verifiedDirs);
         pdfReceiptSet.push({
             paperId: paper.id,
             receiptSha256: replayedReceipt.receipt.receiptSha256,
@@ -2477,9 +2724,12 @@ module.exports = {
     PAPER_FIELDS,
     EXTENDED_CATALOG_RECEIPT_CONTRACT,
     EXTENDED_PDF_RECEIPT_CONTRACT,
+    EXTENDED_MAX_CONCURRENCY,
     MAX_INDEX_BYTES,
     MAX_PDF_BYTES,
     EXTENDED_PROVIDERS,
+    LOCAL_MANIFEST_PARSERS,
+    isLocalManifestParser,
     hasProvider,
     providerFor,
     listProviderIds,
@@ -2497,6 +2747,8 @@ module.exports = {
     parseIjcaiCatalogHtml,
     parseNeuripsProceedingsHtml,
     parseIeeeLocalManifest,
+    parseAcmLocalManifest,
+    parseOpenreviewLocalManifest,
     acquireCatalog,
     downloadPapers,
     acquisitionStatus,

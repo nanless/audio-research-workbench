@@ -98,6 +98,35 @@ const PRIOR_CORE_AUDIO_CONFERENCE_FAMILY_LABELS = Object.freeze({
     speechprosody: 'Speech Prosody',
     waspaa: 'IEEE Workshop on Applications of Signal Processing to Audio and Acoustics'
 });
+const PRIOR_PRE_SLT_CORE_AUDIO_CONFERENCE_FAMILY_LABELS = Object.freeze({
+    asru: 'IEEE Automatic Speech Recognition and Understanding Workshop',
+    'audio-aaai': 'Audio-Centric AI (Audio-AAAI)',
+    avsp: 'Auditory-Visual Speech Processing',
+    chime: 'CHiME Speech Separation and Recognition',
+    dafx: 'Digital Audio Effects',
+    dc: 'ISCA Doctoral Consortium',
+    dcase: 'Detection and Classification of Acoustic Scenes and Events',
+    icmc: 'International Computer Music Conference',
+    impactspeech: 'Impact of Speech Technology',
+    interspeech: 'Interspeech',
+    ismir: 'International Society for Music Information Retrieval',
+    iwsds: 'Spoken Dialogue Systems Technology',
+    iwslt: 'Spoken Language Translation',
+    jep: 'Speech Studies (Journées d’Études sur la Parole)',
+    mlcslm: 'Multilingual Conversational Speech Language Model',
+    nime: 'New Interfaces for Musical Expression',
+    nlp4musa: 'NLP for Music and Audio',
+    odyssey: 'Speaker and Language Recognition',
+    salma: 'Speech and Audio Language Models',
+    sigdial: 'SIGDIAL Discourse and Dialogue',
+    sigul: 'Under-resourced Languages and Speech',
+    smc: 'Sound and Music Computing',
+    speakable: 'Speech Language Models in Low-Resource Settings',
+    speechprosody: 'Speech Prosody',
+    trustaudio: 'Trustworthy Speech and Audio AI',
+    waspaa: 'IEEE Workshop on Applications of Signal Processing to Audio and Acoustics',
+    wochat: 'Workshop on Chatbots and Agentic Technologies (ISCA)'
+});
 const CORE_AUDIO_CONFERENCE_FAMILY_LABELS = Object.freeze({
     asru: 'IEEE Automatic Speech Recognition and Understanding Workshop',
     'audio-aaai': 'Audio-Centric AI (Audio-AAAI)',
@@ -120,6 +149,7 @@ const CORE_AUDIO_CONFERENCE_FAMILY_LABELS = Object.freeze({
     salma: 'Speech and Audio Language Models',
     sigdial: 'SIGDIAL Discourse and Dialogue',
     sigul: 'Under-resourced Languages and Speech',
+    slt: 'IEEE Spoken Language Technology Workshop',
     smc: 'Sound and Music Computing',
     speakable: 'Speech Language Models in Low-Resource Settings',
     speechprosody: 'Speech Prosody',
@@ -182,6 +212,13 @@ const PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY = JSON.stringify({
     coreAudioConferenceFamilyLabels: PRIOR_CORE_AUDIO_CONFERENCE_FAMILY_LABELS,
     dailyFilterPrefilterSha256: PRE_SCRIBE_PREFILTER_SHA
 });
+const PRIOR_PRE_SLT_FILTER_POLICY = JSON.stringify({
+    prompt: 'filter:first-fenced-block',
+    parser: DAILY_DECISION_PARSER_CONTRACT,
+    ...FILTER_CONFIG_BINDING_BASE,
+    coreAudioConferenceFamilyLabels: PRIOR_PRE_SLT_CORE_AUDIO_CONFERENCE_FAMILY_LABELS,
+    dailyFilterPrefilterSha256: dailyFilterPrefilter.DAILY_FILTER_PREFILTER_SHA256
+});
 const LLM_FILTER_POLICY = JSON.stringify({
     prompt: 'filter:first-fenced-block',
     parser: DAILY_DECISION_PARSER_CONTRACT,
@@ -226,6 +263,7 @@ previousDecisionPolicy.decisionContractProfile.implementationSha256 =
 const PRE_CONFLICT_POLICY_SHA = sha256(JSON.stringify(previousDecisionPolicy));
 const PRIOR_LLM_FILTER_POLICY_SHA256 = sha256(Buffer.from(PRIOR_LLM_FILTER_POLICY, 'utf8'));
 const PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256 = sha256(Buffer.from(PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY, 'utf8'));
+const PRIOR_PRE_SLT_FILTER_POLICY_SHA256 = sha256(Buffer.from(PRIOR_PRE_SLT_FILTER_POLICY, 'utf8'));
 const LLM_FILTER_PROMPT_SHA256 = sha256(Buffer.from(LLM_FILTER_PROMPT, 'utf8'));
 // 核心音频会议及其标签也参与筛选策略的 SHA 计算。恢复时保留下列旧策略 SHA，
 // 因为已保存的状态和请求记录仍对应标签扩充前的策略。
@@ -238,19 +276,28 @@ const PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS = Object.freeze([
     'd5dc1c860ac7ca5d94ab187153f0cf1259da546662e6b5476c6f0c494b075f1b',
     'bf7194bce90917fb2df5e04f8c4b4fa7de35814c1be539304f7cf4267c9049fb'
 ]);
+// 'caa3a38f…'（默认 maxTokens=1000）与 '3cb6b256…'（本机 maxTokens=12000）= 扩充 slt 家族标签之前的策略。
+const PRIOR_PRE_SLT_PINNED_SHAS = Object.freeze([
+    'caa3a38f24eb7545096b774fb0cc5f534857ff4aa39da747957e11d5d6957dd2',
+    '3cb6b2564f400182de39e6466660df51145fb21dbf792ac6a2b900d96d12646c'
+]);
 const LEGACY_KEYWORD_FILTER_POLICY_SHA256 = new Set([
     ...historicalWorkflows.previousKeywordPolicyHashes(),
     PRE_SCRIBE_POLICY_SHA, PRE_CONFLICT_POLICY_SHA,
     PRIOR_LLM_FILTER_POLICY_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
-    ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS
+    ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS,
+    PRIOR_PRE_SLT_FILTER_POLICY_SHA256,
+    ...PRIOR_PRE_SLT_PINNED_SHAS
 ]);
 const LEGACY_FILTER_POLICY_SHA256_LIST = Object.freeze([...new Set([
     ...historicalWorkflows.filterPolicyHashes(),
     PRE_SCRIBE_POLICY_SHA, PRE_CONFLICT_POLICY_SHA,
     PRIOR_LLM_FILTER_POLICY_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
-    ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS
+    ...PRIOR_2026_VERTICAL_FAMILY_PINNED_SHAS,
+    PRIOR_PRE_SLT_FILTER_POLICY_SHA256,
+    ...PRIOR_PRE_SLT_PINNED_SHAS
 ])]);
 const ACCEPTED_FILTER_POLICY_SHA256 = new Set([LLM_FILTER_POLICY_SHA256, ...LEGACY_FILTER_POLICY_SHA256_LIST]);
 // 筛选提示词的兼容窗口。会议路径按「渲染占位符之后的首块」算 SHA，改一个字就会让
@@ -2752,6 +2799,7 @@ module.exports = {
     LLM_FILTER_POLICY, LLM_FILTER_PROMPT,
     LLM_FILTER_POLICY_SHA256, LLM_FILTER_PROMPT_SHA256, FILTER_CONFIG_BINDING, FILTER_CONFIG_SHA256,
     PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
+    PRIOR_PRE_SLT_FILTER_POLICY_SHA256,
     LEGACY_FILTER_POLICY_SHA256_LIST, ACCEPTED_FILTER_POLICY_SHA256,
     LEGACY_LLM_FILTER_PROMPT_SHA256_LIST, ACCEPTED_LLM_FILTER_PROMPT_SHA256,
     DAILY_DECISION_PARSER_CONTRACT, CORE_CONFERENCE_FALLBACK_CONTRACT, CORE_AUDIO_CONFERENCE_IDS,

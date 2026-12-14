@@ -201,8 +201,10 @@ test('计划不写文件，命令行有边界，日更角色映射是显式的',
         '--all', '--expected-total', '1']).expectedTotal, 1);
     const base = ['--catalog', 'a.json', '--report', 'b.json', '--run', runId];
     assert.equal(cli.parseArgs(['apply', ...base]).concurrency, 1);
-    assert.equal(cli.parseArgs(['apply', ...base, '--concurrency', '6']).concurrency, 6);
-    assert.throws(() => cli.parseArgs(['apply', ...base, '--concurrency', '7']), /1\.\.6/);
+    assert.equal(cli.parseArgs(['apply', ...base, '--concurrency', '16']).concurrency, 16);
+    assert.throws(() => cli.parseArgs(['apply', ...base, '--concurrency', '17']), /1\.\.16/);
+    assert.match(cli.USAGE, /1\.\.16/);
+    assert.equal(api.MAX_CONCURRENCY, 16);
     assert.throws(() => cli.parseArgs(['verify', ...base, '--concurrency', '2']), /只有 apply/);
     const oldMode = process.env.AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE;
     const oldRole = process.env.AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE;
@@ -387,4 +389,109 @@ test('离线 PDF 抽取子进程剥离 API 密钥与代理凭据，仅放行必�
     assert.equal(childEnv.AUDIO_PAPER_DIGEST_EXPECTED_WORKSPACE_ROLE, 'daily');
     assert.equal(childEnv.AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE, '1');
     assert.equal(childEnv.PD_WORKSPACE_ALLOW_CROSS_ROLE, '1');
+});
+
+test('prepareEvidence 与 prepareEvidenceConcurrent 预计算批量 replay 并批量刷盘 state.json，异常时 finally 保证落盘', async t => {
+    const papers = Array.from({ length: 18 }, (_, i) => ({
+        id: `paper-${String(i + 1).padStart(2, '0')}`,
+        title: `Paper ${i + 1}`
+    }));
+    const site = workspace(papers);
+    t.after(() => fs.rmSync(site.root, { recursive: true, force: true }));
+    const saved = extractorWith(fixture('acl.txt'));
+
+    const origBulk = discovery.replayDiscoveryMembers;
+    const origSingle = discovery.replayDiscoveryMember;
+    const origRename = fs.renameSync;
+    let bulkCalls = 0;
+    let singleCalls = 0;
+    let stateRenames = 0;
+    t.after(() => {
+        discovery.replayDiscoveryMembers = origBulk;
+        discovery.replayDiscoveryMember = origSingle;
+        fs.renameSync = origRename;
+    });
+    discovery.replayDiscoveryMembers = (...args) => { bulkCalls += 1; return origBulk(...args); };
+    discovery.replayDiscoveryMember = (...args) => { singleCalls += 1; return origSingle(...args); };
+    fs.renameSync = (src, dst) => {
+        if (path.basename(String(dst)) === 'state.json') stateRenames += 1;
+        return origRename(src, dst);
+    };
+
+    // 1. Synchronous prepareEvidence over 18 papers: 1 bulk replay, 0 single replays, batched state.json flushes (<< 18)
+    const syncRunId = 'f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f1f1';
+    const syncRes = api.prepareEvidence({
+        evidenceRunsRoot: site.runs,
+        runId: syncRunId,
+        discoveryHandle: site.handle,
+        apply: true,
+        all: true,
+        expectedTotal: 18,
+        extract: saved
+    });
+    assert.equal(syncRes.status, 'complete');
+    assert.equal(syncRes.counts.ready, 18);
+    assert.equal(bulkCalls, 1, 'prepareEvidence should call replayDiscoveryMembers once');
+    assert.equal(singleCalls, 0, 'prepareEvidence should not call per-member replayDiscoveryMember');
+    assert.ok(stateRenames >= 1 && stateRenames <= 4,
+        `prepareEvidence should batch state.json flushes across 18 items, got ${stateRenames}`);
+    assert.equal(api.inspectEvidence({ evidenceRunsRoot: site.runs, runId: syncRunId, discoveryHandle: site.handle }).verified, 18);
+
+    // 2. Concurrent prepareEvidenceConcurrent with concurrency 16: 1 bulk replay, 0 single replays, batched flushes
+    bulkCalls = 0;
+    singleCalls = 0;
+    stateRenames = 0;
+    const concRunId = 'f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f2f2';
+    const concRes = await api.prepareEvidenceConcurrent({
+        evidenceRunsRoot: site.runs,
+        runId: concRunId,
+        discoveryHandle: site.handle,
+        apply: true,
+        all: true,
+        expectedTotal: 18,
+        concurrency: 16,
+        extract: async (itemRoot, ctx) => {
+            await new Promise(resolve => setImmediate(resolve));
+            return saved(itemRoot, ctx);
+        }
+    });
+    assert.equal(concRes.status, 'complete');
+    assert.equal(concRes.counts.ready, 18);
+    assert.equal(bulkCalls, 1, 'prepareEvidenceConcurrent should call replayDiscoveryMembers once');
+    assert.equal(singleCalls, 0, 'prepareEvidenceConcurrent should not call per-member replayDiscoveryMember');
+    assert.ok(stateRenames >= 1 && stateRenames <= 3,
+        `prepareEvidenceConcurrent(concurrency=16) should batch state.json flushes across 18 items, got ${stateRenames}`);
+    assert.equal(api.inspectEvidence({ evidenceRunsRoot: site.runs, runId: concRunId, discoveryHandle: site.handle }).verified, 18);
+
+    // 3. Rejects concurrency > 16
+    await assert.rejects(api.prepareEvidenceConcurrent({
+        evidenceRunsRoot: site.runs,
+        runId: 'f3f3f3f3-f3f3-4f3f-8f3f-f3f3f3f3f3f3',
+        discoveryHandle: site.handle,
+        apply: true,
+        all: true,
+        expectedTotal: 18,
+        concurrency: 17,
+        extract: saved
+    }), /2\.\.16/);
+
+    // 4. Synchronous mid-run error before batch flush threshold (at item 3 < 8): finally MUST flush items 1 & 2 into state.json
+    const partialRunId = 'f4f4f4f4-f4f4-4f4f-8f4f-f4f4f4f4f4f4';
+    let seen = 0;
+    assert.throws(() => api.prepareEvidence({
+        evidenceRunsRoot: site.runs,
+        runId: partialRunId,
+        discoveryHandle: site.handle,
+        apply: true,
+        all: true,
+        expectedTotal: 18,
+        extract: (itemRoot, ctx) => {
+            seen += 1;
+            if (seen === 3) throw new Error('boom-at-3');
+            return saved(itemRoot, ctx);
+        }
+    }), /boom-at-3/);
+    const partialInspected = api.inspectEvidence({ evidenceRunsRoot: site.runs, runId: partialRunId, discoveryHandle: site.handle });
+    assert.equal(partialInspected.counts.ready, 2, 'finally block must flush completed items before throwing');
+    assert.equal(partialInspected.counts.pending, 16);
 });

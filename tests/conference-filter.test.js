@@ -209,6 +209,8 @@ test('核心音频会议的论文交给模型判断；其他会议仍可由关�
         { conferenceId: 'dcase-2026', title: 'Polyphonic Scene Classification Under Shift' },
         { conferenceId: 'waspaa-2025', title: 'Spatial Array Calibration Methods' },
         { conferenceId: 'asru-2025', title: 'Low-Latency Sequence Transducers' },
+        { conferenceId: 'slt-2026', title: 'Spoken Language Understanding with Neural Representations' },
+        { conferenceId: 'slt-2027', title: 'Future Year Agnostic SLT Fallback' },
         { conferenceId: 'interspeech-2027', title: 'Future Year Agnostic Core Audio Fallback' },
         { conferenceId: 'ismir-2028', title: 'Future Year Agnostic Music Retrieval Fallback' }
     ];

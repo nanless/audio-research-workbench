@@ -38,7 +38,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const EVIDENCE_STATUSES = new Set(['ready', 'missing', 'ambiguous', 'too-short', 'extraction-blocked']);
 const ABSTRACT_MIN_CHARS = 80;
 const ABSTRACT_MAX_CHARS = 12000;
-const MAX_CONCURRENCY = 6;
+const MAX_CONCURRENCY = 16;
+const STATE_FLUSH_INTERVAL_MS = 500;
+const LOADED_EXTRACTION_FILES = Symbol('conferenceFilterEvidence.loadedExtractionFiles');
 const LOCK_OPTIONS = { recoveryPolicy: LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY };
 const DEFAULT_LOCATOR_PROFILE = codec.contract('conference-abstract-default-profile');
 const AAAI_LOCATOR_PROFILE = codec.contract('conference-abstract-bare-introduction-profile');
@@ -606,7 +608,26 @@ const PERSISTENT_EVIDENCE_WORKER_PYTHON = [
     'RECEIPT_CONTRACT = "conference-filter-text-only-extraction-receipt-v1"',
     'VERIFICATION_CONTRACT = "conference-filter-text-only-extraction-verification-v1"',
     'EXTRACTOR_NAME = "audio-paper-digest-conference-text-only"',
-    'def compute_text_only_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes):',
+    '_CACHED_EXTRACTOR_IMPL_SHA256 = ce.extractor_implementation_sha256()',
+    '_ORIG_LOAD_PYPDF_BACKEND = ce.load_pypdf_backend',
+    '_CACHED_DEFAULT_BACKEND = _ORIG_LOAD_PYPDF_BACKEND(None)',
+    '_CACHED_HISTORICAL_BACKENDS = {}',
+    'def _cached_load_pypdf_backend(format_reference=None):',
+    '    if format_reference is None:',
+    '        return _CACHED_DEFAULT_BACKEND',
+    '    if isinstance(format_reference, dict) and ce.protocols.is_current_header(format_reference, "conference-pdf-extraction-request"):',
+    '        return _CACHED_DEFAULT_BACKEND',
+    '    if isinstance(format_reference, dict) and ce.protocols.has_valid_header(format_reference, "conference-pdf-extraction-request"):',
+    '        key = (format_reference.get("contract"), format_reference.get("schemaFingerprint"))',
+    '        cached = _CACHED_HISTORICAL_BACKENDS.get(key)',
+    '        if cached is None:',
+    '            cached = _ORIG_LOAD_PYPDF_BACKEND(format_reference)',
+    '            _CACHED_HISTORICAL_BACKENDS[key] = cached',
+    '        return cached',
+    '    return _ORIG_LOAD_PYPDF_BACKEND(format_reference)',
+    'ce.extractor_implementation_sha256 = lambda: _CACHED_EXTRACTOR_IMPL_SHA256',
+    'ce.load_pypdf_backend = _cached_load_pypdf_backend',
+    'def compute_text_only_bundle(manifest_name, manifest_bytes, metadata_bytes, pdf_bytes, backend=None):',
     '    request = ce.validate_request(ce._strict_json_object(manifest_bytes, "manifest"), manifest_name)',
     '    metadata = ce._strict_json_object(metadata_bytes, "metadata")',
     '    metadata_sha = ce.sha256_bytes(metadata_bytes)',
@@ -618,7 +639,7 @@ const PERSISTENT_EVIDENCE_WORKER_PYTHON = [
     '        raise ce._fail("PDF SHA-256 differs from extraction request")',
     '    if not pdf_bytes.startswith(b"%PDF-"):',
     '        raise ce._fail("PDF source does not have a standard PDF header")',
-    '    backend = ce.load_pypdf_backend(request)',
+    '    backend = backend if backend is not None else ce.load_pypdf_backend(request)',
     '    options = dict(request["options"])',
     '    extraction_error = None',
     '    pages = None',
@@ -811,6 +832,7 @@ const PERSISTENT_EVIDENCE_WORKER_PYTHON = [
 
 const EVIDENCE_WORKER_DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
 const EVIDENCE_SYNC_BATCH_SIZE = 16;
+const EVIDENCE_DEEP_VERIFY_BATCH_SIZE = 128;
 
 function resolveVerifiedFullExtraction(itemRoot, verification) {
     if (verification.status === 'verified-blocked') return blockedSnapshot(itemRoot, verification);
@@ -1204,7 +1226,12 @@ function loadTextOnlyExtraction(itemRoot, { replay = true, verification: provide
     }
     if (receipt.status === 'blocked') {
         const verifiedBlocked = providedVerification || runTextOnlyExtractorHelper(itemRoot, 'verify');
-        return blockedSnapshot(itemRoot, verifiedBlocked);
+        return blockedSnapshot(itemRoot, verifiedBlocked, {
+            itemRoot,
+            requestLoaded,
+            projectionLoaded: metadataLoaded,
+            pdfLoaded
+        });
     }
     const textLoaded = readRegular(direct(itemRoot, receipt.text.file), 64 * 1024 * 1024, 'text-only extracted text');
     const artifactLoaded = readJson(direct(itemRoot, receipt.artifacts.file), 'text-only extraction artifact');
@@ -1254,7 +1281,7 @@ function loadTextOnlyExtraction(itemRoot, { replay = true, verification: provide
         || verification.receiptSha256 !== receipt.receiptSha256) {
         fail('text-only verification does not bind current extraction files');
     }
-    return {
+    const extraction = {
         status: 'ready',
         paperId: receipt.paperId,
         sourceIdentity: receipt.sourceIdentity,
@@ -1264,14 +1291,45 @@ function loadTextOnlyExtraction(itemRoot, { replay = true, verification: provide
         receipt: { file: 'extraction-receipt.json', fileSha256: receiptLoaded.sha256, receiptSha256: receipt.receiptSha256 },
         verification
     };
+    Object.defineProperty(extraction, LOADED_EXTRACTION_FILES, {
+        value: Object.freeze({
+            itemRoot,
+            requestLoaded,
+            projectionLoaded: metadataLoaded,
+            pdfLoaded,
+            textFile: receipt.text.file,
+            artifactsFile: receipt.artifacts.file,
+            textLoaded,
+            artifactLoaded
+        }),
+        enumerable: false,
+        configurable: false,
+        writable: false
+    });
+    return extraction;
 }
-function blockedSnapshot(itemRoot, verificationValue) {
+function blockedSnapshot(itemRoot, verificationValue, loadedFiles = null) {
     const verification = normalizeBlockedVerification(verificationValue);
-    return { status: 'blocked', paperId: verification.paperId, sourceIdentity: verification.sourceIdentity,
+    const snapshot = { status: 'blocked', paperId: verification.paperId, sourceIdentity: verification.sourceIdentity,
         pdf: { sha256: verification.pdfSha256 }, text: null, artifacts: null,
         receipt: { file: 'extraction-receipt.json', fileSha256: verification.receiptFileSha256,
             receiptSha256: verification.receiptSha256 }, verification,
         blockedReason: clone(verification.blockedReason) };
+    if (loadedFiles && loadedFiles.itemRoot === itemRoot
+        && loadedFiles.requestLoaded && loadedFiles.projectionLoaded && loadedFiles.pdfLoaded) {
+        Object.defineProperty(snapshot, LOADED_EXTRACTION_FILES, {
+            value: Object.freeze({
+                itemRoot,
+                requestLoaded: loadedFiles.requestLoaded,
+                projectionLoaded: loadedFiles.projectionLoaded,
+                pdfLoaded: loadedFiles.pdfLoaded
+            }),
+            enumerable: false,
+            configurable: false,
+            writable: false
+        });
+    }
+    return snapshot;
 }
 function defaultExtract(itemRoot, _context = {}, { evidenceMode = DEFAULT_EVIDENCE_MODE } = {}) {
     const mode = normalizeEvidenceMode(evidenceMode);
@@ -1436,11 +1494,19 @@ function itemRootFor(runRoot, itemName, create = false) {
     if (create && !fs.existsSync(root)) fs.mkdirSync(root, { mode: 0o700 });
     return safeDirectory(root);
 }
-function validateStagedInputs({ itemRoot, state, member, snapshot, replay }) {
+function validateStagedInputs({ itemRoot, state, member, snapshot, replay, loaded = null }) {
     const candidate = replay.match.candidates[0];
-    const requestLoaded = readJson(direct(itemRoot, 'request.json'), 'staged extraction request');
-    const projectionLoaded = readJson(direct(itemRoot, 'metadata.json'), 'staged metadata projection');
-    const pdfLoaded = readRegular(direct(itemRoot, 'paper.pdf'), 256 * 1024 * 1024, 'staged PDF');
+    const hasPreloaded = loaded && loaded.itemRoot === itemRoot
+        && loaded.requestLoaded && loaded.projectionLoaded && loaded.pdfLoaded;
+    const requestLoaded = hasPreloaded
+        ? loaded.requestLoaded
+        : readJson(direct(itemRoot, 'request.json'), 'staged extraction request');
+    const projectionLoaded = hasPreloaded
+        ? loaded.projectionLoaded
+        : readJson(direct(itemRoot, 'metadata.json'), 'staged metadata projection');
+    const pdfLoaded = hasPreloaded
+        ? loaded.pdfLoaded
+        : readRegular(direct(itemRoot, 'paper.pdf'), 256 * 1024 * 1024, 'staged PDF');
     const request = requestLoaded.value;
     if (request?.paperId !== member.paperId || request?.sourceIdentity !== member.sourceIdentity
         || request?.source?.metadata?.file !== 'metadata.json' || request?.source?.pdf?.file !== 'paper.pdf'
@@ -1460,9 +1526,10 @@ function validateStagedInputs({ itemRoot, state, member, snapshot, replay }) {
     }
     return { requestLoaded, projectionLoaded, pdfLoaded };
 }
-function processMember({ runRoot, state, member, snapshot, discoveryHandle, extract = defaultExtract,
-    loadExtraction = loadExistingExtraction, now }) {
-    const replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+function processMember({ runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay = null,
+    extract = defaultExtract, loadExtraction = loadExistingExtraction, now }) {
+    const replay = suppliedReplay || discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+    if (replay.sourceIdentity !== member.sourceIdentity) fail('supplied discovery replay belongs to another evidence member');
     if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) fail(`member PDF is not one exact discovery match: ${member.paperId}`);
     const itemRoot = itemRootFor(runRoot, member.itemName, true);
     const finish = extraction => finishMember({ itemRoot, state, member, snapshot, replay, extraction });
@@ -1476,7 +1543,7 @@ function processMember({ runRoot, state, member, snapshot, discoveryHandle, extr
                 paperId: member.paperId, sourceIdentity: member.sourceIdentity, locator: state.locator });
             const recovered = { ...member, status: receipt.evidence.status, receiptFileSha256: loaded.sha256,
                 receiptSha256: receipt.receiptSha256, evidenceSha256: receipt.evidence.sha256 };
-            verifyCompletedMember({ runRoot, state, member: recovered, snapshot, discoveryHandle });
+            verifyCompletedMember({ runRoot, state, member: recovered, snapshot, discoveryHandle, replay });
             return { status: recovered.status, receiptFileSha256: recovered.receiptFileSha256,
                 receiptSha256: recovered.receiptSha256, evidenceSha256: recovered.evidenceSha256 };
         }
@@ -1508,8 +1575,11 @@ function processMember({ runRoot, state, member, snapshot, discoveryHandle, extr
 }
 function finishMember({ itemRoot, state, member, snapshot, replay, extraction }) {
     const candidate = replay.match.candidates[0];
+    const preloaded = extraction && extraction[LOADED_EXTRACTION_FILES]?.itemRoot === itemRoot
+        ? extraction[LOADED_EXTRACTION_FILES]
+        : null;
     const { requestLoaded, projectionLoaded, pdfLoaded } = validateStagedInputs({
-        itemRoot, state, member, snapshot, replay });
+        itemRoot, state, member, snapshot, replay, loaded: preloaded });
     if (extraction.paperId !== member.paperId || extraction.sourceIdentity !== member.sourceIdentity
         || extraction.pdf.sha256 !== candidate.sha256 || pdfLoaded.sha256 !== candidate.sha256) {
         fail('extraction snapshot does not bind staged discovery member');
@@ -1523,8 +1593,16 @@ function finishMember({ itemRoot, state, member, snapshot, replay, extraction })
     if (extraction.status === 'blocked') {
         evidence = unavailable('extraction-blocked', `pinned extractor blocked: ${extraction.blockedReason.code}`);
     } else {
-        const textLoaded = readRegular(direct(itemRoot, extraction.text.file), 64 * 1024 * 1024, 'extracted text');
-        const artifactLoaded = readJson(direct(itemRoot, extraction.artifacts.file), 'extraction artifact');
+        const canReuseDerived = preloaded
+            && preloaded.textFile === extraction.text.file
+            && preloaded.artifactsFile === extraction.artifacts.file
+            && preloaded.textLoaded && preloaded.artifactLoaded;
+        const textLoaded = canReuseDerived
+            ? preloaded.textLoaded
+            : readRegular(direct(itemRoot, extraction.text.file), 64 * 1024 * 1024, 'extracted text');
+        const artifactLoaded = canReuseDerived
+            ? preloaded.artifactLoaded
+            : readJson(direct(itemRoot, extraction.artifacts.file), 'extraction artifact');
         if (textLoaded.sha256 !== extraction.text.sha256 || artifactLoaded.sha256 !== extraction.artifacts.sha256) {
             fail('extracted bytes drifted from extraction snapshot');
         }
@@ -1539,8 +1617,8 @@ function finishMember({ itemRoot, state, member, snapshot, replay, extraction })
     return { status: evidence.status, receiptFileSha256: sha256(receiptBytes),
         receiptSha256: receipt.receiptSha256, evidenceSha256: evidence.sha256 };
 }
-function verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay = null,
-    deep = false, extractLoader }) {
+function verifyCompletedMemberLocal({ runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay = null,
+    needEvidenceMode = false }) {
     const itemRoot = itemRootFor(runRoot, member.itemName); const loaded = readJson(direct(itemRoot, 'evidence-receipt.json'), 'evidence receipt');
     const receipt = validateEvidenceReceipt(loaded.value, { runId: state.binding.runId,
         paperId: member.paperId, sourceIdentity: member.sourceIdentity, locator: state.locator });
@@ -1564,40 +1642,72 @@ function verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHand
         || replay.metadataRecordSha256 !== receipt.discovery.metadataRecordSha256
         || snapshot.catalogSha256 !== receipt.discovery.catalogSha256
         || snapshot.reportSha256 !== receipt.discovery.reportSha256) fail('checkpoint source/discovery binding drifted');
-    if (receipt.evidence.status === 'extraction-blocked') {
-        const verifyResult = isTextOnlyExtractionBundle(itemRoot)
-            ? runTextOnlyExtractorHelper(itemRoot, 'verify')
-            : runExtractorHelper(itemRoot, 'verify');
-        const blocked = blockedSnapshot(itemRoot, verifyResult);
-        if (blocked.paperId !== member.paperId || blocked.sourceIdentity !== member.sourceIdentity
-            || blocked.pdf.sha256 !== pdfLoaded.sha256
-            || blocked.receipt.fileSha256 !== receipt.extraction.receiptFileSha256
-            || blocked.receipt.receiptSha256 !== receipt.extraction.receiptSha256
-            || blocked.verification.verificationSha256 !== receipt.extraction.verificationSha256
-            || stableHash(unavailable('extraction-blocked', `pinned extractor blocked: ${blocked.blockedReason.code}`))
-                !== stableHash(receipt.evidence)) fail('blocked extraction checkpoint does not replay');
-        return receipt;
+    const blocked = receipt.evidence.status === 'extraction-blocked';
+    if (!blocked) {
+        const textLoaded = readRegular(direct(itemRoot, receipt.extraction.textFile), 64 * 1024 * 1024, 'checkpoint text');
+        const artifactLoaded = readJson(direct(itemRoot, receipt.extraction.artifactsFile), 'checkpoint artifact');
+        if (textLoaded.sha256 !== receipt.extraction.textSha256 || artifactLoaded.sha256 !== receipt.extraction.artifactsSha256) {
+            fail('checkpoint extraction bytes were tampered');
+        }
+        if (stableHash(locateAbstract(textLoaded.bytes, artifactLoaded.value,
+            state.locator.profile || DEFAULT_LOCATOR_PROFILE)) !== stableHash(receipt.evidence)) {
+            fail('checkpoint abstract locator result does not replay');
+        }
+        if (receipt.evidence.status === 'ready') {
+            const exactBytes = textLoaded.bytes.subarray(receipt.evidence.textStart, receipt.evidence.textEnd);
+            if (sha256(exactBytes) !== receipt.evidence.sha256 || exactBytes.toString('utf8') !== receipt.evidence.text) fail('checkpoint abstract slice does not replay');
+        }
     }
-    const textLoaded = readRegular(direct(itemRoot, receipt.extraction.textFile), 64 * 1024 * 1024, 'checkpoint text');
-    const artifactLoaded = readJson(direct(itemRoot, receipt.extraction.artifactsFile), 'checkpoint artifact');
-    if (textLoaded.sha256 !== receipt.extraction.textSha256 || artifactLoaded.sha256 !== receipt.extraction.artifactsSha256) {
-        fail('checkpoint extraction bytes were tampered');
+    const evidenceMode = (blocked || needEvidenceMode)
+        ? (isTextOnlyExtractionBundle(itemRoot) ? 'text-only' : 'full')
+        : null;
+    return { receipt, itemRoot, pdfSha256: pdfLoaded.sha256, blocked, evidenceMode };
+}
+function verifyBlockedResult({ itemRoot, member, pdfSha256, receipt, verifyResult }) {
+    const blocked = blockedSnapshot(itemRoot, verifyResult);
+    if (blocked.paperId !== member.paperId || blocked.sourceIdentity !== member.sourceIdentity
+        || blocked.pdf.sha256 !== pdfSha256
+        || blocked.receipt.fileSha256 !== receipt.extraction.receiptFileSha256
+        || blocked.receipt.receiptSha256 !== receipt.extraction.receiptSha256
+        || blocked.verification.verificationSha256 !== receipt.extraction.verificationSha256
+        || stableHash(unavailable('extraction-blocked', `pinned extractor blocked: ${blocked.blockedReason.code}`))
+            !== stableHash(receipt.evidence)) fail('blocked extraction checkpoint does not replay');
+}
+function verifyDeepReadyResult({ itemRoot, evidenceMode, verifyResult }) {
+    if (verifyResult.status === 'verified-blocked') {
+        fail('completed extraction checkpoint replayed as blocked');
     }
-    if (stableHash(locateAbstract(textLoaded.bytes, artifactLoaded.value,
-        state.locator.profile || DEFAULT_LOCATOR_PROFILE)) !== stableHash(receipt.evidence)) {
-        fail('checkpoint abstract locator result does not replay');
+    if (evidenceMode === 'text-only') {
+        return loadTextOnlyExtraction(itemRoot, { replay: false, verification: verifyResult });
     }
-    if (receipt.evidence.status === 'ready') {
-        const exactBytes = textLoaded.bytes.subarray(receipt.evidence.textStart, receipt.evidence.textEnd);
-        if (sha256(exactBytes) !== receipt.evidence.sha256 || exactBytes.toString('utf8') !== receipt.evidence.text) fail('checkpoint abstract slice does not replay');
+    return resolveVerifiedFullExtraction(itemRoot, verifyResult);
+}
+function verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay = null,
+    deep = false, extractLoader }) {
+    const local = verifyCompletedMemberLocal({
+        runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay,
+        needEvidenceMode: deep && !extractLoader
+    });
+    if (local.blocked) {
+        const verifyResult = local.evidenceMode === 'text-only'
+            ? runTextOnlyExtractorHelper(local.itemRoot, 'verify')
+            : runExtractorHelper(local.itemRoot, 'verify');
+        verifyBlockedResult({
+            itemRoot: local.itemRoot,
+            member,
+            pdfSha256: local.pdfSha256,
+            receipt: local.receipt,
+            verifyResult
+        });
+        return local.receipt;
     }
     if (deep) {
-        const defaultDeepLoader = root => (isTextOnlyExtractionBundle(root)
+        const defaultDeepLoader = root => (local.evidenceMode === 'text-only'
             ? loadTextOnlyExtraction(root, { replay: true })
             : extractionApi.extractionHandleSnapshot(extractionApi.loadExtractionHandle(root, 'extraction-receipt.json')));
-        (extractLoader || defaultDeepLoader)(itemRoot);
+        (extractLoader || defaultDeepLoader)(local.itemRoot);
     }
-    return receipt;
+    return local.receipt;
 }
 function summary(state) {
     const counts = { total: state.members.length, pending: 0, ready: 0, missing: 0, ambiguous: 0, 'too-short': 0, 'extraction-blocked': 0 };
@@ -1667,18 +1777,36 @@ function openEvidenceRun(runRoot, { snapshot, now }, runId) {
     if (!fs.existsSync(stateFile)) writeExclusive(stateFile, jsonBytes(state));
     return { state, stateFile };
 }
-function saveProcessedMember(state, member, result, stateFile, now) {
-    Object.assign(member, result);
-    const updated = updateState(state, now);
-    atomicState(stateFile, updated);
-    return updated;
+function createStateFlusher({ state: initial, stateFile, now, concurrency = 1, intervalMs = STATE_FLUSH_INTERVAL_MS }) {
+    let current = initial;
+    let dirtyCount = 0;
+    let lastFlushAt = Date.now();
+    const flushEvery = Math.max(8, Number(concurrency) || 1);
+    function flush() {
+        if (!dirtyCount) return current;
+        current = updateState(current, now);
+        atomicState(stateFile, current);
+        dirtyCount = 0;
+        lastFlushAt = Date.now();
+        return current;
+    }
+    function record(memberIndex, result) {
+        Object.assign(current.members[memberIndex], result);
+        dirtyCount += 1;
+        if (dirtyCount >= flushEvery || (Date.now() - lastFlushAt) >= intervalMs) {
+            flush();
+        }
+        return current;
+    }
+    return { getState: () => current, record, flush };
 }
 function evidenceRunResult(runRoot, state, processed) {
     const completed = finalize(runRoot, state);
     return { status: completed ? 'complete' : 'pending', ...summary(state), processed };
 }
-function stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, now }) {
-    const replay = discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+function stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, replay: suppliedReplay = null, now }) {
+    const replay = suppliedReplay || discoveryApi.replayDiscoveryMember(discoveryHandle, member.sourceIdentity);
+    if (replay.sourceIdentity !== member.sourceIdentity) fail('supplied discovery replay belongs to another evidence member');
     if (replay.match.kind !== 'exact' || replay.match.candidates.length !== 1) fail(`member PDF is not one exact discovery match: ${member.paperId}`);
     const itemRoot = itemRootFor(runRoot, member.itemName, true);
     if (fs.readdirSync(itemRoot).length) {
@@ -1689,7 +1817,7 @@ function stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryH
                 paperId: member.paperId, sourceIdentity: member.sourceIdentity, locator: state.locator });
             const recovered = { ...member, status: receipt.evidence.status, receiptFileSha256: loaded.sha256,
                 receiptSha256: receipt.receiptSha256, evidenceSha256: receipt.evidence.sha256 };
-            verifyCompletedMember({ runRoot, state, member: recovered, snapshot, discoveryHandle });
+            verifyCompletedMember({ runRoot, state, member: recovered, snapshot, discoveryHandle, replay });
             return {
                 action: 'recovered',
                 result: { status: recovered.status, receiptFileSha256: recovered.receiptFileSha256,
@@ -1735,67 +1863,84 @@ function prepareEvidence(options = {}) {
     const runRoot = evidenceRunRoot(evidenceRunsRoot, runId);
     const activeExtract = extract || ((itemRoot, context) => defaultExtract(itemRoot, context, { evidenceMode: resolvedEvidenceMode }));
     return withFileLockSync(path.join(runRoot, '.operation'), () => {
-        let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
-        for (const member of state.members.filter(item => item.status !== 'pending')) {
-            verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle });
+        const { state: initial, stateFile } = openEvidenceRun(runRoot, plan, runId);
+        const flusher = createStateFlusher({ state: initial, stateFile, now, concurrency: 1 });
+        const replays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
+            .map(replay => [replay.sourceIdentity, replay]));
+        for (const member of flusher.getState().members.filter(item => item.status !== 'pending')) {
+            const replay = replays.get(member.sourceIdentity);
+            if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
+            verifyCompletedMember({ runRoot, state: flusher.getState(), member, snapshot, discoveryHandle, replay });
         }
-        const pendingIndices = state.members
+        const pendingIndices = flusher.getState().members
             .flatMap((item, idx) => item.status === 'pending' ? [idx] : [])
             .slice(0, processLimit);
         let processed = 0;
-        if (!extract && pendingIndices.length >= 2) {
-            for (let start = 0; start < pendingIndices.length; start += EVIDENCE_SYNC_BATCH_SIZE) {
-                const chunkIndices = pendingIndices.slice(start, start + EVIDENCE_SYNC_BATCH_SIZE);
-                const stagedItems = [];
-                const jobs = [];
-                for (const idx of chunkIndices) {
-                    const member = state.members[idx];
-                    const prep = stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, now });
-                    if (prep.action === 'recovered') {
-                        state = saveProcessedMember(state, member, prep.result, stateFile, now);
+        try {
+            if (!extract && pendingIndices.length >= 2) {
+                for (let start = 0; start < pendingIndices.length; start += EVIDENCE_SYNC_BATCH_SIZE) {
+                    const chunkIndices = pendingIndices.slice(start, start + EVIDENCE_SYNC_BATCH_SIZE);
+                    const stagedItems = [];
+                    const jobs = [];
+                    for (const idx of chunkIndices) {
+                        const state = flusher.getState();
+                        const member = state.members[idx];
+                        const replay = replays.get(member.sourceIdentity);
+                        if (!replay) fail(`pending evidence member is absent from authenticated discovery: ${member.paperId}`);
+                        const prep = stagePendingMemberInputs({ runRoot, state, member, snapshot, discoveryHandle, replay, now });
+                        if (prep.action === 'recovered') {
+                            flusher.record(idx, prep.result);
+                            processed += 1;
+                        } else {
+                            const jobEvidenceMode = prep.action === 'verify'
+                                ? (isTextOnlyExtractionBundle(prep.itemRoot) ? 'text-only' : 'full')
+                                : resolvedEvidenceMode;
+                            stagedItems.push({ idx, prep, jobEvidenceMode, jobIndex: jobs.length });
+                            jobs.push({ itemRoot: prep.itemRoot, mode: prep.action, evidenceMode: jobEvidenceMode });
+                        }
+                    }
+                    if (!jobs.length) continue;
+                    const responses = runBatchExtractorHelperSync(jobs);
+                    for (const item of stagedItems) {
+                        const response = responses[item.jobIndex];
+                        if (!response.ok) {
+                            fail(`pinned batched extractor failed: ${response.error || 'unknown error'}`);
+                        }
+                        const extraction = item.jobEvidenceMode === 'text-only'
+                            ? (response.result.status === 'verified-blocked'
+                                ? blockedSnapshot(item.prep.itemRoot, response.result)
+                                : loadTextOnlyExtraction(item.prep.itemRoot, { replay: false, verification: response.result }))
+                            : resolveVerifiedFullExtraction(item.prep.itemRoot, response.result);
+                        const state = flusher.getState();
+                        const finished = finishMember({
+                            itemRoot: item.prep.itemRoot,
+                            state,
+                            member: state.members[item.idx],
+                            snapshot,
+                            replay: item.prep.replay,
+                            extraction
+                        });
+                        flusher.record(item.idx, finished);
                         processed += 1;
-                    } else {
-                        const jobEvidenceMode = prep.action === 'verify'
-                            ? (isTextOnlyExtractionBundle(prep.itemRoot) ? 'text-only' : 'full')
-                            : resolvedEvidenceMode;
-                        stagedItems.push({ idx, member, prep, jobEvidenceMode, jobIndex: jobs.length });
-                        jobs.push({ itemRoot: prep.itemRoot, mode: prep.action, evidenceMode: jobEvidenceMode });
                     }
                 }
-                if (!jobs.length) continue;
-                const responses = runBatchExtractorHelperSync(jobs);
-                for (const item of stagedItems) {
-                    const response = responses[item.jobIndex];
-                    if (!response.ok) {
-                        fail(`pinned batched extractor failed: ${response.error || 'unknown error'}`);
-                    }
-                    const extraction = item.jobEvidenceMode === 'text-only'
-                        ? (response.result.status === 'verified-blocked'
-                            ? blockedSnapshot(item.prep.itemRoot, response.result)
-                            : loadTextOnlyExtraction(item.prep.itemRoot, { replay: false, verification: response.result }))
-                        : resolveVerifiedFullExtraction(item.prep.itemRoot, response.result);
-                    const finished = finishMember({
-                        itemRoot: item.prep.itemRoot,
-                        state,
-                        member: state.members[item.idx],
-                        snapshot,
-                        replay: item.prep.replay,
-                        extraction
-                    });
-                    state = saveProcessedMember(state, state.members[item.idx], finished, stateFile, now);
+            } else {
+                while (processed < processLimit) {
+                    const state = flusher.getState();
+                    const memberIndex = state.members.findIndex(item => item.status === 'pending');
+                    if (memberIndex === -1) break;
+                    const member = state.members[memberIndex];
+                    const replay = replays.get(member.sourceIdentity);
+                    if (!replay) fail(`pending evidence member is absent from authenticated discovery: ${member.paperId}`);
+                    const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, replay, extract: activeExtract, now });
+                    flusher.record(memberIndex, result);
                     processed += 1;
                 }
             }
-            return evidenceRunResult(runRoot, state, processed);
+        } finally {
+            flusher.flush();
         }
-        while (processed < processLimit) {
-            const member = state.members.find(item => item.status === 'pending');
-            if (!member) break;
-            const result = processMember({ runRoot, state, member, snapshot, discoveryHandle, extract: activeExtract, now });
-            state = saveProcessedMember(state, member, result, stateFile, now);
-            processed += 1;
-        }
-        return evidenceRunResult(runRoot, state, processed);
+        return evidenceRunResult(runRoot, flusher.getState(), processed);
     }, LOCK_OPTIONS);
 }
 async function prepareEvidenceConcurrent(options = {}) {
@@ -1823,10 +1968,11 @@ async function prepareEvidenceConcurrent(options = {}) {
         : (itemRoot => runExtractionWorker(itemRoot, 'verify', resolvedEvidenceMode)));
     try {
         return await withFileLock(path.join(runRoot, '.operation'), async () => {
-            let { state, stateFile } = openEvidenceRun(runRoot, plan, runId);
+            const { state: initial, stateFile } = openEvidenceRun(runRoot, plan, runId);
+            const flusher = createStateFlusher({ state: initial, stateFile, now, concurrency });
             const replays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
                 .map(replay => [replay.sourceIdentity, replay]));
-            const completed = state.members.filter(member => member.status !== 'pending');
+            const completed = flusher.getState().members.filter(member => member.status !== 'pending');
             for (const [index, member] of completed.entries()) {
                 if (index % 32 === 0) {
                     await new Promise(resolve => setImmediate(resolve));
@@ -1834,13 +1980,14 @@ async function prepareEvidenceConcurrent(options = {}) {
                 }
                 const replay = replays.get(member.sourceIdentity);
                 if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
-                verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay });
+                verifyCompletedMember({ runRoot, state: flusher.getState(), member, snapshot, discoveryHandle, replay });
             }
-            const pending = state.members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
+            const pending = flusher.getState().members.flatMap((member, index) => member.status === 'pending' ? [index] : [])
                 .slice(0, processLimit);
             let processed = 0;
             // 滑动窗口 worker 池：任一 PDF 抽取完成后立即拉取下一篇，避免固定批次栅栏的尾部空转。
-            // Node 单线程事件循环保证 saveProcessedMember 串行落盘；首条失败立即停止派发新任务并等待在途收尾后抛出。
+            // Node 单线程事件循环保证 flusher.record 串行更新并按批落盘，finally 保证退出/异常前刷盘；
+            // 首条失败立即停止派发新任务并等待在途收尾后抛出。
             let cursor = 0;
             let firstError = null;
             const workerCount = Math.min(Math.max(1, concurrency), pending.length);
@@ -1854,11 +2001,15 @@ async function prepareEvidenceConcurrent(options = {}) {
                     if (nextPos >= pending.length) return;
                     const memberIndex = pending[nextPos];
                     try {
+                        const state = flusher.getState();
+                        const member = state.members[memberIndex];
+                        const replay = replays.get(member.sourceIdentity);
+                        if (!replay) fail(`pending evidence member is absent from authenticated discovery: ${member.paperId}`);
                         const value = await processMember({
-                            runRoot, state, member: state.members[memberIndex],
-                            snapshot, discoveryHandle, extract, loadExtraction, now
+                            runRoot, state, member,
+                            snapshot, discoveryHandle, replay, extract, loadExtraction, now
                         });
-                        state = saveProcessedMember(state, state.members[memberIndex], value, stateFile, now);
+                        flusher.record(memberIndex, value);
                         processed += 1;
                     } catch (error) {
                         if (!firstError) firstError = error;
@@ -1866,9 +2017,13 @@ async function prepareEvidenceConcurrent(options = {}) {
                     }
                 }
             };
-            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+            try {
+                await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+            } finally {
+                flusher.flush();
+            }
             if (firstError) throw firstError;
-            const result = evidenceRunResult(runRoot, state, processed);
+            const result = evidenceRunResult(runRoot, flusher.getState(), processed);
             signal?.throwIfAborted();
             return result;
         }, LOCK_OPTIONS);
@@ -1883,12 +2038,59 @@ function inspectEvidence({ evidenceRunsRoot, runId, discoveryHandle, deep = fals
     const state = normalizeState(readJson(direct(runRoot, 'state.json'), 'run state').value, snapshot, runId);
     const discoveryReplays = new Map(discoveryApi.replayDiscoveryMembers(discoveryHandle)
         .map(replay => [replay.sourceIdentity, replay]));
+    const completedMembers = state.members.filter(item => item.status !== 'pending');
+    const targetMembers = limit !== null ? completedMembers.slice(0, Math.max(0, limit)) : completedMembers;
+    const batchVerifyQueue = [];
     let verified = 0;
-    for (const member of state.members.filter(item => item.status !== 'pending')) {
-        if (limit !== null && verified >= limit) break;
+    for (const member of targetMembers) {
         const replay = discoveryReplays.get(member.sourceIdentity);
         if (!replay) fail(`completed evidence member is absent from authenticated discovery: ${member.paperId}`);
-        verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay, deep, extractLoader }); verified += 1;
+        if (!extractLoader) {
+            const local = verifyCompletedMemberLocal({
+                runRoot, state, member, snapshot, discoveryHandle, replay,
+                needEvidenceMode: deep || member.status === 'extraction-blocked'
+            });
+            if (local.blocked || deep) {
+                batchVerifyQueue.push({ member, local });
+            }
+            verified += 1;
+        } else {
+            verifyCompletedMember({ runRoot, state, member, snapshot, discoveryHandle, replay, deep, extractLoader });
+            verified += 1;
+        }
+    }
+    if (batchVerifyQueue.length) {
+        for (let start = 0; start < batchVerifyQueue.length; start += EVIDENCE_DEEP_VERIFY_BATCH_SIZE) {
+            const chunk = batchVerifyQueue.slice(start, start + EVIDENCE_DEEP_VERIFY_BATCH_SIZE);
+            const jobs = chunk.map(entry => ({
+                itemRoot: entry.local.itemRoot,
+                mode: 'verify',
+                evidenceMode: entry.local.evidenceMode
+            }));
+            const responses = runBatchExtractorHelperSync(jobs);
+            for (let index = 0; index < chunk.length; index += 1) {
+                const entry = chunk[index];
+                const response = responses[index];
+                if (!response.ok) {
+                    fail(`pinned batched extractor failed: ${response.error || 'unknown error'}`);
+                }
+                if (entry.local.blocked) {
+                    verifyBlockedResult({
+                        itemRoot: entry.local.itemRoot,
+                        member: entry.member,
+                        pdfSha256: entry.local.pdfSha256,
+                        receipt: entry.local.receipt,
+                        verifyResult: response.result
+                    });
+                } else {
+                    verifyDeepReadyResult({
+                        itemRoot: entry.local.itemRoot,
+                        evidenceMode: entry.local.evidenceMode,
+                        verifyResult: response.result
+                    });
+                }
+            }
+        }
     }
     if (!state.members.some(member => member.status === 'pending')) finalize(runRoot, state, { write: false });
     return { status: state.members.some(member => member.status === 'pending') ? 'pending' : 'complete',

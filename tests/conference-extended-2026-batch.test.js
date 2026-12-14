@@ -60,17 +60,18 @@ function assertAllPapersMeetIdentityContract(papers) {
     }
 }
 
-test('2026 extended providers registry exposes all 27 conferences and CLI parses every one', t => {
+test('2026 extended providers registry exposes all 32 conferences and CLI parses every one', t => {
     const tmpRoot = makeTmpDir(t, 'conf-2026-registry-');
     const expectedProviders = [
-        // 15 active vertical 2026 + 3 existing vertical
+        // 16 active vertical 2026 + 3 existing vertical
         'dcase-2026', 'smc-2026', 'avsp-2026', 'mlcslm-2026', 'wochat-2026', 'dc-2026',
         'sigdial-2026', 'iwsds-2026', 'sigul-2026', 'speakable-2026', 'salma-2026',
         'impactspeech-2026', 'nlp4musa-2026', 'trustaudio-2026', 'audio-aaai-2026',
-        'ismir-2026', 'waspaa-2025', 'asru-2025',
-        // 8 active general 2026 + 1 existing general
+        'ismir-2026', 'waspaa-2025', 'asru-2025', 'slt-2026',
+        // 11 active general 2026 + 2 existing/2025 general
         'emnlp-2026', 'eccv-2026', 'lrec-2026', 'wacv-2026', 'ijcai-2026',
-        'aacl-2026', 'conll-2026', 'starsem-2026', 'neurips-2026'
+        'aacl-2026', 'conll-2026', 'starsem-2026', 'neurips-2026', 'neurips-2025',
+        'icme-2026', 'acmmm-2026', 'icmr-2026'
     ];
     const listed = acqExt.listProviderIds();
     assert.equal(listed.length, expectedProviders.length);
@@ -657,13 +658,18 @@ test('ijcai-html parses IJCAI 2026 rows, tracks, DOIs, and skips frontmatter row
     assert.equal(acqExt.replayCatalog('ijcai-2026', ijcaiDir).metadata.papers.length, 1);
 });
 
-test('conference-filter resolves all 14 new vertical 2026 families, preserves prior policy SHAs (CI + local + dynamic), and validates request envelopes for smc-2026 & audio-aaai-2026', t => {
+test('conference-filter resolves all 15 new vertical 2026 families including slt, preserves prior + pre-SLT policy SHAs (CI + local + dynamic), and validates request envelopes for smc-2026 & audio-aaai-2026', t => {
     const PRIOR_CI_POLICY_SHA = 'd5dc1c860ac7ca5d94ab187153f0cf1259da546662e6b5476c6f0c494b075f1b';
     const PRIOR_LOCAL_POLICY_SHA = 'bf7194bce90917fb2df5e04f8c4b4fa7de35814c1be539304f7cf4267c9049fb';
+    const PRIOR_PRE_SLT_CI_POLICY_SHA = 'caa3a38f24eb7545096b774fb0cc5f534857ff4aa39da747957e11d5d6957dd2';
+    const PRIOR_PRE_SLT_LOCAL_POLICY_SHA = '3cb6b2564f400182de39e6466660df51145fb21dbf792ac6a2b900d96d12646c';
     for (const priorSha of [
         PRIOR_CI_POLICY_SHA,
         PRIOR_LOCAL_POLICY_SHA,
-        filter.PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256
+        filter.PRIOR_2026_VERTICAL_FAMILY_FILTER_POLICY_SHA256,
+        PRIOR_PRE_SLT_CI_POLICY_SHA,
+        PRIOR_PRE_SLT_LOCAL_POLICY_SHA,
+        filter.PRIOR_PRE_SLT_FILTER_POLICY_SHA256
     ]) {
         assert.match(priorSha, /^[a-f0-9]{64}$/);
         assert.ok(filter.LEGACY_FILTER_POLICY_SHA256_LIST.includes(priorSha), `missing from LEGACY_FILTER_POLICY_SHA256_LIST: ${priorSha}`);
@@ -693,7 +699,9 @@ test('conference-filter resolves all 14 new vertical 2026 families, preserves pr
         ['nlp4musa-2026', 'NLP for Music and Audio'],
         ['trustaudio-2026', 'Trustworthy Speech and Audio AI'],
         ['audio-aaai-2026', 'Audio-Centric AI (Audio-AAAI)'],
-        ['audio-aaai-2027', 'Audio-Centric AI (Audio-AAAI)']
+        ['audio-aaai-2027', 'Audio-Centric AI (Audio-AAAI)'],
+        ['slt-2026', 'IEEE Spoken Language Technology Workshop'],
+        ['slt-2027', 'IEEE Spoken Language Technology Workshop']
     ];
     for (const [conferenceId, expectedLabel] of expectedNewFamilies) {
         assert.equal(filter.resolveCoreAudioConferenceLabel(conferenceId), expectedLabel, conferenceId);
@@ -706,12 +714,16 @@ test('conference-filter resolves all 14 new vertical 2026 families, preserves pr
         assert.equal(evalRes.conferenceCategoryFallback, true, conferenceId);
         assert.equal(evalRes.conferenceCategoryLabel, expectedLabel, conferenceId);
     }
-    // Pre-2025 or general AI conferences do NOT get core audio fallback
+    // Pre-2025 or general AI/multimedia conferences do NOT get core audio fallback
     assert.equal(filter.resolveCoreAudioConferenceLabel('smc-2024'), null);
+    assert.equal(filter.resolveCoreAudioConferenceLabel('slt-2024'), null);
     assert.equal(filter.resolveCoreAudioConferenceLabel('audio-aaai-2024'), null);
     assert.equal(filter.resolveCoreAudioConferenceLabel('eccv-2026'), null);
     assert.equal(filter.resolveCoreAudioConferenceLabel('wacv-2026'), null);
     assert.equal(filter.resolveCoreAudioConferenceLabel('ijcai-2026'), null);
+    assert.equal(filter.resolveCoreAudioConferenceLabel('icme-2026'), null);
+    assert.equal(filter.resolveCoreAudioConferenceLabel('acmmm-2026'), null);
+    assert.equal(filter.resolveCoreAudioConferenceLabel('icmr-2026'), null);
 
     // Full prepareFilter -> requestEnvelope -> normalizeRequestEnvelope roundtrip for smc-2026 and audio-aaai-2026
     for (const [conferenceId, expectedLabel, paperSpec] of [
@@ -1083,4 +1095,377 @@ test('ismir-program-json parses ISMIR 2026 program JSON, enforces Drive PDF quer
     const dl = await acqExt.downloadPapers({ providerId: 'ismir-2026', outputRoot: ismirDir, apply: true }, deps);
     assert.equal(dl.downloaded, 1);
     assert.equal(acqExt.verifyAcquisition({ providerId: 'ismir-2026', outputRoot: ismirDir }).complete, true);
+});
+
+test('acm-local-manifest parses acmmm-2026 & icmr-2026, seals local PDFs, integrates with discovery, and rejects bad DOI/query/host/mismatches', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-acm-');
+    const acmmm = acqExt.providerFor('acmmm-2026');
+    const icmr = acqExt.providerFor('icmr-2026');
+    assert.equal(acqExt.isLocalManifestParser(acmmm.parser), true);
+    assert.equal(acqExt.isLocalManifestParser(icmr.parser), true);
+
+    // Positive: DOI-derived query-free recordUrl/pdfUrl + explicit /doi/abs/ recordUrl
+    const parsed = acqExt.parseAcmLocalManifest({
+        papers: [
+            {
+                id: 'acmmm26-001',
+                doi: '10.1145/3767308.3767401',
+                title: 'Audio-Visual Event Localization with Sparse Transformers',
+                authors: ['Lin Wu', 'Maya Chen'],
+                abstract: 'Multimodal audio-visual event localization.',
+                pdfFile: 'acmmm26-001.pdf'
+            },
+            {
+                id: 'acmmm26-002',
+                doi: 'https://doi.org/10.1145/3767308.3767402',
+                recordUrl: 'https://dl.acm.org/doi/abs/10.1145/3767308.3767402',
+                pdfUrl: 'https://dl.acm.org/doi/pdf/10.1145/3767308.3767402',
+                title: 'Spatial Sound Synthesis for VR Scenes',
+                authors: ['Kenji Sato'],
+                pdfFile: 'pdfs/acmmm26-002.pdf'
+            }
+        ]
+    }, acmmm);
+    assert.equal(parsed.papers.length, 2);
+    assertAllPapersMeetIdentityContract(parsed.papers);
+    assert.equal(parsed.papers[0].recordUrl, 'https://dl.acm.org/doi/10.1145/3767308.3767401');
+    assert.equal(parsed.papers[0].pdfUrl, 'https://dl.acm.org/doi/pdf/10.1145/3767308.3767401');
+    assert.equal(parsed.papers[0].track, 'ACM MM 2026');
+    assert.equal(parsed.papers[1].recordUrl, 'https://dl.acm.org/doi/abs/10.1145/3767308.3767402');
+
+    // Negative: query string on pdfUrl or recordUrl rejected
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [{
+            id: 'bad-q',
+            doi: '10.1145/3767308.3767403',
+            pdfUrl: 'https://dl.acm.org/doi/pdf/10.1145/3767308.3767403?download=1',
+            title: 'Query PDF',
+            authors: ['A']
+        }]
+    }, acmmm), /不得包含查询参数/);
+    // Negative: wrong proceedings DOI prefix rejected
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [{
+            id: 'wrong-proc',
+            doi: '10.1145/3805622.3805701',
+            title: 'ICMR paper fed to ACM MM',
+            authors: ['A']
+        }]
+    }, acmmm), /路径不符合白名单/);
+    // Negative: off-host URL rejected
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [{
+            id: 'evil-host',
+            recordUrl: 'https://evil.example/doi/10.1145/3767308.1',
+            pdfUrl: 'https://dl.acm.org/doi/pdf/10.1145/3767308.1',
+            title: 'Evil Host',
+            authors: ['A']
+        }]
+    }, acmmm), /主机不在白名单中/);
+    // Negative: mismatched recordUrl & pdfUrl DOI rejected
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [{
+            id: 'mismatch',
+            recordUrl: 'https://dl.acm.org/doi/10.1145/3767308.100',
+            pdfUrl: 'https://dl.acm.org/doi/pdf/10.1145/3767308.200',
+            title: 'Mismatch',
+            authors: ['A']
+        }]
+    }, acmmm), /DOI 不一致/);
+    // Negative: duplicate pdfFile rejected
+    assert.throws(() => acqExt.parseAcmLocalManifest({
+        papers: [
+            { id: 'p1', doi: '10.1145/3767308.101', title: 'P1', authors: ['A'], pdfFile: 'dup.pdf' },
+            { id: 'p2', doi: '10.1145/3767308.102', title: 'P2', authors: ['B'], pdfFile: 'dup.pdf' }
+        ]
+    }, acmmm), /重复的 pdfFile/);
+
+    // End-to-end ICMR 2026 local sealing + discovery
+    const icmrDir = path.join(tmpRoot, 'icmr-2026');
+    fs.mkdirSync(path.join(icmrDir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(icmrDir, 'pdfs'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(icmrDir, 'responses/proceedings.json'), JSON.stringify({
+        papers: [{
+            id: 'icmr26-001',
+            doi: '10.1145/3805622.3805701',
+            title: 'Cross-Modal Audio-Text Music Retrieval',
+            authors: ['Nora Lin'],
+            abstract: 'Audio-text retrieval.',
+            pdfFile: 'icmr26-001.pdf'
+        }]
+    }), { mode: 0o600 });
+    const icmrCat = await acqExt.acquireCatalog({ providerId: 'icmr-2026', outputRoot: icmrDir, apply: true });
+    assert.equal(icmrCat.papers, 1);
+    assert.equal(acqExt.verifyAcquisition({ providerId: 'icmr-2026', outputRoot: icmrDir }).complete, false);
+    fs.writeFileSync(path.join(icmrDir, 'pdfs/icmr26-001.pdf'), SAMPLE_PDF, { mode: 0o600 });
+    const icmrSeal = await acqExt.downloadPapers({ providerId: 'icmr-2026', outputRoot: icmrDir, apply: true });
+    assert.equal(icmrSeal.complete, true);
+    assert.equal(icmrSeal.downloaded, 1);
+    const icmrVer = acqExt.verifyAcquisition({ providerId: 'icmr-2026', outputRoot: icmrDir });
+    assert.equal(icmrVer.complete, true);
+    const icmrDisc = discovery.discoverConference({
+        adapter: 'official-proceedings',
+        year: 2026,
+        conferenceId: 'icmr-2026',
+        metadataFile: path.join(icmrDir, 'metadata.json'),
+        pdfRoot: icmrDir,
+        acquisitionRoot: icmrDir
+    });
+    assert.equal(icmrDisc.manifest.members[0].match.kind, 'exact');
+});
+
+test('openreview-local-manifest parses neurips-2026, enforces exact ?id=<forumId> and host separation, seals local PDFs, and integrates with discovery', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-neurips-');
+    const neurips = acqExt.providerFor('neurips-2026');
+    assert.equal(neurips.parser, 'openreview-local-manifest');
+    assert.equal(acqExt.isLocalManifestParser(neurips.parser), true);
+
+    const parsed = acqExt.parseOpenreviewLocalManifest({
+        papers: [
+            {
+                id: 'neurips26-1001',
+                forumId: 'AbCdEf_1234',
+                recordUrl: 'https://neurips.cc/virtual/2026/oral/1001',
+                title: 'Unified Speech and Music Foundation Model',
+                authors: ['Alice Zhang', 'Bob Li'],
+                abstract: 'Unified audio foundation model.',
+                track: 'Oral',
+                pdfFile: 'neurips26-1001.pdf'
+            },
+            {
+                id: 'neurips26-2002',
+                recordUrl: 'https://neurips.cc/virtual/2026/poster/2002',
+                pdfUrl: 'https://openreview.net/pdf?id=XyZ987-6543',
+                title: 'Zero-Shot Acoustic Scene Generation',
+                authors: ['Carol Sun'],
+                pdfFile: 'pdfs/neurips26-2002.pdf'
+            }
+        ]
+    }, neurips);
+    assert.equal(parsed.papers.length, 2);
+    assertAllPapersMeetIdentityContract(parsed.papers);
+    assert.equal(parsed.papers[0].pdfUrl, 'https://openreview.net/pdf?id=AbCdEf_1234');
+    assert.equal(parsed.papers[1].track, 'NeurIPS 2026');
+
+    // Negative: query string on recordUrl rejected
+    assert.throws(() => acqExt.validateUrlForProvider(neurips, 'https://neurips.cc/virtual/2026/poster/2002?tab=1', 'record'), /不得包含查询参数/);
+    // Negative: OpenReview host as recordUrl rejected (recordHosts = ['neurips.cc'])
+    assert.throws(() => acqExt.validateUrlForProvider(neurips, 'https://openreview.net/virtual/2026/poster/2002', 'record'), /主机不在白名单中/);
+    // Negative: neurips.cc host as pdfUrl rejected (pdfHosts = ['openreview.net'])
+    assert.throws(() => acqExt.validateUrlForProvider(neurips, 'https://neurips.cc/pdf?id=AbCdEf_1234', 'pdf'), /主机不在白名单中/);
+    // Negative: malformed / short / extra query param OpenReview PDF URL rejected
+    for (const badPdf of [
+        'https://openreview.net/pdf',
+        'https://openreview.net/pdf?id=short',
+        'https://openreview.net/pdf?id=AbCdEf_1234&extra=1',
+        'https://openreview.net/pdf?other=AbCdEf_1234',
+        'https://openreview.net/pdf?id=bad$chars!'
+    ]) {
+        assert.throws(() => acqExt.validateUrlForProvider(neurips, badPdf, 'pdf'), /必须包含规范的 \?id=<forumId>/, badPdf);
+    }
+    // Negative: forumId mismatch with pdfUrl rejected
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({
+        papers: [{
+            id: 'mismatch',
+            forumId: 'AbCdEf_1234',
+            recordUrl: 'https://neurips.cc/virtual/2026/spotlight/3003',
+            pdfUrl: 'https://openreview.net/pdf?id=OtherId_9999',
+            title: 'Mismatch',
+            authors: ['A']
+        }]
+    }, neurips), /forumId 与 pdfUrl 不一致/);
+
+    // End-to-end local seal + verify + discovery
+    const neuripsDir = path.join(tmpRoot, 'neurips-2026');
+    fs.mkdirSync(path.join(neuripsDir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(neuripsDir, 'pdfs'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(neuripsDir, 'responses/proceedings.json'), JSON.stringify({
+        papers: [{
+            id: 'neurips26-1001',
+            forumId: 'AbCdEf_1234',
+            recordUrl: 'https://neurips.cc/virtual/2026/oral/1001',
+            title: 'Unified Speech and Music Foundation Model',
+            authors: ['Alice Zhang'],
+            pdfFile: 'neurips26-1001.pdf'
+        }]
+    }), { mode: 0o600 });
+    const cat = await acqExt.acquireCatalog({ providerId: 'neurips-2026', outputRoot: neuripsDir, apply: true });
+    assert.equal(cat.papers, 1);
+    fs.writeFileSync(path.join(neuripsDir, 'pdfs/neurips26-1001.pdf'), SAMPLE_PDF, { mode: 0o600 });
+    const seal = await acqExt.downloadPapers({ providerId: 'neurips-2026', outputRoot: neuripsDir, apply: true });
+    assert.equal(seal.complete, true);
+    assert.equal(acqExt.verifyAcquisition({ providerId: 'neurips-2026', outputRoot: neuripsDir }).complete, true);
+    const disc = discovery.discoverConference({
+        adapter: 'official-proceedings',
+        year: 2026,
+        conferenceId: 'neurips-2026',
+        metadataFile: path.join(neuripsDir, 'metadata.json'),
+        pdfRoot: neuripsDir,
+        acquisitionRoot: neuripsDir
+    });
+    assert.equal(disc.manifest.members[0].match.kind, 'exact');
+});
+
+test('slt-2026 & icme-2026 IEEE local manifests seal locally and bind discovery cleanly', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-ieee-');
+    for (const [providerId, paperId, arnumber, expectedTrack] of [
+        ['slt-2026', 'slt26-001', '10990001', 'SLT 2026'],
+        ['icme-2026', 'icme26-001', '10990002', 'ICME 2026']
+    ]) {
+        const dir = path.join(tmpRoot, providerId);
+        fs.mkdirSync(path.join(dir, 'responses'), { recursive: true, mode: 0o700 });
+        fs.mkdirSync(path.join(dir, 'pdfs'), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(dir, 'responses/proceedings.json'), JSON.stringify({
+            papers: [{
+                id: paperId,
+                arnumber,
+                title: `${expectedTrack} Speech Paper`,
+                authors: ['Hao Lin'],
+                pdfFile: `${paperId}.pdf`
+            }]
+        }), { mode: 0o600 });
+        const cat = await acqExt.acquireCatalog({ providerId, outputRoot: dir, apply: true });
+        assert.equal(cat.papers, 1);
+        const replayed = acqExt.replayCatalog(providerId, dir);
+        assert.equal(replayed.metadata.papers[0].track, expectedTrack);
+        fs.writeFileSync(path.join(dir, `pdfs/${paperId}.pdf`), SAMPLE_PDF, { mode: 0o600 });
+        const seal = await acqExt.downloadPapers({ providerId, outputRoot: dir, apply: true });
+        assert.equal(seal.complete, true);
+        const disc = discovery.discoverConference({
+            adapter: 'official-proceedings',
+            year: 2026,
+            conferenceId: providerId,
+            metadataFile: path.join(dir, 'metadata.json'),
+            pdfRoot: dir,
+            acquisitionRoot: dir
+        });
+        assert.equal(disc.manifest.members[0].match.kind, 'exact');
+    }
+});
+
+test('speed upgrades: extended concurrency 1..16, concurrent ACL multi-volume fetch, single-layer retry budget, no redundant apply PDF re-reads, and cached dir inode verification', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-speed-');
+
+    // 1. CLI & downloadPapers concurrency bounds: extended 1..16, base 1..5
+    assert.equal(acqExt.EXTENDED_MAX_CONCURRENCY, 16);
+    const parsedExt16 = acqCli.parseArgs(
+        ['download', '--provider', 'dcase-2026', '--conference-id', 'dcase-2026', '--year', '2026', '--apply', '--concurrency', '16'],
+        { acquisitionRoot: tmpRoot }
+    );
+    assert.equal(parsedExt16.concurrency, 16);
+    assert.throws(
+        () => acqCli.parseArgs(['download', '--provider', 'dcase-2026', '--conference-id', 'dcase-2026', '--year', '2026', '--apply', '--concurrency', '17'], { acquisitionRoot: tmpRoot }),
+        /1 到 16/
+    );
+    assert.throws(
+        () => acqCli.parseArgs(['download', '--provider', 'odyssey-2026', '--conference-id', 'odyssey-2026', '--year', '2026', '--apply', '--concurrency', '6'], { acquisitionRoot: tmpRoot }),
+        /1 到 5/
+    );
+
+    // 2. Multi-volume ACL Anthology fetches concurrently with deterministic vol-001..vol-002 ordering even under out-of-order completion
+    const emnlpDir = path.join(tmpRoot, 'emnlp-2026');
+    const vol1Html = `<div class="d-sm-flex"><span class="d-block"><strong><a class="align-middle" href="/2026.emnlp-main.1/">Main Speech Paper</a></strong><br><a href="/people/a/">Alice</a></span></div>`;
+    const vol2Html = `<div class="d-sm-flex"><span class="d-block"><strong><a class="align-middle" href="/2026.findings-emnlp.2/">Findings Audio Paper</a></strong><br><a href="/people/b/">Bob</a></span></div>`;
+    let activeFetches = 0;
+    let maxActiveFetches = 0;
+    await acqExt.acquireCatalog({ providerId: 'emnlp-2026', outputRoot: emnlpDir, apply: true }, {
+        fetch: async url => {
+            activeFetches += 1;
+            maxActiveFetches = Math.max(maxActiveFetches, activeFetches);
+            // Delay vol-1 longer than vol-2 to prove deterministic ordering
+            await new Promise(resolve => setTimeout(resolve, url.includes('emnlp-main') ? 30 : 5));
+            activeFetches -= 1;
+            if (url.includes('emnlp-main')) return makeResponse(200, vol1Html);
+            if (url.includes('findings-emnlp')) return makeResponse(200, vol2Html);
+            return makeResponse(404, 'missing');
+        }
+    });
+    assert.equal(maxActiveFetches, 2);
+    const emnlpReceipt = JSON.parse(fs.readFileSync(path.join(emnlpDir, 'catalog.receipt.json'), 'utf8'));
+    assert.deepEqual(emnlpReceipt.responses.map(r => [r.file, r.requestedUrl]), [
+        ['responses/vol-001.html', 'https://aclanthology.org/volumes/2026.emnlp-main/'],
+        ['responses/vol-002.html', 'https://aclanthology.org/volumes/2026.findings-emnlp/']
+    ]);
+
+    // 3. Single-layer retry budget: retries=0 -> 1 attempt; retries=1 -> 2 attempts with Retry-After; retries=2 -> at most 3 attempts (no nested 4x4 amplification!)
+    let retry0Calls = 0;
+    await assert.rejects(() => acqExt.downloadPapers(
+        { providerId: 'emnlp-2026', outputRoot: emnlpDir, apply: true, retries: 0, limit: 1 },
+        {
+            sleep: async () => {},
+            fetch: async () => {
+                retry0Calls += 1;
+                return makeResponse(503, 'unavailable', 'text/plain');
+            }
+        }
+    ), /HTTP 503/);
+    assert.equal(retry0Calls, 1);
+
+    let retry2Calls = 0;
+    const retrySleeps = [];
+    await assert.rejects(() => acqExt.downloadPapers(
+        { providerId: 'emnlp-2026', outputRoot: emnlpDir, apply: true, retries: 2, limit: 1 },
+        {
+            sleep: async ms => { retrySleeps.push(ms); },
+            retryBaseDelayMs: 10,
+            random: () => 0.5,
+            fetch: async () => {
+                retry2Calls += 1;
+                return makeResponse(429, 'rate limited', 'text/plain', retry2Calls === 1 ? { 'retry-after': '2' } : {});
+            }
+        }
+    ), /HTTP 429/);
+    assert.equal(retry2Calls, 3);
+    assert.deepEqual(retrySleeps, [2000, 20]);
+
+    // 4. Download with limit=1 tracks verified & missing without full-corpus trailing re-reads, and subsequent apply verifies reused paper once (not 3x!)
+    const dl1 = await acqExt.downloadPapers(
+        { providerId: 'emnlp-2026', outputRoot: emnlpDir, apply: true, limit: 1, concurrency: 8 },
+        { fetch: async () => makeResponse(200, SAMPLE_PDF, 'application/pdf') }
+    );
+    assert.equal(dl1.downloaded, 1);
+    assert.equal(dl1.verified, 1);
+    assert.equal(dl1.missing, 1);
+    assert.equal(dl1.complete, false);
+    assert.equal(dl1.concurrency, 8);
+
+    const openCounts = new Map();
+    const origOpenSync = fs.openSync;
+    const openMock = t.mock.method(fs, 'openSync', (target, ...args) => {
+        const key = String(target);
+        openCounts.set(key, (openCounts.get(key) || 0) + 1);
+        return origOpenSync.call(fs, target, ...args);
+    });
+    try {
+        const dl2 = await acqExt.downloadPapers(
+            { providerId: 'emnlp-2026', outputRoot: emnlpDir, apply: true, concurrency: 16 },
+            { fetch: async () => makeResponse(200, SAMPLE_PDF, 'application/pdf') }
+        );
+        assert.equal(dl2.downloaded, 1);
+        assert.equal(dl2.reused, 1);
+        assert.equal(dl2.verified, 2);
+        assert.equal(dl2.missing, 0);
+        assert.equal(dl2.complete, true);
+    } finally {
+        openMock.mock.restore();
+    }
+    const firstPdfPath = path.join(emnlpDir, 'pdfs', '2026.emnlp-main.1.pdf');
+    // Previously opened 3x (before status + processPaper + after status); now opened exactly 1x!
+    assert.equal(openCounts.get(firstPdfPath), 1);
+
+    // 5. verifyAcquisition caches verified directory (dev, ino) to avoid repeated realpathSync walks
+    let realpathCalls = 0;
+    const origRealpath = fs.realpathSync;
+    const realpathMock = t.mock.method(fs, 'realpathSync', (...args) => {
+        realpathCalls += 1;
+        return origRealpath.apply(fs, args);
+    });
+    try {
+        const ver = acqExt.verifyAcquisition({ providerId: 'emnlp-2026', outputRoot: emnlpDir });
+        assert.equal(ver.complete, true);
+    } finally {
+        realpathMock.mock.restore();
+    }
+    // 4 directories (root, responses, pdfs, receipts) verified once each (<= 5 realpathSync calls total, not O(N))
+    assert.ok(realpathCalls <= 5, `expected cached realpathSync calls <= 5, got ${realpathCalls}`);
 });

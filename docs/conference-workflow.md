@@ -58,15 +58,16 @@ npm run workspace:role -- status
 
 ## 获取官方目录和 PDF
 
-当前实现通过两个隔离模块支持 **22 个官方会议提供方**（基础提供方模块保持逐字节冻结以保全历史冷重放，新增会议一律接入扩展提供方伴生模块）：
+当前实现通过两个隔离模块支持 **48 个官方会议提供方**（基础提供方模块保持逐字节冻结以保全历史冷重放，新增会议一律接入扩展提供方伴生模块）：
 
 | 模块与类别 | 来源代号 |
 |---|---|
 | 基础提供方 · 语音、音频和音乐（10 项，`official-conference-acquisition.js`） | `odyssey-2026`、`chime-2026`、`jep-2026`、`speechprosody-2026`、`interspeech-2026`、`iwslt-2026`、`eusipco-2026`、`nime-2026`、`dafx-2026`、`icmc-2026`。 |
 | 基础提供方 · AI、机器学习、视觉和语言（6 项，`official-conference-acquisition.js`） | `aaai-2026`（OJS 第 40 卷）、`aistats-2026`（PMLR v300）、`uai-2026`（PMLR v337）、`cvpr-2026`（CVF 主会）、`acl-2026`、`eacl-2026`。 |
-| 扩展提供方（6 项，`official-conference-acquisition-extended.js`） | `emnlp-2026`（ACL Anthology Main/Short/Findings）、`ismir-2026`（Zenodo REST API v1）、`dcase-2026`（Zenodo REST API v1）、`neurips-2026`（`proceedings.neurips.cc`）、`waspaa-2025` 与 `asru-2025`（IEEE 本地 `proceedings.json` 清单与 PDF 封存）。 |
+| 扩展提供方 · 垂直音频、语音和音乐（19 项，`official-conference-acquisition-extended.js`） | `dcase-2026`（DCASE HTML）、`smc-2026`（Zenodo REST API v1）、`avsp-2026`/`mlcslm-2026`/`wochat-2026`/`dc-2026`（ISCA HTML）、`sigdial-2026`/`iwsds-2026`/`sigul-2026`/`speakable-2026`/`salma-2026`/`impactspeech-2026`/`nlp4musa-2026`/`trustaudio-2026`（ACL Anthology HTML）、`audio-aaai-2026`（PMLR v312）、`ismir-2026`（ISMIR 程序 JSON）、`waspaa-2025`/`asru-2025`/`slt-2026`（IEEE 本地 `proceedings.json` 清单与 PDF 封存）。 |
+| 扩展提供方 · 通用 AI、NLP、CV 与多媒体（13 项，`official-conference-acquisition-extended.js`） | `emnlp-2026`/`aacl-2026`/`lrec-2026`/`conll-2026`/`starsem-2026`（ACL Anthology HTML，多卷并发抓取）、`eccv-2026`（ECCV 虚拟会议 JSON）、`wacv-2026`（CVF HTML）、`ijcai-2026`（IJCAI HTML）、`neurips-2025`（`proceedings.neurips.cc` HTML）、`neurips-2026`（OpenReview 本地 `proceedings.json` 清单与 PDF 封存）、`icme-2026`（IEEE 本地清单）、`acmmm-2026`/`icmr-2026`（ACM DL 本地清单）。 |
 
-筛选阶段对核心音频会议家族支持动态年份匹配（`2025+`）：`scripts/lib/conference-filter.js` 中的 `CORE_AUDIO_CONFERENCE_FAMILY_LABELS` 覆盖 `asru`、`chime`、`dafx`、`dcase`、`icmc`、`interspeech`、`ismir`、`iwslt`、`jep`、`nime`、`odyssey`、`speechprosody`、`waspaa` 共 13 个家族，任意 2025 年及之后的同族会议（如 `interspeech-2027`、`ismir-2027`）自动识别为核心音频会议并放行摘要不足项给 LLM，无需重复硬编码年份；非核心综合会议同时叠加与日更共用的 `daily-filter-prefilter.js` 高召回预筛层。
+筛选阶段对核心音频会议家族支持动态年份匹配（`2025+`）：`scripts/lib/conference-filter.js` 中的 `CORE_AUDIO_CONFERENCE_FAMILY_LABELS` 覆盖 `asru`、`audio-aaai`、`avsp`、`chime`、`dafx`、`dc`、`dcase`、`icmc`、`impactspeech`、`interspeech`、`ismir`、`iwsds`、`iwslt`、`jep`、`mlcslm`、`nime`、`nlp4musa`、`odyssey`、`salma`、`sigdial`、`sigul`、`slt`、`smc`、`speakable`、`speechprosody`、`trustaudio`、`waspaa`、`wochat` 共 28 个家族，任意 2025 年及之后的同族会议（如 `interspeech-2027`、`slt-2026`、`ismir-2027`）自动识别为核心音频会议并放行摘要不足项给 LLM，无需重复硬编码年份；非核心综合会议同时叠加与日更共用的 `daily-filter-prefilter.js` 高召回预筛层。
 
 ACL/EACL 只纳入主会 `long`、`short` 和 `findings`，排除卷首、全集 PDF、workshop 和非论文演讲；Odyssey keynote 摘要页也不作为单篇论文。CHiME、JEP、Speech Prosody 和 Interspeech 使用各自官方 ISCA Archive 目录。
 
@@ -87,7 +88,7 @@ npm run conference:acquire -- verify \
 
 `catalog` 和 `download` 须显式选择 `--dry-run` 或 `--apply`；`status` 和 `verify` 不接受这两个模式参数。`--provider`、`--conference-id` 和 `--year` 必须与固定来源身份一致。
 
-下载默认并发 1、网络重试 0，可显式设置 `--concurrency 1..5` 和 `--retries 0..5`；这些参数及 `--limit` 只用于 `download`。重试限于 socket、超时、HTTP 429 和 5xx，保持同一官方 URL。
+下载默认并发 1、网络重试 0；基础冻结提供方可显式设置 `--concurrency 1..5`，扩展提供方支持 `--concurrency 1..16`，两者均支持 `--retries 0..5`；这些参数及 `--limit` 只用于 `download`。重试限于 socket、超时、HTTP 429 和 5xx，保持同一官方 URL。
 
 任一下载失败后停止领取新论文，等待已经开始的下载任务结束，再返回失败；已成功保存的文件仍保留。重跑同一命令会重验完整 PDF/回执对并补缺项；有回执却缺 PDF 时仍须停止，不能据回执假装文件存在。
 
@@ -563,7 +564,7 @@ npm run conference:validate-run -- --run NAME.json --ledger NAME.json
 
 ### 第 1 步：在扩展获取模块注册提供方
 
-在 `scripts/lib/official-conference-acquisition-extended.js` 的 `EXTENDED_PROVIDERS` 中新增会议条目（**绝不修改**受历史 SHA 逐字节锁死的 `scripts/lib/official-conference-acquisition.js`）。可直接复用已内置的四种解析器之一：`acl-anthology-html`、`zenodo-json`、`neurips-proceedings-html` 或 `ieee-local-manifest`，按实际官方域名设置 `allowedHosts`、`recordPath` 和 `pdfPath`。若是新的核心音频会议家族（不在现有 13 个 `CORE_AUDIO_CONFERENCE_FAMILY_LABELS` 家族中），同步在 `scripts/lib/conference-filter.js` 登记家族标签；属于已有 13 个家族的 `2025+` 新年份会自动匹配。
+在 `scripts/lib/official-conference-acquisition-extended.js` 的 `EXTENDED_PROVIDERS` 中新增会议条目（**绝不修改**受历史 SHA 逐字节锁死的 `scripts/lib/official-conference-acquisition.js`）。可直接复用已内置的解析器：`acl-anthology-html`、`dcase-proceedings-html`、`zenodo-json`、`isca-html`、`pmlr-html`、`ismir-program-json`、`eccv-virtual-json`、`cvf-html`、`ijcai-html`、`neurips-proceedings-html`，或三类离线清单解析器（`ieee-local-manifest`、`acm-local-manifest`、`openreview-local-manifest`），按实际官方域名设置 `allowedHosts`、`recordPath` 和 `pdfPath`。若是新的核心音频会议家族（不在现有 28 个 `CORE_AUDIO_CONFERENCE_FAMILY_LABELS` 家族中），同步在 `scripts/lib/conference-filter.js` 登记家族标签并固定旧策略 SHA 兼容窗口；属于已有 28 个家族的 `2025+` 新年份会自动匹配。
 
 ### 第 2 步：确定性 PDF 抽取（默认 `enhanced`）
 

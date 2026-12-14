@@ -12,7 +12,7 @@ const USAGE = [
     'Use: official-conference-acquire.js catalog|download|status|verify',
     `--provider odyssey-2026|chime-2026|jep-2026|speechprosody-2026|interspeech-2026|icmc-2026|iwslt-2026|eusipco-2026|nime-2026|dafx-2026|aaai-2026|aistats-2026|uai-2026|cvpr-2026|acl-2026|eacl-2026|${acquisitionExtended.listProviderIds().join('|')}`,
     '--conference-id ID --year YYYY',
-    '[--dry-run|--apply] [--limit N] [--concurrency 1..5] [--retries 0..5]'
+    '[--dry-run|--apply] [--limit N] [--concurrency 1..5|1..16] [--retries 0..5]'
 ].join(' ');
 
 function resolveAcquisitionModule(providerId) {
@@ -64,10 +64,15 @@ function parseArgs(argv, { acquisitionRoot = FILES.officialConferenceAcquisition
         }
         limit = Number(text);
     }
+    const maxConcurrency = acquisitionExtended.hasProvider(providerId)
+        ? (acquisitionExtended.EXTENDED_MAX_CONCURRENCY || 16)
+        : 5;
     let concurrency = 1;
     if (values.has('--concurrency')) {
         const text = values.get('--concurrency');
-        if (!/^[1-5]$/u.test(text)) throw new Error(`--concurrency 必须是 1 到 5 的整数：当前是 ${text}`);
+        if (!/^[1-9]\d*$/u.test(text) || Number(text) < 1 || Number(text) > maxConcurrency) {
+            throw new Error(`--concurrency 必须是 1 到 ${maxConcurrency} 的整数：当前是 ${text}`);
+        }
         concurrency = Number(text);
     }
     let retries = 0;
