@@ -57,7 +57,7 @@ class ConferencePublicationGateStartEndTagTest(unittest.TestCase):
             'title: "Test"\n'
             'date: 2026-12-14\n'
             '---\n\n'
-            r'距离 \(‖VAD_{r}−VAD_{target}‖\)、隐状态 \(h’_t\)、相似度 \(sim(f_{c}(x)，y_{x})≥τ\)、编辑分 \(S_{edit}（d）＝2／（1＋\exp(\gamma \cdot d)）；a：b－c\) 与比例 \(\rho = 75%\)。'
+            r'距离 \(‖VAD_{r}−VAD_{target}‖\)、隐状态 \(h’_t\)、相似度 \(sim(f_{c}(x)，y_{x})≥τ\)、编辑分 \(S_{edit}（d）＝2／（1＋\exp(\gamma \cdot d)）；a－b\) 与比例 \(\rho = 75%\)。'
             '\n'
         )
         html_doc = (
@@ -76,7 +76,7 @@ class ConferencePublicationGateStartEndTagTest(unittest.TestCase):
             r'<semantics><annotation encoding="application/x-tex">sim(f_{c}(x), y_{x})≥τ</annotation></semantics>'
             '</math></span><span class="katex-html">x</span></span>、'
             '编辑分 <span class="katex"><span class="katex-mathml"><math>'
-            r'<semantics><annotation encoding="application/x-tex">S_{edit}(d)=2/(1+\exp(\gamma \cdot d));a:b-c</annotation></semantics>'
+            r'<semantics><annotation encoding="application/x-tex">S_{edit}(d)=2/(1+\exp(\gamma \cdot d));a-b</annotation></semantics>'
             '</math></span><span class="katex-html">x</span></span> 与'
             '比例 <span class="katex"><span class="katex-mathml"><math>'
             r'<semantics><annotation encoding="application/x-tex">\rho = 75\%</annotation></semantics>'
