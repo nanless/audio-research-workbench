@@ -1814,3 +1814,180 @@ test('versioned arXiv PDF mode fails closed on unversioned/abs/query/recordUrl/m
     fs.writeFileSync(receiptPath, `${JSON.stringify(tamperedReceipt, null, 2)}\n`, { mode: 0o600 });
     assert.throws(() => acqExt.verifyAcquisition({ providerId: 'neurips-2026', outputRoot: tamperDir }), /绑定不匹配/);
 });
+
+test('same-authors-minor-title-edit mode passes d<=2 real-style edits with exact author multiset + year window and fails closed on every violation', async t => {
+    const tmpRoot = makeTmpDir(t, 'conf-2026-minor-title-edit-');
+    const neurips = acqExt.providerFor('neurips-2026');
+    const acmmm = acqExt.providerFor('acmmm-2026');
+    const slt = acqExt.providerFor('slt-2026');
+
+    // Apostrophe folding in exact-title mode: Unicode right single quotation mark matches ASCII apostrophe
+    assert.equal(
+        acqExt.normalizeStrictTitleForArxivMatch("Simpson\u2019s Paradox in Audio Evaluation"),
+        acqExt.normalizeStrictTitleForArxivMatch("Simpson's Paradox in Audio Evaluation")
+    );
+    const exactApostrophe = acqExt.parseOpenreviewLocalManifest({
+        papers: [{
+            id: 'neurips26-apos-1',
+            recordUrl: 'https://neurips.cc/virtual/2026/oral/8101',
+            pdfUrl: 'https://arxiv.org/pdf/2605.11111v1.pdf',
+            title: "Simpson\u2019s Paradox in Speech Benchmarks",
+            authors: ['Alice Zhang'],
+            arxivMatch: {
+                matchMode: 'exact-title',
+                arxivVersionedId: '2605.11111v1',
+                arxivTitle: "Simpson's Paradox in Speech Benchmarks",
+                arxivAuthors: ['Alice Zhang']
+            }
+        }]
+    }, neurips);
+    assert.equal(exactApostrophe.papers.length, 1);
+
+    // Positive: d=1 (HQ-MPDS vs HQ-MPSD) and d=2 (Ultra-Long vs Infinite-Length) + diacritic-folded identical author multiset
+    const dir = path.join(tmpRoot, 'acmmm-minor-edit');
+    fs.mkdirSync(path.join(dir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'responses/proceedings.json'), JSON.stringify({
+        papers: [
+            {
+                id: 'acmmm26-edit-d1',
+                doi: '10.1145/3767308.3768001',
+                recordUrl: 'https://dl.acm.org/doi/10.1145/3767308.3768001',
+                pdfUrl: 'https://arxiv.org/pdf/2604.22221v1.pdf',
+                title: 'HQ-MPDS: High-Quality Multi-Modal Phoneme Dataset',
+                authors: ['José Müller', 'Wei Zhang'],
+                pdfFile: 'acmmm26-edit-d1.pdf',
+                arxivMatch: {
+                    matchMode: 'same-authors-minor-title-edit',
+                    arxivVersionedId: '2604.22221v1',
+                    arxivTitle: 'HQ-MPSD: High-Quality Multi-Modal Phoneme Dataset',
+                    arxivAuthors: ['W. Zhang', 'Jose Muller']
+                }
+            },
+            {
+                id: 'acmmm26-edit-d2',
+                doi: '10.1145/3767308.3768002',
+                recordUrl: 'https://dl.acm.org/doi/10.1145/3767308.3768002',
+                pdfUrl: 'https://arxiv.org/pdf/2412.22222v2.pdf',
+                title: 'StableAvatar: Ultra-Long Audio-Driven Avatar Synthesis',
+                authors: ['Alice Li', 'Bob Wang', 'Carol Li'],
+                pdfFile: 'acmmm26-edit-d2.pdf',
+                arxivMatch: {
+                    matchMode: 'same-authors-minor-title-edit',
+                    arxivVersionedId: '2412.22222v2',
+                    arxivTitle: 'StableAvatar: Infinite-Length Audio-Driven Avatar Synthesis',
+                    arxivAuthors: ['A. Li', 'C. Li', 'B. Wang']
+                }
+            }
+        ]
+    }), { mode: 0o600 });
+
+    const cat = await acqExt.acquireCatalog({ providerId: 'acmmm-2026', outputRoot: dir, apply: true });
+    assert.equal(cat.papers, 2);
+    const dl = await acqExt.downloadPapers(
+        { providerId: 'acmmm-2026', outputRoot: dir, apply: true },
+        { sleep: async () => {}, fetch: async () => makeResponse(200, SAMPLE_PDF, 'application/pdf') }
+    );
+    assert.equal(dl.complete, true);
+    assert.equal(dl.downloaded, 2);
+    assert.equal(acqExt.verifyAcquisition({ providerId: 'acmmm-2026', outputRoot: dir }).complete, true);
+    const disc = discovery.discoverConference({
+        adapter: 'official-proceedings',
+        year: 2026,
+        conferenceId: 'acmmm-2026',
+        metadataFile: path.join(dir, 'metadata.json'),
+        pdfRoot: dir,
+        acquisitionRoot: dir
+    });
+    assert.equal(disc.manifest.members.length, 2);
+    assert.ok(disc.manifest.members.every(m => m.match.kind === 'exact'));
+
+    // Also verify d=2 swap ("Large Audio Language Models" vs "Audio Large Language Models") and d=1 drop ("ReFree-S2V" vs "ReFree")
+    assert.equal(
+        acqExt.wordLevenshteinDistance(
+            acqExt.tokenizeTitleForArxivMatch('Large Audio Language Models for Speech'),
+            acqExt.tokenizeTitleForArxivMatch('Audio Large Language Models for Speech')
+        ),
+        2
+    );
+    assert.equal(
+        acqExt.wordLevenshteinDistance(
+            acqExt.tokenizeTitleForArxivMatch('ReFree-S2V: Reference-Free Speech to Video'),
+            acqExt.tokenizeTitleForArxivMatch('ReFree: Reference-Free Speech to Video')
+        ),
+        1
+    );
+
+    // Negative fail-closed tests for same-authors-minor-title-edit
+    const baseMinor = {
+        id: 'neurips26-minor-neg',
+        recordUrl: 'https://neurips.cc/virtual/2026/oral/8200',
+        pdfUrl: 'https://arxiv.org/pdf/2605.33333v1.pdf',
+        title: 'StableAvatar: Ultra-Long Audio-Driven Avatar Synthesis',
+        authors: ['Alice Li', 'Bob Wang'],
+        arxivMatch: {
+            matchMode: 'same-authors-minor-title-edit',
+            arxivVersionedId: '2605.33333v1',
+            arxivTitle: 'StableAvatar: Infinite-Length Audio-Driven Avatar Synthesis',
+            arxivAuthors: ['Alice Li', 'Bob Wang']
+        }
+    };
+
+    // 1. d >= 3 rejected
+    const dist3 = structuredClone(baseMinor);
+    dist3.arxivMatch.arxivTitle = 'StableAvatar: Infinite-Length Audio-Driven Video Synthesis';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [dist3] }, neurips), /编辑距离为 3/);
+
+    // 2. < 4 tokens rejected
+    const shortTitle = structuredClone(baseMinor);
+    shortTitle.title = 'Audio Codec Model';
+    shortTitle.arxivMatch.arxivTitle = 'Speech Codec Model';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [shortTitle] }, neurips), /词元数少于 4/);
+
+    // 3. Missing / extra author (surname count mismatch) rejected
+    const extraAuthor = structuredClone(baseMinor);
+    extraAuthor.arxivMatch.arxivAuthors = ['Alice Li', 'Bob Wang', 'Carol Chen'];
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [extraAuthor] }, neurips), /官方作者数与 arxivMatch\.arxivAuthors 不一致/);
+
+    // 4. Same count but different surname multiset rejected
+    const multisetMismatch = structuredClone(baseMinor);
+    multisetMismatch.authors = ['Alice Li', 'Carol Li', 'Bob Wang'];
+    multisetMismatch.arxivMatch.arxivAuthors = ['Alice Li', 'Bob Wang', 'Dave Wang'];
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [multisetMismatch] }, neurips), /姓氏集合与 arxivMatch\.arxivAuthors 未完全一致/);
+
+    // 5. authorSource: 'arxiv-exact-title-match' forbidden in same-authors-minor-title-edit
+    const withAuthorSource = structuredClone(baseMinor);
+    withAuthorSource.arxivMatch.authorSource = 'arxiv-exact-title-match';
+    assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [withAuthorSource] }, neurips), /禁止使用 authorSource/);
+
+    // 6. slt-2026 forbidden from using same-authors-minor-title-edit (must stay exact-title only)
+    assert.throws(() => acqExt.parseIeeeLocalManifest({
+        papers: [{
+            id: 'slt26-minor-forbidden',
+            recordUrl: 'https://attend.ieee.org/slt-2026/program',
+            pdfUrl: 'https://arxiv.org/pdf/2605.33333v1.pdf',
+            title: 'StableAvatar: Ultra-Long Audio-Driven Avatar Synthesis',
+            authors: ['Alice Li', 'Bob Wang'],
+            arxivMatch: {
+                matchMode: 'same-authors-minor-title-edit',
+                arxivVersionedId: '2605.33333v1',
+                arxivTitle: 'StableAvatar: Infinite-Length Audio-Driven Avatar Synthesis',
+                arxivAuthors: ['Alice Li', 'Bob Wang']
+            }
+        }]
+    }, slt), /仅允许 exact-title/);
+
+    // 7. Out-of-window arXiv year (e.g. 2101 or 2312 or 2701 for 2026 conference) rejected
+    for (const badId of ['2101.12345v1', '2312.12345v1', '2701.12345v1']) {
+        const badYear = structuredClone(baseMinor);
+        badYear.pdfUrl = `https://arxiv.org/pdf/${badId}.pdf`;
+        badYear.arxivMatch.arxivVersionedId = badId;
+        assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [badYear] }, neurips), /超出允许窗口/, badId);
+    }
+
+    // 8. Unknown matchMode rejected
+    for (const badMode of ['fuzzy', '', null, 123]) {
+        const badMatchMode = structuredClone(baseMinor);
+        badMatchMode.arxivMatch.matchMode = badMode;
+        assert.throws(() => acqExt.parseOpenreviewLocalManifest({ papers: [badMatchMode] }, neurips), /matchMode 不受支持/, String(badMode));
+    }
+});

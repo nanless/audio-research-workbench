@@ -207,10 +207,42 @@ function isVersionedArxivPdfUrl(value) {
 function normalizeStrictTitleForArxivMatch(value) {
     return cleanText(value)
         .normalize('NFKC')
+        .replace(/[\u2018\u2019\u02BC'`]/g, "'")
         .toLowerCase()
         .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
         .replace(/\s+/g, ' ')
         .trim();
+}
+
+function tokenizeTitleForArxivMatch(value) {
+    const folded = cleanText(value)
+        .normalize('NFKD')
+        .replace(/\p{M}+/gu, '')
+        .toLowerCase();
+    return folded.match(/[a-z0-9]+/g) || [];
+}
+
+function wordLevenshteinDistance(tokensA, tokensB) {
+    const m = tokensA.length;
+    const n = tokensB.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    let prev = Array.from({ length: n + 1 }, (_, j) => j);
+    let curr = new Array(n + 1);
+    for (let i = 1; i <= m; i += 1) {
+        curr[0] = i;
+        const a = tokensA[i - 1];
+        for (let j = 1; j <= n; j += 1) {
+            const cost = a === tokensB[j - 1] ? 0 : 1;
+            curr[j] = Math.min(
+                prev[j] + 1,
+                curr[j - 1] + 1,
+                prev[j - 1] + cost
+            );
+        }
+        [prev, curr] = [curr, prev];
+    }
+    return prev[n];
 }
 
 function normalizeAuthorSurname(name) {
@@ -234,10 +266,18 @@ function normalizeAuthorSurname(name) {
     return last.replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
+const ALLOWED_ARXIV_MATCH_MODES = new Set(['exact-title', 'same-authors-minor-title-edit']);
+
 function validateArxivMatchForLocalManifest(provider, item, paperLabel, pdfUrl) {
     const match = item.arxivMatch;
     if (!match || typeof match !== 'object' || Array.isArray(match)) {
         fail(`${provider.conference.id} 清单论文 ${paperLabel} 使用版本化 arXiv PDF 时必须提供 arxivMatch 对象`);
+    }
+    const matchMode = match.matchMode === undefined
+        ? 'exact-title'
+        : (typeof match.matchMode === 'string' ? cleanText(match.matchMode) : '');
+    if (!ALLOWED_ARXIV_MATCH_MODES.has(matchMode)) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 arxivMatch.matchMode 不受支持：${String(match.matchMode)}`);
     }
     const arxivVersionedId = cleanText(match.arxivVersionedId || '');
     if (!ARXIV_VERSIONED_ID_RE.test(arxivVersionedId)) {
@@ -249,11 +289,6 @@ function validateArxivMatchForLocalManifest(provider, item, paperLabel, pdfUrl) 
     }
     if (typeof match.arxivTitle !== 'string' || !cleanText(match.arxivTitle)) {
         fail(`${provider.conference.id} 清单论文 ${paperLabel} 缺少有效的 arxivMatch.arxivTitle`);
-    }
-    const normalizedItemTitle = normalizeStrictTitleForArxivMatch(item.title);
-    const normalizedArxivTitle = normalizeStrictTitleForArxivMatch(match.arxivTitle);
-    if (!normalizedItemTitle || !normalizedArxivTitle || normalizedItemTitle !== normalizedArxivTitle) {
-        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的标题与 arxivMatch.arxivTitle 严格规范化后不一致`);
     }
     if (!Array.isArray(match.arxivAuthors) || match.arxivAuthors.length === 0
         || match.arxivAuthors.some(author => typeof author !== 'string' || !cleanText(author))) {
@@ -268,6 +303,55 @@ function validateArxivMatchForLocalManifest(provider, item, paperLabel, pdfUrl) 
     const rawAuthorSource = match.authorSource !== undefined && match.authorSource !== null
         ? cleanText(match.authorSource)
         : (item.authorSource !== undefined && item.authorSource !== null ? cleanText(item.authorSource) : '');
+
+    if (matchMode === 'same-authors-minor-title-edit') {
+        if (provider.conference?.id === 'slt-2026') {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 仅允许 exact-title 匹配模式`);
+        }
+        if (rawAuthorSource) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 same-authors-minor-title-edit 模式禁止使用 authorSource（${rawAuthorSource}）`);
+        }
+        if (cleanItemAuthors.length === 0) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 same-authors-minor-title-edit 模式要求官方 authors 非空`);
+        }
+        const officialSurnames = cleanItemAuthors.map(normalizeAuthorSurname);
+        const arxivSurnames = cleanArxivAuthors.map(normalizeAuthorSurname);
+        if (officialSurnames.some(s => !s) || arxivSurnames.some(s => !s)
+            || officialSurnames.length !== arxivSurnames.length) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的官方作者数与 arxivMatch.arxivAuthors 不一致或含无效姓氏`);
+        }
+        const sortedOfficial = [...officialSurnames].sort(compareCodePoints);
+        const sortedArxiv = [...arxivSurnames].sort(compareCodePoints);
+        if (sortedOfficial.some((surname, idx) => surname !== sortedArxiv[idx])) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的官方作者姓氏集合与 arxivMatch.arxivAuthors 未完全一致`);
+        }
+        const itemTokens = tokenizeTitleForArxivMatch(item.title);
+        const arxivTokens = tokenizeTitleForArxivMatch(match.arxivTitle);
+        if (Math.min(itemTokens.length, arxivTokens.length) < 4) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的标题词元数少于 4，禁止使用 same-authors-minor-title-edit`);
+        }
+        const editDistance = wordLevenshteinDistance(itemTokens, arxivTokens);
+        if (editDistance > 2) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的标题词级编辑距离为 ${editDistance}（上限 2），拒绝匹配`);
+        }
+        const confYear = provider.conference?.year;
+        if (!Number.isInteger(confYear) || confYear < 2007 || confYear > 2099) {
+            fail(`${provider.conference.id} 缺少有效的会议年份，无法校验 arXiv 年份窗口`);
+        }
+        const maxAllowedYear = confYear % 100;
+        const minAllowedYear = maxAllowedYear - 2;
+        const arxivYear = Number.parseInt(arxivVersionedId.slice(0, 2), 10);
+        if (!Number.isInteger(arxivYear) || arxivYear < minAllowedYear || arxivYear > maxAllowedYear) {
+            fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 arXiv ID 年份 ${arxivVersionedId.slice(0, 2)} 超出允许窗口 [${minAllowedYear}, ${maxAllowedYear}]`);
+        }
+        return;
+    }
+
+    const normalizedItemTitle = normalizeStrictTitleForArxivMatch(item.title);
+    const normalizedArxivTitle = normalizeStrictTitleForArxivMatch(match.arxivTitle);
+    if (!normalizedItemTitle || !normalizedArxivTitle || normalizedItemTitle !== normalizedArxivTitle) {
+        fail(`${provider.conference.id} 清单论文 ${paperLabel} 的标题与 arxivMatch.arxivTitle 严格规范化后不一致`);
+    }
     if (rawAuthorSource) {
         if (rawAuthorSource !== 'arxiv-exact-title-match') {
             fail(`${provider.conference.id} 清单论文 ${paperLabel} 的 authorSource 不受支持：${rawAuthorSource}`);
@@ -2943,6 +3027,8 @@ module.exports = {
     ARXIV_VERSIONED_PDF_PATH_RE,
     isVersionedArxivPdfUrl,
     normalizeStrictTitleForArxivMatch,
+    tokenizeTitleForArxivMatch,
+    wordLevenshteinDistance,
     normalizeAuthorSurname,
     isLocalManifestParser,
     hasProvider,
