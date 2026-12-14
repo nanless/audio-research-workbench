@@ -586,6 +586,27 @@ function isAllowedIndexRedirectTarget(requestedUrl, targetUrl) {
     return false;
 }
 
+function isAllowedArxivPdfRedirectTarget(requestedUrl, targetUrl) {
+    if (!isVersionedArxivPdfUrl(requestedUrl) || typeof targetUrl !== 'string') return false;
+    if (targetUrl === requestedUrl) return true;
+    return requestedUrl.endsWith('.pdf') && targetUrl === requestedUrl.slice(0, -4);
+}
+
+function validateRedirectTargetForProvider(provider, requestedUrl, candidateUrl, kind, label) {
+    if (kind === 'pdf' && isVersionedArxivPdfUrl(requestedUrl)) {
+        const cleaned = assertCanonicalPublicHttpsUrl(candidateUrl, `${label} redirect target`, { allowQuery: false });
+        if (!isAllowedArxivPdfRedirectTarget(requestedUrl, cleaned)) {
+            fail(`${label} arXiv 版本化 PDF 重定向偏离固定版本：期望 ${requestedUrl} 或其去后缀规范路径，实际 ${cleaned}`);
+        }
+        return cleaned;
+    }
+    const nextUrl = validateUrlForProvider(provider, candidateUrl, kind);
+    if (kind === 'index' && !isAllowedIndexRedirectTarget(requestedUrl, nextUrl)) {
+        fail(`${label} 官方 index 重定向偏离固定入口：期望 ${requestedUrl}，实际 ${nextUrl}`);
+    }
+    return nextUrl;
+}
+
 function validateUrlForProvider(provider, rawUrl, kind) {
     const indexCandidates = Array.isArray(provider.indexUrls) && provider.indexUrls.length > 0
         ? [...provider.indexUrls, ...(provider.indexUrl ? [provider.indexUrl] : [])]
@@ -726,10 +747,7 @@ function validateRedirectChain(provider, requestedUrl, finalUrl, redirects, kind
         if (hop.from !== current) {
             fail(`${label} 重定向链中断：期望 from=${current}，实际 ${hop.from}`);
         }
-        const nextUrl = validateUrlForProvider(provider, hop.to, kind);
-        if (kind === 'index' && !isAllowedIndexRedirectTarget(rootUrl, nextUrl)) {
-            fail(`${label} 官方 index 重定向偏离固定入口：期望 ${rootUrl}，实际 ${nextUrl}`);
-        }
+        const nextUrl = validateRedirectTargetForProvider(provider, rootUrl, hop.to, kind, label);
         current = nextUrl;
     }
     if (finalUrl !== current) {
@@ -911,10 +929,7 @@ async function fetchOfficialExtended({ provider, url, kind, maxBytes, timeoutMs 
                     } catch (_) {
                         fail(`官方重定向目标不是合法 URL：${hopResult.location}`);
                     }
-                    const nextUrl = validateUrlForProvider(provider, resolved, kind);
-                    if (kind === 'index' && !isAllowedIndexRedirectTarget(requestedUrl, nextUrl)) {
-                        fail(`官方 index 重定向偏离固定入口：期望 ${requestedUrl}，实际 ${nextUrl}`);
-                    }
+                    const nextUrl = validateRedirectTargetForProvider(provider, requestedUrl, resolved, kind, `官方 ${kind}`);
                     redirects.push({ status: hopResult.status, from: current, to: nextUrl });
                     current = nextUrl;
                     continue;

@@ -1568,6 +1568,7 @@ test('versioned arXiv PDF mode acquires, downloads via arxivOriginGate (official
         gate.recordRateLimitResponse = (...args) => { rateLimitRecorded += 1; return origRecord(...args); };
 
         let fetchCalls = 0;
+        const canonicalNoExtUrl = paper.pdfUrl.slice(0, -4);
         const dl = await acqExt.downloadPapers(
             { providerId, outputRoot: dir, apply: true, retries: 1 },
             {
@@ -1576,10 +1577,17 @@ test('versioned arXiv PDF mode acquires, downloads via arxivOriginGate (official
                 retryBaseDelayMs: 0,
                 fetch: async url => {
                     fetchCalls += 1;
-                    assert.equal(url, paper.pdfUrl);
                     if (providerId === 'neurips-2026' && fetchCalls === 1) {
+                        assert.equal(url, paper.pdfUrl);
                         return makeResponse(429, 'rate limited', 'text/plain', { 'retry-after': '1' });
                     }
+                    if (providerId === 'icmr-2026' && url === paper.pdfUrl) {
+                        return makeResponse(301, '', 'text/html; charset=utf-8', { location: new URL(canonicalNoExtUrl).pathname });
+                    }
+                    if (providerId === 'icmr-2026' && url === canonicalNoExtUrl) {
+                        return makeResponse(200, SAMPLE_PDF, 'application/pdf');
+                    }
+                    assert.equal(url, paper.pdfUrl);
                     return makeResponse(200, SAMPLE_PDF, 'application/pdf');
                 }
             }
@@ -1597,7 +1605,12 @@ test('versioned arXiv PDF mode acquires, downloads via arxivOriginGate (official
         const receipt = JSON.parse(fs.readFileSync(path.join(dir, 'receipts', `${paper.id}.json`), 'utf8'));
         assert.equal(receipt.acquisitionMode, 'official-arxiv-pdf-http', providerId);
         assert.equal(receipt.requestedUrl, paper.pdfUrl);
-        assert.equal(receipt.finalUrl, paper.pdfUrl);
+        if (providerId === 'icmr-2026') {
+            assert.equal(receipt.finalUrl, canonicalNoExtUrl);
+            assert.deepEqual(receipt.redirects, [{ status: 301, from: paper.pdfUrl, to: canonicalNoExtUrl }]);
+        } else {
+            assert.equal(receipt.finalUrl, paper.pdfUrl);
+        }
 
         const ver = acqExt.verifyAcquisition({ providerId, outputRoot: dir });
         assert.equal(ver.complete, true, providerId);
@@ -1766,6 +1779,21 @@ test('versioned arXiv PDF mode fails closed on unversioned/abs/query/recordUrl/m
     }, acmmm), /doi 与 recordUrl 不一致/);
 
     // 7. Tampered acquisitionMode ('local-sealed-pdf' instead of 'official-arxiv-pdf-http') or 0644 PDF permissions fail replay
+    // Also: arXiv PDF redirect changing version (v1 -> v2) or dropping version MUST fail closed
+    const driftDir = path.join(tmpRoot, 'neurips-redirect-drift');
+    fs.mkdirSync(path.join(driftDir, 'responses'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(driftDir, 'responses/proceedings.json'), JSON.stringify({ papers: [validBase] }), { mode: 0o600 });
+    await acqExt.acquireCatalog({ providerId: 'neurips-2026', outputRoot: driftDir, apply: true });
+    for (const badLocation of ['/pdf/2605.12345v2', '/pdf/2605.12345', '/pdf/2605.99999v1']) {
+        await assert.rejects(() => acqExt.downloadPapers(
+            { providerId: 'neurips-2026', outputRoot: driftDir, apply: true },
+            {
+                sleep: async () => {},
+                fetch: async () => makeResponse(301, '', 'text/html', { location: badLocation })
+            }
+        ), /偏离固定版本/, badLocation);
+    }
+
     const tamperDir = path.join(tmpRoot, 'neurips-tamper');
     fs.mkdirSync(path.join(tamperDir, 'responses'), { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(tamperDir, 'responses/proceedings.json'), JSON.stringify({ papers: [validBase] }), { mode: 0o600 });
