@@ -1928,27 +1928,68 @@ def _verify_reader_scientific_dom_bindings(paper, *, hooks: Mapping | None = Non
             if len(tables) != 1 or binding.get('sourceType') != 'artifact_table' or binding.get('sourceQuotes') != []:
                 raise _H.PublishDataValidationError('科学计数显示必须绑定唯一完整原表。')
             table = tables[0]
-            cells = binding.get('cellBindings') or []
-            if table.get('recoveryStatus') != 'complete' or binding.get('sourceTableDomSha256') != table.get('sourceDomSha256') \
-                    or len(cells) != sum(len(row) for row in table['matrix']):
+            cells = binding.get('cellBindings')
+            if not isinstance(cells, list) or table.get('recoveryStatus') != 'complete' \
+                    or binding.get('sourceTableDomSha256') != table.get('sourceDomSha256'):
                 raise _H.PublishDataValidationError('科学计数显示必须保留原表全部单元格和DOM身份。')
             seen = set()
+            span_seen = set()
             for cell in cells:
+                if not isinstance(cell, dict):
+                    raise _H.PublishDataValidationError('科学计数显示的原始单元格、完整坐标或DOM身份不一致。')
                 row, column = cell.get('sourceRow'), cell.get('sourceColumn')
                 if type(row) is not int or type(column) is not int or row < 0 or column < 0 \
                         or row >= len(table['matrix']) or column >= len(table['matrix'][row]) or (row, column) in seen:
                     raise _H.PublishDataValidationError('科学计数显示的原始单元格、完整坐标或DOM身份不一致。')
                 # 展开矩阵里 rowspan/colspan 覆盖格的每个坐标都合法地回溯到同一原格
-                # （如行标签一格跨三行）；与 JS 侧 assertSavedScientificDomBindings 同规则。
-                original = [item for item in table['cells']
-                            if item.get('row', 0) <= row < item.get('row', 0) + item.get('rowspan', 1)
-                            and item.get('column', 0) <= column < item.get('column', 0) + item.get('colspan', 1)]
-                if cell.get('renderedRow') != row or cell.get('renderedColumn') != column or len(original) != 1 \
-                        or original[0].get('text') != cell.get('sourceText') \
+                # （如行标签一格跨三行）；只有非覆盖格被两个绑定单元格重复认领时才拒绝；
+                # 与 JS 侧 assertSavedScientificDomBindings 同规则。
+                original = [
+                    item for item in (table.get('cells') or [])
+                    if isinstance(item, dict)
+                    and type(item.get('row')) is int and type(item.get('column')) is int
+                    and type(item.get('rowspan', 1)) is int and item.get('rowspan', 1) >= 1
+                    and type(item.get('colspan', 1)) is int and item.get('colspan', 1) >= 1
+                    and item['row'] <= row < item['row'] + item.get('rowspan', 1)
+                    and item['column'] <= column < item['column'] + item.get('colspan', 1)
+                ]
+                if len(original) != 1:
+                    raise _H.PublishDataValidationError('科学计数显示的原始单元格、完整坐标或DOM身份不一致。')
+                owner = original[0]
+                span_key = (owner['row'], owner['column'])
+                shared_span_owner = span_key in span_seen and (
+                    owner.get('rowspan', 1) > 1 or owner.get('colspan', 1) > 1
+                )
+                if (span_key in span_seen and not shared_span_owner) \
+                        or owner.get('text') != cell.get('sourceText') \
                         or table['matrix'][row][column] != cell.get('sourceText') \
-                        or original[0].get('sourceDomSha256') != cell.get('sourceDomSha256'):
+                        or owner.get('sourceDomSha256') != cell.get('sourceDomSha256'):
                     raise _H.PublishDataValidationError('科学计数显示的原始单元格、完整坐标或DOM身份不一致。')
                 seen.add((row, column))
+                span_seen.add(span_key)
+            # 生成端允许选择显示（渲染表是原表的行列子集，sourceRow/renderedRow 可以不同）；
+            # 与 JS 侧 assertSavedScientificDomBindings 对齐：渲染坐标必须唯一且完整覆盖渲染表。
+            table_index = binding.get('tableIndex')
+            if type(table_index) is not int or table_index < 1 or table_index > len(displayed):
+                raise _H.PublishDataValidationError('科学计数显示的渲染坐标必须唯一且完整覆盖渲染表格。')
+            rendered_table = displayed[table_index - 1]
+            rendered_rows = [rendered_table['header'], *rendered_table['rows']]
+            expected_rendered = {
+                (r_idx, c_idx)
+                for r_idx, r_row in enumerate(rendered_rows)
+                for c_idx in range(len(r_row))
+            }
+            rendered_seen = set()
+            if not expected_rendered or len(cells) != len(expected_rendered):
+                raise _H.PublishDataValidationError('科学计数显示的渲染坐标必须唯一且完整覆盖渲染表格。')
+            for cell in cells:
+                r_row, r_col = cell.get('renderedRow'), cell.get('renderedColumn')
+                if type(r_row) is not int or type(r_col) is not int or r_row < 0 or r_col < 0 \
+                        or (r_row, r_col) in rendered_seen or (r_row, r_col) not in expected_rendered:
+                    raise _H.PublishDataValidationError('科学计数显示的渲染坐标必须唯一且完整覆盖渲染表格。')
+                rendered_seen.add((r_row, r_col))
+            if rendered_seen != expected_rendered:
+                raise _H.PublishDataValidationError('科学计数显示的渲染坐标必须唯一且完整覆盖渲染表格。')
 
 
 def _verify_reader_sealed_pdf_grid_bindings(paper, *, hooks: Mapping | None = None):
