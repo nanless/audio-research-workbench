@@ -602,6 +602,49 @@ test('conference-review-reanalysis accepts SHA-verified aggregate review failure
         assert.equal(plan.members.length, 1);
         assert.equal(plan.members[0].verifiedReviewFailure.issues.length, 1);
 
+        // 真实本地 Markdown 门禁保存字符串。完成整条 SHA 核对后才可转成请求内的阻断意见。
+        const ctx = require('../scripts/lib/conference-analysis-context.js');
+        const codec = require('../scripts/lib/protocol-codec.js');
+        const prefix = path.basename(aggFailBody.path);
+        const errors = [prefix + ' Markdown 加粗标记 ** 未配对: 37 个', prefix + ' Markdown 表格存在跨行断词残片'];
+        const mdBody = { ...aggFailBody,
+            ...codec.recordHeader('conference-page-content-review-failure', 'conference-page-content-review-failure'),
+            stage: 'markdown', protocol: 'a'.repeat(64), issues: errors };
+        function bindMarkdown(changes = {}, tamper = false) {
+            const record = { ...mdBody, ...changes };
+            const digest = processApi.stableHash(record);
+            const file = path.join(failDir, digest + '.json');
+            const bytes = JSON.stringify({ ...record, failureSha256: digest, ...(tamper ? { issues: ['tampered'] } : {}) });
+            fs.writeFileSync(file, bytes);
+            const input = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            input.members[0].reviewFailureSha256 = digest;
+            const local = path.join(tmp, 'markdown-manifest.json');
+            fs.writeFileSync(local, JSON.stringify(input));
+            const result = reviewReanalysis.loadAndValidateManifest({ manifestPath: local, state, runtimeRoot, analysisRoot });
+            assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+            return result.members[0];
+        }
+        const member = bindMarkdown();
+        assert.deepEqual(member.verifiedReviewFailure.issues,
+            errors.map(description => ({ severity: 'error', description })));
+        const prompt = verified => ctx.withReviewReanalysisGuidance({
+            ...verified, operatorReason: member.reason
+        }, () => ctx.formatReviewReanalysisPromptWarning({ id: paperId }));
+        assert.ok(prompt(member.verifiedReviewFailure).includes(JSON.stringify(member.reason)));
+        assert.ok(errors.every(item => prompt(member.verifiedReviewFailure).includes(item)));
+        assert.equal(prompt(bindMarkdown({ stage: 'text' }).verifiedReviewFailure), '');
+        assert.equal(prompt(bindMarkdown({ stage: 'image' }).verifiedReviewFailure), '');
+        assert.throws(() => bindMarkdown({}, true), /自身 SHA/);
+        assert.throws(() => bindMarkdown({ completed: false }), /完整内容拒稿/);
+        assert.throws(() => bindMarkdown({ failureKind: 'transient' }), /完整内容拒稿/);
+        assert.throws(() => bindMarkdown({ sha256: '0'.repeat(64) }), /SHA 不一致/);
+        assert.throws(() => bindMarkdown({ path: 'content/posts/unrelated.md' }), /SHA 不一致/);
+        for (const bad of [
+            { issues: [] }, { protocol: '' }, { issues: ['another.md Markdown 系统错误'] },
+            { issues: [errors[0], null] }, { issues: [prefix + ' '] },
+            { schemaFingerprint: '0'.repeat(64) }, { issues: [errors[0] + '\nextra'] }
+        ]) assert.throws(() => bindMarkdown(bad), /Markdown/);
+
         // Negative: aggregate failure with wrong sha256 must be rejected
         const badFailBody = { ...aggFailBody, sha256: '3'.repeat(64) };
         const badFailSha = processApi.stableHash(badFailBody);

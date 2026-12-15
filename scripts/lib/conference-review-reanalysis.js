@@ -91,6 +91,20 @@ function verifyReviewFailure(runtimeRoot, failureSha, pageRecord, paperId, aggre
     return loaded;
 }
 
+// 只处理已通过 verifyReviewFailure 的本地 Markdown 硬阻断。历史凭证保留原字符串，
+// 模型文本和图片审查仍按其原始严重级别过滤，不能仅凭操作备注触发事实反馈。
+function verifiedGuidanceIssues(record) {
+    if (record.stage !== 'markdown') return Array.isArray(record.issues) ? record.issues : [];
+    const prefix = path.basename(record.path) + ' ';
+    if (!require('./protocol-codec').hasValidHeader(record, 'conference-page-content-review-failure')
+        || !SHA_RE.test(record.protocol || '') || !Array.isArray(record.issues) || !record.issues.length
+        || !record.issues.every(issue => typeof issue === 'string' && issue.startsWith(prefix)
+            && issue.slice(prefix.length).trim() && !/[\r\n\u0000]/u.test(issue))) {
+        fail('Markdown 拒稿的格式、协议或原始阻断列表不匹配');
+    }
+    return record.issues.map(description => ({ severity: 'error', description }));
+}
+
 function reanalysisExecutionId(processId, paperId, manifestSha256) {
     return processApi.deterministicUuid(processId, paperId, `review-reanalysis:${manifestSha256}`);
 }
@@ -168,7 +182,7 @@ function loadAndValidateManifest({ manifestPath, state, runtimeRoot, analysisRoo
                 paperId,
                 reviewFailureSha256,
                 stage: verifiedFailure.value.stage || '',
-                issues: Array.isArray(verifiedFailure.value.issues) ? verifiedFailure.value.issues : []
+                issues: verifiedGuidanceIssues(verifiedFailure.value)
             }
         });
     }
