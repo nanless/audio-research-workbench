@@ -263,22 +263,9 @@ function validateLedger(ledger) {
 
 // JSON.parse 会默默接受重复的对象键。要在 schema 校验之前拒绝它们，否则一份看起来
 // 已签名的 ledger 可以藏一个替换键。
+const { assertNoDuplicateJsonKeys } = require('./strict-json');
 function rejectDuplicateJsonKeys(text) {
-    const stack = [];
-    for (const match of text.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g)) {
-        const token = match[0];
-        const top = stack[stack.length - 1];
-        if (token === '{') stack.push({ object: true, keys: new Set(), expectKey: true });
-        else if (token === '[') stack.push({ object: false });
-        else if (token === '}' || token === ']') stack.pop();
-        else if (token === ',' && top?.object) top.expectKey = true;
-        else if (token.startsWith('"') && top?.object && top.expectKey) {
-            const key = JSON.parse(token);
-            if (top.keys.has(key)) throw new Error(`Duplicate JSON key: ${key}`);
-            top.keys.add(key);
-            top.expectKey = false;
-        }
-    }
+    assertNoDuplicateJsonKeys(text);
 }
 
 function readRegularJson(filename) {

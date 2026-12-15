@@ -111,23 +111,12 @@ function deepFreeze(value) {
     return value;
 }
 
+const { assertNoDuplicateJsonKeys } = require('./strict-json');
 function rejectDuplicateJsonKeys(source, label) {
-    const stack = [];
-    for (const match of source.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g)) {
-        const token = match[0];
-        const top = stack[stack.length - 1];
-        if (token === '{') stack.push({ object: true, keys: new Set(), expectKey: true });
-        else if (token === '[') stack.push({ object: false });
-        else if (token === '}' || token === ']') stack.pop();
-        else if (token === ',' && top?.object) top.expectKey = true;
-        else if (token.startsWith('"') && top?.object && top.expectKey) {
-            let key;
-            try { key = JSON.parse(token); }
-            catch { integrity(`${label} 包含格式无效的 JSON 字符串`, 'invalid_json'); }
-            if (top.keys.has(key)) integrity(`${label} 包含重复的 JSON 键： ${key}`, 'duplicate_json_key');
-            top.keys.add(key); top.expectKey = false;
-        }
-    }
+    assertNoDuplicateJsonKeys(source, {
+        onInvalidKey: () => integrity(`${label} 包含格式无效的 JSON 字符串`, 'invalid_json'),
+        onDuplicate: (key) => integrity(`${label} 包含重复的 JSON 键： ${key}`, 'duplicate_json_key')
+    });
 }
 
 function readBoundBytes(sourceRoot, relativePath, expectedSha256, limit, label) {

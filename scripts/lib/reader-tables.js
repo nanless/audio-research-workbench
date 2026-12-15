@@ -49,7 +49,7 @@ function readerTableCellDisplay(table, row, column) {
 // 若在旧管线里不影响判定，保持原字节，避免改变既有付费草稿的证据与错误顺序。
 function projectReaderCellForValidation(value) {
     const raw = String(value ?? '');
-    if (!raw.includes('\\')) return raw;
+    if (!raw.includes('\\') && !raw.includes('[0pt][0pt]')) return raw;
     const projected = require('./reader-source-display').projectReaderCellTexDisplay(raw);
     if (projected === raw) return raw;
     const flagged = Boolean(findReaderTablePasteDuplication(raw))
@@ -192,6 +192,42 @@ function hasSourceBoundRepeatedNumericVector(cell, context = {}, duplicate = nul
     // 包括顺序、省略号、重复值和出现次数。只看集合是否包含会误放行——
     // 原表有五个 2 时，漏掉一个或粘贴出来的四个 2 也会被接受。
     return candidates.some(vector => sourceSequences.has(vector.sequence));
+}
+
+function distinctCurlyNumericSets(value) {
+    const compact = String(value || '').replace(/\s+/g, '');
+    const number = '[+\\-\\u2212]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)';
+    const setRe = new RegExp(`\\{(${number}(?:,${number}){2,})\\}`, 'g');
+    const sets = [];
+    for (const match of compact.matchAll(setRe)) {
+        const rawItems = match[1].split(',');
+        const normalized = rawItems.map(item => item.normalize('NFKC').replace(/\u2212/g, '-'));
+        if (new Set(normalized).size !== normalized.length) continue;
+        sets.push({
+            index: match.index,
+            length: match[0].length,
+            raw: match[0],
+            sequence: JSON.stringify(normalized)
+        });
+    }
+    return sets;
+}
+
+function hasSourceBoundDistinctNumericSet(cell, context = {}, duplicate = null) {
+    // 花括号离散有符号数值集合（如 `{0,5,−5,−10}`、`{3,6,9, 0,5,−5,−10}`）中所有元素互不相同，
+    // 仅因跨逗号与负号边界形成子串重合（`5,−5,−`）并非粘连复写；
+    // 要求重复片段必须跨逗号、集合内元素全部严格互异、集合本身未复写且与来源完全一致。
+    if (!duplicate || typeof duplicate.unit !== 'string' || !duplicate.unit.includes(',')) return false;
+    const compact = String(cell || '').replace(/\s+/g, '');
+    const candidates = distinctCurlyNumericSets(compact).filter(item => (
+        duplicate.index >= item.index
+        && duplicate.index + duplicate.length <= item.index + item.length
+        && compact.indexOf(item.raw) === compact.lastIndexOf(item.raw)
+    ));
+    if (!candidates.length) return false;
+    const sourceSequences = new Set((Array.isArray(context.sourceTexts) ? context.sourceTexts : [])
+        .flatMap(distinctCurlyNumericSets).map(item => item.sequence));
+    return candidates.some(item => sourceSequences.has(item.sequence));
 }
 
 function colonNumericVectors(value) {
@@ -375,6 +411,24 @@ function isArrowProgressionChain(text, compact, doubled) {
     return true;
 }
 
+function isClockTimestamp(text, compact, doubled) {
+    // 整个单元格完全复写（如 `08:00:0008:00:00` 或 `:00:00`）直接拒绝。
+    if (/^(.{4,})\1$/.test(compact)) return false;
+    if (!doubled || !String(doubled[1] || '').includes(':')) return false;
+    const raw = String(text || '');
+    const doubledStart = doubled.index;
+    const doubledEnd = doubled.index + doubled[0].length;
+    const nonWsCountBefore = idx => raw.slice(0, idx).replace(/\s+/g, '').length;
+    for (const match of raw.matchAll(/(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d:[0-5]\d(?![\d:])/g)) {
+        const ts = match[0];
+        if (compact.indexOf(ts) !== compact.lastIndexOf(ts)) continue;
+        const start = nonWsCountBefore(match.index);
+        const end = start + ts.length;
+        if (doubledStart >= start && doubledEnd <= end) return true;
+    }
+    return false;
+}
+
 function isVerifiedRepeatedResolutionAxis(text, compact, context, duplicate) {
     if (!context.verifiedSourceCell || !Array.isArray(context.sourceTexts) || !context.sourceTexts.includes(text)
         || !/\bresolution\b/i.test(context.header?.[context.columnIndex] || '')) return false;
@@ -427,6 +481,7 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         if (/\d$/.test(doubled[1]) && /[\d.]/.test(compact[secondCopyEnd] || '')) continue;
         if (isMultiplicativeDimensionChain(text, compact, doubled)) continue;
         if (isArrowProgressionChain(text, compact, doubled)) continue;
+        if (isClockTimestamp(text, compact, doubled)) continue;
         if (isVerifiedRepeatedResolutionAxis(text, compact, context, doubled)) continue;
         // 原文分别报告速度，以及体裁和真人吉他音色共享的跳过率。
         // 三个值在表格中按操作顺序各显示一次，不是粘贴重复。
@@ -443,6 +498,8 @@ function findReaderTablePasteDuplication(cell, context = {}) {
             { index: doubled.index, length: doubled[0].length })) continue;
         if (hasSourceBoundRepeatedNumericVector(compact, context,
             { index: doubled.index, length: doubled[0].length })) continue;
+        if (hasSourceBoundDistinctNumericSet(compact, context,
+            { index: doubled.index, length: doubled[0].length, unit: doubled[1] })) continue;
         if (hasSourceBoundPreferenceVector(compact, context,
             { index: doubled.index, length: doubled[0].length })) continue;
         if (hasSourceBoundRepeatedColonVector(compact, context,
@@ -764,6 +821,10 @@ function assessReaderTableSelectionEligibility(table) {
             if (effectiveHeaders.length > 0 && effectiveHeaders.every(row => isFullWidthDividerRow(table, row))) {
                 add('divider_only_source_headers', { rows: effectiveHeaders.slice(0, 4) });
             }
+            const { headerIssue } = require('./reader-column-identity');
+            if (effectiveHeaders.length > 0 && effectiveHeaders.every(row => Boolean(headerIssue(matrix[row])))) {
+                add('header_identity_unavailable', { rows: effectiveHeaders.slice(0, 4) });
+            }
             for (const row of headers) {
                 const metricColumnsNonEmpty = width >= 2
                     && matrix[row].slice(1).every(value => String(value || '').trim().length > 0);
@@ -843,6 +904,10 @@ function assessReaderCompleteTableEligibility(table) {
             add('invalid_display_matrix');
         } else {
             const surfaces = display.map(row => row.map(normalize));
+            const { headerIssue } = require('./reader-column-identity');
+            if (headerIssue(matrix[0]) || headerIssue(surfaces[0])) {
+                add('header_identity_unavailable', { row: 0 });
+            }
             for (const [row, values] of matrix.entries()) {
                 for (const [column, text] of values.entries()) {
                     const cells = (table.cells || []).filter(cell => Number.isInteger(cell?.row)

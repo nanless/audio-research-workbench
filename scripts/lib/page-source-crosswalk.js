@@ -192,21 +192,12 @@ function nowIso(now) {
     return parsed.toISOString();
 }
 
+const { assertNoDuplicateJsonKeys } = require('./strict-json');
 function rejectDuplicateJsonKeys(source, label) {
-    const stack = [];
-    for (const match of source.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g)) {
-        const token = match[0]; const top = stack[stack.length - 1];
-        if (token === '{') stack.push({ object: true, keys: new Set(), expectKey: true });
-        else if (token === '[') stack.push({ object: false });
-        else if (token === '}' || token === ']') stack.pop();
-        else if (token === ',' && top?.object) top.expectKey = true;
-        else if (token.startsWith('"') && top?.object && top.expectKey) {
-            let key;
-            try { key = JSON.parse(token); } catch { fail(`${label} 含无效的 JSON 语法`); }
-            if (top.keys.has(key)) fail(`${label} contains duplicate JSON key: ${key}`);
-            top.keys.add(key); top.expectKey = false;
-        }
-    }
+    assertNoDuplicateJsonKeys(source, {
+        onInvalidKey: () => fail(`${label} 含无效的 JSON 语法`),
+        onDuplicate: (key) => fail(`${label} contains duplicate JSON key: ${key}`)
+    });
 }
 function strictJson(bytes, label) {
     try {

@@ -52,22 +52,15 @@ function canonical(value) {
     return value;
 }
 const stableHash = value => sha256(JSON.stringify(canonical(value)));
+const { assertNoDuplicateJsonKeys } = require('./strict-json');
 function strictJson(bytes, label) {
     let source;
     try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
     catch { throw new Error(`${label} must be strict UTF-8 JSON`); }
-    const stack = [];
-    for (const match of source.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g)) {
-        const token = match[0], top = stack.at(-1);
-        if (token === '{') stack.push({ object: true, keys: new Set(), expectKey: true });
-        else if (token === '[') stack.push({ object: false });
-        else if (token === '}' || token === ']') stack.pop();
-        else if (token === ',' && top?.object) top.expectKey = true;
-        else if (token.startsWith('"') && top?.object && top.expectKey) {
-            const key = JSON.parse(token); if (top.keys.has(key)) throw new Error(`${label} contains duplicate JSON key: ${key}`);
-            top.keys.add(key); top.expectKey = false;
-        }
-    }
+    assertNoDuplicateJsonKeys(source, {
+        onInvalidKey: () => { throw new Error(`${label} must be valid JSON`); },
+        onDuplicate: (key) => { throw new Error(`${label} contains duplicate JSON key: ${key}`); }
+    });
     try { return JSON.parse(source); } catch { throw new Error(`${label} must be valid JSON`); }
 }
 function exactKeys(value, keys, label) {

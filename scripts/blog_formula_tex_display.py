@@ -1263,6 +1263,12 @@ _READER_SYMBOL_RUN = re.compile(r'([≥≤≈≠×·∼])\1')
 _LEADING_EMPTY_LINK_CELL_PREFIX_RE = re.compile(
     r'^[^\S\r\n]*\[\]\[\][ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])(?!\[\]\[\])'
 )
+# LaTeXML 未展开 \raisebox/\parbox 等可选高度/深度参数时会把 `[0pt][0pt] ` 漏到单元格行首：
+# `[0pt][0pt] Duration` → `Duration`、`[0pt][0pt] Dysarthria` → `Dysarthria`。
+# 仅剥离整格行首单个 `[0pt][0pt]` + 横向空白且后接非空可见正文（排除连续叠加、非零尺寸、格中出现、剥离后为空或非不动点）。
+_LEADING_ZERO_PT_SPACER_CELL_PREFIX_RE = re.compile(
+    r'^[^\S\r\n]*\[0pt\]\[0pt\][ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])(?!\[0pt\]\[0pt\])'
+)
 # LaTeXML 未加载 booktabs/revtex/sn-jnl 宏包时会把 \toprule / \midrule / \bottomrule / \botrule / \colrule 原样漏到表格单元格行首：
 # \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule / \botrule → ''。
 # 仅剥离整格行首单个水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
@@ -1321,6 +1327,10 @@ def _collapse_parenthesized_signed_double_write(text):
 
 def _strip_leading_empty_link_cell_prefix(value):
     return _LEADING_EMPTY_LINK_CELL_PREFIX_RE.sub('', '' if value is None else str(value), count=1)
+
+
+def _strip_leading_zero_pt_spacer_cell_prefix(value):
+    return _LEADING_ZERO_PT_SPACER_CELL_PREFIX_RE.sub('', '' if value is None else str(value), count=1)
 
 
 def _strip_leading_booktabs_rule_cell_prefix(value):
@@ -1458,6 +1468,17 @@ def _project_reader_cell_tex_display(value):
                 and _project_reader_cell_tex_display(projected) == projected:
             return projected
         return output
+    # LaTeXML 行首零尺寸垂直占位符残留：[0pt][0pt] Duration → Duration。
+    # 仅剥离整格开头后跟横向空白与非空可见正文的单个 [0pt][0pt] 前缀；若剥离后不剩可见字符或非不动点则回退保留原文本。
+    stripped_zero_pt = _strip_leading_zero_pt_spacer_cell_prefix(output)
+    if stripped_zero_pt != output:
+        projected = _project_reader_cell_tex_display_body(stripped_zero_pt)
+        if re.search(r'[^\s\u200b\u200c\u200d\u2060\ufeff]', projected) \
+                and _project_reader_cell_tex_display(projected) == projected:
+            return projected
+        fallback = _project_reader_cell_tex_display_body(output)
+        fallback_cleaned = re.sub(r'\s*\(\s*\)', '', fallback)
+        return fallback_cleaned if re.search(r'[^\s\u200b\u200c\u200d\u2060\ufeff]', fallback_cleaned) else fallback
     # LaTeXML 行首空锚点/图标宏残留：[][] VideoLLaMA2-AV+PACD → VideoLLaMA2-AV+PACD。
     # 仅剥离整格开头后跟横向空白与非空可见正文的单个 [][] 前缀；若剥离后不剩可见字符或非不动点则回退保留 [][]。
     stripped = _strip_leading_empty_link_cell_prefix(output)

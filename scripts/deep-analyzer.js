@@ -383,6 +383,7 @@ const {
     API_READER_MODEL_IMAGE_SOURCE_MAX_PIXELS,
     API_READER_MODEL_IMAGE_MAX_BYTES,
     API_READER_MODEL_IMAGE_TOTAL_BYTES,
+    API_READER_MODEL_IMAGE_GATEWAY_TOTAL_BYTES,
     API_READER_MODEL_IMAGE_TOTAL_PIXELS,
     API_READER_MODEL_IMAGE_TRANSFORM,
     ALLOWED_API_READER_MODEL_IMAGE_TRANSFORMS,
@@ -422,6 +423,7 @@ let {
     isCorruptedMultimodalError,
     modelImageEvidence,
     preflightReaderModelImages,
+    compactReaderModelImagesForTotalBudget,
     selectReaderModelImagesWithinBudget,
     providerImageExclusion,
     normalizeProviderImageExclusions,
@@ -4680,20 +4682,24 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             caption: figure.caption, url: image.url });
     }
     const figurePreflight = await preflightReaderModelImages(figurePayloadCandidates);
-    const budgeted = selectReaderModelImagesWithinBudget([
+    const compactedReadyImages = await compactReaderModelImagesForTotalBudget([
         ...figurePreflight.ready, ...supplementaryPreflight.ready
     ]);
+    const compactedFigureReady = compactedReadyImages.filter(image => image.kind === 'figure');
+    const compactedSupplementaryReady = compactedReadyImages.filter(image => image.kind === 'supplementary');
+    const budgeted = selectReaderModelImagesWithinBudget(compactedReadyImages);
     if (inputProofOnly && (materializedReaderImages.length !== figureEvidenceEntries.length
         || figurePreflight.ready.length !== figureEvidenceEntries.length || figurePreflight.rejected.length
         || budgeted.rejected.length)) throw new Error('已保存首轮请求的原图预检未完整闭合');
     const allImageInputs = budgeted.ready;
     const budgetRejectedByKind = kind => budgeted.rejected.filter(item => item.kind === kind);
     const figurePreflightEvidence = [
-        ...figurePreflight.ready.map(image => modelImageEvidence(image)),
+        ...compactedFigureReady.map(image => modelImageEvidence(image)),
         ...figurePreflight.rejected, ...budgetRejectedByKind('figure')
     ];
     const directSupplementaryEvidence = [
-        ...directSupplementaryPreflightEvidence, ...budgetRejectedByKind('supplementary')
+        ...compactedSupplementaryReady.map(image => modelImageEvidence(image)),
+        ...supplementaryPreflight.rejected, ...budgetRejectedByKind('supplementary')
     ];
     const ephemeralImageEvidence = { imageEvidence: figurePreflightEvidence, directSupplementaryEvidence };
     const modelImagePreflightEvidenceSha256 = repair.hashDraft(ephemeralImageEvidence);
@@ -14805,6 +14811,7 @@ module.exports = {
     safeImageLabel,
     prepareApiReaderModelImagePayload,
     preflightReaderModelImages,
+    compactReaderModelImagesForTotalBudget,
     selectReaderModelImagesWithinBudget,
     requestReaderModelWithImageIsolation,
     normalizeModelImagePayload,

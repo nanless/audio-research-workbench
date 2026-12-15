@@ -179,21 +179,12 @@ function provenance(value, label) {
     return { kind: value.kind, locator: text(value.locator, `${label}.provenance.locator`),
         retrievedAt: timestamp(value.retrievedAt, `${label}.provenance.retrievedAt`) };
 }
+const { assertNoDuplicateJsonKeys } = require('./strict-json');
 function rejectDuplicateJsonKeys(source, label) {
-    const stack = [];
-    for (const match of source.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g)) {
-        const token = match[0]; const top = stack[stack.length - 1];
-        if (token === '{') stack.push({ object: true, keys: new Set(), expectKey: true });
-        else if (token === '[') stack.push({ object: false });
-        else if (token === '}' || token === ']') stack.pop();
-        else if (token === ',' && top?.object) top.expectKey = true;
-        else if (token.startsWith('"') && top?.object && top.expectKey) {
-            let key;
-            try { key = JSON.parse(token); } catch { fail(`${label} 的 JSON 字符串语法无效`); }
-            if (top.keys.has(key)) fail(`${label} 含有重复的 JSON 字段名：${key}`);
-            top.keys.add(key); top.expectKey = false;
-        }
-    }
+    assertNoDuplicateJsonKeys(source, {
+        onInvalidKey: () => fail(`${label} 的 JSON 字符串语法无效`),
+        onDuplicate: (key) => fail(`${label} 含有重复的 JSON 字段名：${key}`)
+    });
 }
 function strictJson(bytes, label) {
     try {

@@ -50,6 +50,9 @@ const API_READER_MODEL_IMAGE_MAX_PIXELS = 4 * 1024 * 1024;
 const API_READER_MODEL_IMAGE_SOURCE_MAX_PIXELS = 64 * 1024 * 1024;
 const API_READER_MODEL_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 const API_READER_MODEL_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
+// OpenAI Responses 网关总请求体（文本 + base64 图）在 ~4 MB 附近会直接返回终态 failed；
+// 当全部附图的规范化总字节超过 2.2 MB（base64 ~2.93 MB）时，按图再压缩/适度降分辨率以保留全部绑定原图。
+const API_READER_MODEL_IMAGE_GATEWAY_TOTAL_BYTES = 2200 * 1024;
 const API_READER_MODEL_IMAGE_TOTAL_PIXELS = 16 * 1024 * 1024;
 const API_READER_MODEL_IMAGE_TRANSFORM = 'decoded-white-background-fit-v2';
 const ALLOWED_API_READER_MODEL_IMAGE_TRANSFORMS = new Set([
@@ -900,6 +903,104 @@ async function preflightReaderModelImages(images) {
     return { ready, rejected };
 }
 
+async function reencodeReaderModelImageForTargetBytes(image, targetBytes) {
+    const source = modelImageSourceBytes(image);
+    const decoded = await loadImage(source);
+    let width = Math.max(1, Number(image?.modelPayloadWidth) || Number(decoded.width) || 1);
+    let height = Math.max(1, Number(image?.modelPayloadHeight) || Number(decoded.height) || 1);
+    const plans = [
+        { scale: 1, quality: 82 },
+        { scale: 1, quality: 74 },
+        { scale: 0.85, quality: 78 },
+        { scale: 0.85, quality: 70 },
+        { scale: 0.72, quality: 72 },
+        { scale: 0.72, quality: 62 },
+        { scale: 0.58, quality: 65 },
+        { scale: 0.46, quality: 58 },
+        { scale: 0.36, quality: 52 }
+    ];
+    let best = null;
+    for (const plan of plans) {
+        const w = Math.max(1, Math.floor(width * plan.scale));
+        const h = Math.max(1, Math.floor(height * plan.scale));
+        const canvas = createCanvas(w, h);
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, w, h);
+        context.drawImage(decoded, 0, 0, w, h);
+        const encoded = canvas.toBuffer('image/jpeg', plan.quality);
+        if (!best || encoded.length < best.buffer.length) {
+            best = { buffer: encoded, width: w, height: h };
+        }
+        if (encoded.length <= targetBytes) break;
+    }
+    if (!best || best.buffer.length >= Number(image?.modelPayloadBytes || Infinity)) {
+        return image;
+    }
+    const verified = await loadImage(best.buffer);
+    if (verified.width !== best.width || verified.height !== best.height) {
+        return image;
+    }
+    const modelPayloadSha256 = crypto.createHash('sha256').update(best.buffer).digest('hex');
+    return {
+        ...image,
+        base64: best.buffer.toString('base64'),
+        mime: 'image/jpeg',
+        sha256: image.sourceSha256,
+        sourceSha256: image.sourceSha256,
+        modelPayloadSha256,
+        modelPayloadBytes: best.buffer.length,
+        modelPayloadWidth: best.width,
+        modelPayloadHeight: best.height,
+        modelPayloadTransform: image.modelPayloadTransform || API_READER_MODEL_IMAGE_TRANSFORM,
+        modelPayloadNormalized: true
+    };
+}
+
+async function compactReaderModelImagesForTotalBudget(images, options = {}) {
+    const list = Array.isArray(images) ? images : [];
+    const maxTotalBytes = Number.isInteger(options?.maxTotalBytes) && options.maxTotalBytes > 0
+        ? options.maxTotalBytes
+        : API_READER_MODEL_IMAGE_GATEWAY_TOTAL_BYTES;
+    const sumBytes = items => items.reduce((acc, item) => acc + (Number(item?.modelPayloadBytes) || 0), 0);
+    let totalBytes = sumBytes(list);
+    if (list.length === 0 || totalBytes <= maxTotalBytes) {
+        return list;
+    }
+    const result = [...list];
+    const fairShareBytes = Math.max(48 * 1024, Math.floor(maxTotalBytes / result.length));
+    const orderedIndexes = result
+        .map((item, idx) => ({ idx, bytes: Number(item?.modelPayloadBytes) || 0 }))
+        .sort((a, b) => b.bytes - a.bytes)
+        .map(entry => entry.idx);
+
+    for (const idx of orderedIndexes) {
+        if (totalBytes <= maxTotalBytes) break;
+        const current = result[idx];
+        const currentBytes = Number(current?.modelPayloadBytes) || 0;
+        if (currentBytes <= fairShareBytes) continue;
+        const updated = await reencodeReaderModelImageForTargetBytes(current, fairShareBytes);
+        result[idx] = updated;
+        totalBytes = sumBytes(result);
+    }
+
+    if (totalBytes > maxTotalBytes) {
+        const ratio = (maxTotalBytes / totalBytes) * 0.92;
+        for (const idx of orderedIndexes) {
+            if (totalBytes <= maxTotalBytes) break;
+            const current = result[idx];
+            const currentBytes = Number(current?.modelPayloadBytes) || 0;
+            const target = Math.max(32 * 1024, Math.floor(currentBytes * ratio));
+            if (currentBytes <= target) continue;
+            const updated = await reencodeReaderModelImageForTargetBytes(current, target);
+            result[idx] = updated;
+            totalBytes = sumBytes(result);
+        }
+    }
+
+    return result;
+}
+
 function selectReaderModelImagesWithinBudget(images) {
     const ready = []; const rejected = []; let totalBytes = 0; let totalPixels = 0;
     for (const image of images) {
@@ -1019,6 +1120,7 @@ module.exports = {
     API_READER_MODEL_IMAGE_SOURCE_MAX_PIXELS,
     API_READER_MODEL_IMAGE_MAX_BYTES,
     API_READER_MODEL_IMAGE_TOTAL_BYTES,
+    API_READER_MODEL_IMAGE_GATEWAY_TOTAL_BYTES,
     API_READER_MODEL_IMAGE_TOTAL_PIXELS,
     API_READER_MODEL_IMAGE_TRANSFORM,
     ALLOWED_API_READER_MODEL_IMAGE_TRANSFORMS,
@@ -1055,6 +1157,7 @@ module.exports = {
     isCorruptedMultimodalError,
     modelImageEvidence,
     preflightReaderModelImages,
+    compactReaderModelImagesForTotalBudget,
     selectReaderModelImagesWithinBudget,
     providerImageExclusion,
     normalizeProviderImageExclusions,

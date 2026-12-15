@@ -546,6 +546,35 @@ class PublicationSourceDisplayTests(unittest.TestCase):
         with self.assertRaises(blog.PublishDataValidationError):
             blog._project_artifact_table_cell_tex_display(article, tampered)
 
+    def test_leading_zero_pt_spacer_cell_prefix_projection_and_guards(self):
+        for raw, expected in [
+            ('[0pt][0pt] Duration', 'Duration'),
+            ('[0pt][0pt] Dysarthria', 'Dysarthria'),
+            ('  [0pt][0pt]\tSection A', 'Section A'),
+        ]:
+            projected = blog.blog_formula_tex_display.project_reader_cell_tex_display(raw)
+            self.assertEqual(projected, expected, f'failed for {raw!r}')
+            self.assertEqual(
+                blog.blog_formula_tex_display.project_reader_cell_tex_display(projected),
+                projected,
+                f'not idempotent for {raw!r}',
+            )
+        for untouched in [
+            '[0pt][0pt]',
+            '[0pt][0pt] [0pt][0pt] Duration',
+            'foo [0pt][0pt] bar',
+            '[1pt][1pt] Duration',
+        ]:
+            self.assertEqual(
+                blog.blog_formula_tex_display.project_reader_cell_tex_display(untouched),
+                untouched,
+                f'must remain untouched: {untouched!r}',
+            )
+        self.assertEqual(
+            blog.blog_formula_tex_display.project_reader_cell_tex_display('[0pt][0pt] ()'),
+            '[0pt][0pt]',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

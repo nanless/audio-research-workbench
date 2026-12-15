@@ -2517,6 +2517,36 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
     return attachReadmeLinkedIfRequested(baseResult);
 }
 
+const MAX_HF_TREE_SUBDIR_PROBES = 3;
+const HF_TREE_SUBDIR_PRIORITY_LIST = Object.freeze([
+    'data', 'dataset', 'datasets', 'parquet', 'audio', 'wav', 'speech', 'music',
+    'splits', 'train', 'test', 'eval', 'validation', 'shards', 'files', 'media',
+    'weights', 'checkpoints', 'checkpoint', 'model', 'models', 'src', 'code'
+]);
+const HF_TREE_SUBDIR_PRIORITY_RANK = new Map(
+    HF_TREE_SUBDIR_PRIORITY_LIST.map((name, idx) => [name, idx])
+);
+const HF_TREE_SUBDIR_SKIP_NAMES = new Set([
+    '.git', '.github', '.vscode', '__pycache__', 'node_modules'
+]);
+
+function isHuggingFaceResponseTooLarge(res) {
+    return res?.errorCode === 'RESPONSE_TOO_LARGE'
+        || /response body\b.*exceeds limit/i.test(String(res?.error || ''));
+}
+
+function rankHuggingFaceTreeSubdirs(dirNames) {
+    return [...new Set(dirNames)]
+        .filter(name => isSafeRepoPathSegment(name) && !HF_TREE_SUBDIR_SKIP_NAMES.has(name.toLowerCase()))
+        .sort((a, b) => {
+            const ra = HF_TREE_SUBDIR_PRIORITY_RANK.has(a.toLowerCase())
+                ? HF_TREE_SUBDIR_PRIORITY_RANK.get(a.toLowerCase()) : 999;
+            const rb = HF_TREE_SUBDIR_PRIORITY_RANK.has(b.toLowerCase())
+                ? HF_TREE_SUBDIR_PRIORITY_RANK.get(b.toLowerCase()) : 999;
+            return ra - rb || a.localeCompare(b);
+        });
+}
+
 async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
     const parsed = parseValidHuggingFaceResourceUrl(hfUrl);
     if (!parsed) {
@@ -2531,11 +2561,18 @@ async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
             error: 'invalid_huggingface_resource_url'
         };
     }
-    const res = await fetchHostLockedJsonApi(parsed.apiUrl, {
+    const hfFetchConfig = {
         allowedHosts: new Set(['huggingface.co', 'www.huggingface.co']),
         allowedPathPrefixes: [parsed.allowedPathPrefix],
         maxBytes: HF_METADATA_PROBE_MAX_BYTES
-    }, options);
+    };
+    let res = await fetchHostLockedJsonApi(parsed.apiUrl, hfFetchConfig, options);
+    let usedLightweightFallback = false;
+    if (!res.ok && isHuggingFaceResponseTooLarge(res)) {
+        const lightweightUrl = `${parsed.apiUrl}?expand[]=gated&expand[]=private&expand[]=disabled&expand[]=tags&expand[]=cardData`;
+        res = await fetchHostLockedJsonApi(lightweightUrl, hfFetchConfig, options);
+        usedLightweightFallback = true;
+    }
     if (!res.ok) {
         return {
             platform: 'huggingface',
@@ -2551,6 +2588,18 @@ async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
     }
 
     const json = res.json && typeof res.json === 'object' ? res.json : {};
+    if (json.disabled === true) {
+        return {
+            platform: 'huggingface',
+            resourceKind: parsed.kind,
+            url: parsed.canonicalUrl,
+            canonicalUrl: parsed.canonicalUrl,
+            repoId: parsed.repoId,
+            ok: false,
+            status: res.status ?? null,
+            error: 'huggingface_repo_disabled'
+        };
+    }
     let gated = false;
     let gatedMode = '';
     if (typeof json.gated === 'string') {
@@ -2590,10 +2639,74 @@ async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
         }
     }
 
-    const siblingFiles = Array.isArray(json.siblings)
-        ? json.siblings.map(item => String(item?.rfilename || '')).filter(Boolean)
-        : [];
-    const signals = collectArtifactFileSignals(siblingFiles);
+    let signals;
+    let fileListingStatus = '';
+    let treeTruncated = false;
+    if (!usedLightweightFallback) {
+        const siblingFiles = Array.isArray(json.siblings)
+            ? json.siblings.map(item => String(item?.rfilename || '')).filter(Boolean)
+            : [];
+        signals = collectArtifactFileSignals(siblingFiles);
+    } else if (gated || privateRepo) {
+        signals = collectArtifactFileSignals([]);
+    } else {
+        const treeRes = await fetchHostLockedJsonApi(
+            `${parsed.apiUrl}/tree/main?recursive=false`,
+            hfFetchConfig,
+            options
+        );
+        if (treeRes.ok && Array.isArray(treeRes.json)) {
+            const filePathSet = new Set();
+            const topDirs = [];
+            for (const entry of treeRes.json) {
+                if (!entry || typeof entry !== 'object') continue;
+                const entryPath = String(entry.path || '').trim();
+                if (!entryPath) continue;
+                if (entry.type === 'file') {
+                    filePathSet.add(entryPath);
+                } else if (entry.type === 'directory' && !entryPath.includes('/')) {
+                    topDirs.push(entryPath);
+                }
+            }
+            signals = collectArtifactFileSignals([...filePathSet]);
+            const hasTargetSignal = current => (
+                parsed.kind === 'dataset' ? current.hasDatasetFiles : current.hasWeightFiles
+            );
+            const rankedDirs = rankHuggingFaceTreeSubdirs(topDirs);
+            let probedDirs = 0;
+            let subdirProbeFailed = false;
+            if (!hasTargetSignal(signals) && rankedDirs.length > 0) {
+                for (const dir of rankedDirs.slice(0, MAX_HF_TREE_SUBDIR_PROBES)) {
+                    probedDirs += 1;
+                    const subRes = await fetchHostLockedJsonApi(
+                        `${parsed.apiUrl}/tree/main/${encodeURIComponent(dir)}?recursive=false`,
+                        hfFetchConfig,
+                        options
+                    );
+                    if (!subRes.ok || !Array.isArray(subRes.json)) {
+                        subdirProbeFailed = true;
+                        continue;
+                    }
+                    for (const entry of subRes.json) {
+                        if (entry && typeof entry === 'object' && entry.type === 'file') {
+                            const entryPath = String(entry.path || '').trim();
+                            if (entryPath) filePathSet.add(entryPath);
+                        }
+                    }
+                    signals = collectArtifactFileSignals([...filePathSet]);
+                    if (hasTargetSignal(signals)) break;
+                }
+            }
+            if (!hasTargetSignal(signals) && (subdirProbeFailed || probedDirs < topDirs.length)) {
+                fileListingStatus = 'partial';
+                treeTruncated = true;
+            }
+        } else {
+            signals = collectArtifactFileSignals([]);
+            fileListingStatus = 'partial';
+            treeTruncated = true;
+        }
+    }
 
     return {
         platform: 'huggingface',
@@ -2612,7 +2725,10 @@ async function probeHuggingFaceResourceMetadata(hfUrl, options = {}) {
         weightExtensions: signals.weightExtensions,
         hasCodeFiles: signals.hasCodeFiles,
         hasDatasetFiles: signals.hasDatasetFiles,
-        fileCount: signals.fileCount
+        fileCount: signals.fileCount,
+        ...(usedLightweightFallback ? { metadataFallback: 'expand_lightweight' } : {}),
+        ...(fileListingStatus ? { fileListingStatus } : {}),
+        ...(treeTruncated ? { treeTruncated: true } : {})
     };
 }
 

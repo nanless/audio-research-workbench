@@ -177,7 +177,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 path: '/implementationSpecs', text: specText, kind: specKey === 'openSourceArtifacts' ? 'reproduction' : 'implementation_spec'
             })) : [])
     ];
-    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|(?:为|是|属于)(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:开源|公开|开放)(?:项目|资源|仓库)?|开源地址|公开仓库|\b(?:public|open[- ]source(?:d)?)\b|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
+    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|(?:为|是|属于)(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|开源地址|公开仓库|\b(?:public|open[- ]source(?:d)?)\b|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
     const directDenialPrefix = /(?:(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:再|另行|据此|据此直接)?(?:声称|表示|说明|证明|确认|写|默认|意味着|代表|认为|断言|等同于|视为|当作)[^。！？!?；;，,]{0,36}|(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:把|将)[^。！？!?；;，,]{0,36}(?:等同于|视为|当作)[^。！？!?；;，,]{0,16}|(?:不含|未含|不包含|没有包含|不包括)[^。！？!?；;，,]{0,24}|(?:没有|尚无|并无|不存在)(?:任何)?(?:该|此|对应)?(?:代码|模型|模型权重|权重|检查点|数据集|语料|演示|复现材料|资源)(?:类型)?(?:的)?|(?:没有|尚无|并无|不存在)(?:公开|开源|开放|当前可用|公开可用)$|(?:没有|未曾|尚未)(?:发现|找到|看到|确认|证明|表明|显示|提供|给出)[^。！？!?；;，,]{0,24}|(?:未|尚未|未能|无法)(?:确认|核实|验证|认定)为[^。！？!?；;，,]{0,20}|(?:未|尚未|未能|无法)(?:完成|核验|验证|确认|核实)(?:其|该|当前|本次|链接|地址|是否){0,4}|(?:未|尚未|并未|没有|无)[^。！？!?；;，,]{0,24}(?:记为|标为|列为|判为)[^。！？!?；;，,]{0,16}|(?:未|尚未|并未|没有|无|并非|不是|不(?!但|仅|只)|not\s*))$/i;
     const conditionalPrefix = /(?:是否|能否|若|如果|假设)[^。！？!?；;，,]{0,36}$/i;
     // “手稿本身不构成已发布数据集”“该链接不等于可用资源”是在否定发布/可用
@@ -338,7 +338,8 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         if (retractionFollowup.test(afterScope) || tailHasUnsafeFollowup(rawAfterScope)) return false;
         const contrastedProperties = [
             /(?:源代码|代码仓库|代码)[^。！？!?；;]{0,20}(?:开源|公开|可用|可运行|可访问)/,
-            /(?:模型)?权重[^。！？!?；;]{0,20}(?:可下载|下载|可获取|获取|公开|开放|可用)/,
+            /(?:链接|地址|页面|网址)[^。！？!?；;]{0,12}(?:可达|可访问|可用)/,
+            /(?:模型)?权重[^。！？!?；;]{0,20}(?:可下载|下载|可获取|获取|开源|公开|开放|可用)/,
             /(?:端到端|系统)[^。！？!?；;]{0,20}(?:可(?:一键|端到端)?运行|能运行|可复现)/
         ].filter(pattern => pattern.test(scope));
         return contrastedProperties.length >= 2
@@ -1637,6 +1638,41 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
                 return true;
             }
+            // (e) 第三方榜单/排行榜上被评测的可下载权重系统集合（如“在 Podonos 榜单上 11 个可下载权重系统中…”），
+            // 描述的是榜单中的外部对比系统，而非本文自身模型权重已开源；拒绝第一方归属与已完成发布断言。
+            const leaderboardSystems = /(?:在\s*[^。！？!?；;，,]{1,40}(?:榜单|排行榜|评测榜|基准榜)(?:上|中))\s*(?:的)?\d+\s*(?:个|款|套|种)(?:可下载权重|开放权重|公开权重|开源)(?:开源)?(?:系统|模型)(?:中|里)?/gu;
+            for (const span of value.matchAll(leaderboardSystems)) {
+                if (!contains(span) || !safeRecoverySpan(span)) continue;
+                const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
+                return true;
+            }
+            // (f) 表格/图例中的单字母类型编码说明（如“类型中…O 为可下载权重开源模型”），
+            // 仅豁免该闭合编码定义片段，不覆盖句中其他位置的第一方发布断言。
+            const legendCodeDef = /(?<context>(?:类型|类别|分类|符号|缩写|图例|标签)(?:中|里|栏中)?[^。！？!?；;]{0,80}?)(?<def>[A-Z]\s*(?:为|代表|表示|指(?:代)?)(?:可下载权重|开放权重|公开权重)(?:开源)?(?:系统|模型))(?=[，,。！？!?；;]|$)/gu;
+            for (const span of value.matchAll(legendCodeDef)) {
+                const defText = span.groups?.def || '';
+                const defStart = span.index + (span.groups?.context?.length || 0);
+                const defEnd = defStart + defText.length;
+                if (matchIndex < defStart || matchEnd > defEnd || !safeRecoverySpan({ index: defStart, 0: defText })) continue;
+                const clauseBefore = value.slice(0, defStart).split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(clauseBefore + defText)) continue;
+                return true;
+            }
+            // (g) 推理设置中“沿用各模型已发布采样器与步数”里的“已发布”修饰的是采样器/步数等超参数配置，
+            // 而非声称本文模型权重已公开发布；仅豁免该闭合配置短语。
+            const publishedInferenceConfig = /(?:沿用|采用|复用|保持|遵循|使用)(?:各|已有|既有|原|上游|基础)?模型(?:的)?已发布(?:的)?(?:采样器|步数|采样步数|超参数|推理配置|配置|调度|设置|参数设置)(?:与(?:采样器|步数|采样步数|超参数|推理配置|配置|调度|设置|参数设置))?/gu;
+            for (const span of value.matchAll(publishedInferenceConfig)) {
+                if (!contains(span) || !safe(span)) continue;
+                const beforeAll = value.slice(0, span.index);
+                const quotedSpan = [['“', '”'], ['‘', '’'], ['「', '」']].some(([open, close]) =>
+                    beforeAll.lastIndexOf(open) > beforeAll.lastIndexOf(close))
+                    || ['"', "'", '`'].some(quote => beforeAll.split(quote).length % 2 === 0);
+                if (quotedSpan) continue;
+                const before = beforeAll.split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|权重|检查点|开源|可下载)/u.test(before + span[0])) continue;
+                return true;
+            }
         }
         return false;
     };
@@ -1727,10 +1763,10 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们)[^。！？!?；;，,]{0,20}(?:已(?:经)?|现已|公开|开源)?(?:发布|开源|公开|提供)(?:了)?(?:的)?权重/u.test(segment)) {
                     return false;
                 }
-                const mathWeightPrefix = /(?:加权|最优|最佳|目标|损失|注意力|滤波(?:器)?|门控|融合|插值|正则(?:化)?|惩罚|采样|重采样|重加权|自适应|动态|静态|固定|均值|均方误差|方差匹配|引导|分类器自由引导|CFG|空间|时间|频域|频带|通道|帧级|词级|分支|路径|先验|后验|重要性|归一化|softmax|线性|非线性|标量|系数)的?权重/i;
+                const mathWeightPrefix = /(?:加权|最优|最佳|平均|目标|损失|注意力|滤波(?:器)?|门控|融合|插值|正则(?:化)?|惩罚|采样|重采样|重加权|自适应|动态|静态|固定|均值|均方误差|方差匹配|引导|分类器自由引导|CFG|空间|时间|频域|频带|通道|帧级|词级|分支|路径|先验|后验|重要性|归一化|softmax|线性|非线性|标量|系数)的?权重/i;
                 const mathWeightSuffix = /权重(?:求和|之和|加权|系数|向量|矩阵|分布|曲线|数值|取值|大小|比例|占比|分配|归一化|衰减|更新|项|因子|值|从\s*[-+]?\d|(?:远)?(?:大于|小于|高于|低于|等于|接近|超过)\s*[-+]?\d)/u;
                 if (mathWeightPrefix.test(segment) || mathWeightSuffix.test(segment)) return true;
-                const scalarGuidanceAnchor = /(?:均方误差最优权重|最优权重|方差匹配权重|引导权重|损失权重|注意力权重|滤波权重|权重数值|权重取值|权重曲线|权重分布|权重求和|权重从\s*[-+]?\d|闭式(?:二次)?方程|加权求和|不引导情形|无引导情形|推离均值|补回(?:缺失的)?方差|对数纵轴展示[^。！？!?；;]{0,24}误差)/u;
+                const scalarGuidanceAnchor = /(?:均方误差最优权重|最优权重|方差匹配权重|引导权重|区间引导|TV-CFG|线性调度|逐噪声调度|平均权重\s*[+-]?\d|损失权重|注意力权重|滤波权重|权重数值|权重取值|权重曲线|权重分布|权重求和|权重从\s*[-+]?\d|闭式(?:二次)?方程|加权求和|不引导情形|无引导情形|推离均值|补回(?:缺失的)?方差|对数纵轴展示[^。！？!?；;]{0,24}误差)/u;
                 return /已发布权重/u.test(segment) && scalarGuidanceAnchor.test(value);
             };
             let associatedTypes = coordinatedResourceTypes(
