@@ -970,6 +970,166 @@ function createBaselineBlobReader(blogRepo, head, targetPaths, dependencies = {}
     return relative => (blobs.has(relative) ? blobs.get(relative) : null);
 }
 
+// 同一页面更新时，旧论文页和四份附件构成一组。只允许由原页逐字声明的附件
+// 被同一论文的新页替换。页面哈希来自冻结投影，旧附件字节重新从 Git 基线读取。
+const DAILY_ATTACHMENTS = ['citation.bib', 'citation.json', 'citation.ris', 'rethink-context.json'];
+const DAILY_ASSET_ROOT = /^static\/client\/papers\/(\d{4}-\d{2}-\d{2})\/(\d{4})-(\d{4,5})$/;
+function readPageHeader(bytes, relative, scanOnly = false) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+    if (!match) return null;
+    // 早期文章可能没有工作台字段，且元数据并不兼容当前 YAML 解析器。
+    // 仅在页头既无附件键、也无可编码该键的 YAML 转义时省略解析。
+    if (scanOnly && !/paper_digest_sidecars|\\(?:x[\da-f]{2}|u[\da-f]{4}|U[\da-f]{8})/i.test(match[1])) return null;
+    try { return YAML.parse(match[1], { uniqueKeys: true, maxAliasCount: 0 }); }
+    catch { fail('无法核验客户端附件所属页面的元数据：' + relative); }
+}
+function checkDailyAttachmentIdentity(name, bytes, id, resolved, abs, pdf) {
+    const reject = () => fail('引用附件与所属论文身份不匹配：' + name);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (name.endsWith('.json')) {
+        if (!text.trimStart().startsWith('{')) reject();
+        const record = publicationFiles.strictJson(bytes, name);
+        if (record.arxivId !== id || (record.arxivVersionedId ?? id) !== resolved
+            || record.absUrl !== abs || record.pdfUrl !== pdf
+            || (name === 'citation.json' && record.id !== resolved)) reject();
+        return;
+    }
+    function field(pattern, expected) {
+        const matches = [...text.matchAll(pattern)];
+        if (matches.length !== 1 || matches[0][1] !== expected) reject();
+    }
+    if (name === 'citation.bib') {
+        field(/^\s*eprint\s*=\s*\{([^}]+)\}/gmi, resolved);
+        field(/^\s*url\s*=\s*\{([^}]+)\}/gmi, abs);
+    } else {
+        field(/^ID  - (\S+)/gm, resolved);
+        field(/^UR  - (\S+)/gm, abs);
+        field(/^L1  - (\S+)/gm, pdf);
+    }
+}
+function checkDailyOwner({ root, page, files, getBytes, prior }) {
+    const [, date, ym, seq] = DAILY_ASSET_ROOT.exec(root);
+    const id = ym + '.' + seq;
+    const checkedBytes = record => {
+        const bytes = getBytes(record);
+        if (!bytes || sha256(bytes) !== (prior ? record.baselineSha256 : record.sha256)) {
+            fail('客户端附件或所属页面字节与清单不一致：' + record.path);
+        }
+        return bytes;
+    };
+    const header = readPageHeader(checkedBytes(page), page.path);
+    const version = header?.paper_digest_arxiv_version;
+    const resolved = version == null ? id : id + 'v' + version;
+    const abs = 'https://arxiv.org/abs/' + resolved;
+    const pdf = 'https://arxiv.org/pdf/' + resolved + '.pdf';
+    if (!header || header.paper_digest_pipeline_owned !== true || header.paper_digest_page_type !== 'paper'
+        || header.draft !== false || header.date !== date || header.paper_digest_arxiv_id !== id
+        || (version != null && (!Number.isSafeInteger(version) || version < 1))
+        || (header.paper_digest_arxiv_versioned_id ?? id) !== resolved
+        || header.paper_digest_arxiv_abs_url !== abs || header.paper_digest_arxiv_pdf_url !== pdf) {
+        fail('客户端附件必须属于同一日期、同一 arXiv ID 的正式论文页：' + page.path);
+    }
+    exact(header.paper_digest_sidecars, DAILY_ATTACHMENTS, '论文页的客户端附件');
+    for (const name of DAILY_ATTACHMENTS) {
+        const file = files.get(root + '/' + name);
+        const bytes = checkedBytes(file);
+        const ref = header.paper_digest_sidecars[name];
+        const url = file.path.slice('static'.length);
+        if (ref?.sha256 !== sha256(bytes) || !['/audio-research-portal', '/audio-paper-digest-blog']
+            .some(prefix => ref.url === prefix + url)) fail('论文页附件路径或摘要不一致：' + file.path);
+        checkDailyAttachmentIdentity(name, bytes, id, resolved, abs, pdf);
+    }
+}
+
+// 在完整基线内查找其他声明者，覆盖本批以外的文章和新增的页面。
+// 按块读 Git 原始字节，不拼接工作区路径，不在内存中留存整站。
+function checkSharedAttachmentOwners(blogRepo, head, owners, stagedPages, readSource) {
+    function check(relative, bytes) {
+        const refs = readPageHeader(bytes, relative, true)?.paper_digest_sidecars;
+        for (const ref of Object.values(refs || {})) {
+            if (typeof ref?.url !== 'string') continue;
+            let pathname;
+            try { pathname = decodeURIComponent(new URL(ref.url, 'https://example.invalid').pathname); }
+            catch { fail('无法核验客户端附件路径：' + relative); }
+            pathname = pathname.toLowerCase();
+            const offset = pathname.indexOf('/client/papers/');
+            if (offset === -1) continue;
+            const target = 'static' + path.posix.normalize(pathname.slice(offset));
+            const owner = owners.get(path.posix.dirname(target));
+            if (owner && owner !== relative) fail('客户端附件路径由多页共用：' + relative);
+        }
+    }
+    const paths = [];
+    for (const [relative, entry] of readGitTreeModes(blogRepo, head)) {
+        if (!relative.startsWith('content/posts/') || !relative.toLowerCase().endsWith('.md')) continue;
+        if (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) fail('论文页不是普通文件：' + relative);
+        paths.push(relative);
+    }
+    for (let start = 0; start < paths.length; start += 256) {
+        const batch = paths.slice(start, start + 256);
+        const blobs = readGitBlobsBatch(blogRepo, head, batch);
+        for (const relative of batch) check(relative, blobs.get(relative));
+    }
+    for (const page of stagedPages) check(page.path, readSource(page));
+}
+function verifyReplacedAttachments({ records, gitBlob, blogRepo, head, readSource }) {
+    const roots = new Set();
+    for (const record of records) {
+        if (record.operation !== 'replace' || record.source?.kind !== 'direct-page-asset') continue;
+        const root = path.posix.dirname(record.path);
+        if (!DAILY_ASSET_ROOT.test(root) || !DAILY_ATTACHMENTS.includes(path.posix.basename(record.path))) {
+            fail('未纳入原基线的资源文件已存在，且内容不同：' + record.path);
+        }
+        roots.add(root);
+    }
+    if (!roots.size) return;
+    const files = new Map(records.map(r => [r.path, r]));
+    const pages = records.filter(r => r.path.startsWith('content/posts/') && r.path.endsWith('.md'));
+    const owners = new Map();
+    for (const root of roots) {
+        const [, date, ym, seq] = DAILY_ASSET_ROOT.exec(root);
+        const paperId = 'arxiv:' + ym + '.' + seq;
+        const candidates = pages.filter(r => path.posix.dirname(r.path) === 'content/posts'
+            && r.path.startsWith('content/posts/' + date + '-') && r.path.endsWith('-' + ym + '-' + seq + '.md'));
+        const page = candidates[0];
+        if (candidates.length !== 1 || page.source?.kind !== 'direct-page-staging'
+            || page.producers?.length !== 1 || page.producers[0].kind !== 'direct-page-staging'
+            || page.producers[0].paperId !== paperId || !SHA_RE.test(page.baselineSha256 || '')) {
+            fail('已有客户端附件没有唯一的选中论文页：' + root);
+        }
+        for (const name of DAILY_ATTACHMENTS) {
+            const file = files.get(root + '/' + name);
+            if (file?.source?.kind !== 'direct-page-asset' || file.source.path !== file.path
+                || !SHA_RE.test(file.baselineSha256 || '') || file.source.directory !== page.source.directory
+                || stableHash(file.producers) !== stableHash(page.producers)) {
+                fail('客户端附件缺失、共用或与论文页的暂存来源不符：' + root);
+            }
+        }
+        owners.set(root, page.path);
+        checkDailyOwner({ root, page, files, getBytes: r => gitBlob(r.path), prior: true });
+        checkDailyOwner({ root, page, files, getBytes: readSource, prior: false });
+    }
+    checkSharedAttachmentOwners(blogRepo, head, owners, pages, readSource);
+}
+
+function recordsAgainstBaseline({ authority, blogRepo, head, gitBlob, dependencies }) {
+    const { artifacts } = authority;
+    const records = [];
+    for (const artifact of artifacts) {
+        const baseline = gitBlob(artifact.path); const baselineSha256 = baseline === null ? null : sha256(baseline);
+        const workingSha256 = (dependencies.worktreeSha || worktreeSha)(blogRepo, artifact.path);
+        if (workingSha256 !== baselineSha256) fail(`工作区文件与 baseHead 中的内容不同：${artifact.path}`);
+        if (artifact.baselineSha256 !== null && baselineSha256 !== artifact.baselineSha256) fail(`文件与已保存的基线内容不同：${artifact.path}`);
+        if (artifact.baselineSha256 === null && baselineSha256 !== null && baselineSha256 !== artifact.sha256
+            && artifact.source?.kind !== 'direct-page-asset') fail(`未纳入原基线的资源文件已存在，且内容不同：${artifact.path}`);
+        records.push({ ...clone(artifact), baselineSha256,
+            operation: baselineSha256 === null ? 'create' : baselineSha256 === artifact.sha256 ? 'unchanged' : 'replace' });
+    }
+    const source = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
+    verifyReplacedAttachments({ records, gitBlob, blogRepo, head, readSource: r => source(r, authority.roots) });
+    return records;
+}
 function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'origin', createdAt = new Date().toISOString() } = {}, dependencies = {}) {
     if (!UUID_RE.test(String(publicationId || '')) || !iso(createdAt)) fail('发布 ID 或创建时间无效');
     const authority = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
@@ -981,16 +1141,7 @@ function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'or
         [...authority.artifacts.map(item => item.path), ...authority.retainedPages.map(item => item.path)],
         dependencies
     );
-    const records = [];
-    for (const artifact of authority.artifacts) {
-        const baseline = gitBlob(artifact.path); const baselineSha256 = baseline === null ? null : sha256(baseline);
-        const workingSha256 = (dependencies.worktreeSha || worktreeSha)(blogRepo, artifact.path);
-        if (workingSha256 !== baselineSha256) fail(`工作区文件与 baseHead 中的内容不同：${artifact.path}`);
-        if (artifact.baselineSha256 !== null && baselineSha256 !== artifact.baselineSha256) fail(`文件与已保存的基线内容不同：${artifact.path}`);
-        if (artifact.baselineSha256 === null && baselineSha256 !== null && baselineSha256 !== artifact.sha256) fail(`未纳入原基线的资源文件已存在，且内容不同：${artifact.path}`);
-        records.push({ ...clone(artifact), baselineSha256,
-            operation: baselineSha256 === null ? 'create' : baselineSha256 === artifact.sha256 ? 'unchanged' : 'replace' });
-    }
+    const records = recordsAgainstBaseline({ authority, blogRepo, head: opening.head, gitBlob, dependencies });
     for (const retained of authority.retainedPages) {
         const baseline = gitBlob(retained.path);
         if (baseline === null || sha256(baseline) !== retained.previousContentSha256
@@ -1253,6 +1404,9 @@ function replan({ outputRoot, publicationId, newPublicationId = null, blogRepo,
             fail(`基线刷新核验失败：工作区文件与新 baseHead 不一致：${record.path}`);
         }
     }
+    const source = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
+    verifyReplacedAttachments({ records: oldPlan.files, gitBlob, blogRepo, head: newHead,
+        readSource: r => source(r, oldPlan.roots) });
     for (const retained of oldPlan.retainedPages) {
         const blob = gitBlob(retained.path);
         const currentBaseSha = blob === null ? null : sha256(blob);
@@ -1366,10 +1520,14 @@ function replan({ outputRoot, publicationId, newPublicationId = null, blogRepo,
         rebaseReceiptPath: receiptPath
     };
 }
-function assertAuthorityCurrent(loadedPlan, authorityOptions, dependencies = {}) {
+function assertAuthorityCurrent(loadedPlan, authorityOptions, blogRepo, dependencies = {}) {
     const current = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
-    if (stableHash(current.proof) !== stableHash(loadedPlan.plan.authorityProof)
-        || stableHash(current.artifacts) !== stableHash(loadedPlan.plan.files.map(({ operation, ...record }) => record))) {
+    const plan = loadedPlan.plan;
+    if (stableHash(current.proof) !== stableHash(plan.authorityProof)) fail('各生成来源的证明与已保存的发布计划不同');
+    const head = plan.blogBaseline.head;
+    const gitBlob = createBaselineBlobReader(blogRepo, head, current.artifacts.map(r => r.path), dependencies);
+    const rebuilt = recordsAgainstBaseline({ authority: current, blogRepo, head, gitBlob, dependencies });
+    if (stableHash(rebuilt) !== stableHash(plan.files)) {
         fail('各生成来源的证明与已保存的发布计划不同');
     }
     return current;
@@ -1465,7 +1623,7 @@ function deriveGenerationReviewMetadata(record, bytes = null, reviewContext = nu
     };
 }
 function generate({ outputRoot, publicationId, authorityOptions, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
-    const loaded = loadPlan({ outputRoot, publicationId }); const authority = assertAuthorityCurrent(loaded, authorityOptions, dependencies);
+    const loaded = loadPlan({ outputRoot, publicationId }); const authority = assertAuthorityCurrent(loaded, authorityOptions, blogRepo, dependencies);
     const state = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '开始生成时的博客状态');
     const sourceBytesReader = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
     validatePublishedTagCatalogs(blogRepo, authority.artifacts,
