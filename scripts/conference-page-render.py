@@ -4914,6 +4914,33 @@ def merge_pdf_wrapped_table_hyphens(article):
     return ''.join(out)
 
 
+def _project_reader_display(article, plan, publisher, packet, capabilities, paper, assignment, stage):
+    wrapped = []
+    if 'pdfTableHeaderInput' in packet:
+        from conference_pdf_table_header_display import project_article_headers
+        if capabilities != PDF_VISUAL_TABLES:
+            raise ValueError('合并的 PDF 表头仅可按真实 PDF 表格来源重建。')
+        evidence = packet['pdfTableHeaderInput']
+        raw = authenticated_table_pdf(evidence, paper, assignment, stage, packet.get('sourceText'))
+        headers = [record for record in evidence['tables'] if record.get('wrappedRows') is not True]
+        wrapped = [record for record in evidence['tables'] if record.get('wrappedRows') is True]
+        if headers:
+            article = project_article_headers(article, plan, raw, headers, publisher.extract_markdown_tables)
+    article = publisher._apply_reader_display_fixes(
+        publisher._add_reader_term_heading_spaces(article, plan)
+    )
+    article = publisher._normalize_api_reader_display_artifacts(article)
+    article = publisher._project_bound_source_cell_math_display(article, plan)
+    article = publisher._project_artifact_table_cell_tex_display(article, plan)
+    if r'G.711 μ\mu-law' in article:
+        article = publisher._project_source_quoted_codec_display(article, paper)
+    # 原坐标上的公式投影全部完成后才合并跨行单元格。若目标表已有任何改动，
+    # project_article_headers 会依据原稿表格 SHA 拒绝，不用新坐标猜测原格内容。
+    if wrapped:
+        article = project_article_headers(article, plan, raw, wrapped, publisher.extract_markdown_tables)
+    return article
+
+
 def render_packet(packet):
     if 'aggregatePresentationBatch' in packet:
         if set(packet) != {'aggregatePresentationBatch'}:
@@ -4960,21 +4987,7 @@ def render_packet(packet):
     stage = ((manifest or {}).get('stages') or {}).get('apiReaderArticle') or {}
     plan, article, authors, resources = validate_reader_source_records(paper, manifest, stage, capabilities)
     publisher = load_publish_to_blog()
-    if 'pdfTableHeaderInput' in packet:
-        from conference_pdf_table_header_display import project_article_headers
-        if capabilities != PDF_VISUAL_TABLES:
-            raise ValueError('合并的 PDF 表头仅可按真实 PDF 表格来源重建。')
-        evidence = packet['pdfTableHeaderInput']
-        raw = authenticated_table_pdf(evidence, paper, assignment, stage, packet.get('sourceText'))
-        article = project_article_headers(article, plan, raw, evidence['tables'], publisher.extract_markdown_tables)
-    article = publisher._apply_reader_display_fixes(
-        publisher._add_reader_term_heading_spaces(article, plan)
-    )
-    article = publisher._normalize_api_reader_display_artifacts(article)
-    article = publisher._project_bound_source_cell_math_display(article, plan)
-    article = publisher._project_artifact_table_cell_tex_display(article, plan)
-    if r'G.711 μ\mu-law' in article:
-        article = publisher._project_source_quoted_codec_display(article, paper)
+    article = _project_reader_display(article, plan, publisher, packet, capabilities, paper, assignment, stage)
     article = normalize_repeated_bold_prefixes(article)
     article = merge_pdf_wrapped_table_hyphens(article)
     article = normalize_conference_inline_math(article)
