@@ -22,7 +22,9 @@ const transportChanges = new Map([
         '27b85b0691fb1e12428ac0ae33c288d0f6d6e43d7a4ade42415515637a584f6a']],
     [pdfWorkerPath, ['0ed8b2df8869d62e05b97c14ef7fc4a49436898378556428de4292e2cd387da3',
         'b3d42c339796790212d5b64750e93962927ee4c1a417a5c399be8af497c0de23',
-        'ed56fdfc5d17ef8460e9597d380fa0a1c2c4baed3dc8d2e07dde1f536e1009cb']]
+        'ed56fdfc5d17ef8460e9597d380fa0a1c2c4baed3dc8d2e07dde1f536e1009cb',
+        // 1132433f 只改已保存 PDF 的来源目录和代次。此处只重放 DOM，不执行该 Python 文件。
+        'c2a27cc32b599d46126aa68fb4337e9c6635f86c0d09c857c705fc941d5a8f9e']]
 ]);
 const pdfBuiltins = new Set(['node:fs', 'node:path', 'node:crypto', 'node:child_process', 'node:async_hooks', 'node:util']);
 class UnsupportedHistoricalDependencyError extends Error {}

@@ -163,6 +163,29 @@ test('当前analysis-contract可独立变化，但PDF依赖当前字节漂移仍
     assert.throws(()=>replay.assertUnchanged(),/dependency changed/);
     assert.throws(()=>historical.assertHistoricalNormalizerProof(replay.proof),/dependency bytes changed/);
 });
+test('历史 DOM 重放只接受已登记的 PDF 工作程序，仍保留原始 Git 依赖证明', t => {
+    const f = fixture();
+    const worker = 'scripts/reader_pdf_cell_evidence.py';
+    const original = child.execFileSync('git', ['show', legacyCommit + ':' + worker], { cwd: repository });
+    const registered = child.execFileSync('git', ['show', '1132433f4e87b637491dc4d32b19a3498b36186e:' + worker], { cwd: repository });
+    const run = () => historical.replayHistoricalDraftNormalizer(f.draft, f.identity, f.source, repair.hashDraft(f.saved));
+    const read = fs.readFileSync;
+    let active = registered;
+    t.mock.method(fs, 'readFileSync', function(file, ...args) {
+        return file === path.join(repository, worker) ? active : read.call(this, file, ...args);
+    });
+    const accepted = run();
+    assert.ok(accepted);
+    assert.equal(accepted.proof.dependencies.find(item => item.path === worker).sha256, repair.shaText(original));
+    assert.notEqual(repair.shaText(original), repair.shaText(registered));
+    accepted.assertUnchanged();
+    historical.assertHistoricalNormalizerProof(accepted.proof);
+    active = Buffer.concat([registered, Buffer.from('\n')]);
+    assert.equal(run(), null);
+    assert.throws(() => accepted.assertUnchanged(), /dependency changed/);
+    assert.throws(() => historical.assertHistoricalNormalizerProof(accepted.proof), /dependency bytes changed/);
+});
+
 test('Git返回同OID而不同blob字节必须在闭包装载前拒绝',t=>{
     const f=fixture(),run=child.execFileSync;
     t.mock.method(child,'execFileSync',function(command,args){
