@@ -266,6 +266,19 @@ test('双计划分别重放原登记和来源，只发布完整的合并日，�
     assert.throws(() => aggregate.buildDirectAggregates({ inputs: context, daily: '2026-11-25' }), /absent/);
     assert.throws(() => aggregate.buildDirectAggregates({ inputs: context, conference: 'example' }), /指定一个增补日/);
     const aggregates = aggregate.buildDirectAggregates({ inputs: context, daily: date });
+    // 沿用同一输入对象时，两份计划的分析原件仍应逐一重读，哪怕只变了一个空格。
+    assert.ok(Object.isFrozen(context.plan.queue));
+    for (const id of ids) {
+        const entry = context.members.get(id).entry;
+        const filename = path.join(entry.analysis.directory, 'analysis.json');
+        const bytes = fs.readFileSync(filename);
+        try {
+            fs.appendFileSync(filename, ' ');
+            assert.throws(() => aggregate.buildDirectAggregates({ inputs: context, daily: date }),
+                /direct analysis bytes drifted/);
+        } finally { fs.writeFileSync(filename, bytes); }
+    }
+    assert.deepEqual(aggregate.buildDirectAggregates({ inputs: context, daily: date }), aggregates);
     const [single] = aggregates;
     assert.equal(single.source.supplement.admissionSha256, stored.admissionSha256);
     assert.equal(single.source.planSha256, f.parent.planSha256);

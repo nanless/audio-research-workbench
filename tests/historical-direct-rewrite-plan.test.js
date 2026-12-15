@@ -742,3 +742,130 @@ test('旧计划仍可只读核验，但错误正文身份在新抓取和分析�
     { analyze: async () => { calls++; } }), /旧截断提示/);
     assert.equal(calls, 0);
 });
+
+function arxivReplayFixture(t, label = '正文') {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'arxiv-binding-replay-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const pages = ['2601.00003', '2601.00001', '2601.00002', '2601.00001'].map((id, i) => {
+        const page = inventoryPage({ blog: root, relativePath: 'content/posts/' + label + '-🎧-' + i + '.md',
+            title: '中文正文 ' + i, body: '[论文](https://arxiv.org/abs/' + id + ')',
+            scope: { type: 'daily', key: '2026-01-01' }, number: i,
+            hint: { status: 'single', candidates: [{ scheme: 'arxiv', value: id, sources: ['body:arxiv-link'] }] } });
+        if (i === 0) page.primaryUrl = null;
+        return page;
+    });
+    const inventory = { counts: { pages: 4, papers: 4 }, ledgerSha256: sha('ledger'), pageSetSha256: sha('pages'), pages };
+    const inventoryFile = path.join(root, 'inventory.json');
+    writeJson(inventoryFile, inventory);
+    const catalog = catalogApi.buildScopedCatalog({ inventoryFile, blogRoot: root, arxivOnly: true });
+    const plan = planner.buildDirectRewritePlan({ catalog, catalogFileSha256: sha(catalogApi.prettyBytes(catalog)),
+        inventory, blogRoot: root });
+    return { plan, frozen: planner.normalizeAggregateReplayPlan(plan) };
+}
+
+function replayArgs(plan, item, generation = 1) {
+    const paperId = item.paperId;
+    const sourceBinding = {
+        ...require('../scripts/lib/protocol-codec').recordHeader('fresh-arxiv-rewrite-source', 'fresh-arxiv-rewrite-source'),
+        paperId, arxivId: item.route.arxivId, generation, textSha256: sha('文稿' + generation),
+        sourceManifestSha256: sha('原始清单' + generation), pdfSha256: sha('PDF' + generation)
+    };
+    const analysisArtifact = { paperId, runId: item.runId, route: item.route.kind, analysisFileSha256: sha('file'),
+        analysisRecordSha256: sha('analysis'), sourceSnapshotSha256: sha('snapshot'), sourceGeneration: generation,
+        sourceManifestSha256: sourceBinding.sourceManifestSha256, sourceTextSha256: sourceBinding.textSha256,
+        sourcePdfSha256: sourceBinding.pdfSha256, sourceRunIdentitySha256: planner.directSourceRunIdentity(item, sourceBinding) };
+    const registry = planner.buildRegistry(plan, { sourceBindings: [sourceBinding] });
+    const storedBinding = planner.directStagingBinding({ plan, registry, paperId, analysisArtifact });
+    return { plan, item, paperId, sourceBinding, analysisArtifact, storedBinding };
+}
+
+test('作用域内按原登记表字节重放首、中、末行及重复来源代次，保留中文、多页和空地址', t => {
+    const { frozen, plan } = arxivReplayFixture(t);
+    assert.ok(Object.isFrozen(frozen.queue[0].pages[0].scope));
+    assert.equal(Object.isFrozen(plan), false);
+    const reversed = structuredClone(plan);
+    reversed.queue.reverse();
+    assert.deepEqual(planner.normalizeAggregateReplayPlan(reversed), planner.normalizePlan(reversed));
+    assert.deepEqual(planner.normalizeAggregateReplayPlan(reversed), frozen);
+    assert.equal(frozen.queue[0].pages.length, 2);
+    assert.equal(frozen.queue[2].pages[0].primaryUrl, null);
+    const rows = [[2,1], [0,2], [1,1], [0,1], [2,1]].map(([i, n]) => replayArgs(frozen, frozen.queue[i], n));
+    const before = JSON.stringify(frozen);
+    planner.withStagingBindingReplay([frozen], replay => {
+        for (const row of rows) {
+            const raw = planner.replayDirectStagingBinding(row);
+            const reordered = Object.fromEntries(Object.entries(row.sourceBinding).reverse());
+            const result = replay({ ...row, sourceBinding: reordered });
+            assert.deepEqual(result, raw);
+            assert.deepEqual(catalogApi.prettyBytes(result), catalogApi.prettyBytes(raw));
+            assert.deepEqual(catalogApi.prettyBytes(result), catalogApi.prettyBytes(row.storedBinding));
+            result.pages[0].pagePath = 'changed';
+            assert.deepEqual(replay(row), raw);
+        }
+    });
+    assert.equal(JSON.stringify(frozen), before);
+});
+
+test('两份计划互不借用条目，重放结束即失效，来源和分析证据每次重验', t => {
+    const a = arxivReplayFixture(t).frozen, b = arxivReplayFixture(t, '独立').frozen;
+    const x = replayArgs(a, a.queue[1]), y = replayArgs(b, b.queue[1]);
+    const mutated = (key, change) => {
+        const value = structuredClone(x[key]);
+        change(value);
+        return { ...x, [key]: value };
+    };
+    let escaped;
+    planner.withStagingBindingReplay([a,b], replay => {
+        escaped = replay;
+        assert.deepEqual(replay(x), x.storedBinding);
+        assert.deepEqual(replay(y), y.storedBinding);
+        assert.throws(() => replay({ ...x, plan: structuredClone(a) }), /不匹配/);
+        assert.throws(() => replay({ ...x, item: y.item }), /不属于/);
+        assert.throws(() => replay({ ...x, storedBinding: y.storedBinding }), /原直接暂存绑定/);
+        assert.throws(() => { a.queue[0].pages[0].scope.key = 'other'; }, TypeError);
+        for (const bad of [
+            mutated('sourceBinding', row => { row.generation++; }),
+            mutated('sourceBinding', row => { row.textSha256 = sha('changed'); }),
+            mutated('sourceBinding', row => { row.pdfSha256 = sha('changed'); }),
+            mutated('sourceBinding', row => { row.sourceManifestSha256 = sha('changed'); }),
+            mutated('analysisArtifact', row => { row.analysisRecordSha256 = sha('changed'); }),
+            mutated('analysisArtifact', row => { row.sourceSnapshotSha256 = sha('changed'); }),
+            mutated('storedBinding', row => { row.registrySha256 = sha('changed'); }),
+            mutated('storedBinding', row => { row.pages[0].pagePath = 'changed'; }),
+            mutated('storedBinding', row => { row.adapter.kind = 'changed'; }),
+            { ...x, sourceBinding: null }
+        ]) assert.throws(() => replay(bad));
+        assert.deepEqual(replay(x), x.storedBinding);
+    });
+    assert.throws(() => escaped(x), /结束/);
+    assert.throws(() => planner.withStagingBindingReplay([a], replay => { escaped = replay; throw new Error('stop'); }), /stop/);
+    assert.throws(() => escaped(x), /结束/);
+});
+
+test('正规化之前拒绝隐藏字段、访问器、代理、稀疏数组、伪冻结和原计划漂移', t => {
+    const { plan, frozen } = arxivReplayFixture(t);
+    let reads = 0;
+    for (const apply of [
+        p => { Object.defineProperty(p.queue[0], 'hidden', { value: 1 }); },
+        p => { Object.defineProperty(p.queue[0], 'paperId', { enumerable: true, get() { reads++; return 'forged'; } }); },
+        p => { p.queue = new Proxy(p.queue, { get() { reads++; throw new Error('trap'); } }); },
+        p => { p.queue.extra = 'unexpected'; },
+        p => { delete p.queue[1]; },
+        p => { p.queue[0].other = undefined; },
+        p => { p.queue[0][Symbol('hidden')] = 1; },
+        p => { p.inventory = Object.create(p.inventory); },
+        p => { p.inventory.a = Number.NaN; },
+        p => { p.projectedPages[0].pagePath += '.drift'; }
+    ]) {
+        const mutated = structuredClone(plan);
+        apply(mutated);
+        assert.throws(() => planner.normalizeAggregateReplayPlan(mutated), undefined, String(apply));
+    }
+    const row = replayArgs(frozen, frozen.queue[0]);
+    const partial = Object.freeze(structuredClone(plan));
+    assert.throws(() => planner.withStagingBindingReplay([partial], replay => replay({ ...row, plan: partial })), /不可变/);
+    const stored = structuredClone(row.storedBinding);
+    Object.defineProperty(stored, 'contract', { get() { reads++; return 'forged'; }, enumerable: true });
+    assert.throws(() => planner.withStagingBindingReplay([frozen], replay => replay({ ...row, storedBinding: stored })));
+    assert.equal(reads, 0);
+});

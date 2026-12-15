@@ -816,9 +816,12 @@ function readAnalysis(entry, item, artifact, executionRoot, source) {
         tagMetadata: { selectionContract: tagRules.selectionContract,
             registryVersion: tagRules.registryVersion, registrySha256: tagRules.registrySha256 } };
 }
-function loadStagedMember({ plan, registryEntry, item, stagingRoot, executionRoot,
+function loadStagedMember(options) {
+    return readStagedMember(options, planApi.replayDirectStagingBinding);
+}
+function readStagedMember({ plan, registryEntry, item, stagingRoot, executionRoot,
     freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
-    currentRendererImplementationSha256, pdfLayoutCache = null }) {
+    currentRendererImplementationSha256, pdfLayoutCache = null }, replayBinding) {
     const entry = exactRegistryEntry(registryEntry, item);
     if (entry.status !== 'staged') fail(`${item.paperId} is not staged; aggregate requires complete cohort staging`);
     if (!validSha(currentRendererImplementationSha256)
@@ -844,7 +847,7 @@ function loadStagedMember({ plan, registryEntry, item, stagingRoot, executionRoo
         || stage.stagingBindingSha256 !== stableHash(stage.stagingBinding) || entry.staging.stagingBindingSha256 !== stage.stagingBindingSha256) {
         fail(`${item.paperId} staging input drifted from execution registry`);
     }
-    const expectedBinding = planApi.replayDirectStagingBinding({ plan, paperId: item.paperId, analysisArtifact: artifact,
+    const expectedBinding = replayBinding({ plan, item, paperId: item.paperId, analysisArtifact: artifact,
         sourceBinding: item.route.kind === 'arxiv-fresh-fetch' ? source.sourceBinding : null, storedBinding: stage.stagingBinding });
     if (stableHash(stage.stagingBinding) !== stableHash(expectedBinding)) fail(`${item.paperId} staging binding cannot replay direct source contract`);
     const publicationSource = directPages.publicationSourceProof(item, source, stage.publicationSource);
@@ -912,7 +915,7 @@ function loadDailySupplement({ supplement, planFile, projectionFile, plan, planF
         ...supplement, planFile, projectionFile, selectedDates
     });
     const child = readJson(supplement.supplementPlanFile, '增补计划');
-    const extra = planApi.normalizePlan(child.value);
+    const extra = planApi.normalizeAggregateReplayPlan(child.value);
     if (projection.contract !== SCOPED_PROJECTION_CONTRACT || projection.conference.length
         || projection.conferenceTaskPages.length || !projection.pageCoverage.publicationReady
         || plan.planSha256 !== admission.parentPlanSha256 || planFileSha256 !== admission.parentPlanFileSha256
@@ -991,7 +994,7 @@ function loadDirectAggregateInputs({ planFile, registryFile, projectionFile, sta
     if (typeof planFile !== 'string' || typeof registryFile !== 'string' || typeof projectionFile !== 'string') {
         fail('plan, registry, and aggregate projection files are required');
     }
-    const planLoaded = readJson(planFile, 'direct aggregate plan'); const plan = planApi.normalizePlan(planLoaded.value);
+    const planLoaded = readJson(planFile, 'direct aggregate plan'); const plan = planApi.normalizeAggregateReplayPlan(planLoaded.value);
     const registryLoaded = readJson(registryFile, 'direct execution registry');
     const registryBase = runnerApi.normalizeRegistry(registryLoaded.value, plan);
     const registry = typeof runnerApi.replayRegistryJournal === 'function'
@@ -1471,7 +1474,8 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
                 previousContentSha256: task.previousContentSha256 }, `conference task ${task.pageKey} output page`) }));
     if (!dailyCohorts.length && !conferenceCohorts.length) fail('direct aggregate projection has no selected cohort');
     const cohorts = [...dailyCohorts, ...taskCohorts, ...conferenceCohorts];
-    return withReaderProofReadScope(() => {
+    const plans = [inputs.plan, ...new Set([...(inputs.joined?.members.values() || [])].map(row => row.plan))];
+    return planApi.withStagingBindingReplay(plans, replay => withReaderProofReadScope(() => {
         const layoutCache = pdfLayoutCache instanceof Map ? pdfLayoutCache : new Map();
         const stagedMemberCache = new Map();
         // 跨分组一次性加载唯一成员（复用 PyMuPDF 布局缓存），再一次性批量渲染 tag_presentation.py。
@@ -1480,7 +1484,7 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
                 if (stagedMemberCache.has(paperId)) continue;
                 const found = inputs.members.get(paperId);
                 if (!found) fail(`${cohort.scope}:${cohort.key} is missing a direct plan member`);
-                stagedMemberCache.set(paperId, loadStagedMember({
+                stagedMemberCache.set(paperId, readStagedMember({
                     plan: inputs.joined?.members.get(paperId)?.plan || inputs.plan,
                     registryEntry: found.entry,
                     item: found.item,
@@ -1491,7 +1495,7 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
                     readPublicationMetadata: inputs.readPublicationMetadata,
                     currentRendererImplementationSha256: inputs.currentRendererImplementationSha256,
                     pdfLayoutCache: layoutCache
-                }));
+                }, replay));
             }
         }
         const precomputedTagPresentations = batchTagPresentationsForMembers([...stagedMemberCache.values()], renderTagBatch);
@@ -1501,7 +1505,7 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
             pdfLayoutCache: layoutCache,
             precomputedTagPresentations
         }));
-    });
+    }));
 }
 function aggregateRunIdFor(aggregates) {
     if (!Array.isArray(aggregates) || !aggregates.length || aggregates.some(item => !validSha(item?.manifestSha256))) fail('complete aggregate manifests are required');

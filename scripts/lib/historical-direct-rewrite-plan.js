@@ -5,6 +5,7 @@
 // 不写入计划，也不修改页面与来源对应表。
 
 const crypto = require('node:crypto');
+const { isProxy } = require('node:util').types;
 const fs = require('node:fs');
 const path = require('node:path');
 const conferencePageMappingsApi = require('./historical-conference-page-projections.js');
@@ -983,18 +984,19 @@ function verifyConferenceWriterInputs(item) {
 function buildRegistry(plan, options = {}) {
     return rebuildRegistry(plan, options, codec.recordHeader(REGISTRY_CONTRACT, 'historical-direct-rewrite-registry'));
 }
+function registryEntry(item, adapterTag, sourceBinding) {
+    return { paperId: item.paperId, runId: item.runId, route: item.route.kind,
+        projectionSha256: item.projectionSha256, pageKeys: item.pageKeys.slice(),
+        adapter: stageAdapterFor(item, adapterTag), sourceBinding,
+        sourceRunIdentitySha256: sourceBinding ? directSourceRunIdentity(item, sourceBinding) : null,
+        sourceStatus: 'pending', analysisStatus: 'pending', stagingStatus: 'pending' };
+}
 function rebuildRegistry(plan, options, header) {
     const normalized = normalizePlan(plan);
     const adapterTag = header.contract === REGISTRY_CONTRACT ? STAGING_ADAPTER_CONTRACT
         : codec.historicalContract('historical-direct-rewrite-staging-adapter', 'source-route');
     const sourceBindings = sourceBindingMap(normalized, options.sourceBindings ?? options.sourcePreparation ?? null);
-    const entries = normalized.queue.map(item => ({ paperId: item.paperId, runId: item.runId,
-        route: item.route.kind, projectionSha256: item.projectionSha256, pageKeys: item.pageKeys.slice(),
-        adapter: stageAdapterFor(item, adapterTag), sourceBinding: item.route.kind === 'arxiv-fresh-fetch'
-            ? sourceBindings.get(item.paperId) || null : null,
-        sourceRunIdentitySha256: item.route.kind === 'arxiv-fresh-fetch' && sourceBindings.has(item.paperId)
-            ? directSourceRunIdentity(item, sourceBindings.get(item.paperId)) : null,
-        sourceStatus: 'pending', analysisStatus: 'pending', stagingStatus: 'pending' }))
+    const entries = normalized.queue.map(item => registryEntry(item, adapterTag, sourceBindings.get(item.paperId) || null))
         .sort((left, right) => left.paperId.localeCompare(right.paperId));
     const body = { ...header, planSha256: normalized.planSha256,
         entries, entrySetSha256: stableHash(entries) };
@@ -1030,6 +1032,9 @@ function buildDirectStagingBinding({ plan, registry, paperId, analysisArtifact }
     const normalized = normalizePlan(plan); const checked = normalizeRegistry(registry, normalized);
     const item = normalized.queue.find(value => value.paperId === paperId);
     const registered = checked.entries.find(value => value.paperId === paperId);
+    return bindingFromEntry(normalized.planSha256, checked.registrySha256, item, registered, analysisArtifact, header);
+}
+function bindingFromEntry(planSha256, registrySha256, item, registered, analysisArtifact, header) {
     if (!item || !registered || !plain(analysisArtifact) || analysisArtifact.paperId !== item.paperId
         || analysisArtifact.runId !== item.runId || analysisArtifact.route !== item.route.kind
         || !validSha(analysisArtifact.analysisFileSha256) || !validSha(analysisArtifact.analysisRecordSha256)
@@ -1058,11 +1063,101 @@ function buildDirectStagingBinding({ plan, registry, paperId, analysisArtifact }
             sourceRunIdentitySha256: registered.sourceRunIdentitySha256 } : {}) }))
         .sort((left, right) => left.pageKey.localeCompare(right.pageKey));
     const body = { ...header,
-        planSha256: normalized.planSha256, registrySha256: checked.registrySha256, paperId: item.paperId,
+        planSha256, registrySha256, paperId: item.paperId,
         runId: item.runId, adapter: registered.adapter, sourceBinding: clone(registered.sourceBinding),
         sourceRunIdentitySha256: registered.sourceRunIdentitySha256, analysisArtifact: clone(analysisArtifact), pages,
         pageSetSha256: stableHash(pages) };
     return { ...body, stagingInputSha256: stableHash(body) };
+}
+
+// 只有从严格 JSON 文件读取、完整规范化过的纯 arXiv 计划可以共享登记表投影。
+// 对象中不能有代理、取值器、数组空洞、符号键或非 JSON 属性。只冻结本模块新建的副本。
+function checkReplayData(value, freeze = false, immutable = false, depth = 0) {
+    if (value === null || typeof value === 'boolean' || typeof value === 'string'
+        || (typeof value === 'number' && Number.isFinite(value))) return;
+    if (depth > 128 || typeof value !== 'object' || isProxy(value)) fail('暂存重放只接受普通 JSON 数据');
+    const array = Array.isArray(value);
+    if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)
+        || (immutable && !Object.isFrozen(value))) fail('暂存重放的数据不是不可变的普通对象');
+    const keys = Reflect.ownKeys(value);
+    if (array && keys.length !== value.length + 1) fail('暂存重放不能使用稀疏数组');
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (array && key === 'length') continue;
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (typeof key !== 'string' || !desc.enumerable || !Object.hasOwn(desc, 'value')
+            || (array && key !== String(i))) fail('暂存重放拒绝访问器或附加属性');
+        checkReplayData(desc.value, freeze, immutable, depth + 1);
+    }
+    if (freeze) Object.freeze(value);
+}
+function normalizeAggregateReplayPlan(value) {
+    checkReplayData(value);
+    const plan = normalizePlan(value);
+    if (plan.queue.every(item => item.route.kind === 'arxiv-fresh-fetch')) checkReplayData(plan, true);
+    return plan;
+}
+
+// 数组中只有当前论文的来源两个字段会变。保留其他条目的规范 UTF-8 字节，
+// 每次仍重算完整数组及登记表的 SHA，绝不重用上篇论文的绑定或资格。
+function prepareRegistryBytes(plan) {
+    checkReplayData(plan, false, true);
+    const checked = normalizePlan(plan);
+    if (!checked.queue.every(item => item.route.kind === 'arxiv-fresh-fetch')) return replayDirectStagingBinding;
+    const entries = checked.queue.map(item => registryEntry(item, STAGING_ADAPTER_CONTRACT, null))
+        .sort((left, right) => left.paperId.localeCompare(right.paperId));
+    const index = new Map(checked.queue.map((item, i) => [item.paperId, { item, original: plan.queue[i] }]));
+    const parts = [Buffer.from('[')];
+    let offset = 1;
+    for (const entry of entries) {
+        if (offset > 1) { parts.push(Buffer.from(',')); offset++; }
+        const bytes = Buffer.from(JSON.stringify(canonical(entry)));
+        Object.assign(index.get(entry.paperId), { start: offset, end: offset + bytes.length });
+        parts.push(bytes);
+        offset += bytes.length;
+    }
+    parts.push(Buffer.from(']'));
+    const all = Buffer.concat(parts);
+    const registryHeader = codec.recordHeader(REGISTRY_CONTRACT, 'historical-direct-rewrite-registry');
+    return ({ paperId, item, analysisArtifact, sourceBinding, storedBinding }) => {
+        checkReplayData(analysisArtifact);
+        checkReplayData(sourceBinding);
+        const header = recordHeaderFor(storedBinding, 'historical-direct-page-staging-input');
+        const row = index.get(paperId);
+        if (!row || (item && item !== row.original)) fail('暂存论文不属于本次重放计划');
+        const registered = registryEntry(row.item, STAGING_ADAPTER_CONTRACT,
+            normalizeFreshArxivSourceBinding(row.item, sourceBinding));
+        const middle = Buffer.from(JSON.stringify(canonical(registered)));
+        const digestEntries = digest => digest.update(all.subarray(0, row.start)).update(middle).update(all.subarray(row.end));
+        const entrySetSha256 = digestEntries(crypto.createHash('sha256')).digest('hex');
+        // 先用同一规范化器确定登记表的字段顺序，再替换唯一的固定空数组。
+        const shell = JSON.stringify(canonical({ ...registryHeader, planSha256: checked.planSha256, entries: [], entrySetSha256 }));
+        const [prefix, suffix, extra] = shell.split('"entries":[]');
+        if (suffix === undefined || extra !== undefined) fail('登记表规范结构不符合要求');
+        const registrySha256 = digestEntries(crypto.createHash('sha256').update(prefix + '"entries":')).update(suffix).digest('hex');
+        const expected = bindingFromEntry(checked.planSha256, registrySha256, row.item, registered, analysisArtifact, header);
+        if (stableHash(storedBinding) !== stableHash(expected)) fail('原直接暂存绑定无法按原格式与实际来源重放');
+        return expected;
+    };
+}
+
+// 只在本次同步回调中使用，各计划按对象身份隔离。历史格式和含会议来源的计划
+// 继续逐次走原验证器，避免跳过会议原文件的重读。
+function withStagingBindingReplay(plans, callback) {
+    const scopes = new Map(plans.map(plan => [plan, null]));
+    try {
+        return callback(args => {
+            const plan = args.plan;
+            if (!scopes.has(plan)) fail('直接暂存重放范围已结束或计划不匹配');
+            checkReplayData(args.storedBinding);
+            if (isProxy(plan)) fail('暂存重放只接受普通 JSON 数据');
+            if (!Object.isFrozen(plan) || args.storedBinding?.contract !== codec.contract('historical-direct-page-staging-input')) {
+                return replayDirectStagingBinding(args);
+            }
+            if (!scopes.get(plan)) scopes.set(plan, prepareRegistryBytes(plan));
+            return scopes.get(plan)(args);
+        });
+    } finally { scopes.clear(); }
 }
 
 // Read-only reconstruction of an existing binding. The saved discriminator
@@ -1244,4 +1339,5 @@ module.exports = { retainedPageDigest, CONTRACT, CATALOG_CONTRACT, SAFE_NAME_RE,
     arxivFreshFailureHandoffName, readArxivFreshFailureHandoff, writeArxivFreshFailureHandoff,
     REGISTRY_CONTRACT, STAGING_ADAPTER_CONTRACT, DIRECT_SOURCE_RUN_CONTRACT, FRESH_ARXIV_SOURCE_CONTRACT,
     stageAdapterFor, normalizeFreshArxivSourceBinding, directSourceRunIdentity, buildRegistry, normalizeRegistry,
-    directStagingBinding, replayDirectStagingBinding, verifyConferenceWriterInputs, prepareDirectSources };
+    directStagingBinding, replayDirectStagingBinding, withStagingBindingReplay, normalizeAggregateReplayPlan,
+    verifyConferenceWriterInputs, prepareDirectSources };
