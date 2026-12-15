@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**567** 个运行时文件（顶层 Node 107 · 顶层 Python 126 · `lib/` 内部库 334）。
+总计：**568** 个运行时文件（顶层 Node 107 · 顶层 Python 127 · `lib/` 内部库 334）。
 
 ## 顶层 Node 入口与共享模块（107）
 
@@ -117,7 +117,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（126）
+## 顶层 Python 入口与共享模块（127）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -138,6 +138,7 @@
 | `blog_tag_catalog.py` | 标签受控词表快照、版本目录、展示策略、确定性序列化缓存与页面标签投影。 |
 | `build-figure-page-view-manifest.py` | Build the explicit cropped-Figure full-page publication manifest for one date. |
 | `build-tag-preview.py` | 根据历史博客元数据生成私有标签预览，不改写论文页面。 |
+| `conference_affiliation_display.py` | 按认证 PDF 首页的作者栏重放换行的机构名和相邻地址。原签名作者保持不变。 |
 | `conference_extractor.py` | 对暂存的会议 PDF 做本地确定性抽取。 |
 | `conference_layout_extractor.py` | 会议 PDF 增强型确定性本地布局抽取器。 |
 | `conference_pdf_table_header_display.py` | Rebuild a collapsed metric header for display from one sealed conference PDF. |

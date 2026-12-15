@@ -912,6 +912,20 @@ def verify_process_author_sources(state, completion, *, source_file_sha256):
     return papers
 
 
+def validate_aggregate_author_display(aggregate, paper_id, authors):
+    members = [m for m in aggregate['members'] if m['paperId'] == paper_id]
+    if len(members) != 1:
+        raise ConferencePublicationError('机构核验的会议汇总成员不唯一')
+    member = members[0]
+    sections = re.split(r'(?m)(?=^### \d+\. \[)', aggregate['markdown'])
+    matches = [s for s in sections if s.startswith(f"### {member['rank']}. [")
+               and s.splitlines()[0].endswith(f"]({member['url']})")]
+    expected = '\n'.join(f'- {a["name"]}：{"；".join(a["affiliations"])}' for a in authors)
+    if len(matches) != 1 or matches[0].count('👥 **作者与机构**') != 1 or matches[0].count('📌 **核心摘要**') != 1 or \
+            matches[0].split('👥 **作者与机构**', 1)[1].split('📌 **核心摘要**', 1)[0].strip() != expected:
+        raise ConferencePublicationError('汇总的作者机构与认证 PDF 作者栏不同')
+
+
 def validate_staged_authors(manifest, content, proof):
     if any(manifest.get(key) != proof[key] for key in
            ('analysisSha256', 'completionReceiptSha256', 'sourceSnapshotSha256', 'authors')):
@@ -941,17 +955,27 @@ def validate_staged_authors(manifest, content, proof):
     start = headings[0].end()
     following = re.search(r'^##\s+', content[start:], flags=re.MULTILINE)
     actual = content[start:start + following.start() if following else len(content)].strip()
+    authors = proof['authors']
+    if proof.get('affiliationPdf'):
+        from conference_affiliation_display import project
+        pdf = proof['affiliationPdf']
+        authors = project(authors, read_bytes(pdf['path']), pdf['sha256'])
+        if manifest.get('authorDisplay') != authors:
+            raise ConferencePublicationError('独立重放的原 PDF 作者栏与暂存展示不一致')
+    elif 'authorDisplay' in manifest:
+        raise ConferencePublicationError('作者机构展示缺少已验证的 PDF 来源')
     expected = load_publish_to_blog().sanitize_markdown_for_publish('\n'.join(
-        f'- {author["name"]}：{"；".join(author["affiliations"])}' for author in proof['authors']
+        f'- {author["name"]}：{"；".join(author["affiliations"])}' for author in authors
     )).strip()
     if actual != expected:
         raise ConferencePublicationError('会议页面可见作者机构与已重放来源不一致')
+    return authors
 
 
 CONFERENCE_WORKBENCH_NAMES = {'citation.json', 'citation.bib', 'citation.ris', 'rethink-context.json'}
 
 
-def validate_conference_workbench_assets(paper_id, manifest, text, asset_records, analysis):
+def validate_conference_workbench_assets(paper_id, manifest, text, asset_records, analysis, verified_authors=None):
     """Validate the complete source-bound export set before blog Git admission."""
     from markdown_hugo_gate import parse_frontmatter_content
     frontmatter, _ = parse_frontmatter_content('conference-workbench.md', text)
@@ -970,9 +994,16 @@ def validate_conference_workbench_assets(paper_id, manifest, text, asset_records
     bound = frontmatter.get('paper_digest_sidecars')
     if not isinstance(bound, dict) or set(bound) != CONFERENCE_WORKBENCH_NAMES:
         raise ConferencePublicationError('会议研究工作区页面缺少精确四文件记录')
+    signed = paper['apiReaderAuthors']['authors']
+    if manifest.get('authors', signed) != signed:
+        raise ConferencePublicationError('会议工作区原始签名作者不符')
+    authors = verified_authors if manifest.get('authorDisplay') is not None else signed
+    if manifest.get('authorDisplay') is not None and (verified_authors is None or authors != manifest['authorDisplay']
+            or frontmatter.get('paper_digest_authors') != authors):
+        raise ConferencePublicationError('会议作者页头未与真实 PDF 作者栏一致')
     expected_authors = [{'name': re.sub(r'\s+', ' ', author['name']).strip(),
                          'affiliations': [re.sub(r'\s+', ' ', value).strip() for value in author['affiliations']]}
-                        for author in paper['apiReaderAuthors']['authors']]
+                        for author in authors]
     assignment = manifest.get('tagMetadata') or manifest.get('taxonomy') or {}
     concepts = {concept['id']: concept for concept in assignment.get('concepts', [])}
     try:
@@ -982,8 +1013,11 @@ def validate_conference_workbench_assets(paper_id, manifest, text, asset_records
         expected_bundle = publisher.build_verified_conference_workbench_bundle(
             paper, date, paper_id=paper_id, publication=manifest['publication'],
             reader_plan=paper['apiReaderPlan'], parsed=parsed,
-            authors=paper['apiReaderAuthors']['authors'],context_contract=context_contract,
+            authors=signed,context_contract=context_contract,
             context_schema_fingerprint=context_fingerprint)
+        if manifest.get('authorDisplay') is not None:
+            from conference_affiliation_display import project_workbench
+            expected_bundle = project_workbench(publisher, expected_bundle, signed, authors)
     except (KeyError, ValueError, TypeError) as error:
         raise ConferencePublicationError('会议研究工作区不能从已认证分析重建') from error
     source = paper['sourceSha256']
@@ -1093,7 +1127,9 @@ def process_bundle(conference_id, process_id):
             raise ConferencePublicationError(f'论文暂存记录与进程凭证不一致：{paper_id}')
         _validate_paper_tag_format(manifest)
         text = page_bytes.decode('utf-8')
-        validate_staged_authors(manifest, text, author_proofs[paper_id])
+        verified_authors = validate_staged_authors(manifest, text, author_proofs[paper_id])
+        if 'authorDisplay' in manifest:
+            validate_aggregate_author_display(aggregate_manifest, paper_id, verified_authors)
         publication = manifest.get('publication')
         record_url = publication.get('recordUrl') if isinstance(publication, dict) else None
         pdf_url = publication.get('pdfUrl') if isinstance(publication, dict) else None
@@ -1164,7 +1200,7 @@ def process_bundle(conference_id, process_id):
             if sha_bytes(analysis_bytes) != item['analysisProof']['analysisSha256']:
                 raise ConferencePublicationError('会议研究工作区来源分析与完成凭证 SHA 不一致')
             validate_conference_workbench_assets(paper_id, manifest, text, workbench_assets,
-                                                 json.loads(analysis_bytes))
+                                                 json.loads(analysis_bytes), verified_authors)
 
         # 页面自身没问题，它引用的 PNG 却可能不在本次发布增量里。第一次 EACL
         # 发布就出过这事：Markdown 页面提交了，static/images/ 却没跟踪，
@@ -2115,7 +2151,7 @@ def gate_fingerprint():
     dependencies = {name: sha_bytes(read_bytes(ROOT / 'scripts' / name)) for name in
                    ('publish-conference.py', 'conference_publication_gate.py',
                     'conference_source_audit.py',
-                    'markdown_hugo_gate.py', 'conference-page-render.py',
+                    'markdown_hugo_gate.py', 'conference-page-render.py', 'conference_affiliation_display.py',
                     'publication_local_replay.py', 'publication_replay_policy.json',
                     'paper_reader_presentation.py', 'lib/python-json-packet-bridge.js',
                     'lib/reader-resource-claims-replay-cli.js',

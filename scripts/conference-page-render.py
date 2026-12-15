@@ -327,12 +327,19 @@ def _appendix_display(article, figures, pdf, source_text, paper_id):
     return '\n'.join(lines)
 
 
+def _needs_affiliation_view(paper):
+    from conference_affiliation_display import needs_display
+    record = paper.get('apiReaderAuthors') or {}
+    return (record.get('identity') or {}).get('conferencePdfAuthorParser') == 'conference-pdf-author-pdf-page1' \
+        and needs_display(record.get('authors') or [])
+
+
 def authenticated_table_pdf(evidence, paper, assignment, stage, source_text):
     """Bind a display replay to the original source plan and the completed Reader."""
     if not isinstance(evidence, dict) \
             or set(evidence) != {'pdfBase64', 'pdfSha256', 'sourceSnapshotBinding', 'tables'} \
             or not isinstance(evidence.get('pdfBase64'), str) \
-            or not isinstance(evidence.get('tables'), list) or not (evidence['tables'] or _appendix_figures(paper)):
+            or not isinstance(evidence.get('tables'), list) or not (evidence['tables'] or _appendix_figures(paper) or _needs_affiliation_view(paper)):
         raise ValueError('缺少原 PDF 表头核验资料')
     snapshot = evidence['sourceSnapshotBinding']
     if not protocols.has_valid_header(snapshot, 'conference-source-snapshot-binding') \
@@ -5048,6 +5055,12 @@ def render_packet(packet):
     manifest = paper.get('analysisManifest')
     stage = ((manifest or {}).get('stages') or {}).get('apiReaderArticle') or {}
     plan, article, authors, resources = validate_reader_source_records(paper, manifest, stage, capabilities)
+    author_view = None
+    if _needs_affiliation_view(paper):
+        from conference_affiliation_display import project
+        evidence = packet.get('pdfTableHeaderInput')
+        raw = authenticated_table_pdf(evidence, paper, assignment, stage, packet.get('sourceText'))
+        author_view = project(authors, raw, evidence['pdfSha256'])
     publisher = load_publish_to_blog()
     article = _project_reader_display(article, plan, publisher, packet, capabilities, paper, assignment, stage)
     article = normalize_repeated_bold_prefixes(article)
@@ -5229,6 +5242,10 @@ def render_packet(packet):
     workbench = publisher.build_verified_conference_workbench_bundle(
         paper, packet['date'], paper_id=paper_id, publication=publication,
         reader_plan=plan, parsed=workbench_parsed, authors=authors)
+    if author_view is not None:
+        from conference_affiliation_display import project_workbench
+        workbench = project_workbench(publisher, workbench, authors, author_view)
+        presentation['authorBlock'] = publisher.render_verified_reader_authors(author_view)
     assets.extend({'path': relative.as_posix(), 'base64': base64.b64encode(raw).decode('ascii')}
                   for relative, raw in workbench['sidecars'].items())
     category = f'{conference["id"]} 论文'
@@ -5379,7 +5396,8 @@ def render_packet(packet):
     lines.extend(['---', '', f'[← 返回 {conference["id"]} 论文汇总]({packet["aggregateUrl"]})', ''])
     markdown = collapse_consecutive_blank_lines(repair_formula_delimiters('\n'.join(lines)))
     sanitized = publisher.sanitize_markdown_for_publish(markdown)
-    return {'markdown': sanitized, 'assets': assets}
+    return {'markdown': sanitized, 'assets': assets,
+            **({'authorDisplay': author_view} if author_view else {})}
 
 
 def packet_bytes():

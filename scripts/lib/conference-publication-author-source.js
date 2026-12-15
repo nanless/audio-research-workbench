@@ -209,6 +209,18 @@ function preparePublicationAuthorSources({ runtimeRoot, state, completion }) {
         return { runtimeRoot, sourceRoot, pdfRoot: catalog.candidateManifest.pdfRoot, paperId, item, replay: member, retained };
     });
 }
+// 只定位需要重读首页的候选。不能用这些字符串判断实际的机构分组。
+function needsAffiliationDisplay(paper) {
+    if (paper.apiReaderAuthors?.identity?.conferencePdfAuthorParser !== 'conference-pdf-author-pdf-page1') return false;
+    const seen = new Set();
+    return paper.apiReaderAuthors.authors.some(({ affiliations }) => {
+        const hit = affiliations.length === 1 && /\bUniversity of [A-Za-z]+, [A-Za-z]+, ([A-Za-z]+), \1, [A-Za-z]+$/.exec(affiliations[0]);
+        if (!hit) return false;
+        if (seen.has(hit[0])) return true;
+        seen.add(hit[0]);
+        return false;
+    });
+}
 function verifyPublicationAuthorSource({ runtimeRoot, sourceRoot, pdfRoot, paperId, item, replay, retained }) {
     const candidate = replay.match.candidates[0];
     const official = discovery.safeAbsoluteFile(path.join(pdfRoot, candidate.path),
@@ -256,7 +268,9 @@ function verifyPublicationAuthorSource({ runtimeRoot, sourceRoot, pdfRoot, paper
         })) fail(`${paperId} 作者未从官方姓名全集与封存全文重放`);
     return { paperId, analysisSha256: loaded.analysisFileSha256,
         completionReceiptSha256: loaded.run.completionReceipt.receiptSha256,
-        sourceSnapshotSha256: loaded.run.sourceSnapshotSha256, authors: paper.apiReaderAuthors.authors };
+        sourceSnapshotSha256: loaded.run.sourceSnapshotSha256, authors: paper.apiReaderAuthors.authors,
+        ...(needsAffiliationDisplay(paper) ? { affiliationPdf: {
+            path: path.join(pdfRoot, candidate.path), sha256: sealed.pdf.sha256 } } : {}) };
 }
 function prefetchPublicationAuthorPdfPage1(tasks = []) {
     if (!Array.isArray(tasks) || tasks.length === 0) return new Map();
@@ -283,7 +297,7 @@ function verifyPublicationAuthorSources(input) {
     return tasks.map(verifyPublicationAuthorSource);
 }
 module.exports = {
-    preparePublicationAuthorSources,
+    needsAffiliationDisplay, preparePublicationAuthorSources,
     prefetchPublicationAuthorPdfPage1,
     verifyPublicationAuthorSources,
     verifyPublicationAuthorSource

@@ -753,7 +753,8 @@ function collapsedPdfHeaderInput(loaded) {
     // 仅传入已核验原 PDF，由渲染器独立核对原图题、页码和原图身份。
     const appendix = (paper.apiReaderFigures || []).some(f =>
         f.label === 'Figure ' + f.ordinal && /^Figure [A-Z]\.?\d+: .+$/u.test(f.caption));
-    if (!tables.length && !appendix) return null;
+    if (!tables.length && !appendix
+        && !require('./conference-publication-author-source').needsAffiliationDisplay(paper)) return null;
     const source = require('./conference-source-context').readerPdfSourceForContext(loaded.readerPdfSourceHandle);
     const snapshot = loaded.source.sourceSnapshotBinding;
     const pdfSha256 = snapshot.sourceBinding.pdfSha256;
@@ -762,6 +763,23 @@ function collapsedPdfHeaderInput(loaded) {
         || sha256(source.pdf) !== pdfSha256) fail('回放表头的原会议 PDF 来源不一致。');
     source.assertUnchanged();
     return { pdfSha256, pdfBase64: source.pdf.toString('base64'), sourceSnapshotBinding: snapshot, tables };
+}
+
+function verifiedAuthorDisplay(paper, view) {
+    const original = paper.apiReaderAuthors.authors;
+    if (!require('./conference-publication-author-source').needsAffiliationDisplay(paper)) {
+        if (view !== undefined) fail('未绑定的会议作者机构展示记录');
+        return original;
+    }
+    // 原署名和逐作者词序在展示投影前后必须完全一致，仅允许拆分地址和机构断行。
+    const compact = parts => parts.join('').replace(/[\s,（）]/gu, '');
+    if (!Array.isArray(view) || view.length !== original.length || view.some((item, i) =>
+        item?.name !== original[i].name || !Array.isArray(item.affiliations)
+        || !item.affiliations.every(value => typeof value === 'string' && value.trim())
+        || compact(item.affiliations) !== compact(original[i].affiliations))) {
+        fail('会议机构展示与签名作者、原机构文字或顺序不一致');
+    }
+    return view;
 }
 
 function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementation) {
@@ -805,6 +823,7 @@ function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementati
     const paper = loaded.analysis.papers[0];
     const isStrictBase64 = value => typeof value === 'string' && value.length % 4 === 0
         && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
+    const displayAuthors = verifiedAuthorDisplay(paper, rendered.authorDisplay);
     const assetFiles = rendered.assets.map((asset, index) => {
         const image = asset && typeof asset.path === 'string'
             && /^static\/images\/conference\/[a-z0-9-]+\/[a-f0-9]{12}\/figure-\d+\.png$/.test(asset.path);
@@ -832,7 +851,7 @@ function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementati
                         : codec.historicalHeader('researcher-sidecars', 'source-bound-citation', null);
                     if (stableHash(actualHeader) !== stableHash(expected)) fail('会议引用文件与原上下文的格式绑定不一致。');
                 } else if (stableHash(actualHeader) !== stableHash(contextHeader)) fail('会议上下文格式在渲染期间变化。');
-                const cleanAuthors = paper.apiReaderAuthors.authors.map(author => ({
+                const cleanAuthors = displayAuthors.map(author => ({
                     name: author.name.replace(/\s+/g, ' ').trim(),
                     affiliations: author.affiliations.map(value => value.replace(/\s+/g, ' ').trim()) }));
                 if (record.paperId !== loaded.run.paperId || record.sourceKind !== 'conference'
@@ -874,6 +893,7 @@ function buildConferencePageArtifacts(loaded, tagCatalog, renderFn, implementati
         documentType: loaded.analysis.papers[0].parsed.documentType,
         scoreDimensions: Object.fromEntries(SCORE_DIMENSIONS.map(([field]) => [field, Number(loaded.analysis.papers[0].parsed[field])])),
         authors: structuredClone(loaded.analysis.papers[0].apiReaderAuthors.authors),
+        ...(rendered.authorDisplay ? { authorDisplay: structuredClone(displayAuthors) } : {}),
         resources: structuredClone(loaded.resourcePresentation),
         assets: assetFiles.map(({ bytes, ...record }) => record),
         assetSetSha256: stableHash(assetFiles.map(({ bytes, ...record }) => record)) };
@@ -1559,6 +1579,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         [item.paperId, presentations.tagPresentations[index]]));
     const stageByPaperId = new Map(stages.map(item => [item.manifest.paperId, item]));
     const pdfByPaperId = new Map();
+    const displayByPaper = new Map();
     const readerRecords = members.map(member => {
         const stage = stageByPaperId.get(member.paperId);
         const executionId = stage.manifest.analysisExecutionId;
@@ -1599,6 +1620,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         if (typeof sourceText !== 'string' || sha256(sourceText) !== paper.sourceSha256) {
             fail('汇总展示缺少与原分析 SHA 对应的认证来源全文。');
         }
+        displayByPaper.set(member.paperId, verifiedAuthorDisplay(paper, stage.manifest.authorDisplay));
         return { paperKey: member.paperId, paper, sourceText, resources: member.resources.filter(resource => {
             try {
                 publicHttps(resource.originalUrl, `${member.paperId} resource original URL`, { normalize: true });
@@ -1844,7 +1866,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
             .filter(resource => !readerRecordByPaperId.get(item.paperId).resources.includes(resource))
             .map(resource => resourceLine(resource, item.paperId));
         lines.push('👥 **作者与机构**', '',
-            ...item.authors.map(author => `- ${md(author.name)}：${author.affiliations.map(md).join('；')}`), '',
+            ...displayByPaper.get(item.paperId).map(author => `- ${md(author.name)}：${author.affiliations.map(md).join('；')}`), '',
             '📌 **核心摘要**', '', readerDisplayByPaperId.get(item.paperId).summary, '',
             '🔗 **开源资源**', '', readerDisplayByPaperId.get(item.paperId).resourceBlock, '',
             ...(extraResourceLines.length ? [...extraResourceLines, ''] : []), '---', '');
