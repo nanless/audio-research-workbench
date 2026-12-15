@@ -4771,9 +4771,9 @@ def validate_review_payload(review, *, required=False, context='LLM review', iss
                 f'issues[{index}].description 必须是非空字符串',
             )
         inconclusive_pattern = (
-            r'无法判断|不能判断|不确定(?!性)|cannot\s+determine|unable\s+to\s+determine|\buncertain\b|\bindeterminate\b'
+            r'无法判断|不能判断|不确定(?!性|度|常数|参数|系数|项|量|区域|区间|状态|估计|建模|表示|分布)|cannot\s+determine|unable\s+to\s+determine|\buncertain\b|\bindeterminate\b'
             if (passed is True and severity == 'info')
-            else r'无法判断|不能判断|无法确认|不确定(?!性)|cannot\s+determine|unable\s+to\s+determine|\buncertain\b|\bindeterminate\b'
+            else r'无法判断|不能判断|无法确认|不确定(?!性|度|常数|参数|系数|项|量|区域|区间|状态|估计|建模|表示|分布)|cannot\s+determine|unable\s+to\s+determine|\buncertain\b|\bindeterminate\b'
         )
         if required and re.search(
             inconclusive_pattern,

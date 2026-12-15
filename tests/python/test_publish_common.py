@@ -51,6 +51,7 @@ from publish_common import (  # noqa: E402
     parse_publish_arxiv_identity,
     paper_batch_date,
     call_publish_llm_api,
+    classify_review_failure,
     count_blocking_review_issues,
     resolve_publish_parsed,
     sanitize_markdown_for_publish,
@@ -4528,6 +4529,78 @@ ZETA 与 MusicMagus 的 ΔBPM 数值与两个全局适配系统分成两组，�
         }, required=True, context='test', issue_fields=('type', 'auto_fixable', 'fix_instruction'))
         self.assertFalse(passed)
         self.assertEqual(issues[0]['fix_instruction'], '')
+
+    def test_review_payload_allows_uncertainty_domain_compounds_as_content_not_transient(self):
+        real_ismir2026_320_description = (
+            '同一超参数数值跨栏目冲突：核心摘要与正文均写维特比不确定常数 s = 3/10（即0.3），'
+            '如“以不确定常数 s = 3/10 允许意外节拍跳变”与“不确定常数 s 取 3/10”；'
+            '但“关键实现与复现规格”卡写“维特比不确定常数 0.33”'
+        )
+        for description in (
+            real_ismir2026_320_description,
+            '规格卡误写为维特比不确定常数 0.33，与正文 s = 3/10 矛盾',
+            '正文将校准后的不确定度指标写错',
+            '表格遗漏了 95% 不确定区间下界',
+            '方法节对不确定性建模与不确定分布的描述与原文不一致',
+        ):
+            with self.subTest(description=description):
+                passed, issues = validate_review_payload({
+                    'passed': False,
+                    'issues': [{
+                        'severity': 'error',
+                        'type': 'factual',
+                        'description': description,
+                    }],
+                }, required=True, context='LLM 文本 review')
+                self.assertFalse(passed)
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0]['type'], 'factual')
+                self.assertEqual(issues[0]['description'], description)
+                self.assertEqual(classify_review_failure(issues), 'content')
+
+        info_passed, info_issues = validate_review_payload({
+            'passed': True,
+            'issues': [{
+                'severity': 'info',
+                'description': '文中按原文保留维特比不确定常数与不确定区间定义',
+            }],
+        }, required=True, context='LLM 文本 review')
+        self.assertTrue(info_passed)
+        self.assertEqual(count_blocking_review_issues(info_issues), 0)
+
+    def test_review_payload_still_rejects_genuine_reviewer_indecision_as_transient(self):
+        for description in (
+            '不确定该数值是否与原文一致',
+            '不确定原文数值是否为 0.33',
+            '无法判断该表格数值是否正确',
+            '不能判断公式推导是否一致',
+            '无法确认实验参数是否与原文一致',
+        ):
+            with self.subTest(description=description):
+                passed, issues = validate_review_payload({
+                    'passed': False,
+                    'issues': [{
+                        'severity': 'error',
+                        'type': 'factual',
+                        'description': description,
+                    }],
+                }, required=True, context='LLM 文本 review')
+                self.assertFalse(passed)
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0]['type'], 'infrastructure')
+                self.assertIn('表示无法确定审查结论', issues[0]['description'])
+                self.assertEqual(classify_review_failure(issues), 'transient')
+
+        info_passed, info_issues = validate_review_payload({
+            'passed': True,
+            'issues': [{
+                'severity': 'info',
+                'description': '不确定该数值是否与原文一致',
+            }],
+        }, required=True, context='LLM 文本 review')
+        self.assertFalse(info_passed)
+        self.assertEqual(info_issues[0]['type'], 'infrastructure')
+        self.assertEqual(classify_review_failure(info_issues), 'transient')
 
     def test_publish_score_keeps_one_decimal_place(self):
         paper = complete_paper()
