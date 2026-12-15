@@ -6,8 +6,15 @@ const source=fs.readFileSync(path.join(ROOT,'scripts/lib/conference-reader-revie
 const PAPER_ID='conference:interspeech:2026:conference-paper-id:synthetic_interspeech';
 const {normalizeUsagePaperId}=require('../scripts/lib/llm-usage.js');
 const UUID=vm.runInNewContext(source.match(/^const UUID = .*;$/mu)[0]+'UUID;');
-const strictContext={TextDecoder};
+const { assertNoDuplicateJsonKeys } = require('../scripts/lib/strict-json.js');
+const strictContext={TextDecoder, assertNoDuplicateJsonKeys};
 vm.runInNewContext(adapterSource.slice(adapterSource.indexOf('function strictJson('),adapterSource.indexOf('function exactKeys('))+';this.parse=strictJson;',strictContext);
+test('评分预检解析器仍拒绝重复键和损坏的 JSON', () => {
+    const parse = value => strictContext.parse(Buffer.from(value), 'fixture');
+    assert.equal(parse('{"a":1}').a, 1);
+    assert.throws(() => parse('{"a":1,"a":2}'), /duplicate JSON key/);
+    assert.throws(() => parse('{"a":'), /valid JSON/);
+});
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex'),stable=x=>sha(JSON.stringify(x)),same=(a,b)=>require('node:util').isDeepStrictEqual(structuredClone(a),structuredClone(b));
 function fixture(t){
  const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'pre-score-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));

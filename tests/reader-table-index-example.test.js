@@ -6,8 +6,8 @@ const path = require('node:path');
 const cheerio = require('cheerio');
 const deep = require('../scripts/deep-analyzer');
 const { renderReaderTableSelection } = require('../scripts/lib/reader-tables');
-function sourceTables() {
-    const html = fs.readFileSync(path.join(__dirname, 'fixtures/arxiv-reader-source-bindings.html'), 'utf8');
+function sourceTables(transform = value => value) {
+    const html = transform(fs.readFileSync(path.join(__dirname, 'fixtures/arxiv-reader-source-bindings.html'), 'utf8'));
     const text = cheerio.load(html)('body').text();
     return deep.bindStructuredArtifactsToText(deep.parseArxivStructuredArtifactsFromHtml(html, '2609.00001v1', '2609.00001v1'), text);
 }
@@ -21,12 +21,11 @@ test('合法原表示例保留全部已展示数据行和列，并由公共渲�
     assert.deepEqual(example.selection.sourceRows, [0, 1, 2]);
     assert.deepEqual(example.selection.sourceColumns, [0, 1, 2]);
     assert.ok(renderReaderTableSelection(example, artifacts));
-    const shifted = structuredClone(artifacts);
-    const table = shifted.tables[0];
-    table.matrix = [...Array.from({ length: 8 }, () => ['Context', '', '']), ...table.matrix];
-    table.headerRows = table.headerRows.map(row => row + 8);
-    table.bodyRows = table.bodyRows.map(row => row + 8);
-    for (const cell of table.cells) cell.row += 8;
+    // 多行表头保留原始两行。前置七行使最后一行表头的索引为 8。
+    // 从 HTML 重新建表，让所有单元格都保留原 DOM 身份。
+    const context = Array.from({ length: 7 }, (_, i) =>
+        `<tr><th>System ${i}</th><th>Clean ${i}</th><th>Other ${i}</th></tr>`).join('');
+    const shifted = sourceTables(html => html.replace('<thead>', '<thead>' + context));
     const shiftedEvidence = deep.buildApiReaderArtifactEvidence(shifted);
     const shiftedLine = deep.readerVerifiedTableIndexExamples(shifted, shiftedEvidence, [{message:'sourceTableOrdinal=1'}], {})
         .match(/^TABLE_1_VERIFIED_INDEX_EXAMPLE: (.+?)；/m);
@@ -34,6 +33,10 @@ test('合法原表示例保留全部已展示数据行和列，并由公共渲�
     const shiftedExample = JSON.parse(shiftedLine[1]);
     assert.deepEqual(shiftedExample.selection.sourceRows, [8, 9, 10]);
     assert.ok(renderReaderTableSelection(shiftedExample, shifted));
+    const missing = structuredClone(shifted);
+    missing.tables[0].cells.shift();
+    assert.equal(deep.readerVerifiedTableIndexExamples(missing, shiftedEvidence,
+        [{ message: 'sourceTableOrdinal=1' }], {}), '');
     assert.match(evidence, /不能替代比较问题、基线与内容覆盖判断/);
 });
 test('预算截断、未完整展示或不合格原表不提供可复制示例', () => {
