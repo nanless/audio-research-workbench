@@ -922,6 +922,29 @@ class GitPublicationTest(unittest.TestCase):
 
 
 class HtmlGateTest(unittest.TestCase):
+    def test_accent_transcriptions_require_the_complete_mathml_and_tex(self):
+        source = r'\(ρ¯ ≈ −0.3\)'
+        math = ('<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow>'
+                '<mover accent="true"><mi>ρ</mi><mo>ˉ</mo></mover><mo>≈</mo><mo>−</mo><mn>0.3</mn>'
+                '</mrow><annotation encoding="application/x-tex">\\bar{\\rho} ≈ −0.3</annotation>'
+                '</semantics></math>')
+        gate.inspect_html(source, self.rendered(math), [], 'https://example.com')
+        for broken in (math.replace('ˉ', '^'), math.replace('<mo>−</mo>', ''),
+                       math.replace('0.3</mn>', '0.4</mn>'), math.replace('−0.3</annotation>', '0.3</annotation>'),
+                       math.replace('</semantics>', '<annotation encoding="text/plain">ρ¯ ≈ −0.3</annotation></semantics>'),
+                       '<p>\\bar{\\rho} ≈ −0.3</p><math></math>'):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, '公式内容丢失'):
+                gate.inspect_html(source, self.rendered(broken), [], 'https://example.com')
+        with self.assertRaisesRegex(ValueError, '公式内容丢失'):
+            gate.inspect_html(source + source, self.rendered(math), [], 'https://example.com')
+        for original, tex in [('â_k = I(p_k ≥ τ)', r'\hat{a}_k = I(p_k ≥ τ)'),
+                              ('B(/¯a/)', r'B(/\bar{a}/)'), ('ρ¯', r'\bar{\rho}'),
+                              ('ρ¯ = ρ(manc,mcmp)', r'\bar{\rho} = ρ(manc,mcmp)')]:
+            self.assertIn(f'<annotation encoding="application/x-tex">{tex}</annotation>',
+                          gate._accented_mathml(original))
+        for source in ('â_k = 3', 'ρ¯ + z', 'B(/¯abc/)', r'ρ¯ ≈ \bad'):
+            self.assertIsNone(gate._accented_mathml(source))
+
     def rendered(self, body, script=''):
         return '<html><head><link rel="canonical" href="https://example.com/posts/test/">' + script + \
             '</head><body><div class="post-content">' + body + '</div></body></html>'

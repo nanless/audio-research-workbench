@@ -20,6 +20,17 @@ setUpModule, tearDownModule = isolate_module_environment()
 
 
 class AggregateReaderPresentationTest(unittest.TestCase):
+    def test_significance_stars_precede_closed_p_values_only(self):
+        for pair in (('$p < 0.001$', '$p < 0.01$'), (r'\(p \lt  0.001\)', r'\(p \lt  0.01\)')):
+            source = f'Kruskal-Wallis 检验达 *** {pair[0]} 水平，显著性均为 ** {pair[1]} 水平。'
+            expected = f'Kruskal-Wallis 检验达 ∗∗∗ {pair[0]} 水平，显著性均为 ∗∗ {pair[1]} 水平。'
+            self.assertEqual(shared._present_significance_stars(source), expected)
+            self.assertEqual(shared._present_significance_stars(expected), expected)
+        for value in ('**未闭合', '显著性均为 ** $p < 0.01 水平', '显著性均为 ** 不确定',
+                      '检验达 **** $p < 0.001$ 水平', '检验达 ** $q < 0.001$ 水平',
+                      '`检验达 ** $p < 0.01$ 水平`', '**显著性**', r'检验达 \*\* $p < 0.01$ 水平'):
+            self.assertEqual(shared._present_significance_stars(value), value)
+
     def setUp(self):
         restore_environment_after(self)
         self.network = mock.patch('socket.socket.connect', side_effect=AssertionError('no network'))

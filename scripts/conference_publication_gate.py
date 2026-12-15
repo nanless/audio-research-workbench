@@ -1347,6 +1347,40 @@ def checked_title(markdown_title, rendered_titles):
     return rendered_titles[0]
 
 
+def _accented_mathml(source):
+    """Match the pinned Hugo renderer's accent, visible operands and sole TeX annotation together."""
+    def accent(letter, mark):
+        return f'<mover accent="true"><mi>{letter}</mi><mo>{mark}</mo></mover>'
+
+    left, right = '<mo stretchy="false">(</mo>', '<mo stretchy="false">)</mo>'
+    action = re.fullmatch(r'â_([a-z])\s*=\s*I\(p_([a-z])\s*≥\s*τ\)', source)
+    mean = re.fullmatch(r'ρ¯(?:\s*≈\s*([−-]?)([0-9]+(?:\.[0-9]+)?)|\s*=\s*ρ\(([a-z]+),\s*([a-z]+)\))?', source)
+    tone = re.fullmatch(r'B\(/¯([aeiou])/\)', source)
+    if action:
+        tex = r'\hat{a}' + source[1:]
+        row = (f'<msub>{accent("a", "^")}<mi>{action[1]}</mi></msub><mo>=</mo><mi>I</mi>{left}'
+               f'<msub><mi>p</mi><mi>{action[2]}</mi></msub><mo>≥</mo><mi>τ</mi>{right}')
+    elif mean:
+        tex = r'\bar{\rho}' + source[2:]
+        row = accent('ρ', 'ˉ')
+        if mean[2]:
+            sign = '<mo>−</mo>' if mean[1] else ''
+            row += f'<mo>≈</mo>{sign}<mn>{mean[2]}</mn>'
+        elif mean[3]:
+            args = '<mo separator="true">,</mo>'.join(
+                ''.join(f'<mi>{letter}</mi>' for letter in name) for name in mean.groups()[2:])
+            row += f'<mo>=</mo><mi>ρ</mi>{left}{args}{right}'
+    elif tone:
+        tex = source.replace('¯' + tone[1], r'\bar{' + tone[1] + '}')
+        slash = '<mi mathvariant="normal">/</mi>'
+        row = f'<mi>B</mi>{left}{slash}{accent(tone[1], "ˉ")}{slash}{right}'
+    else:
+        return None
+    return ('<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics>'
+            f'<mrow>{row}</mrow><annotation encoding="application/x-tex">{tex}</annotation>'
+            '</semantics></math>')
+
+
 def inspect_html(markdown, rendered, image_records, image_base, *, require_title=False):
     from markdown_hugo_gate import (
         math_and_emphasis_issues,
@@ -1446,9 +1480,18 @@ def inspect_html(markdown, rendered, image_records, image_base, *, require_title
         healed = re.sub(r'([A-Za-z])ˆ', lambda m: f'\\hat{{{m.group(1)}}}', healed)
         return re.sub(r'\s+', '', healed)
 
+    accent_counts = {}
     for display, inline in formulas:
         raw_formula = html.unescape(display or inline)
         formula = re.sub(r'\s+', '', raw_formula)
+        expected_mathml = _accented_mathml(raw_formula) if inline and page.math_mathml_nodes else None
+        if expected_mathml:
+            if expected_mathml not in accent_counts:
+                accent_counts[expected_mathml] = rendered_body.count(expected_mathml)
+            if not accent_counts[expected_mathml]:
+                raise ValueError(f'HTML 公式内容丢失或重音与 TeX 不一致：{formula}')
+            accent_counts[expected_mathml] -= 1
+            continue
         if formula not in compact_text and _katex_healed_formula(raw_formula) not in compact_text:
             raise ValueError(f'HTML 公式内容丢失/被 Markdown 改写：{formula}')
     if formulas and not page.has_math_rendering():

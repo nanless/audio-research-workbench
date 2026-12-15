@@ -241,6 +241,23 @@ def replay_resource_presentation(paper, source_text, publication_evidence=None, 
     return value['resources']
 
 
+_SIGNIFICANCE_P_VALUE = r'[pP][ \t]*(?:<|≤|\\(?:lt|leq?)\b)[ \t]*0?\.\d+'
+_SUMMARY_STARS = re.compile(
+    r'(?:检验达(?:到)?|显著性(?:均)?为)[ \t]+(?P<stars>\*{2,3})'
+    rf'(?=[ \t]+(?:\${_SIGNIFICANCE_P_VALUE}\$|\\\({_SIGNIFICANCE_P_VALUE}\\\))[ \t]*水平)'
+)
+
+
+def _present_significance_stars(summary):
+    """Project literal statistical marks before a closed p-value formula, leaving the formula intact."""
+    def render(match):
+        return match.group().rstrip('*') + '∗' * len(match['stars'])
+
+    if '`' in summary or '~~~' in summary:
+        return summary
+    return _SUMMARY_STARS.sub(render, summary)
+
+
 def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed, source_text=None):
     """Resolve display fields through the caller's already loaded publisher.
 
@@ -261,6 +278,7 @@ def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed
         '音频推测解码 Audio Speculative Decoding',
     )
     # Match paper-page literal-token display without altering signed summary bytes.
+    summary = _present_significance_stars(summary)
     summary = normalize_bold_label_prefix_spacing(summary)
     summary = escape_html_like_tags(summary)
     summary = escape_technical_notation_asterisks(summary)
