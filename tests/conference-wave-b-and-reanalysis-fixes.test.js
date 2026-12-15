@@ -165,9 +165,15 @@ test('editorial comparison_unit_missing accepts shared trailing unit on ± lists
     const validSingle = '在噪声测试集上准确率提升 4.2 ± 0.5 个百分点。';
     assert.deepEqual(editorial.findMissingComparisonUnits(validSingle, { editorialProfile: 'structured-pipeline' }), []);
 
+    const validSlashPaired = '演讲域把对话数增至 1,000 后词错误率自 16.27/16.13% 降至 16.17/15.68%，逼近真实转写 16.01/15.55%，其中 Animation 改善更明显，说明形式合适时数量接管主导。';
+    assert.deepEqual(editorial.findMissingComparisonUnits(validSlashPaired, { editorialProfile: 'structured-pipeline' }), []);
+
     // Negative controls: missing unit MUST still be flagged.
     const missingListUnit = 'IEMOCAP 在错误音频、错误视频与联合冲突下准确率分别下降 16.9 ± 2.2、10.8 ± 1.4 与 30.5 ± 1.6，另两数据受影响较小（见 100% 干净语音对照）。';
     assert.ok(editorial.findMissingComparisonUnits(missingListUnit, { editorialProfile: 'structured-pipeline' }).length > 0);
+
+    const missingSlashUnit = '词错误率自 16.27/16.13 降至 16.17/15.68，其中 Animation 改善更明显。';
+    assert.ok(editorial.findMissingComparisonUnits(missingSlashUnit, { editorialProfile: 'structured-pipeline' }).length > 0);
 });
 
 test('migrate-conference-process CLI and reviewReanalysisAdoption state integrity enforce strict invariants', () => {

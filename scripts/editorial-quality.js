@@ -2087,7 +2087,7 @@ function findMissingComparisonUnits(text, options = {}) {
                 match => ' '.repeat(match.length)
             )
             .replace(
-                new RegExp(`\\d+(?:\\.\\d+)?(?:\\s*±\\s*\\d+(?:\\.\\d+)?)?(?:\\s*(?:或|和|与|、|至|到|[-–—])\\s*\\d+(?:\\.\\d+)?(?:\\s*±\\s*\\d+(?:\\.\\d+)?)?)+\\s*${unit}`, 'giu'),
+                new RegExp(`\\d+(?:\\.\\d+)?(?:\\s*±\\s*\\d+(?:\\.\\d+)?)?(?:\\s*(?:或|和|与|、|至|到|[-–—/])\\s*\\d+(?:\\.\\d+)?(?:\\s*±\\s*\\d+(?:\\.\\d+)?)?)+\\s*${unit}`, 'giu'),
                 match => ' '.repeat(match.length)
             )
             .replace(
