@@ -149,7 +149,16 @@ function assertVisibleSelections(draft, evidence, artifacts, previous) {
             rows = tables.putReaderTableHeaderFirst(rows, headers);
         }
         if (!count || (selection ? !Array.isArray(rows) || rows.some(r => r >= count) : count !== table?.matrix.length)) {
-            throw Object.assign(new Error('tableBindings[' + index + '] 引用了本轮未展示的原表行，sourceTableOrdinal=' + id),
+            const total = Array.isArray(table?.matrix) ? table.matrix.length : 0;
+            const tablesApi = require('./reader-tables');
+            const fullVisible = (artifacts.tables || []).filter(t => Number.isInteger(t?.ordinal)
+                && t.ordinal >= 1 && t.ordinal !== id
+                && Array.isArray(t.matrix) && visible.get(t.ordinal) === t.matrix.length
+                && tablesApi.assessReaderTableSelectionEligibility(t).eligible).map(t => t.ordinal);
+            const guidance = !count
+                ? `（本轮未展示该表；完整展示的可选原表序号=${JSON.stringify(fullVisible)}，请改选这些原表、改为基于全文逐字引文的 source_quotes，或删除该表改用正文叙述。）`
+                : `（本轮仅展示前 ${count}/${total} 行，合法行号为 0..${count - 1}，不得使用 completeTable 或引用 >= ${count} 的行号；完整展示的可选原表序号=${JSON.stringify(fullVisible)}。请仅选用 0..${count - 1} 行、或改选上述完整展示的原表，或改为基于全文逐字引文的 source_quotes，或删除该表改用正文叙述。）`;
+            throw Object.assign(new Error('tableBindings[' + index + '] 引用了本轮未展示的原表行，sourceTableOrdinal=' + id + guidance),
                 { code: 'READER_TABLE_NOT_VISIBLE' });
         }
         if (!selection && Array.isArray(table.matrix[0])) {

@@ -131,3 +131,114 @@ test('automatic header insertion must stay inside the visible rows', () => {
     assertVisibleSelections(draft, evidence(3), { tables: [source] });
     assert.deepEqual(draft.tableBindings[0].selection.sourceRows, [0, 1]);
 });
+
+test('READER_TABLE_NOT_VISIBLE provides actionable repair guidance for unshown and truncated tables', () => {
+    const sha = 'a'.repeat(64);
+    const makeEligibleTable = (ordinal, matrix) => ({
+        ordinal,
+        headerRows: [0],
+        matrix,
+        recoveryStatus: 'complete',
+        sourceDomSha256: sha
+    });
+    const truncatedMain = makeEligibleTable(1, [
+        ['Method', 'WER (%)'],
+        ['Base', '8.2'],
+        ['Ours', '6.1'],
+        ['Oracle', '4.0']
+    ]);
+    const fullEligible = makeEligibleTable(2, [
+        ['Dataset', 'Hours'],
+        ['Clean', '100']
+    ]);
+    const fullIneligible = {
+        ordinal: 3,
+        headerRows: [0],
+        matrix: [['Model', 'Score'], ['A', '90']],
+        recoveryStatus: 'partial',
+        sourceDomSha256: sha
+    };
+    const otherTruncated = makeEligibleTable(4, [
+        ['Task', 'F1'],
+        ['T1', '0.80'],
+        ['T2', '0.85']
+    ]);
+    const unshownTarget = makeEligibleTable(5, [
+        ['Split', 'Count'],
+        ['Train', '500']
+    ]);
+    const fullEligibleTwo = makeEligibleTable(6, [
+        ['Metric', 'Value'],
+        ['MOS', '4.3']
+    ]);
+
+    const allTables = [truncatedMain, fullEligible, fullIneligible, otherTruncated, unshownTarget, fullEligibleTwo];
+    const shapeBlock = (t, shown) => `TABLE_${t.ordinal}_SHAPE: `
+        + JSON.stringify({
+            rows: t.matrix.length,
+            columns: t.matrix[0].length,
+            shownRows: shown,
+            ...(shown < t.matrix.length ? { shownRowIndexes: Array.from({ length: shown }, (_, i) => i) } : {})
+        }) + '\n' + JSON.stringify(t.matrix.slice(0, shown));
+    const evidence = [
+        '[READER_ARTIFACTS] 结构化原文图表与公式',
+        shapeBlock(truncatedMain, 2),
+        shapeBlock(fullEligible, 2),
+        shapeBlock(fullIneligible, 2),
+        shapeBlock(otherTruncated, 2),
+        'TABLE_5_OMITTED: no-complete-rows-in-budget',
+        shapeBlock(fullEligibleTwo, 2)
+    ].join('\n');
+
+    // Case 1: unshown table (!count)
+    assert.throws(
+        () => assertVisibleSelections(
+            { tableBindings: [{ tableIndex: 1, completeTable: { sourceTableOrdinal: 5 } }] },
+            evidence,
+            { tables: allTables }
+        ),
+        err => {
+            assert.equal(err.code, 'READER_TABLE_NOT_VISIBLE');
+            assert.ok(err.message.startsWith('tableBindings[0] 引用了本轮未展示的原表行，sourceTableOrdinal=5'));
+            assert.match(err.message, /本轮未展示该表/);
+            assert.match(err.message, /完整展示的可选原表序号=\[2,6\]/);
+            assert.match(err.message, /source_quotes/);
+            return true;
+        }
+    );
+
+    // Case 2a: truncated table with completeTable
+    assert.throws(
+        () => assertVisibleSelections(
+            { tableBindings: [{ tableIndex: 1, completeTable: { sourceTableOrdinal: 1 } }] },
+            evidence,
+            { tables: allTables }
+        ),
+        err => {
+            assert.equal(err.code, 'READER_TABLE_NOT_VISIBLE');
+            assert.ok(err.message.startsWith('tableBindings[0] 引用了本轮未展示的原表行，sourceTableOrdinal=1'));
+            assert.match(err.message, /本轮仅展示前 2\/4 行，合法行号为 0\.\.1/);
+            assert.match(err.message, /不得使用 completeTable 或引用 >= 2 的行号/);
+            assert.match(err.message, /完整展示的可选原表序号=\[2,6\]/);
+            assert.match(err.message, /仅选用 0\.\.1 行/);
+            return true;
+        }
+    );
+
+    // Case 2b: truncated table with out-of-range sourceRows
+    assert.throws(
+        () => assertVisibleSelections(
+            { tableBindings: [{ tableIndex: 1, selection: { sourceTableOrdinal: 1, sourceRows: [0, 1, 2] } }] },
+            evidence,
+            { tables: allTables }
+        ),
+        err => {
+            assert.equal(err.code, 'READER_TABLE_NOT_VISIBLE');
+            assert.ok(err.message.startsWith('tableBindings[0] 引用了本轮未展示的原表行，sourceTableOrdinal=1'));
+            assert.match(err.message, /本轮仅展示前 2\/4 行，合法行号为 0\.\.1/);
+            assert.match(err.message, /不得使用 completeTable 或引用 >= 2 的行号/);
+            assert.match(err.message, /完整展示的可选原表序号=\[2,6\]/);
+            return true;
+        }
+    );
+});

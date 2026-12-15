@@ -104,6 +104,53 @@ class ImageReview(unittest.TestCase):
             blog.multimodal_review_images(text.replace('输入','反向输出'), required=True, verified_paper_images=registry)
             self.assertEqual(api.call_count,2)
 
+    def test_schematic_ui_prompt_clarification_preserves_strict_unreadable_gate(self):
+        good = dict(
+            chartType='架构图',
+            axesAndScale='无坐标轴（架构/流程/界面示意图）',
+            legendSeries=['无图例'],
+            errorBarsAndUnits='无误差棒',
+            keyVisualFacts=['主体模块按三阶段自左向右连接', '输入音频经编码器进入解码器'],
+        )
+        captured_prompts = []
+
+        def fake_call(prompt, **kwargs):
+            captured_prompts.append(prompt)
+            return json.dumps(dict(passed=True, issues=[], figureObservation=good))
+
+        with patch.dict('os.environ', PAPER_ANALYZER_MODEL='fixture'), \
+                patch.object(blog, '_load_review_image', return_value={'data': 'cG5n', 'media_type': 'image/png'}), \
+                patch.object(blog, 'call_llm_api', side_effect=fake_call):
+            passed, issues = blog.multimodal_review_images(
+                '![架构总览](https://example.test/arch.png)\n\n正文说明三阶段架构连接关系。',
+                title='Schematic Test',
+                required=True,
+            )
+        self.assertTrue(passed)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(captured_prompts), 1)
+        prompt = captured_prompts[0]
+        # Prompt clarifies non-quantitative schematic / GUI micro-detail guidance
+        self.assertIn('无坐标轴（架构/流程/界面示意图）', prompt)
+        self.assertIn('装饰性缩略图', prompt)
+        self.assertIn('软件界面截图', prompt)
+        self.assertIn('像素不可辨认', prompt)
+        # Strict unreadable gate in _validate_image_response remains completely unweakened
+        for field, bad_val in (
+            ('keyVisualFacts', ['主体模块清晰', '右侧微缩略图难以辨认']),
+            ('keyVisualFacts', ['像素不可辨认', '箭头从左指向右']),
+            ('legendSeries', ['图例不可辨']),
+            ('axesAndScale', '坐标刻度不可辨'),
+            ('errorBarsAndUnits', '无法判断'),
+        ):
+            result = blog._validate_image_response(
+                dict(passed=True, issues=[], figureObservation={**good, field: bad_val}),
+                required=True,
+                context='合成原图',
+            )
+            self.assertFalse(result[0], f'must still strictly reject {field}={bad_val!r}')
+            self.assertIn('不可辨', result[1][0]['description'])
+
 
 class ReviewContext(unittest.TestCase):
     def test_table_rows_headers_and_numeric_index(self):
