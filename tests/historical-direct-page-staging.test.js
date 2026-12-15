@@ -264,3 +264,48 @@ test('先期预印本暂存拒绝缺失的路径声明和未闭合的 front matt
     assert.throws(() => api.priorPreprintDisclosureProof(f.item), /不支持的格式：historical-author-prior-preprint-disclosure/);
     assert.throws(() => api.injectTopDisclosure('---\ntitle: broken\nbody', '> warning'), /Hugo 页头缺少结束标记/);
 });
+
+test('历史表头只消除紧邻已知单位的 TeX 间距，保留数值、合法引用和异常链接的拒绝', () => {
+    const { deterministicReview } = require('../scripts/lib/historical-direct-publication.js');
+    const front = '---\npaper_digest_pipeline_owned: true\npaper_digest_page_type: index\npaper_digest_tags_contract: paper-tag-flat-tags\n---\n';
+    const review = body => {
+        const bytes = Buffer.from(front + body);
+        deterministicReview({ path: 'content/posts/2026-12-01.md', sha256: sha(bytes) }, bytes);
+    };
+    const header = '| MACs [-0.5pt](G/s) | Params [+0.5pt](M) | ESTOI [−1pt](%) | SI-SDR [-0.5pt](dB) |';
+    const data = '\n| --- | --- | --- | --- |\n| -5.63 | +1.05 | [2](https://example.com/ref) | [3](#fig3) |';
+    const actual = api.presentHistoricalMarkdown(header + data);
+    assert.equal(actual, '| MACs (G/s) | Params (M) | ESTOI (%) | SI-SDR (dB) |' + data);
+    assert.throws(() => review(header + data), /不安全或非规范链接/);
+    review(actual);
+    for (const target of ['https://example.com/units', '/units', '#units', 'bad', 'javascript:bad']) {
+        const sample = '| MACs [-0.5pt](' + target + ') | G |\n| --- | --- |';
+        assert.equal(api.presentHistoricalMarkdown(sample), sample);
+        if (target.includes('bad')) assert.throws(() => review(sample), /不安全或非规范链接/);
+        else review(sample);
+    }
+    for (const untouched of [header, '~~~\n' + header + data + '\n~~~', 'MACs [-0.5pt](G/s)', '| A | B |\n| --- | --- |\n| MACs [-0.5pt](G/s) | -0.5pt |']) {
+        assert.equal(api.presentHistoricalMarkdown(untouched), untouched);
+    }
+});
+
+test('历史数学呈现仅转换有明确边界的嵌套括号、单位和行内记号', () => {
+    const pairs = [
+        ['\\(c\\(\\mathbf{x}\\)\\)\\) 和 \\(\\rho\\(\\mathbf{x}\\)\\)\\)', '\\(c(\\mathbf{x})\\) 和 \\(\\rho(\\mathbf{x})\\)'],
+        ['\\(h\\(\\mathbf{x}_{s},\\mathbf{x}_{r}\\)\\)\\)', '\\(h(\\mathbf{x}_{s},\\mathbf{x}_{r})\\)'],
+        ['\\(a\\(f\\)\\) 与 \\(\\(w_i,m_i,n_i,d_i\\)\\)', '\\(a(f)\\) 与 \\((w_i,m_i,n_i,d_i)\\)'],
+        ['\\(\\max\\(80,80 L ／ 12 m\\)\\) ms', '\\(\\max(80,80 L / 12 m)\\) ms'],
+        ['\\(\\Delta=1、2、4、8\\) 与 \\(\\kappa=0．605\\)', '\\(\\Delta=1,2,4,8\\) 与 \\(\\kappa=0.605\\)'],
+        ['\\(1\\/(1+7e^{-7.80}) ≈ 0.997\\) \\(|b|\\/m\\) \\(†\\) \\(‡\\)', '\\(1/(1+7e^{-7.80}) ≈ 0.997\\) \\(|b|/m\\) \\(\\dagger\\) \\(\\ddagger\\)'],
+        ['\\[\\text{Cost ($\\$$)} = 1.60\\times 10^{-6}\\]', '\\[\\text{Cost (\\$)} = 1.60\\times 10^{-6}\\]']
+    ];
+    for (const [sample, expected] of pairs) {
+        assert.equal(api.presentHistoricalMarkdown(sample), expected);
+        assert.equal(api.presentHistoricalMarkdown(expected), expected);
+    }
+    for (const untouched of [
+        '\\(a\\)\\(f\\)', '\\(x\\(y\\)\\)\\)', '\\(a\\(f\\)', '\\[\\text{Other ($\\$$)}\\]',
+        '1\\/8、0．605、†、‡、$0.39', '\\(\\text{1、2}\\)', '\\(x+y-2\\)', '\\(\\frac{x}{y}\\)',
+        '[示例](https://example.com/1\\/2)', '~~~\n\\(†\\)\n~~~', '\x60\\(†\\)\x60'
+    ]) assert.equal(api.presentHistoricalMarkdown(untouched), untouched);
+});

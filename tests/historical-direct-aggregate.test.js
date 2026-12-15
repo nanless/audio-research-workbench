@@ -792,3 +792,18 @@ test('历史汇总页面满足 Studio Monograph 2.0 渲染规范（日更与会�
     assert.match(confMd, /### 🧭 会议研究脉络/);
     assert.match(confMd, /### 🌟 会议精选焦点/);
 });
+
+test('汇总单独呈现金额符号，行内公式不和另一篇的美元符配对', () => {
+    const render = direct.sanitizeAggregateMarkdownForPublish;
+    const original = 'Cost ($) 为 $0.28，低于 $0.39。预算为 US$12,000。\n\n$V=3$\n\n$P = \\alpha + \\beta - 1$';
+    const expected = 'Cost (\\(\\$\\)) 为 \\(\\$\\)0.28，低于 \\(\\$\\)0.39。预算为 US\\(\\$\\)12,000。\n\n\\(V=3\\)\n\n\\(P = \\alpha + \\beta - 1\\)\n';
+    assert.equal(render(original), expected);
+    assert.equal(render(expected), expected);
+    assert.equal(render('缺定界符 $x\n\n下一段 $1/T$'), '缺定界符 $x\n\n下一段 \\(1/T\\)\n');
+    assert.equal(render('$$a-b\n\n+c$$'), '\\[a-b\n\n+c\\]\n');
+    assert.equal(render('正则化 \\$142.50 和 US\\$ 0.0002/min'), '正则化 \\(\\$\\)142.50 和 US\\(\\$\\) 0.0002/min\n');
+    assert.equal(render('$x+\\$2$'), '\\(x+\\$2\\)\n');
+    for (const untouched of ['~~~\nCost ($) $12\n~~~', '[金额](https://example.com/$12)', '\x60Cost ($)\x60', '\\(x + 1\\)', '\\[\\text{Cost (\\$)}\\]']) {
+        assert.equal(render(untouched), untouched + '\n');
+    }
+});

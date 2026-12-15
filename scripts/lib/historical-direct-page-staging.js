@@ -731,11 +731,51 @@ function isValidBase64(value) {
     // 线性扫描避免 V8 正则量词分组 (?:[A-Za-z0-9+/]{4})* 在数 MB 图片 base64 上触发栈溢出。
     return typeof value === 'string' && value.length % 4 === 0 && /^[A-Za-z0-9+/]*(?:==|=)?$/.test(value);
 }
+// 只修复已渲染的历史正文。来源表、TeX 绑定及分析原稿仍按原始字节校验。
+function presentHistoricalMarkdown(markdown) {
+    const front = markdown.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/)?.[0] || '';
+    const lines = markdown.slice(front.length).split('\n');
+    let fence = null;
+    return front + lines.map((line, index) => {
+        const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
+        if (marker) {
+            if (!fence) fence = marker[1];
+            else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = null;
+            return line;
+        }
+        if (fence || line.includes('\x60') || /^(?: {4}|\t)/.test(line)) return line;
+        // LaTeXML 的换行间距可紧邻单位，形似相对链接。只识别真实表头的完整单位格。
+        if (/^ *\|/.test(line) && /^ *\|(?:[ \t]*:?-{3,}:?[ \t]*\|){2,}\s*$/.test(lines[index + 1] || '')) {
+            return line.replace(/((?<!\\)\|[ \t]*[A-Za-z](?:[A-Za-z0-9 _/-]*[A-Za-z0-9])?[ \t]+)\[[+\-−]?\d+(?:\.\d+)?pt\](\((?:[KMGT](?:\/s)?|%|dB)\))(?=[ \t]*[↑↓]?[ \t]*\|)/gu, '$1$2');
+        }
+        // \text 中嵌套的单字面美元是单位，移除这一层多余数学切换，保留转义美元和其余原式。
+        if (/^\s*\\\[.*\\\]\s*$/.test(line)) {
+            return line.replace(/(\\text\{(?:Cost|Price|Fees?|Budget)\s*\((?:US)?)\$(\\\$)\$(\)\})/gi, '$1$2$3');
+        }
+        // 仅接受单个函数和一组向量实参，且嵌套处恰好多出一个结束符。其余损坏交原门禁拒绝。
+        if (!line.includes('\\(') || line.includes('\\[') || line.includes('](')) return line;
+        const repaired = line.replace(/(?<!\\)\\\(([A-Za-z]|\\[A-Za-z]+)\\\((\\mathbf\{[A-Za-z]\}(?:_\{[A-Za-z0-9]+\})?(?:\s*,\s*\\mathbf\{[A-Za-z]\}(?:_\{[A-Za-z0-9]+\})?)*)\\\)\\\)\\\)(?!\\\))/g,
+            (_, fn, args) => '\\(' + fn + '(' + args + ')\\)');
+        // 同一行内的元组或函数实参需要普通括号。不要将相邻的两个独立公式合并。
+        const flattened = repaired.replace(/(?<!\\)\\\(([A-Za-z]|\\[A-Za-z]+)?\\\(([^()\n]+?)\\\)\\\)(?!\\\))/g,
+            (_, fn, args) => '\\(' + (fn || '') + '(' + args + ')\\)');
+        if ((flattened.match(/\\\(/g) || []).length !== (flattened.match(/\\\)/g) || []).length) return line;
+        // 只改行内数学中的数字标点、除号和独立脚注符。段落、URL 和块级公式保留原字节。
+        return flattened.replace(/(?<!\\)\\\(((?:(?!\\[()]).)+?)\\\)/g, (span, expression) => {
+            if (expression === '†' || expression === '‡') return expression === '†' ? '\\(\\dagger\\)' : '\\(\\ddagger\\)';
+            if (/\\(?:text|url|href|verb)\b/.test(expression)) return span;
+            return span.replace(/(?<=\d)．(?=\d)/g, '.').replace(/(?<=\d)、(?=\d)/g, ',')
+                .replace(/(?<=[\w] )／(?= \d)/g, '/')
+                .replace(/(?<=[\w|}])\\\/(?=[\w({])/g, '/');
+        });
+    }).join('\n');
+}
+
 function normalizeRendererResult(value, page) {
     const markdown = typeof value === 'string' ? value : value?.markdown;
     const assets = typeof value === 'string' ? [] : value?.assets;
     if (typeof markdown !== 'string' || !markdown.trim() || !Array.isArray(assets)) fail(`页面 ${page.pageKey} 的生成结果必须包含非空 Markdown 正文和资源数组。`);
-    return { markdown, assets: assets.map((asset, index) => {
+    return { markdown: presentHistoricalMarkdown(markdown), assets: assets.map((asset, index) => {
         if (!asset || typeof asset.path !== 'string' || !/^static\/(?:images|data|client)\/papers\/[A-Za-z0-9._/-]+$/.test(asset.path)
             || path.posix.normalize(asset.path) !== asset.path || asset.path.split('/').includes('..')
             || !isValidBase64(asset.base64)) {
@@ -1241,7 +1281,7 @@ module.exports = { CONTRACT, VERSION, PUBLICATION_SOURCE_CONTRACT, PUBLICATION_M
     buildPageReviewContext, expectedPublicationFigureSourceNote, validatePublicationFigureContextEntry,
     resolveRenderScopeAndAggregateUrl,
     createRenderWorkerPool, withRenderWorkerPool,
-    buildManifest, receipt, validateManifest, stageDirectPages, stageDirectPagesAsync,
+    buildManifest, receipt, validateManifest, presentHistoricalMarkdown, stageDirectPages, stageDirectPagesAsync,
     conferenceWorkbenchRoot, validateConferenceWorkbenchAssets,
     resetRendererImplementationShaCache,
     currentRendererImplementationSha256: cachedRendererImplementationSha256 };

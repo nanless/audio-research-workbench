@@ -1061,9 +1061,18 @@ function sanitizeAggregateMarkdownForPublish(markdown) {
     body = body.replace(/\[(?:A|SCORING_SOURCE)_[A-Z0-9_/-]+\]/g, '');
     // 剥离非代码区块内的裸 <b>/<i>/<u> 内联 HTML 标签
     body = body.replace(/<(b|i|u)(?:\s+[^>\n]*)?>([^\n]*?)<\/\1>/gi, '$2');
-    // 保护货币美元符号并将残余 $...$ 行内数学转为 \(...\)，避免裸 $ 泄漏进 Hugo 渲染 HTML 门禁
     const { repairCurrencyDollars, repairDollarMath, repairFormulaDelimiters } = require('./conference-postprocess.js');
-    body = repairFormulaDelimiters(repairDollarMath(repairCurrencyDollars(body)));
+    // 货币单位 Cost ($) 不参与公式配对。先隔离完整公式和代码，再在每段内配对剩余的美元符。
+    const protectedSpans = /((?<!\\)\$\$[\s\S]+?(?<!\\)\$\$|\\\[[\s\S]*?\\\]|\\\([^\n]*?\\\)|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|\[[^\]\n]*\]\([^\n]*?\)|\r?\n[ \t]*\r?\n)/g;
+    body = body.split(protectedSpans).map((part, index) => {
+        if (index % 2) return part.startsWith('$$') ? repairDollarMath(part) : part;
+        const units = part.replace(/(\b(?:Cost|Price|Fees?|Budget)[ \t]*\([ \t]*(?:US)?)\$(?=[ \t]*\))/gi, '$1\\$');
+        // Hugo 会移除正文里的 Markdown 转义。以 KaTeX 的字面美元显示金额和单位，数字及符号位置不变。
+        return repairDollarMath(repairCurrencyDollars(units))
+            .replace(/\\\([\s\S]*?\\\)|(?<!\\)\\\$(?=[ \t]*(?:[+\-]?\d|\)))/g,
+                token => token === '\\$' ? '\\(\\$\\)' : token);
+    }).join('');
+    body = repairFormulaDelimiters(body);
     // 规范化多余空行，保持单行尾换行
     body = body.replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '') + '\n';
     return prefix + body;
@@ -1556,4 +1565,4 @@ function writeDirectAggregates({ outputRoot, aggregateRunId, aggregates } = {}) 
 module.exports = { CONTRACT, PROJECTION_CONTRACT, SCOPED_PROJECTION_CONTRACT,
     RETAIN_UNCHANGED_REASON, OUT_OF_SCOPE_RETAINED_REASON, HistoricalDirectAggregateError,
     stableHash, assertCompleteWorkbenchDays, assertCompleteDailyScope, parseSupplement, supplementFlags, buildAggregateProjection, normalizeAggregateProjection, writeAggregateProjection, loadDirectAggregateInputs, loadStagedMember,
-    batchTagPresentationsForMembers, buildDirectAggregates, aggregateRunIdFor, writeDirectAggregates, renderAggregate };
+    batchTagPresentationsForMembers, buildDirectAggregates, aggregateRunIdFor, writeDirectAggregates, renderAggregate, sanitizeAggregateMarkdownForPublish };
