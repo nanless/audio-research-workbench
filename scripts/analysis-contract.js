@@ -1781,14 +1781,16 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             ].join(' ').slice(0, 480);
             const tableDenied = /\b(?:hypothetical(?:ly)?|illustrative|planned|expected|predicted|future|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|(?:not|never)\s+(?:observed|measured|reported|evaluated))\b/i;
             if (!tableDenied.test(`${tableLeadContext} ${tableCaptionProbe}`)
-                && /\b(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|FAD|FMD|WER|CER|MOS|PESQ|STOI|EER|ICC|kappa|Spearman|Pearson|BLEU|SI-SDR|mAP|accuracy|F1)\b/i.test(tableCaptionProbe)) {
+                && (/\b(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|kappa|Spearman|Pearson|accuracy)\b/i.test(tableCaptionProbe)
+                    || /\b(?:FAD|FMD|FID|WER|CER|MOS|PESQ|STOI|EER|ICC|BLEU|SI-SDR|mAP|MAP|F1)\b/.test(tableCaptionProbe))) {
                 const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
-                const hasMetricHeader = /\b(?:FAD|FMD|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|Accuracy)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
+                const hasMetricHeader = /\b(?:FAD|FMD|FID|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|MAP|RMSE|MAE|SNR)\s*[↑↓]?(?![A-Za-z0-9_])/.test(tableBlock)
+                    || /\b(?:kappa|Spearman|Pearson|Accuracy|f1[- ]score)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
                 const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
                 const pValueMatches = tableBlock.match(/(?<![A-Za-z0-9_])p\s*(?:=|<|≤)\s*(?:0?\.\d+|10\s*[−–-]\s*\d+|\d+(?:\.\d+)?\s*[×x]\s*10\s*[−–-]\s*\d+)/giu) || [];
                 const hasPerceptualOrStatisticalTrials = /\b\d+\s*\/\s*\d+\s*(?:trials?|ratings?|correct|non-tied)?\s*\(\s*\d+(?:\.\d+)?%/iu.test(tableBlock)
                     || (/\b(?:Cram[eé]r(?:['’]s)?\s*V|VCramer)\b/iu.test(tableBlock) && /\d+(?:\.\d+)?\s*%/u.test(tableBlock));
-                const isDatasetStatsOnlyCaption = /\b(?:dataset|corpus|data|sample|participant|demographic|annotation)\s+statistics\b/i.test(tableCaptionProbe);
+                const isDatasetStatsOnlyCaption = /\b(?:per-source|source\s+corpora|corpora|corpus|dataset|data|sample|participant|demographic|annotation)(?:[^.\n]{0,40})\bstatistics\b/i.test(tableCaptionProbe);
                 if (decimalMatches.length >= 4 && !isDatasetStatsOnlyCaption
                     && (hasMetricHeader || (pValueMatches.length >= 2 && hasPerceptualOrStatisticalTrials))) {
                     return true;
@@ -1803,7 +1805,8 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             || (/\b(?:attains?|achieves?|obtains?|yields?|outperforms?)\b/i.test(localContext)
                 && !/\b(?:(?:prior|previous|earlier|related)\s+(?:work|stud(?:y|ies))|hypothetical(?:ly)?|assuming|suppose)\b/i.test(localContext)
                 && /\b(?:versus|vs\.?|compared\s+(?:with|to)|outperforming)\b/i.test(observedSentence)
-                && /\b(?:CER|WER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|FAD|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|accuracy|error\s+rates?)\b/i.test(observedSentence))
+                && (/\b(?:CER|WER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|UAR|F1|BLEU|ROUGE|FAD|FMD|FID|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|MAP)\b/.test(observedSentence)
+                    || /\b(?:kappa|Spearman|Pearson|accuracy|error\s+rates?)\b/i.test(observedSentence)))
             // 听测结果须明确本方法、实测指标和已发生的数值变化。
             // 人数、量表、音频时长、预测及转述的旧工作不能用这条规则通过。
             || /^In (?:a|our) listening study\b[^,.;]{0,100},\s*(?:our|the proposed|this|region[- ]aware)\s+(?:method|model|system|approach|masking)\s+(?:reduces?|lowers?|improves?|increases?)\s+(?:the\s+)?(?:perceived\s+accent|accent\s+(?:ratings?|scores?))\s+from\s+[+-]?\d+(?:\.\d+)?\s+to\s+[+-]?\d+(?:\.\d+)?\b/i.test(observedSentence)

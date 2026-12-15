@@ -117,6 +117,15 @@ test('classifySourceQuantitativeEvidence recognizes FMD statistics, drift, liste
         ),
         true
     );
+    assert.equal(
+        contract.classifySourceQuantitativeEvidence([
+            'Method mAP↑ MAP',
+            'Baseline 0.412 0.405',
+            'Ours 0.538 0.529',
+            'Table 1. Retrieval evaluation results on the test split.'
+        ].join('\n')),
+        true
+    );
 });
 
 test('classifySourceQuantitativeEvidence stays false for qualitative, dataset-stats-only, hypothetical, quoted and prior-work texts', () => {
@@ -128,6 +137,31 @@ test('classifySourceQuantitativeEvidence stays false for qualitative, dataset-st
             'Valid 30 3.1 3.55',
             'Test 45 4.8 3.61',
             'Table 1. Dataset statistics summarizing corpus duration and clip counts.'
+        ].join('\n'),
+        // ismir2026-198 (OudTabs) regression: descriptive corpora/per-source statistics table
+        // with lowercase English "map" in surrounding prose must NOT trigger mAP metric header.
+        [
+            'We treat the oud fingerboard as a concrete map of pitch across heterogeneous symbolic corpora.',
+            'Source Pieces Hours AvgLen Ratio',
+            'SymbTr 2,987 148.2 3.14 0.81',
+            'Radif 229 19.5 5.11 0.06',
+            'IRMA 145 12.4 5.13 0.04',
+            'Table 1. Source corpora and per-source statistics unified into the OudTabs release.',
+            'Section 3.4 explains how each tradition preserves its native pitch system without flattening.'
+        ].join('\n'),
+        // Independent check: lowercase English words (map/clap/fad/rouge) near a generic statistics table
+        // must NOT match case-sensitive metric acronyms (mAP/CLAP/FAD/ROUGE).
+        [
+            'Musicians clap along and follow a tonal map without any passing fad or rouge label.',
+            'Group A 1.25 2.50 3.75 4.10',
+            'Table 1. Overview statistics of workshop sessions.'
+        ].join('\n'),
+        // Independent check: per-source / corpora statistics caption stays excluded even when an uppercase
+        // acronym appears in adjacent prose.
+        [
+            'Unlike prior CLAP retrieval benchmarks, this release only documents corpus metadata.',
+            'Corpus A 1.25 2.50 3.75 4.10',
+            'Table 1. Source corpora and per-source statistics unified into the release.'
         ].join('\n'),
         [
             'Previous work: Table 1. C1 orbit-boundedness statistics.',
