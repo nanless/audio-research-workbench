@@ -6644,6 +6644,265 @@ _KATEX_FULLWIDTH_MATH_TRANS = str.maketrans({
     '：': ':',
     '；': ';',
 })
+_KATEX_DELIM_MODIFIER_CMDS = frozenset({
+    'left', 'right', 'middle',
+    'big', 'Big', 'bigg', 'Bigg',
+    'bigl', 'bigr', 'bigm',
+    'Bigl', 'Bigr', 'Bigm',
+    'biggl', 'biggr', 'biggm',
+    'Biggl', 'Biggr', 'Biggm',
+})
+_KATEX_TEXT_MODE_CMDS = frozenset({
+    'text', 'textrm', 'textbf', 'textit', 'texttt', 'textsf', 'textnormal',
+    'hbox', 'mbox',
+})
+_KATEX_SAFE_PRE_SET_CMDS = frozenset({
+    'in', 'notin', 'ni', 'owns',
+    'subset', 'subseteq', 'subsetneq', 'supset', 'supseteq', 'supsetneq',
+    'sqsubset', 'sqsubseteq', 'sqsupset', 'sqsupseteq',
+    'cup', 'cap', 'uplus', 'setminus', 'times', 'cdot', 'circ', 'bullet',
+    'oplus', 'otimes', 'ominus', 'oslash', 'odot', 'div', 'ast', 'star', 'pm', 'mp',
+    'to', 'gets', 'mapsto', 'leftarrow', 'rightarrow', 'Leftarrow', 'Rightarrow',
+    'leftrightarrow', 'Leftrightarrow', 'iff', 'implies',
+    'le', 'leq', 'ge', 'geq', 'lt', 'gt', 'ne', 'neq',
+    'equiv', 'approx', 'sim', 'simeq', 'cong', 'propto', 'doteq',
+    'prec', 'succ', 'preceq', 'succeq', 'll', 'gg',
+    'mid', 'colon', 'models', 'vdash', 'dashv', 'perp', 'parallel',
+    'forall', 'exists', 'land', 'lor', 'lnot', 'neg', 'vee', 'wedge',
+    'quad', 'qquad', 'enspace', 'thinspace', 'medspace', 'thickspace',
+})
+_KATEX_SAFE_PRE_SET_CHARS = frozenset('=,;:([|+-*/<>&!?~{')
+
+
+def _can_open_literal_set_brace(inner, pos):
+    """Return True only when an unescaped `{` at `pos` is in a safe position
+    for a mistyped literal set-opening `\\{` (never a TeX argument opener like
+    `\\text{`, `\\frac{a}{`, `\\sqrt[3]{`, `x_{`, `x^{`, or `\\begin{`).
+    """
+    k = pos - 1
+    while k >= 0 and inner[k] in ' \t':
+        k -= 1
+    if k < 0:
+        return True
+    ch = inner[k]
+    if ch in ('_', '^', ']', '}'):
+        return False
+    if ch == '\\':
+        bs = 0
+        j = k
+        while j >= 0 and inner[j] == '\\':
+            bs += 1
+            j -= 1
+        return (bs % 2) == 0
+    if k >= 1 and inner[k - 1] == '\\':
+        bs = 0
+        j = k - 1
+        while j >= 0 and inner[j] == '\\':
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            if ch in ('{', ',', ';', ':', '!', '|'):
+                return True
+            if not ch.isalpha():
+                return False
+    if ch.isalpha():
+        j = k
+        while j >= 0 and inner[j].isalpha():
+            j -= 1
+        if j >= 0 and inner[j] == '\\':
+            bs = 0
+            b = j
+            while b >= 0 and inner[b] == '\\':
+                bs += 1
+                b -= 1
+            if bs % 2 == 1:
+                word = inner[j + 1:k + 1]
+                return word in _KATEX_SAFE_PRE_SET_CMDS
+        return False
+    return ch in _KATEX_SAFE_PRE_SET_CHARS
+
+
+def _tokenize_katex_math_braces(inner):
+    """Tokenize unescaped `{`/`}` and plain escaped `\\{`/`\\}` inside a math segment.
+
+    Returns a list of `(kind, start, end, protected)` tuples, or `None` on
+    constructs we refuse to guess over (trailing `\\`, unescaped `%`, `\\verb`,
+    or malformed `\\left{`/`\\right}`). Delimiter-prefixed `\\left\\{`, `\\right\\}`,
+    `\\bigl\\{`, `\\bigr\\}`, etc. are skipped so they are never modified.
+    """
+    tokens = []
+    group_protect_stack = []
+    pending_protect_next_open = False
+    n = len(inner)
+    i = 0
+    while i < n:
+        ch = inner[i]
+        if ch == '%':
+            return None
+        if ch == '\\':
+            if i + 1 >= n:
+                return None
+            nxt = inner[i + 1]
+            if nxt == '\\':
+                pending_protect_next_open = False
+                i += 2
+                continue
+            if nxt == '{':
+                pending_protect_next_open = False
+                tokens.append(('esc_open', i, i + 2, any(group_protect_stack)))
+                i += 2
+                continue
+            if nxt == '}':
+                pending_protect_next_open = False
+                tokens.append(('esc_close', i, i + 2, any(group_protect_stack)))
+                i += 2
+                continue
+            if nxt.isalpha():
+                j = i + 2
+                while j < n and inner[j].isalpha():
+                    j += 1
+                word = inner[i + 1:j]
+                if word == 'verb':
+                    return None
+                if word in _KATEX_DELIM_MODIFIER_CMDS:
+                    pending_protect_next_open = False
+                    k = j
+                    while k < n and inner[k] in ' \t':
+                        k += 1
+                    if inner[k:k + 2] in (r'\{', r'\}'):
+                        i = k + 2
+                        continue
+                    if k < n and inner[k] in ('{', '}'):
+                        return None
+                    i = j
+                    continue
+                pending_protect_next_open = (
+                    word in _KATEX_TEXT_MODE_CMDS or word in ('begin', 'end')
+                )
+                i = j
+                continue
+            pending_protect_next_open = False
+            i += 2
+            continue
+        if ch == '{':
+            is_protected = pending_protect_next_open or any(group_protect_stack)
+            pending_protect_next_open = False
+            group_protect_stack.append(is_protected)
+            tokens.append(('open', i, i + 1, is_protected))
+            i += 1
+            continue
+        if ch == '}':
+            pending_protect_next_open = False
+            is_protected = group_protect_stack.pop() if group_protect_stack else False
+            tokens.append(('close', i, i + 1, is_protected))
+            i += 1
+            continue
+        if ch not in ' \t':
+            pending_protect_next_open = False
+        i += 1
+    return tokens
+
+
+def _katex_braces_strictly_balanced(tokens):
+    """Return True iff `{`/`}`, plain `\\{`/`\\}`, and their combined nesting
+    are all strictly balanced with no negative depth."""
+    raw_depth = 0
+    esc_depth = 0
+    stack = []
+    for kind, _start, _end, _protected in tokens:
+        if kind == 'open':
+            raw_depth += 1
+            stack.append('open')
+        elif kind == 'close':
+            raw_depth -= 1
+            if raw_depth < 0 or not stack or stack[-1] != 'open':
+                return False
+            stack.pop()
+        elif kind == 'esc_open':
+            esc_depth += 1
+            stack.append('esc_open')
+        elif kind == 'esc_close':
+            esc_depth -= 1
+            if esc_depth < 0 or not stack or stack[-1] != 'esc_open':
+                return False
+            stack.pop()
+    return raw_depth == 0 and esc_depth == 0 and not stack
+
+
+def _repair_katex_mismatched_brace_pair(expr):
+    """Conservatively repair unambiguous `{...\\}` or `\\{...}` brace-pair
+    mismatches inside a single math segment (`\\(...\\)`, `\\[...\\]`, `$$...$$`).
+
+    Fail-closed: leaves already-balanced math, `\\left\\{`/`\\right\\}`,
+    `\\begin{cases}`, `\\text{...}`, ambiguous formulas, and genuinely broken
+    LaTeX untouched.
+    """
+    if len(expr) < 4:
+        return expr
+    if (
+        (expr.startswith(r'\(') and expr.endswith(r'\)'))
+        or (expr.startswith(r'\[') and expr.endswith(r'\]'))
+        or (expr.startswith('$$') and expr.endswith('$$'))
+    ):
+        open_delim, inner, close_delim = expr[:2], expr[2:-2], expr[-2:]
+    else:
+        return expr
+    if r'\{' not in inner and r'\}' not in inner:
+        return expr
+    tokens = _tokenize_katex_math_braces(inner)
+    if not tokens:
+        return expr
+    if not any(kind in ('esc_open', 'esc_close') for kind, _, _, _ in tokens):
+        return expr
+
+    raw_depth = 0
+    raw_balanced = True
+    for kind, _start, _end, _protected in tokens:
+        if kind == 'open':
+            raw_depth += 1
+        elif kind == 'close':
+            raw_depth -= 1
+            if raw_depth < 0:
+                raw_balanced = False
+                break
+    if raw_balanced and raw_depth == 0:
+        return expr
+
+    stack = []
+    replacements = []
+    for kind, start, end, protected in tokens:
+        if kind in ('open', 'esc_open'):
+            stack.append((kind, start, end, protected))
+        elif kind == 'close':
+            if not stack:
+                return expr
+            top_kind, _top_start, _top_end, top_protected = stack.pop()
+            if top_kind == 'open':
+                continue
+            if protected or top_protected:
+                return expr
+            replacements.append((start, end, r'\}'))
+        elif kind == 'esc_close':
+            if not stack:
+                return expr
+            top_kind, top_start, top_end, top_protected = stack.pop()
+            if top_kind == 'esc_open':
+                continue
+            if protected or top_protected or not _can_open_literal_set_brace(inner, top_start):
+                return expr
+            replacements.append((top_start, top_end, r'\{'))
+
+    if stack or not replacements:
+        return expr
+
+    repaired_inner = inner
+    for start, end, repl in sorted(replacements, key=lambda item: item[0], reverse=True):
+        repaired_inner = repaired_inner[:start] + repl + repaired_inner[end:]
+
+    repaired_tokens = _tokenize_katex_math_braces(repaired_inner)
+    if repaired_tokens is None or not _katex_braces_strictly_balanced(repaired_tokens):
+        return expr
+    return open_delim + repaired_inner + close_delim
 
 
 def _replace_katex_unsupported_segment(segment):
@@ -6660,10 +6919,13 @@ def _replace_katex_unsupported_segment(segment):
     # 仅在 \(...\)/\[...\]/$$...$$ 数学定界符内做 KaTeX 0.19.1 兼容投影（正文与代码块不受影响）：
     # 1) 原始 Unicode ⊥ (U+22A5) -> \bot（如 2612.18572 的 \(1-p_{j}(⊥)\)）；
     # 2) 全角 ASCII 数学标点（［］（），＜＞＝＋－：；）-> 半角 ASCII（如 ismir2026-141/370）；
-    # 3) LLM 在数学内误转义的 \* -> *（如 ismir2026-51 的 \(*\* p \le 0.01\)；保留 \\* 换行命令）。
+    # 3) LLM 在数学内误转义的 \* -> *（如 ismir2026-51 的 \(*\* p \le 0.01\)；保留 \\* 换行命令）；
+    # 4) LLM 在数学集合花括号漏转义导致的单边 `{...\} ` 或 `\{...}` 错配（如 acmmm2026-3835759 L137）。
     if (
         '⊥' in segment
         or r'\*' in segment
+        or r'\{' in segment
+        or r'\}' in segment
         or any(ch in segment for ch in _KATEX_FULLWIDTH_MATH_CHARS)
     ):
         def _sanitize_math_segment(match):
@@ -6674,6 +6936,8 @@ def _replace_katex_unsupported_segment(segment):
                 expr = expr.translate(_KATEX_FULLWIDTH_MATH_TRANS)
             if r'\*' in expr:
                 expr = re.sub(r'(?<!\\)((?:\\\\)*)\\\*', r'\1*', expr)
+            if r'\{' in expr or r'\}' in expr:
+                expr = _repair_katex_mismatched_brace_pair(expr)
             return expr
 
         segment = _KATEX_MATH_SEGMENT_RE.sub(_sanitize_math_segment, segment)

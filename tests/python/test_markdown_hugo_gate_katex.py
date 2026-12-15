@@ -726,6 +726,179 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
             bad_issues = gate.validate_hugo_rendered_html_gate(root / 'public', [bad_artifact])
             self.assertTrue(any('math-fallback' in item for item in bad_issues), bad_issues)
 
+    def test_katex_mismatched_set_brace_pair_repair_positive_and_negative_cases(self):
+        import publish_common
+
+        positive_cases = [
+            (
+                r'任务形式化为 \({{U^{e\x27}}_{N}, {U^{s\x27}}_{N}\} = F(H, C)\)，其中 \(H\) 包含对话历史。'.replace(r'\x27', "'"),
+                r'任务形式化为 \(\{{U^{e\x27}}_{N}, {U^{s\x27}}_{N}\} = F(H, C)\)，其中 \(H\) 包含对话历史。'.replace(r'\x27', "'"),
+            ),
+            (
+                r'集合定义为 \(\{a, b} = S\)。',
+                r'集合定义为 \(\{a, b\} = S\)。',
+            ),
+            (
+                r'\[S = {a, b\}\]',
+                r'\[S = \{a, b\}\]',
+            ),
+            (
+                r'$$S = {a, b\}$$',
+                r'$$S = \{a, b\}$$',
+            ),
+            (
+                r'$$\{c, d} = T$$',
+                r'$$\{c, d\} = T$$',
+            ),
+            (
+                r'\(\sum_{x \in {a, b\}} f(x)\)',
+                r'\(\sum_{x \in \{a, b\}} f(x)\)',
+            ),
+            (
+                r'\(\sum_{y \in \{c, d}} g(y)\)',
+                r'\(\sum_{y \in \{c, d\}} g(y)\)',
+            ),
+            (
+                r'\[a \\ {b, c\}\]',
+                r'\[a \\ \{b, c\}\]',
+            ),
+            (
+                r'\(\left\{ x \in \{a, b} \right.\)',
+                r'\(\left\{ x \in \{a, b\} \right.\)',
+            ),
+        ]
+        for raw, expected in positive_cases:
+            with self.subTest(kind='positive', raw=raw):
+                once = publish_common.sanitize_katex_unsupported_commands(raw)
+                twice = publish_common.sanitize_katex_unsupported_commands(once)
+                self.assertEqual(once, expected)
+                self.assertEqual(twice, expected)
+
+        negative_unchanged_cases = [
+            # Already balanced math (including styled literal braces inside balanced groups)
+            r'正常集合 \(\{a, b\} = S\) 与 \(S = \{a, b\} \cup {c, d}\)。',
+            r'\({\color{red}\{} a {\color{red}\}}\)',
+            # Delimiter-prefixed \left\{ / \right\} / \bigl\{ / \bigr\} and stray brace after \right.
+            r'\(\left\{ x \mid x > 0 \right.\)',
+            r'\(\left\{ x \mid x > 0 \right.}\)',
+            r'\(\bigl\{ a, b \bigr\}\)',
+            r'\(\left{ a, b \right\}\)',
+            # \begin{cases} environments
+            r'\(\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}\)',
+            r'\(\begin{cases} x \} \end{cases}\)',
+            # \text{...} protection
+            r'\(\text{foo \}\)',
+            r'\(\text{S = {a, b\}}\)',
+            r'\(\text{S = \{a, b}}\)',
+            # TeX command / script argument openers must never be rewritten to \{
+            r'\(\frac{1}{2\}\)',
+            r'\(x_{a\}\)',
+            r'\(x^{a\}\)',
+            r'\(\sqrt[3]{a\}\)',
+            r'\(\mathbf{a\}\)',
+            # Genuinely broken LaTeX with no matching escaped brace
+            r'\(\frac{1}{2\)',
+            r'\(a, b}\)',
+            # Ambiguous or still-unbalanced braces
+            r'\({{a, b\}\)',
+            r'\(\frac{1}{2 + \{a, b\}\)',
+            r'\(a\} + {b\)',
+            r'\(a} + \{b\)',
+            # Prose, inline code, fenced code blocks, and YAML frontmatter outside math
+            '正文非公式 {{U}, {V}\\} = F(H, C) 与 \\{a, b} 保持原样。',
+            '行内代码 `\\({{U^{e\'}}_N, {U^{s\'}}_N\\} = F(H, C)\\)` 保持原样。',
+            '```tex\n\\({{U^{e\'}}_N, {U^{s\'}}_N\\} = F(H, C)\\)\n```\n',
+            '---\ntitle: "Test \\({a, b\\})"\ndate: 2026-12-15\n---\n\n正文无错配。\n',
+        ]
+        for raw in negative_unchanged_cases:
+            with self.subTest(kind='negative', raw=raw):
+                once = publish_common.sanitize_katex_unsupported_commands(raw)
+                twice = publish_common.sanitize_katex_unsupported_commands(once)
+                self.assertEqual(once, raw)
+                self.assertEqual(twice, raw)
+
+    @unittest.skipUnless(shutil.which('hugo'), 'Hugo not installed')
+    def test_real_hugo_katex_ssr_mismatched_set_brace_repair_passes_while_genuinely_broken_fails(self):
+        import publish_common
+
+        raw_repaired = (
+            "任务形式化为 \\({{U^{e'}}_{N}, {U^{s'}}_{N}\\} = F(H, C)\\)，"
+            "对称集合为 \\(\\{a, b} = S\\)。\n"
+        )
+        sanitized_repaired = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(raw_repaired)
+        )
+        self.assertIn(r'\(\{{U^{e\x27}}_{N}, {U^{s\x27}}_{N}\} = F(H, C)\)'.replace(r'\x27', "'"), sanitized_repaired)
+        self.assertIn(r'\(\{a, b\} = S\)', sanitized_repaired)
+
+        raw_broken = r'真实破损公式：\(\frac{1}{2\)。' + '\n'
+        sanitized_broken = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(raw_broken)
+        )
+        self.assertEqual(sanitized_broken, raw_broken)
+
+        with tempfile.TemporaryDirectory(prefix='pd-real-hugo-brace-repair-') as tmp:
+            root = Path(tmp)
+            (root / 'content' / 'posts').mkdir(parents=True)
+            (root / 'layouts' / '_default' / '_markup').mkdir(parents=True)
+            (root / 'hugo.toml').write_text(
+                'baseURL = "https://example.test/"\n'
+                '[markup.goldmark.extensions.passthrough]\n'
+                'enable = true\n'
+                '[markup.goldmark.extensions.passthrough.delimiters]\n'
+                'block = [["\\\\[", "\\\\]"], ["$$", "$$"]]\n'
+                'inline = [["\\\\(", "\\\\)"]]\n',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / 'single.html').write_text(
+                '<html><head><title>{{ .Title }}</title></head>'
+                '<body><div class="post-content">{{ .Content }}</div></body></html>',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / '_markup' / 'render-passthrough.html').write_text(
+                '{{- $inner := .Inner -}}\n'
+                '{{- $opts := dict "displayMode" (eq .Type "block") "output" "htmlAndMathml" "throwOnError" true -}}\n'
+                '{{- $res := try (transform.ToMath $inner $opts) -}}\n'
+                '{{- with $res.Err -}}<code class="math-fallback">{{ $inner }}</code>{{- else -}}{{ $res.Value | safeHTML }}{{- end -}}',
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'repaired-brace.md').write_text(
+                '---\ntitle: "Repaired Brace"\ndate: 2026-12-15\n---\n\n' + sanitized_repaired,
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'broken-brace.md').write_text(
+                '---\ntitle: "Broken Brace"\ndate: 2026-12-15\n---\n\n' + sanitized_broken,
+                encoding='utf-8',
+            )
+            completed = subprocess.run(
+                [shutil.which('hugo'), '--source', str(root), '--destination', str(root / 'public'),
+                 '--cacheDir', str(root / 'cache'), '--quiet'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+            repaired_artifact = {
+                'path': str(root / 'content' / 'posts' / 'repaired-brace.md'),
+                'frontmatter': {
+                    'title': 'Repaired Brace',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_repaired,
+            }
+            broken_artifact = {
+                'path': str(root / 'content' / 'posts' / 'broken-brace.md'),
+                'frontmatter': {
+                    'title': 'Broken Brace',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_broken,
+            }
+            self.assertEqual(gate.validate_hugo_rendered_html_gate(root / 'public', [repaired_artifact]), [])
+            broken_issues = gate.validate_hugo_rendered_html_gate(root / 'public', [broken_artifact])
+            self.assertTrue(any('math-fallback' in item for item in broken_issues), broken_issues)
+
 
 if __name__ == '__main__':
     unittest.main()
