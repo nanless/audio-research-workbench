@@ -2151,6 +2151,10 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 // For non-exact repo-name anchors, require explicit reachability/link context
                 // rather than an unrelated sentence mentioning an existing benchmark's name.
                 if (!isExactAnchor) {
+                    // “跨域鸿沟缩小到可用程度”修饰实验表现。仅跳过这个谓词，继续核同句其他可达断言。
+                    if (resource.type === 'third_party' && m[0] === '可用'
+                        && /(?:得分|分数|指标|表现|结果)[^，,。！？!?；;]{0,22}(?:鸿沟|差距)(?:被)?(?:闭合|缩小|缩减|收窄)到$/u.test(prefix)
+                        && /^程度(?:[，,。！？!?；;]|$)/u.test(sentence.slice(matchEnd))) continue;
                     const hasReachabilityWord = /可达|可访问|可下载|可获取|可用|accessible|downloadable|available/i.test(m[0]);
                     const hasLinkCue = /(?:链接|地址|仓库|页面|主页|网址|入口|\brepo(?:sitory)?\b|\burl\b|\blink\b|https?:\/\/)/i.test(sentence);
                     if (!hasReachabilityWord && !hasLinkCue) continue;

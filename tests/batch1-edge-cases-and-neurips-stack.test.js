@@ -75,6 +75,23 @@ function makeCompleteTable(matrix, headerRows = [0], ordinal = 1) {
 }
 
 describe('Issue 1: Batch 1 resource-claim validator false positives & fail-closed guards', () => {
+    it('区分第三方评测集的跨域差距与同句实际资源可达声明', () => {
+        const url = 'https://huggingface.co/datasets/test/MultiTalkBench';
+        const original = 'The benchmark is listed at ' + url;
+        const resources = makeIdentity(original, [{ type: 'third_party', originalUrl: url,
+            sourceQuote: original, availability: 'temporarily_unreachable' }]);
+        const check = body => claims.readerResourceClaimIssues(
+            { sections: [{ kind: 'results', heading: '跨域评测', body }] }, resources, original);
+        const result = '原文强调在 MultiTalkPT 与 MultiTalkFT 上训练、在 MultiTalkBench 上评测，按构造即为跨域评估，现有得分只说明合成到真实的鸿沟被闭合到可用程度';
+        assert.deepEqual(check(result + '，未来方向包括对话感知合成。'), []);
+        assert.deepEqual(check('在 MultiTalkBench 上评测，结果表明跨域差距缩小到可用程度。'), []);
+        for (const positive of ['MultiTalkBench 当前可用。', 'MultiTalkBench 已可下载。',
+            'MultiTalkBench 的链接可用程度很高。', 'MultiTalkBench 的得分与实验结果可用。',
+            result + '，但该链接当前可用。', result + '，MultiTalkBench 可下载。']) {
+            assert.ok(check(positive).length > 0, positive);
+        }
+    });
+
     const sourceText = 'We compare benchmark systems, scalar CFG guidance weights, and existing dialogue corpora.';
     const identity = makeIdentity(sourceText, []);
     const checkSection = (body, kind = 'method_overview') => claims.readerResourceClaimIssues(
