@@ -187,7 +187,86 @@ function buildVisualDisposition({ plan, mode, reason, scope = 'full-history-publ
 }
 
 function aggregateKey(value) { return `${value.scope}:${value.key}`; }
-function scanDirectAggregates(aggregateRoot, plan, supplement = null) {
+// 原私有包仍从原路径冷核。只有旧计划、已生成的完整文件集合、原汇总记录与页面
+// 全部一致，才可将其识别为另一代。这里不授予任何新稿资格或发布权限。
+function archivedDailyAggregates({ publicationRoot, aggregateRoot, plan, execution }) {
+    const archived = new Map();
+    if (!publicationRoot || !execution?.registrySha256 || !fs.existsSync(publicationRoot)
+        || !plan.queue?.length || !plan.queue.every(item => item.route.kind === 'arxiv-fresh-fetch')) return archived;
+    const root = safeRoot(publicationRoot, '历史直接发布目录');
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!UUID_RE.test(entry.name) || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const dir = path.join(root, entry.name);
+        if (!fs.existsSync(path.join(dir, 'generation', 'manifest.json'))) continue;
+        const saved = loadPlan({ outputRoot: root, publicationId: entry.name });
+        const authority = saved.plan.authorityProof;
+        if (authority.plan?.planSha256 !== plan.planSha256 || authority.supplement
+            || saved.plan.publicationScope !== 'selected-sample' || !authority.aggregates?.length
+            || authority.registry?.registrySha256 === execution.registrySha256) continue;
+        if (saved.plan.roots.aggregateRoot !== aggregateRoot
+            || !SHA_RE.test(authority.registry?.registrySha256 || '') || !SHA_RE.test(authority.registry?.fileSha256 || '')
+            || stableHash(authority.aggregates) !== authority.aggregateSetSha256
+            || stableHash(authority.selectedPaperIds) !== stableHash(saved.plan.selectedPaperIds)) {
+            fail('旧日汇总的原发布依据与登记表不一致');
+        }
+        // 重新核对原 generation 的计划文件 SHA、完整清单及对应 bundle 的每个实际文件。
+        const generation = loadGeneration(saved);
+        if (sha256(prettyBytes(generation.manifest)) !== generation.fileSha256) fail('旧发布生成清单的原始文件字节已变化');
+        const selected = new Set(saved.plan.selectedPaperIds);
+        const byId = new Map(plan.queue.map(item => [item.paperId, item]));
+        if (selected.size !== saved.plan.selectedPaperIds.length || [...selected].some(id => !byId.has(id))
+            || stableHash(authority.stages) !== authority.stageSetSha256
+            || stableHash(authority.artifacts) !== authority.artifactSetSha256) fail('旧发布成员或文件集合不完整');
+        const seen = new Set();
+        for (const proof of authority.aggregates) {
+            if (proof.scope !== 'daily' || !/^\d{4}-\d{2}-\d{2}$/.test(proof.key)
+                || !UUID_RE.test(proof.runId) || seen.has(proof.key)) fail('旧日汇总引用无效或重复');
+            seen.add(proof.key);
+            const expectedPath = 'content/posts/' + proof.key + '.md';
+            const page = saved.plan.files.find(f => f.path === expectedPath);
+            const runRoot = inside(aggregateRoot, proof.runId, '旧日汇总运行目录');
+            const filename = inside(runRoot, 'daily-' + proof.key + '.json', '原汇总记录');
+            const loaded = strictJsonFile(filename, '原汇总记录');
+            const value = loaded.value;
+            require('./workflow-record-format').recordHeaderFor(value, 'historical-direct-aggregate');
+            const body = clone(value);
+            delete body.manifestSha256;
+            const source = value.source;
+            const expectedPages = plan.projectedPages.filter(p => p.scope.type === 'daily' && p.scope.key === proof.key);
+            const expectedIds = [...new Set(expectedPages.map(p => p.paperId))].sort();
+            const expectedProducer = { kind: 'direct-aggregate', scope: proof.scope,
+                key: proof.key, runId: proof.runId, manifestSha256: proof.manifestSha256 };
+            if (value.scope !== proof.scope || value.key !== proof.key || value.status !== 'complete'
+                || source?.supplement || source?.planSha256 !== plan.planSha256
+                || source.planFileSha256 !== authority.plan.fileSha256
+                || source.registrySha256 !== authority.registry.registrySha256
+                || source.registryFileSha256 !== authority.registry.fileSha256
+                || source.aggregateProjectionSha256 !== authority.projection?.projectionSha256
+                || source.aggregateProjectionFileSha256 !== authority.projection?.fileSha256
+                || !expectedIds.length || expectedIds.some(id => !selected.has(id))
+                || stableHash(value.members.map(member => member.paperId).sort()) !== stableHash(expectedIds)
+                || value.members.some(member => member.runId !== byId.get(member.paperId)?.runId)
+                || stableHash(value.members.flatMap(member => member.pageKeys).sort())
+                    !== stableHash(expectedPages.map(p => p.pageKey).sort())
+                || stableHash(value.members) !== value.memberSetSha256
+                || loaded.fileSha256 !== proof.fileSha256 || stableHash(body) !== proof.manifestSha256
+                || value.manifestSha256 !== proof.manifestSha256 || value.outputPage?.path !== expectedPath
+                || value.outputPage.stagedPath !== 'pages/' + expectedPath
+                || value.outputPage.contentSha256 !== proof.pageSha256 || value.markdownSha256 !== proof.pageSha256
+                || sha256(Buffer.from(value.markdown, 'utf8')) !== proof.pageSha256
+                || page?.source?.kind !== 'direct-aggregate-page' || page.source.runId !== proof.runId
+                || page.source.stagedPath !== value.outputPage.stagedPath || page.sha256 !== proof.pageSha256
+                || stableHash(page.producers) !== stableHash([expectedProducer])
+                || readRegular(inside(runRoot, value.outputPage.stagedPath, '原汇总页')).sha256 !== proof.pageSha256) {
+                fail('旧日汇总引用与原计划、发布清单或页面字节不一致：' + proof.key);
+            }
+            archived.set(filename, proof.fileSha256);
+        }
+    }
+    return archived;
+}
+
+function scanDirectAggregates(aggregateRoot, plan, supplement = null, archived = new Map()) {
     const root = safeRoot(aggregateRoot, '直接重写汇总根目录'); const found = new Map();
     for (const dirent of fs.readdirSync(root, { withFileTypes: true })) {
         if (dirent.isSymbolicLink() || !dirent.isDirectory() || !UUID_RE.test(dirent.name)) continue;
@@ -205,6 +284,10 @@ function scanDirectAggregates(aggregateRoot, plan, supplement = null) {
             require('./workflow-record-format').recordHeaderFor(value, 'historical-direct-aggregate');
             const body = clone(value); delete body.manifestSha256;
             if (!SHA_RE.test(String(value.manifestSha256 || '')) || stableHash(body) !== value.manifestSha256) fail('直接重写汇总记录的自身 SHA 已变化');
+            if (archived.has(path.join(runRoot, entry.name))) {
+                if (archived.get(path.join(runRoot, entry.name)) !== loaded.fileSha256) fail('旧日汇总在扫描期间发生变化');
+                continue;
+            }
             const key = aggregateKey(value); const current = found.get(key);
             if (current && current.value.manifestSha256 !== value.manifestSha256) fail(`同一汇总范围存在 SHA 不同的记录：${key}`);
             found.set(key, { value, fileSha256: loaded.fileSha256, runId: dirent.name });
@@ -597,7 +680,7 @@ function loadStagedReviewContextForItem({ item, active, manifest, stagingDirecto
 
 function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDispositionFile = null,
     waiveVisuals = false, selectedPaperIds = [], supplement = null,
-    stagingRoot, executionRoot, aggregateRoot, freshArxivSourceRoot = null,
+    stagingRoot, executionRoot, aggregateRoot, publicationRoot = null, freshArxivSourceRoot = null,
     publicationMetadataRoot = null, readPublicationMetadata = null } = {}) {
     if (waiveVisuals && visualDispositionFile) {
         fail('--waive-visuals 不能与 --visual-disposition 同时指定');
@@ -803,23 +886,24 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         const rebuilt = aggregateApi.buildDirectAggregates({ inputs }); const stored = scanDirectAggregates(aggregateRoot, plan);
         if (stored.size !== rebuilt.length) fail(`直接重写汇总记录不完整：${stored.size}/${rebuilt.length}`);
         for (const expected of rebuilt) absorbExpectedAggregate(expected, stored);
-    } else if (typeof aggregateRoot === 'string' && path.isAbsolute(aggregateRoot) && fs.existsSync(aggregateRoot)) {
-        // 日期批次汇总同步：当按范围重写恰好完整覆盖某个历史日期的全部论文，
-        // 且对应汇总已在 aggregateRoot 中按同源生成时，原子同步更新单篇和 YYYY-MM-DD.md 汇总页。
+    } else {
+        // 完整覆盖的日期必须重建全部当日汇总，不能因旧包被识别为归档而少发一天。
         const completeDailyCohorts = (projection.daily || []).filter(cohort => (
             Array.isArray(cohort.requiredPaperIds) && cohort.requiredPaperIds.length > 0
             && cohort.requiredPaperIds.every(paperId => selectedSet.has(paperId))
         ));
         if (completeDailyCohorts.length > 0) {
-            const stored = scanDirectAggregates(aggregateRoot, plan);
-            const matchedCohorts = completeDailyCohorts.filter(cohort => stored.has(`daily:${cohort.key}`));
-            if (matchedCohorts.length > 0) {
-                const inputs = aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile,
-                    stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
-                for (const cohort of matchedCohorts) {
-                    const [expected] = aggregateApi.buildDirectAggregates({ inputs, daily: cohort.key });
-                    absorbExpectedAggregate(expected, stored);
-                }
+            const archived = archivedDailyAggregates({ publicationRoot, aggregateRoot, plan, execution: registry });
+            const stored = scanDirectAggregates(aggregateRoot, plan, null, archived);
+            const inputs = aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile,
+                stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
+            if (inputs.registry.registrySha256 !== registry.registrySha256 || inputs.registryFileSha256 !== registryLoaded.fileSha256
+                || inputs.planFileSha256 !== planLoaded.fileSha256 || inputs.projectionFileSha256 !== projectionLoaded.fileSha256) {
+                fail('日汇总重放期间计划、登记表或投影发生变化');
+            }
+            for (const cohort of completeDailyCohorts) {
+                const [expected] = aggregateApi.buildDirectAggregates({ inputs, daily: cohort.key });
+                absorbExpectedAggregate(expected, stored);
             }
         }
     }
@@ -3302,7 +3386,7 @@ function status({ outputRoot, publicationId, liveRemote = true, blogRepo = null,
 }
 
 module.exports = {
-    PLAN_CONTRACT, GENERATION_CONTRACT, REVIEW_CONTRACT, ACTIVATION_INTENT_CONTRACT, ACTIVATION_CONTRACT,
+    archivedDailyAggregates, PLAN_CONTRACT, GENERATION_CONTRACT, REVIEW_CONTRACT, ACTIVATION_INTENT_CONTRACT, ACTIVATION_CONTRACT,
     COMMIT_CONTRACT, PUBLICATION_CONTRACT, VISUAL_DISPOSITION_CONTRACT, STATUS_CONTRACT,
     CACHE_PROOFS_CONTRACT, BASELINE_REBASE_CONTRACT,
     DEFAULT_HISTORY_REVIEW_CONCURRENCY, MAX_HISTORY_REVIEW_CONCURRENCY, SHARED_REVIEW_CHECKPOINTS_DIRNAME,

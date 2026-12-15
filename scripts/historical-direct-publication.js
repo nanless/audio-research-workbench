@@ -96,6 +96,7 @@ function roots(Config) {
     return { stagingRoot: Config.FILES.historicalDirectRewriteStagingDir,
         executionRoot: Config.FILES.historicalDirectRewriteExecutionDir,
         aggregateRoot: Config.FILES.historicalDirectAggregateDir,
+        publicationRoot: Config.FILES.historicalDirectPublicationDir,
         freshArxivSourceRoot: Config.FILES.freshArxivFetchedSourcesDir,
         publicationMetadataRoot: Config.FILES.historicalArxivPublicationMetadataDir };
 }

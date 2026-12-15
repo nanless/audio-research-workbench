@@ -115,7 +115,9 @@ npm run history:publication -- status --publication-id UUID
 
 所有路径和 UUID 应使用该轮实际值。上述四个阶段都有 `--dry-run`，用于预览对应阶段；审查预览只执行程序检查与 Hugo 构建，不运行语义模型，不能当作正式审查通过。`--blog-repo ABS` 可显式指定博客仓库；review/publish 支持可选 `--message TEXT`，其中提交说明由发布阶段使用。
 
-只有用户明确选择部分论文时，plan/generate 才传 `--paper-ids ID,ID,...`。此时若用独立视觉文件须设 `--scope selected-sample-publication`（或直接传 `--waive-visuals`），且只证明所选范围的发布，不能冒充全部历史页面已覆盖。当选定的 `--paper-ids` 恰好完整覆盖某个历史日期的全部论文、且对应日期汇总已按同源生成在 `aggregateRoot` 中时，程序会自动把当日全部单篇与 `YYYY-MM-DD.md` 汇总页纳入同一次发布计划原子同步更新。完整发布不传 `--paper-ids`，使用 `full-history-publication`。
+只有用户明确选择部分论文时，plan/generate 才传 `--paper-ids ID,ID,...`。此时若用独立视觉文件须设 `--scope selected-sample-publication`（或直接传 `--waive-visuals`），且只证明所选范围的发布，不能冒充全部历史页面已覆盖。当选定的 `--paper-ids` 完整覆盖某个历史日期的全部论文时，须先用同一份计划、投影和登记表生成当日汇总。程序会把单篇与 `YYYY-MM-DD.md` 纳入同一次发布计划。缺少任一应生成的日期汇总都会阻断发布。完整发布不传 `--paper-ids`，使用 `full-history-publication`。
+
+旧发布计划和完整生成包已经引用的日汇总应保留原路径。纯 arXiv 计划换用新登记表后，程序会重读旧发布计划、生成清单、包内文件和原汇总，核对日期、成员、来源与每份文件的摘要。只有全部一致，才会把旧代汇总从当前候选中排除。旧代只能用于追溯。当前汇总仍须按本轮原件独立重建并逐字核对，同一日期候选的摘要不一致时停止。状态查询也不把旧代或未补齐的日期计入完成数。
 
 ## 审查内容和续跑
 

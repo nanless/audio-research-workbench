@@ -338,8 +338,11 @@ function safeChildren(root) {
     configuredRoot(root, '状态检查目录');
     return fs.readdirSync(root, { withFileTypes: true }).filter(entry => !entry.isSymbolicLink());
 }
-function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [] } = {}) {
+function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [], publicationRoot, execution } = {}) {
+    const archived = require('./historical-direct-publication').archivedDailyAggregates({ publicationRoot, aggregateRoot, plan, execution });
     const expected = expectedCohorts(plan); const found = new Map(); const errors = [];
+    const incomplete = new Set((plan.uncoveredFrozenPaperPages || []).filter(page => page.scope.type === 'daily')
+        .map(page => page.scope.key));
     for (const directory of safeChildren(aggregateRoot).filter(entry => entry.isDirectory())) {
         const runRoot = path.join(aggregateRoot, directory.name);
         for (const entry of safeChildren(runRoot).filter(item => item.isFile() && /^(?:daily|conference|conference-task)-[a-z0-9-]+\.json$/.test(item.name))) {
@@ -364,6 +367,12 @@ function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [] } = {}) 
                     || conferencePageMappingsApi.readStableFile(pageFile, '历史汇总的状态对应页面').fileSha256 !== value.outputPage.contentSha256) {
                     fail('历史汇总的输出页面内容已变化');
                 }
+                if (archived.has(filename)) {
+                    if (archived.get(filename) !== loaded.fileSha256) fail('旧日汇总在状态检查期间发生变化');
+                    continue;
+                }
+                // 旧清单留下的缺页日不计为当期完整汇总，仍须先检查实物和摘要。
+                if (value.scope === 'daily' && incomplete.has(value.key)) continue;
                 const key = `${value.scope}:${value.key}`; const prior = found.get(key);
                 if (prior && prior.manifestSha256 !== manifestSha256) fail(`${key} 有多份历史汇总记录，且清单 SHA 不同`);
                 found.set(key, { scope: value.scope, key: value.key, manifestSha256, filename });
@@ -584,7 +593,7 @@ function buildStatus({ planFile, generation = 1, registryRoot, aggregateRoot, ag
     const sources = sourceSnapshot({ sourceRoot, plan, generation,
         verifySources: verifySources || publicationId !== null });
     const tasks = taskSnapshot({ aggregateProjectionRoot, plan });
-    const aggregates = aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys: tasks.expectedTaskKeys || [] });
+    const aggregates = aggregateSnapshot({ aggregateRoot, plan, publicationRoot, execution, expectedTaskKeys: tasks.expectedTaskKeys || [] });
     const total = plan.queue.length; const staged = execution.currentStagedCount || 0;
     const coverage = plan.paperPageCoverage || { frozenPaperPages: null, projectedPaperPages: plan.projectedPages.length,
         uncoveredFrozenPaperPages: null, coverageComplete: false };

@@ -924,4 +924,72 @@ test('G12: 按日期完整重写样本（selectedPaperIds 覆盖完整日批次�
     assert.ok(paths.includes(`content/posts/${DATE1}.md`), '完整日批次样本重写应原子同步对应日期汇总页');
     assert.ok(!paths.includes(`content/posts/${DATE2}.md`), '未入选日期汇总页不得被修改');
     assert.equal(loaded.visualDisposition.mode, 'waived');
+
+    // 改变冻结登记表的非入选成员，模拟下一批的合法推进。上次发布的原包必须仍可重读。
+    const publicationRoot = path.join(root, 'publication');
+    const args = { planFile, registryFile: runRes.registryFile, projectionFile, waiveVisuals: true,
+        selectedPaperIds: ['arxiv:2608.00001'], stagingRoot, executionRoot, aggregateRoot, publicationRoot,
+        freshArxivSourceRoot: sourceRoot, publicationMetadataRoot, readPublicationMetadata };
+    const previousBytes = fs.readFileSync(args.registryFile);
+    const previous = JSON.parse(previousBytes);
+    const baseline = (_repo, rel) => fs.existsSync(path.join(blog, rel)) ? fs.readFileSync(path.join(blog, rel)) : null;
+    const deps = { blogState, gitBlob: (repo, _commit, rel) => baseline(repo, rel),
+        worktreeSha: (repo, rel) => baseline(repo, rel) ? sha(baseline(repo, rel)) : null,
+        validatePublishedTagCatalog: () => ({ valid: true }) };
+    const publication = api.buildPlan({ publicationId, authorityOptions: args, blogRepo: blog, createdAt: now }, deps);
+    api.writePlan({ outputRoot: publicationRoot, plan: publication });
+    const prior = api.generate({ outputRoot: publicationRoot, publicationId, authorityOptions: args, blogRepo: blog, apply: true }, deps);
+    const old = api.loadPlan({ outputRoot: publicationRoot, publicationId });
+    const oldReceipt = api.loadGeneration(old);
+    assert.equal(oldReceipt.manifest.generationSha256, prior.manifest.generationSha256);
+    const control = require('../scripts/lib/historical-direct-control.js');
+    const snapshot = execution => control.aggregateSnapshot({ aggregateRoot, publicationRoot, plan, execution });
+    assert.equal(snapshot(previous).complete.daily, 1);
+    assert.equal(control.aggregateSnapshot({ aggregateRoot, publicationRoot, execution: previous, plan: {
+        ...plan, uncoveredFrozenPaperPages: [{ scope: { type: 'daily', key: DATE1 } }]
+    } }).complete.daily, 0, '未补齐的日期不能因留下旧汇总而计为完整');
+    const current = structuredClone(previous);
+    current.entries.find(e => e.paperId !== args.selectedPaperIds[0]).updatedAt = '2026-11-12T00:00:00.000Z';
+    delete current.registrySha256;
+    current.registrySha256 = api.stableHash(current);
+    assert.notEqual(current.registrySha256, previous.registrySha256);
+    const newFile = path.join(root, 'new-registry.json');
+    writeFile(newFile, JSON.stringify(current, null, 2) + '\n');
+    const currentArgs = { ...args, registryFile: newFile };
+    assert.equal(snapshot(current).complete.daily, 0, '旧代不能充当新批次汇总');
+    assert.throws(() => api.loadDirectAuthority(currentArgs), /当前来源记录|缺少.*汇总/);
+    const currentInputs = aggregateApi.loadDirectAggregateInputs({ ...currentArgs,
+        currentRendererImplementationSha256: rendererSha256 });
+    const rebuilt = aggregateApi.buildDirectAggregates({ inputs: currentInputs, daily: DATE1 });
+    const [fresh] = aggregateApi.writeDirectAggregates({ outputRoot: aggregateRoot,
+        aggregateRunId: aggregateApi.aggregateRunIdFor(rebuilt), aggregates: rebuilt });
+    assert.equal(snapshot(current).complete.daily, 1);
+    assert.deepEqual(snapshot(current).errors, []);
+    const freshAuthority = api.loadDirectAuthority(currentArgs);
+    assert.equal(freshAuthority.proof.aggregates.length, 1);
+    assert.equal(freshAuthority.proof.aggregates[0].fileSha256, fresh.fileSha256);
+    assert.notEqual(freshAuthority.proof.aggregates[0].runId, old.plan.authorityProof.aggregates[0].runId);
+    assert.equal(api.loadGeneration(old).fileSha256, oldReceipt.fileSha256);
+    assert.deepEqual(fs.readFileSync(args.registryFile), previousBytes);
+    const oldRef = old.plan.authorityProof.aggregates[0];
+    const oldDir = path.join(aggregateRoot, oldRef.runId);
+    for (const file of [path.join(oldDir, 'daily-' + DATE1 + '.json'),
+        path.join(oldDir, aggs[0].outputPage.stagedPath), path.join(old.directory, 'plan.json'),
+        path.join(old.directory, 'generation/manifest.json'),
+        path.join(old.directory, 'generation/bundle', aggs[0].outputPage.path)]) {
+        const original = fs.readFileSync(file);
+        try {
+            fs.appendFileSync(file, ' ');
+            assert.throws(() => api.archivedDailyAggregates({ aggregateRoot, publicationRoot, plan, execution: current }));
+        } finally { fs.writeFileSync(file, original); }
+    }
+    const forged = structuredClone(rebuilt[0]);
+    forged.source.aggregateProjectionFileSha256 = hash('f');
+    delete forged.manifestSha256;
+    forged.manifestSha256 = api.stableHash(forged);
+    aggregateApi.writeDirectAggregates({ outputRoot: aggregateRoot,
+        aggregateRunId: aggregateApi.aggregateRunIdFor([forged]), aggregates: [forged] });
+    assert.throws(() => api.loadDirectAuthority(currentArgs), /同一汇总范围/);
+    assert.ok(snapshot(current).errors.length > 0);
+    assert.equal(api.loadGeneration(old).fileSha256, oldReceipt.fileSha256);
 });
