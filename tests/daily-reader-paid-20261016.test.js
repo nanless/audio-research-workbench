@@ -69,7 +69,11 @@ test('构造反例：否定发布的完整名词组和禁止表述不得吞掉�
     const issues = text => deep.readerResourceClaimIssues(draft(text), identity, saved.sourceText);
     const negativeLinks = '论文未公开可用的代码、模型或数据链接';
     const forbidden = '不能把它写成作者已开源或权重可下载';
-    for (const text of [negativeLinks + '。', forbidden + '。']) assert.deepEqual(issues(text), [], text);
+    for (const text of [
+        negativeLinks + '。', forbidden + '。',
+        negativeLinks + '。这个判断指的是此前的评测。',
+        negativeLinks + '，但该表格的说明是错误的。'
+    ]) assert.deepEqual(issues(text), [], text);
     for (const text of [
         negativeLinks + '，但本文代码已公开。',
         negativeLinks + '；本文权重可下载。',
@@ -77,6 +81,8 @@ test('构造反例：否定发布的完整名词组和禁止表述不得吞掉�
         '并非' + negativeLinks + '。',
         '“' + negativeLinks + '”这个否定不成立。',
         negativeLinks + '，这个否定是错误的。',
+        negativeLinks + '，上述声明已被撤回。',
+        '“' + negativeLinks + '”这一判断不属实。',
         forbidden + '，但本文权重已经公开。',
         '本文代码已开源，' + forbidden + '。',
         '并非' + forbidden + '。',

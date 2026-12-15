@@ -1886,6 +1886,13 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             // “不能否认作者已开源/代码可下载”是肯定；省略归属者也不能
             // 由后面的普通否定或概念守卫吞掉，明确的缺失否定仍保留。
             const assertionPrefix = segment.slice(0, localMatchIndex);
+            // 作者紧接着撤回资源声明中的否定时，该资源仍须核验。
+            // 只检查当前分句和直接相连的撤回语，其他句子的结论不改变这里的判断。
+            if (/(?:未|没有|尚无|并无|暂无|未见|不存在)(?:正式|实际|对外|随文)?(?:公开|开源|发布|开放)?$/u.test(assertionPrefix)) {
+                const tail = value.slice(match.index + match[0].length);
+                const withdrawal = /^[^。！？!?；;，,]{0,64}?(?:[”’」"'】]|[，,])\s*(?:这(?:一|种|个)?|该|上述|的)?(?:说法|判断|否定|声明|结论)(?:本身|其实|实际)?(?:是|为|已经|已)?(?:被)?(?:不成立|错误|不属实|不正确|不准确|撤回|撤销|推翻|否定)/u;
+                if (withdrawal.test(tail)) return true;
+            }
             if (/(?:不是|并非|并不是)(?:不能(?:证明|说明|确认)|不是|(?:未|尚未|暂未|还未|并未|没有|尚无|未见)(?:随文)?(?:公开|发布|开放|披露|进入|可验证|可确认))[^。！？!?；;，,]{0,40}$/u.test(assertionPrefix)) return true;
             if (/(?:不能|无法|不可|不应)(?:否认|否定)[^。！？!?；;，,]{0,16}(?:作者|本文|本论文|本研究|本工作)?[^。！？!?；;，,]{0,40}$/u.test(assertionPrefix)
                 && !/(?:尚未|并未|未曾|没有|未公开|未发布|未确认|未验证|未发现|未找到|不存在|尚无)/u.test(assertionPrefix)) return true;
