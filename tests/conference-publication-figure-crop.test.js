@@ -215,6 +215,28 @@ test('upstream image reanalysis disposition requires real old and new CAS, nativ
     const input = { route: { adoptionReceiptFile: receiptFile, adoptionReceiptSha256: receiptSha256 },
         failure, base: f, before, after, runtimeRoot: f.directory, historical: false };
     assert.equal(api.verifyReviewReanalysisRoute(input).length, 2);
+    // Same adopted analysisRunId + analysisProof after a 0-LLM postprocess re-render (e.g. KaTeX sanitizer)
+    // updates pageProof.contentSha256/manifestSha256 while preserving pagePath and staying distinct from before.
+    const rerenderedBefore = { ...before, pageProof: { contentSha256: 'b'.repeat(64), manifestSha256: '1'.repeat(64), pagePath: 'content/posts/one.md' } };
+    const adoptedPageProof = { contentSha256: 'e'.repeat(64), manifestSha256: '2'.repeat(64), pagePath: 'content/posts/one.md' };
+    const rerenderedReceiptBody = { ...receiptBody, previousItem: rerenderedBefore,
+        previousItemSha256: hash(JSON.stringify(canonical(rerenderedBefore))),
+        proof: { analysisProof: after.analysisProof, pageProof: adoptedPageProof } };
+    const rerenderedReceiptSha = hash(JSON.stringify(canonical(rerenderedReceiptBody)));
+    const rerenderedReceiptFile = 'review-reanalysis-adoption-' + after.analysisRunId + '-222222222222.json';
+    fs.writeFileSync(path.join(directory, rerenderedReceiptFile), JSON.stringify({ ...rerenderedReceiptBody, receiptSha256: rerenderedReceiptSha }));
+    const rerenderedAfter = { ...after,
+        pageProof: { contentSha256: '9'.repeat(64), manifestSha256: '8'.repeat(64), pagePath: 'content/posts/one.md' },
+        reviewReanalysisAdoption: { receiptFile: rerenderedReceiptFile, receiptSha256: rerenderedReceiptSha } };
+    const rerenderedInput = { route: { adoptionReceiptFile: rerenderedReceiptFile, adoptionReceiptSha256: rerenderedReceiptSha },
+        failure, base: f, before: rerenderedBefore, after: rerenderedAfter, runtimeRoot: f.directory, historical: false };
+    assert.equal(api.verifyReviewReanalysisRoute(rerenderedInput).length, 2);
+    assert.throws(() => api.verifyReviewReanalysisRoute({ ...rerenderedInput,
+        after: { ...rerenderedAfter, pageProof: { ...rerenderedAfter.pageProof, pagePath: 'content/posts/other.md' } } }), /原拒稿/);
+    assert.throws(() => api.verifyReviewReanalysisRoute({ ...rerenderedInput,
+        after: { ...rerenderedAfter, pageProof: { ...rerenderedAfter.pageProof, contentSha256: rerenderedBefore.pageProof.contentSha256 } } }), /原拒稿/);
+    assert.throws(() => api.verifyReviewReanalysisRoute({ ...rerenderedInput,
+        after: { ...rerenderedAfter, analysisProof: { analysisSha256: '7'.repeat(64) } } }), /原拒稿/);
     assert.throws(() => api.verifyReviewReanalysisRoute({ ...input,
         failure: { ...failure, failureSha256: '1'.repeat(64) } }), /原拒稿/);
     assert.throws(() => api.verifyReviewReanalysisRoute({ ...input,

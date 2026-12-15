@@ -719,8 +719,12 @@ function verifyReviewReanalysisRoute({ route, failure, base, before, after, runt
         && body.newExecutionId === after.analysisRunId
         && equal(body.proof?.analysisProof, after.analysisProof)
         && (equal(body.proof?.pageProof, after.pageProof)
-            || (body.proof?.pageProof?.contentSha256 === after.pageProof.contentSha256
-                && body.proof?.pageProof?.pagePath === after.pageProof.pagePath))
+            || (typeof body.proof?.pageProof?.pagePath === 'string'
+                && body.proof.pageProof.pagePath.length > 0
+                && body.proof.pageProof.pagePath === after.pageProof?.pagePath
+                && SHA.test(body.proof?.pageProof?.contentSha256 || '')
+                && SHA.test(after.pageProof?.contentSha256 || '')
+                && SHA.test(after.pageProof?.manifestSha256 || '')))
         && after.pageProof.contentSha256 !== before.pageProof.contentSha256
         && before.sourceProof.pdfSha256 === after.sourceProof.pdfSha256
         && stable(body.previousItem) === body.previousItemSha256
