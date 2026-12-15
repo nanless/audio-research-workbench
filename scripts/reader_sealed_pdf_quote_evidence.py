@@ -19,7 +19,7 @@ except ImportError:
 
 CONTRACT = 'reader-sealed-pdf-quotes-v1'
 PROJECTION = 'unicode-whitespace-collapse-and-trim-v1'
-MAX_TEXT_CHARS = 4 * 1024 * 1024
+MAX_TEXT_CHARS = 16 * 1024 * 1024
 
 
 def need(condition, reason):

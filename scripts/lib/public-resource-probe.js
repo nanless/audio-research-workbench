@@ -1322,7 +1322,7 @@ const GITHUB_HTML_PROBE_MAX_BYTES = 1024 * 1024;
 const MAX_GITHUB_SUBDIR_PROBES = 6;
 const MAX_GITHUB_HTML_SUBDIR_PROBES = 4;
 const MAX_README_LINKED_PROBES = 4;
-const MAX_SUPPLEMENTED_ARTIFACT_PROBES = 6;
+const MAX_SUPPLEMENTED_ARTIFACT_PROBES = 20;
 
 const GITHUB_SUBDIR_SKIP_NAMES = new Set([
     '.git', '.github', '.vscode', 'node_modules', '__pycache__',
@@ -5249,6 +5249,7 @@ module.exports = {
     probeHuggingFaceResourceMetadata,
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
+    MAX_SUPPLEMENTED_ARTIFACT_PROBES,
     supplementMissingArtifactProbes,
     parseValidGitHubRepoUrl,
     parseValidHuggingFaceResourceUrl,

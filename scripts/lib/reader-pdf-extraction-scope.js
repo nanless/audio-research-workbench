@@ -5,6 +5,7 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const child = require('node:child_process'), { AsyncLocalStorage } = require('node:async_hooks');
 const scope = new AsyncLocalStorage(), root = path.resolve(__dirname, '../..');
 const MAX_BYTES = 32 * 1024 * 1024, MAX_ENTRIES = 128;
+const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 const extractors = new Map([
     [path.join(root, 'scripts/reader_sealed_pdf_table_evidence.py'),
         [path.join(root, 'scripts/reader_proof_format.py'),
@@ -235,7 +236,7 @@ function executePdfExtractor(program, fd, dependencies, env, cacheEnvironmentKno
     require('../workspace-role').requireWorkspaceRole(['daily', 'history'], root);
     const wrapper = path.join(root, 'scripts/python-runtime.sh');
     const run = () => child.execFileSync('bash', [wrapper, program, '3'], {
-        cwd: root, timeout: 60000, maxBuffer: MAX_BYTES, stdio: ['ignore', 'pipe', 'pipe', fd], env
+        cwd: root, timeout: 60000, maxBuffer: MAX_STDOUT_BYTES, stdio: ['ignore', 'pipe', 'pipe', fd], env
     });
     const active = scope.getStore();
     if (!active?.active || !cacheEnvironmentKnown || !extractors.has(program)) return run();
@@ -325,7 +326,7 @@ function runPdfExtractorJson(program, { pdfBuffer, pdfSha256, meta, tmpPrefix = 
         fs.writeFileSync(filename, JSON.stringify({ ...meta, pdfBase64: pdfBuffer.toString('base64') }), { mode: 0o600 });
         fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         raw = child.execFileSync('bash', [wrapper, program, '3'], {
-            cwd: root, timeout: 60000, maxBuffer: MAX_BYTES, stdio: ['ignore', 'pipe', 'pipe', fd], env
+            cwd: root, timeout: 60000, maxBuffer: MAX_STDOUT_BYTES, stdio: ['ignore', 'pipe', 'pipe', fd], env
         });
     } finally {
         if (fd !== undefined) fs.closeSync(fd);

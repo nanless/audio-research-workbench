@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import reader_sealed_pdf_quote_evidence as rule
@@ -123,6 +124,56 @@ class SealedPdfQuoteTests(unittest.TestCase):
         changed['normalizedFullText'] = changed['normalizedFullText'].replace('12.30', '6.15')
         with self.assertRaisesRegex(ValueError, 'projection_changed'):
             rule.quote_evidence(changed, 'Method Alpha obtains 12.30 dB under the fixed protocol.')
+
+    def test_large_pdf_text_above_4mib_succeeds_and_above_max_cap_fails_closed(self):
+        self.assertEqual(rule.MAX_TEXT_CHARS, 16 * 1024 * 1024)
+        valid_pdf_bytes = fixture()
+
+        class _FakePage:
+            def __init__(self, number, text):
+                self.number = number
+                self._text = text
+
+            def get_text(self, *_args, **_kwargs):
+                return self._text
+
+        class _FakeDoc:
+            def __init__(self, pages):
+                self._pages = pages
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def __iter__(self):
+                return iter(self._pages)
+
+        # Positive: >4 MiB extracted text (e.g., ~6 MiB across pages, mirroring 1,925-page 2612.18841)
+        # succeeds cleanly and supports exact quote_evidence extraction.
+        chunk = 'A' * (1024 * 1024)
+        large_pages = [
+            _FakePage(0, 'Method Alpha obtains 12.30 dB on long appendix benchmark.\n' + chunk),
+            _FakePage(1, chunk),
+            _FakePage(2, chunk),
+            _FakePage(3, chunk),
+            _FakePage(4, chunk),
+            _FakePage(5, chunk),
+        ]
+        with mock.patch.object(rule.fitz, 'open', return_value=_FakeDoc(large_pages)):
+            doc = rule.extract_pdf_quote_document(valid_pdf_bytes)
+        self.assertTrue(doc['available'])
+        self.assertEqual(len(doc['pageRanges']), 6)
+        self.assertGreater(len(doc['rawFullText']), 6 * 1024 * 1024)
+        proof = rule.quote_evidence(doc, 'Method Alpha obtains 12.30 dB on long appendix benchmark.')
+        self.assertEqual(proof['pages'][0]['page'], 1)
+
+        # Negative: extracted text exceeding MAX_TEXT_CHARS (>16 MiB) MUST still fail closed.
+        oversize_pages = [_FakePage(i, 'B' * (1024 * 1024)) for i in range(16)] + [_FakePage(16, 'X')]
+        with mock.patch.object(rule.fitz, 'open', return_value=_FakeDoc(oversize_pages)):
+            with self.assertRaisesRegex(ValueError, 'pdf_text_exceeds_limit'):
+                rule.extract_pdf_quote_document(valid_pdf_bytes)
 
     @unittest.skipUnless(os.environ.get('PD_GENERIC_PDF_REAL_SOURCE_ROOT'), 'private sealed-source opt-in')
     def test_actual_failed_sources_contain_the_exact_measurements_without_halving_html(self):

@@ -294,3 +294,25 @@ test('解释器自身已追真实目标的symlink保持合法，模块文件syml
     });
     assert.equal(calls, 3, 'arbitrary module file links are unknown and always re-executed');
 });
+test('stdout maxBuffer 支持 64 MiB 大文档输出，同时保持 32 MiB 作用域缓存上限不扩张', t => {
+    const { run } = fixture(t);
+    const crypto = require('node:crypto');
+    const seenMaxBuffers = [];
+    let calls = 0;
+    const oversizedForCache = Buffer.from(JSON.stringify({ text: 'z'.repeat(33 * 1024 * 1024) }));
+    t.mock.method(child, 'execFileSync', (_file, _args, options) => {
+        calls++;
+        seenMaxBuffers.push(options.maxBuffer);
+        return oversizedForCache;
+    });
+    const pdfBuffer = Buffer.from('%PDF-1.4\n%%EOF\n');
+    const pdfSha256 = crypto.createHash('sha256').update(pdfBuffer).digest('hex');
+    api.withPdfExtractionScope(() => {
+        run({ a: 1 });
+        run({ a: 1 });
+        api.runPdfExtractorJson(program, { pdfBuffer, pdfSha256, meta: { pdfSha256, quotes: [] } });
+        api.runPdfExtractorJson(program, { pdfBuffer, pdfSha256, meta: { pdfSha256, quotes: [] } });
+    });
+    assert.deepEqual(seenMaxBuffers, [64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024]);
+    assert.equal(calls, 4, 'responses above 32 MiB cache cap must remain uncached while succeeding under 64 MiB maxBuffer');
+});

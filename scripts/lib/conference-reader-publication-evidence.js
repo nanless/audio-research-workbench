@@ -69,7 +69,7 @@ function pdfQuotes(pdf, quotes) {
             { mode: 0o600, flag: 'wx' });
         fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         return JSON.parse(child.execFileSync('bash', [path.join(root, 'scripts/python-runtime.sh'), program, '3'], {
-            cwd: root, timeout: 60000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe', fd]
+            cwd: root, timeout: 60000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe', fd]
         }));
     } finally { if (fd !== undefined) fs.closeSync(fd); fs.rmSync(directory, { recursive: true, force: true }); }
 }

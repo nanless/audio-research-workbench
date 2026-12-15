@@ -106,7 +106,7 @@ describe('Fix 1: Zenodo deterministic openSourceScan, canonical URL matching, an
         }
     });
 
-    it('supplementMissingArtifactProbes probes missing/failed/incomplete/unlinked URLs, caps at 6, never downgrades ok:true, and makes 0 calls when complete', async () => {
+    it('supplementMissingArtifactProbes probes missing/failed/incomplete/unlinked URLs, caps at 20, never downgrades ok:true, and makes 0 calls when complete', async () => {
         const resources = [
             // Already complete GitHub code-only -> must NOT re-probe
             { type: 'code', originalUrl: 'https://github.com/Lab/CompleteCode', availability: 'available' },
@@ -204,8 +204,56 @@ describe('Fix 1: Zenodo deterministic openSourceScan, canonical URL matching, an
         assert.equal(noDowngrade.probes[0].ok, true);
         assert.equal(noDowngrade.probes[0].hasCodeFiles, true);
 
-        // Enforce max 6 total merged probes
-        const manyResources = Array.from({ length: 8 }, (_, idx) => ({
+        // Positive: 8 valid repos (e.g. 6 already probed + 2 missing, mirroring MTVEdit-Bench / 2612.20174)
+        // ALL get supplemented instead of starving #7/#8 into unknown -> preflightPublication passes cleanly.
+        assert.equal(probe.MAX_SUPPLEMENTED_ARTIFACT_PROBES, 20);
+        const eightRepos = Array.from({ length: 8 }, (_, idx) => ({
+            type: idx < 2 ? 'model' : 'dataset',
+            originalUrl: idx < 2
+                ? `https://huggingface.co/lovartai/Model${idx}`
+                : `https://huggingface.co/datasets/lovartai/Dataset${idx}`,
+            availability: 'available'
+        }));
+        const existingSix = eightRepos.slice(0, 6).map(res => ({
+            platform: 'huggingface',
+            resourceKind: res.type === 'model' ? 'model' : 'dataset',
+            canonicalUrl: res.originalUrl,
+            ok: true,
+            hasWeightFiles: res.type === 'model',
+            hasDatasetFiles: res.type === 'dataset'
+        }));
+        const missingTwoCalls = [];
+        const eightSupplemented = await probe.supplementMissingArtifactProbes(
+            { resources: eightRepos },
+            existingSix,
+            {
+                probeRepositoryArtifactsDetailed: async url => {
+                    missingTwoCalls.push(url);
+                    return {
+                        platform: 'huggingface',
+                        resourceKind: 'dataset',
+                        canonicalUrl: url,
+                        ok: true,
+                        hasDatasetFiles: true
+                    };
+                }
+            }
+        );
+        assert.equal(eightSupplemented.supplemented, true);
+        assert.deepEqual(missingTwoCalls, [eightRepos[6].originalUrl, eightRepos[7].originalUrl]);
+        assert.equal(eightSupplemented.probes.length, 8);
+        const mtvSource = 'We release our benchmark models and datasets: ' + eightRepos.map(r => r.originalUrl).join(' ');
+        const mtvHash = crypto.createHash('sha256').update(mtvSource).digest('hex');
+        const preflightRows = preflightPublication(
+            { resources: eightRepos, sourceTextSha256: mtvHash },
+            mtvSource,
+            eightSupplemented.probes
+        );
+        assert.equal(preflightRows.length, 8);
+        assert.ok(preflightRows.every(({ fact }) => fact.status === 'files-observed'));
+
+        // Negative: abusive page with >20 repos MUST still cap safely at MAX_SUPPLEMENTED_ARTIFACT_PROBES (20)
+        const manyResources = Array.from({ length: 25 }, (_, idx) => ({
             type: 'model',
             originalUrl: `https://huggingface.co/Lab/Model${idx}`,
             availability: 'available'
@@ -217,8 +265,8 @@ describe('Fix 1: Zenodo deterministic openSourceScan, canonical URL matching, an
                 return { platform: 'huggingface', resourceKind: 'model', canonicalUrl: url, ok: true, hasWeightFiles: true };
             }
         });
-        assert.equal(cappedCalls.length, 6);
-        assert.equal(capped.probes.length, 6);
+        assert.equal(cappedCalls.length, 20);
+        assert.equal(capped.probes.length, 20);
     });
 
     it('enforces assertMayAccessNetwork in supplementMissingArtifactProbes and keeps strict cold-replay guards in deep-analyzer', async t => {
