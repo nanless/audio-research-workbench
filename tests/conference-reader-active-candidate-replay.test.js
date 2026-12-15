@@ -442,3 +442,88 @@ test('真实付费scope不允许最终阶段冒称当前Prompt或补造原请求
     }), /没有保留原付费提示词和请求策略声明/);
     assert.doesNotThrow(stop.assertMayStartRequest);
 });
+
+test('已签内容拒稿只认同一子执行中真实的费用、拒收、响应与私有父稿能力', async t => {
+    // Fixture the scheduling boundary. Source verification, diagnostic replay,
+    // fee matching, temporary-file isolation and final CAS use real records.
+    const mode = require('../scripts/lib/reader-content-mode').fields('signed-revision');
+    const f = fixture(t, { ...mode, signedRevisionDisplaySha256: sha('display') });
+    const revision = structuredClone(f.loaded.revision);
+    revision.readerReviewMaintenance = { window: null };
+    const feedback = { parentSeedHandle: Object.freeze({}), modelFeedback: 'Resource status contradiction', revisionSeed: {} };
+    const analysis = structuredClone(f.loaded.analysis);
+    analysis.readerRevisionProgress = { attempts: 1, failures: [{ code: 'READER_REPAIR_NO_PROGRESS' }] };
+    const loaded = { ...f.loaded, analysis, revision, readerReview: feedback };
+    t.mock.method(adapter, 'loadConferenceReaderRevision', () => loaded);
+    const maintenance = require('../scripts/lib/conference-reader-review-maintenance');
+    t.mock.method(maintenance, 'assertReaderOutput', owner => assert.strictEqual(owner, loaded));
+    const seedFile = path.join(loaded.directory, 'review-reader-seed.json');
+    fs.writeFileSync(seedFile, '{}', { mode: 0o600 });
+    const failed = structuredClone(f.payload);
+    failed.issues = [{ code: 'reader_resource_availability_claim', path: '/sections/0/body', message: 'Unreachable resource' }];
+    repair.saveFailedCandidate(f.directory, f.identity, failed);
+    const diagnosticDir = path.join(f.directory, 'request-diagnostics');
+    const file = suffix => path.join(diagnosticDir, fs.readdirSync(diagnosticDir).find(name => name.endsWith(suffix)));
+    const load = p => JSON.parse(fs.readFileSync(p));
+    const save = (p, value) => fs.writeFileSync(p, JSON.stringify(value), { mode: 0o600 });
+    const request = load(file('.request.json')), response = load(file('.response.json'));
+    const { version, ...body } = JSON.parse(response.rawResponse);
+    const header = repair.currentNodePatchHeader();
+    response.rawResponse = JSON.stringify({ ...header, schemaFingerprint: header.schemaFingerprint.slice(0, 62), ...body });
+    response.outputTextSha256 = sha(response.rawResponse);
+    save(file('.response.json'), response);
+    const terminal = { ...load(f.usageFile), outputTextSha256: response.outputTextSha256, workflow: 'conference',
+        logicalRequestId: crypto.randomUUID(), inputSha256: sha('input'), transportAttempt: 1 };
+    const started = { ...terminal, kind: 'request_started', at: request.at };
+    delete started.outputTextSha256;
+    const rejected = { version: terminal.version, eventId: crypto.randomUUID(), requestEventId: terminal.eventId,
+        at: response.at, kind: 'disposition', workflow: 'conference', stage: terminal.stage, disposition: 'rejected',
+        errorCode: 'READER_RESOURCE_AVAILABILITY_CLAIM', paperId: terminal.paperId, contentAttempt: request.contentAttempt,
+        parentDraftSha256: request.draftSha256, outputTextSha256: response.outputTextSha256 };
+    const feePath = () => path.join(f.usageDirectory, crypto.randomUUID() + '.json');
+    const startPath = feePath(), rejectPath = feePath();
+    save(f.usageFile, terminal); save(startPath, started); save(rejectPath, rejected);
+    const run = () => replay.replayActiveConferenceReaderCandidate({ ...f.input, loaded }, {
+        usageDirectory: f.usageDirectory, engine: f.engine, deep: {
+            replayVerifiedReaderResourceIdentity: deep.replayVerifiedReaderResourceIdentity,
+            refreshApiReaderArticleFromSource: async (paper, source, options) => {
+                assert.strictEqual(options.readerReviewParentSeedHandle, feedback.parentSeedHandle);
+                assert.equal(options.reviewFeedback, feedback.modelFeedback);
+                assert.equal(replay.isVerifiedMaintenanceCopy(feedback.parentSeedHandle, loaded.directory), true);
+                assert.equal(replay.isVerifiedMaintenanceCopy({}, loaded.directory), false);
+                assert.equal(replay.isVerifiedMaintenanceCopy(feedback.parentSeedHandle, f.root), false);
+                assert.throws(() => stop.assertMayStartRequest());
+                paper.apiReaderArticle = 'new normal Reader';
+                paper.apiReaderFigures = [];
+                paper.analysisManifest.stages.apiReaderArticle = { ...mode, status: 'complete', attempts: 3,
+                    fullAttempts: 1, transportFailures: 1, ...replay.readVerifiedConferenceReaderPrompts(paper, source.text).stageFields };
+                return paper;
+            }
+        }
+    });
+    const result = await run();
+    assert.equal(result.eligible, true, result.reason);
+    result.assertUnchanged();
+    assert.equal(replay.isVerifiedMaintenanceCopy(feedback.parentSeedHandle, loaded.directory), false);
+    assert.equal(result.proof.paid.originalHeader.length, 62);
+    assert.equal(result.proof.paid.outputTextSha256, sha(response.rawResponse));
+    for (const [p, original, wrong] of [
+        [startPath, started, { logicalRequestId: crypto.randomUUID() }],
+        [startPath, started, { inputSha256: sha('other') }],
+        [rejectPath, rejected, { requestEventId: crypto.randomUUID() }],
+        [rejectPath, rejected, { parentDraftSha256: sha('other') }],
+        [rejectPath, rejected, { disposition: 'accepted' }],
+        [rejectPath, rejected, { errorCode: 'OTHER' }],
+        [rejectPath, rejected, { at: '2026-10-15T00:00:00Z' }]
+    ]) {
+        save(p, { ...original, ...wrong });
+        assert.equal((await run()).eligible, false);
+        assert.throws(result.assertUnchanged);
+        save(p, original);
+    }
+    revision.readerReviewMaintenance.window = {};
+    assert.equal((await run()).eligible, false);
+    revision.readerReviewMaintenance.window = null;
+    loaded.readerReview = null;
+    assert.equal((await run()).eligible, false);
+});

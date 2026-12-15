@@ -22,6 +22,14 @@ function freeze(value) {
     }
     return value;
 }
+// Only this paid response verifier can bind the original opaque parent seed
+// to the unique, temporary child directory. The parent CAS is still reread.
+function isVerifiedMaintenanceCopy(handle, directory) {
+    const saved = activePromptScope();
+    return Boolean(saved && handle && saved.seed === handle
+        && saved.executionDirectories[0] === context.getConferenceAnalysisContext().executionDir
+        && saved.executionDirectories[1] === directory);
+}
 function originalPromptDeclaration(stage, expectedSha256) {
     if (!/^[a-f0-9]{64}$/.test(expectedSha256 || '')) integrity('原付费候选缺少提示词身份');
     const found = require('./prompt-evidence').declaredStagePromptTemplateEvidence(stage, expectedSha256);
@@ -118,7 +126,7 @@ const projection = entries => entries.map(({ path: name, sha256 }) => ({ path: n
 function optionalTree(directory) {
     try { return tree(directory); } catch (error) { if (error.code === 'ENOENT' && !fs.existsSync(directory)) return []; throw error; }
 }
-function paidCandidateProof(entries, identity, payload, source, usageDirectory, usageRunId) {
+function paidCandidateProof(entries, identity, payload, source, usageDirectory, usageRunId, signed) {
     const diagnostics = entries.filter(entry => /^request-diagnostics\/[a-f0-9-]{36}\.request\.json$/.test(entry.path));
     const matches = [];
     for (const entry of diagnostics) {
@@ -130,15 +138,31 @@ function paidCandidateProof(entries, identity, payload, source, usageDirectory, 
             || request.promptSha256 !== sha(request.prompt) || request.draftSha256 !== repair.hashDraft(request.draft)
             || !require('./reader-diagnostic-format').sameDiagnosticFormat(request, response) || response.id !== request.id
             || response.requestSha256 !== entry.sha256 || response.outputTextSha256 !== sha(response.rawResponse)) integrity('原付费请求响应绑定不一致');
-        const replayed = require('./reader-compatible-candidate-replay').replayRepair(request, response, payload,
+        let verifiedResponse = response;
+        let originalHeader;
+        if (signed) {
+            if (request.atomicOperation !== null || request.actualRepairPromptContract || request.sectionGroupPlanContract) continue;
+            // Reproduce the exact live header normalization in memory. Do not
+            // rewrite either the original bytes or the fee/disposition hash.
+            const parsed = repair.parseReaderPatchJson(response.rawResponse);
+            const live = repair.normalizeLiveModelNodePatchHeader(parsed, request.draftSha256, request.draft);
+            if (live.typoFixed) {
+                if (live.injected || !repair.normalizeLiveModelNodePatchHeader(parsed, request.draftSha256).typoFixed) continue;
+                originalHeader = parsed.schemaFingerprint;
+                verifiedResponse = { ...response, rawResponse: JSON.stringify(live.patch) };
+            }
+        }
+        const replayed = require('./reader-compatible-candidate-replay').replayRepair(request, verifiedResponse, payload,
             source, draft => draft, true);
         if (!replayed || !/^applied-response-/.test(replayed.kind || '')
             || replayed.draftSha256 !== repair.hashDraft(payload.draft)) continue;
-        matches.push({ entry, responseEntry, request, response, replayed });
+        if (signed && replayed.kind !== 'applied-response-exact-archived-draft') continue;
+        matches.push({ entry, responseEntry, request, response, replayed, originalHeader });
     }
     if (matches.length !== 1) return null;
     const { listUsageLedgerFiles } = require('./llm-usage-ledger');
-    const selected = matches[0], events = [];
+    const selected = matches[0], events = [], dispositions = [];
+    const starts = []; let terminal;
     const usageRoot = fs.realpathSync(usageDirectory);
     if (fs.lstatSync(usageDirectory).isSymbolicLink()) integrity('原用量目录不安全');
     let usageEntries;
@@ -154,9 +178,19 @@ function paidCandidateProof(entries, identity, payload, source, usageDirectory, 
             if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) integrity('原费用记录不安全');
             bytes = fs.readFileSync(fd);
         } finally { fs.closeSync(fd); }
-        if (!bytes.includes(selected.response.outputTextSha256)) continue;
+        if (!bytes.includes(selected.response.outputTextSha256)
+            && !(signed && bytes.includes(identity.paperId) && bytes.includes('request_started'))) continue;
         const pinned = require('./reader-proof-read-scope').readReaderProofJson(filename, { expectedSha256: sha(bytes) });
         const event = pinned.value;
+        if (signed && event.kind === 'request_started') {
+            starts.push({ filename, sha256: pinned.sha256, event });
+            continue;
+        }
+        if (signed && event.kind === 'disposition' && event.outputTextSha256 === selected.response.outputTextSha256
+            && event.paperId === identity.paperId && event.stage === 'apiReaderRepair'
+            && (event.runId ?? null) === usageRunId && event.contentAttempt === selected.request.contentAttempt) {
+            dispositions.push({ event, filename, sha256: pinned.sha256 });
+        }
         if (event.kind !== 'request' || event.paperId !== identity.paperId || event.stage !== 'apiReaderRepair'
             || (event.runId ?? null) !== usageRunId
             || event.contentAttempt !== selected.request.contentAttempt
@@ -167,10 +201,35 @@ function paidCandidateProof(entries, identity, payload, source, usageDirectory, 
             || event.outcome !== 'completed' || event.statusCode !== 200
             || !Number.isFinite(at) || !Number.isFinite(requestAt) || !Number.isFinite(responseAt)
             || requestAt > at || requestAt > responseAt || Math.abs(responseAt - at) > 30000) integrity('原付费请求时间、结果或来源不一致');
+        if (signed) terminal = event;
         events.push({ filename, sha256: pinned.sha256, eventId: event.eventId });
     }
     if (events.length !== 1) return null;
-    return { requestSha256: selected.entry.sha256, responseSha256: selected.responseEntry.sha256,
+    let signedEvidence;
+    if (signed) {
+        if (dispositions.length !== 1) return null;
+        const { event, filename, sha256 } = dispositions[0];
+        const pair = starts.filter(row => row.event.eventId === terminal.eventId);
+        if (pair.length !== 1 || !isUsageEventFormat(pair[0].event)
+            || terminal.workflow !== 'conference' || !/^[a-f0-9]{64}$/.test(terminal.inputSha256)
+            || !/^[a-f0-9-]{36}$/.test(terminal.logicalRequestId)
+            || !Number.isSafeInteger(terminal.transportAttempt) || terminal.transportAttempt < 1
+            || !Number.isFinite(Date.parse(pair[0].event.at))
+            || Date.parse(pair[0].event.at) < Date.parse(selected.request.at)
+            || Date.parse(pair[0].event.at) > Date.parse(terminal.at)
+            || ['workflow', 'paperId', 'stage', 'runId', 'model', 'protocol', 'logicalRequestId',
+                'inputSha256', 'contentAttempt', 'transportAttempt', 'unitId']
+                .some(key => pair[0].event[key] !== terminal[key])) return null;
+        if (!isUsageEventFormat(event) || event.workflow !== 'conference'
+            || event.requestEventId !== events[0].eventId || event.disposition !== 'rejected'
+            || event.errorCode !== 'READER_RESOURCE_AVAILABILITY_CLAIM'
+            || event.parentDraftSha256 !== selected.request.draftSha256
+            || !Number.isFinite(Date.parse(event.at)) || Date.parse(event.at) < Date.parse(terminal.at)) return null;
+        signedEvidence = { started: { filename: pair[0].filename, sha256: pair[0].sha256, eventId: terminal.eventId },
+            disposition: { filename, sha256, eventId: event.eventId },
+            ...(selected.originalHeader ? { originalHeader: selected.originalHeader } : {}) };
+    }
+    return { ...signedEvidence, requestSha256: selected.entry.sha256, responseSha256: selected.responseEntry.sha256,
         outputTextSha256: selected.response.outputTextSha256, replay: selected.replayed, usage: events[0] };
 }
 
@@ -230,7 +289,17 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
             || !isDeepStrictEqual(identity.conferenceReaderGrant, expected)) integrity('候选费用身份与真实登记会议窗口不一致');
         usageRunId = member.grantId;
     } else if (identity.conferenceReaderGrant !== undefined) integrity('候选裸JSON不能授予会议窗口费用身份');
-    if (!require('./reader-content-mode').is(identity, 'source-only') || identity.conferenceReaderRetryEpoch !== 1
+    const mode = require('./reader-content-mode');
+    const review = mode.is(identity, 'signed-revision') && current.readerReview && !current.recoveryWindow
+        && current.revision.mode === 'reader-only' && current.revision.readerReviewMaintenance?.window === null
+        && current.analysis.readerRevisionProgress?.attempts === 1
+        && current.analysis.readerRevisionProgress?.failures?.[0]?.code === 'READER_REPAIR_NO_PROGRESS'
+        && current.analysis.readerRevisionProgress.failures.length === 1
+        && current.readerReview.parentSeedHandle && identity.signedRevisionDisplaySha256
+        && payload.status === 'failed' && payload.issues?.some(x => x.code === 'reader_resource_availability_claim')
+        && !identity.readerFactLocalRevisionContract && !identity.resourceLocalRevisionContract
+        ? current.readerReview : null;
+    if ((!mode.is(identity, 'source-only') && !review) || identity.conferenceReaderRetryEpoch !== 1
         || !repair.parseRecoveryDraft(payload.draft) || payload.attempts < 1 || payload.fullAttempts < 1) {
         return { eligible: false, reason: '没有可重放的原source-only付费正文。' };
     }
@@ -247,7 +316,7 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
     if (!preflight) integrity('原资源预检缺失');
     deep.replayVerifiedReaderResourceIdentity(preflight, current.source.sourceDetails.text);
     const paid = paidCandidateProof(attempts, identity, payload, current.source.sourceDetails,
-        overrides.usageDirectory || require('../config').FILES.llmUsageDir, usageRunId);
+        overrides.usageDirectory || require('../config').FILES.llmUsageDir, usageRunId, !!review);
     if (!paid) return { eligible: false, reason: '原活跃候选缺少唯一真实付费请求响应及费用闭合链。' };
     const articlePrompt = originalPromptDeclaration('apiReaderArticle', identity.promptSha256);
     const repairPrompt = originalPromptDeclaration('apiReaderRepair', identity.repairPromptSha256);
@@ -259,7 +328,8 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
             promptTemplateSha256: articlePrompt.templateSha256,
             repairPromptTemplateSha256: repairPrompt.templateSha256, ...requestPolicyFields } });
     const assetsDirectory = path.join(current.directory, 'reader-assets'), assets = optionalTree(assetsDirectory);
-    const pinned = ['analysis.json', 'run.json', 'source.json', 'reader-revision.json', 'reader-resource-preflight.json']
+    const pinned = ['analysis.json', 'run.json', 'source.json', 'reader-revision.json', 'reader-resource-preflight.json',
+            ...(review ? ['review-reader-seed.json'] : [])]
         .map(name => ({ name, ...adapter.readJsonRecord(path.join(current.directory, name)) }));
     const sameFiles = () => {
         const after = adapter.loadConferenceReaderRevision({ analysisRoot: path.dirname(current.directory), executionId: current.run.executionId });
@@ -269,6 +339,10 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
         if (!isDeepStrictEqual(projection(optionalTree(directory)), projection(attempts))
             || !isDeepStrictEqual(projection(optionalTree(assetsDirectory)), projection(assets))) integrity('原候选、请求响应或图片发生变化');
         require('./reader-proof-read-scope').readReaderProofJson(paid.usage.filename, { expectedSha256: paid.usage.sha256 });
+        if (paid.started) require('./reader-proof-read-scope')
+            .readReaderProofJson(paid.started.filename, { expectedSha256: paid.started.sha256 });
+        if (paid.disposition) require('./reader-proof-read-scope')
+            .readReaderProofJson(paid.disposition.filename, { expectedSha256: paid.disposition.sha256 });
         adapter.verifyPlanAuthority(after, planHandle, sourceRoot);
     };
     const temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-active-reader-'));
@@ -282,7 +356,7 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
         return await stop.withModelRequestsForbidden(() => declaredPromptScope.run(Object.freeze({
             executionId: current.run.executionId,
             executionDirectories: Object.freeze([executionDir, current.directory]),
-            identity: freeze(structuredClone(identity)), declaration, readerPdfSourceHandle
+            identity: freeze(structuredClone(identity)), declaration, readerPdfSourceHandle, seed: review?.parentSeedHandle
         }), async () => {
             let paper = structuredClone(original);
             if (current.revision.mode === 'reader-only') paper.apiReaderResources = structuredClone(preflight);
@@ -291,7 +365,11 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
                     executionId: current.run.executionId, executionDir, paperId: current.run.paperId,
                     sourceDetails: current.source.sourceDetails, readerRetryEpoch: 1, readerPdfSourceHandle
                 }, () => deep.refreshApiReaderArticleFromSource(paper, current.source.sourceDetails,
-                    { resumeSavedSourceReader: true, requireExistingSourceCandidate: true, preserveReaderUpstream: true }));
+                    { resumeSavedSourceReader: true, ...(review ? {
+                        reviewFeedback: review.modelFeedback, preserveScientificUpstream: true,
+                        revisionSeed: review.revisionSeed, readerReviewParentSeedHandle: review.parentSeedHandle,
+                        signedRevisionMinimalDisplay: true
+                    } : { requireExistingSourceCandidate: true, preserveReaderUpstream: true }) }));
             } catch (error) {
                 sameFiles();
                 const failure = require('./conference-process-recovery').classifyFailure(error, new Date().toISOString());
@@ -301,6 +379,7 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
                 return { eligible: false, reason: error.message, code: error.code || null };
             }
             sameFiles();
+            if (review) require('./conference-reader-review-maintenance').assertReaderOutput(current, paper, parent);
             const stage = paper.analysisManifest?.stages?.apiReaderArticle;
             if (!require('./reader-content-mode').sameMode(stage, identity) || stage.attempts !== payload.attempts
                 || stage.fullAttempts !== payload.fullAttempts || (stage.transportFailures || 0) !== (payload.transportFailures || 0)) integrity('只读重放改变了原模型尝试或费用身份');
@@ -341,5 +420,5 @@ async function replayActiveConferenceReaderCandidate({ loaded, planHandle, sourc
         }));
     } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }
-module.exports = { CONTRACT, replayActiveConferenceReaderCandidate,
+module.exports = { CONTRACT, isVerifiedMaintenanceCopy, replayActiveConferenceReaderCandidate,
     readVerifiedConferenceReaderPrompts, isVerifiedConferenceReaderPromptDeclaration };

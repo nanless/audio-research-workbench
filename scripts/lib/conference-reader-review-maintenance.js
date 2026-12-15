@@ -2253,7 +2253,8 @@ function replayRevisionFeedback(loaded) {
 function readVerifiedParentReaderSeed(handle,{paper,sourceText,reviewFeedback,revisionSeed}={}) {
     const bound=parentReaderSeedHandles.get(handle);check(bound,'opaque original parent Reader seed required');
     const active=require('./conference-analysis-context').getConferenceAnalysisContext();
-    check(active?.executionId===bound.executionId&&active.executionDir===bound.executionDir
+    check(active?.executionId===bound.executionId&&(active.executionDir===bound.executionDir
+        || require('./conference-reader-active-candidate-replay').isVerifiedMaintenanceCopy(handle,bound.executionDir))
         &&active.paperId===paper?.id&&sha(active.sourceDetails?.text||'')===bound.sourceTextSha256
         &&read(path.join(bound.executionDir,'reader-revision.json')).sha256===bound.revisionFileSha256
         &&read(path.join(bound.executionDir,'source.json')).sha256===bound.sourceFileSha256,
