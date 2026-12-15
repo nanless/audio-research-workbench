@@ -651,6 +651,81 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
                 else:
                     self.assertEqual(v4_issues, [])
 
+    @unittest.skipUnless(shutil.which('hugo'), 'Hugo not installed')
+    def test_real_hugo_katex_ssr_sanitized_fullwidth_and_escaped_stars_pass_while_invalid_latex_fails(self):
+        import publish_common
+
+        raw_good = (
+            '连续参数归一化到 \\(［0，1］\\) 再映射到 \\(［-1，1］\\)，显式锚定取 \\(s_{S} ＜ s_{T}\\)。\n\n'
+            '标记规则为 \\(* p \\le 0.05\\)、\\(*\\* p \\le 0.01\\)、\\(*\\*\\* p \\lt  0.001\\)。\n'
+        )
+        sanitized_good = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(raw_good)
+        )
+        bad_latex = '非法命令测试：\\(\\definitelynotakatexcommand{x}\\)。\n'
+
+        with tempfile.TemporaryDirectory(prefix='pd-real-hugo-ismir-math-') as tmp:
+            root = Path(tmp)
+            (root / 'content' / 'posts').mkdir(parents=True)
+            (root / 'layouts' / '_default' / '_markup').mkdir(parents=True)
+            (root / 'hugo.toml').write_text(
+                'baseURL = "https://example.test/"\n'
+                '[markup.goldmark.extensions.passthrough]\n'
+                'enable = true\n'
+                '[markup.goldmark.extensions.passthrough.delimiters]\n'
+                'block = [["\\\\[", "\\\\]"], ["$$", "$$"]]\n'
+                'inline = [["\\\\(", "\\\\)"]]\n',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / 'single.html').write_text(
+                '<html><head><title>{{ .Title }}</title></head>'
+                '<body><div class="post-content">{{ .Content }}</div></body></html>',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / '_markup' / 'render-passthrough.html').write_text(
+                '{{- $inner := .Inner -}}\n'
+                '{{- $opts := dict "displayMode" (eq .Type "block") "output" "htmlAndMathml" "throwOnError" true -}}\n'
+                '{{- $res := try (transform.ToMath $inner $opts) -}}\n'
+                '{{- with $res.Err -}}<code class="math-fallback">{{ $inner }}</code>{{- else -}}{{ $res.Value | safeHTML }}{{- end -}}',
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'good-math.md').write_text(
+                '---\ntitle: "Good Math"\ndate: 2026-12-15\n---\n\n' + sanitized_good,
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'bad-math.md').write_text(
+                '---\ntitle: "Bad Math"\ndate: 2026-12-15\n---\n\n' + bad_latex,
+                encoding='utf-8',
+            )
+            completed = subprocess.run(
+                [shutil.which('hugo'), '--source', str(root), '--destination', str(root / 'public'),
+                 '--cacheDir', str(root / 'cache'), '--quiet'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+            good_artifact = {
+                'path': str(root / 'content' / 'posts' / 'good-math.md'),
+                'frontmatter': {
+                    'title': 'Good Math',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_good,
+            }
+            bad_artifact = {
+                'path': str(root / 'content' / 'posts' / 'bad-math.md'),
+                'frontmatter': {
+                    'title': 'Bad Math',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': bad_latex,
+            }
+            self.assertEqual(gate.validate_hugo_rendered_html_gate(root / 'public', [good_artifact]), [])
+            bad_issues = gate.validate_hugo_rendered_html_gate(root / 'public', [bad_artifact])
+            self.assertTrue(any('math-fallback' in item for item in bad_issues), bad_issues)
+
 
 if __name__ == '__main__':
     unittest.main()

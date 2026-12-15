@@ -91,6 +91,65 @@ class Round4SanitizerAndPreflightTests(unittest.TestCase):
         self.assertIn('`\\upphi \\sg \\Softmax \\((A,⊥)\\)`', out)
         self.assertIn('```latex\n\\uptheta + \\GELU(x) + ⊥\n```', out)
 
+    def test_sanitize_katex_normalizes_fullwidth_math_punctuation_and_escaped_stars_only_inside_math(self):
+        from markdown_hugo_gate import validate_markdown_format_gate
+
+        sample = (
+            '---\n'
+            'title: "全角（测试）与 \\(［0，1］\\) 标题不变"\n'
+            '---\n\n'
+            '连续参数先归一化到 \\(［0，1］\\) 再重映射到 \\(［-1，1］\\)，显式锚定取 \\(s_{S} ＜ s_{T}\\)。\n'
+            '标记规则为 \\(* p \\le 0.05\\)、\\(*\\* p \\le 0.01\\)、\\(*\\*\\* p \\lt  0.001\\)，'
+            '全角测试 \\(（a，b）＞ c ＝ d ＋ e － f ： g ； h\\)。\n'
+            '\\[\\begin{aligned}a + b \\\\* c ＜ d\\end{aligned}\\]\n'
+            '$$［0，1］$$\n'
+            '中文正文里的［方括号］、（括号）、，逗号、＜小于＞、＝等号与字面 \\* 均不得改动；\n'
+            '行内代码 `\\(［0，1］\\) \\(*\\* p \\le 0.01\\)` 不可改。\n'
+            '```latex\n'
+            '\\(［0，1］\\) \\(s_{S} ＜ s_{T}\\) \\(*\\* p \\le 0.01\\)\n'
+            '```\n'
+        )
+        out = publish_common.sanitize_katex_unsupported_commands(sample)
+        # 幂等性
+        self.assertEqual(publish_common.sanitize_katex_unsupported_commands(out), out)
+        # Frontmatter 保持不变
+        self.assertIn('title: "全角（测试）与 \\(［0，1］\\) 标题不变"', out)
+        # 数学定界符内全角标点与 \* 归一化为 ASCII
+        self.assertIn(r'归一化到 \([0,1]\) 再重映射到 \([-1,1]\)，显式锚定取 \(s_{S} < s_{T}\)。', out)
+        self.assertIn(r'标记规则为 \(* p \le 0.05\)、\(** p \le 0.01\)、\(*** p \lt  0.001\)', out)
+        self.assertIn(r'\((a,b)> c = d + e - f : g ; h\)', out)
+        self.assertIn('$$[0,1]$$', out)
+        # 保留 LaTeX 禁止分页换行命令 \\*，不误拆为 \* 或 *
+        self.assertIn(r'\[\begin{aligned}a + b \\* c < d\end{aligned}\]', out)
+        # 数学外的中文标点、字面 \*、行内代码与围栏代码块保持原样
+        self.assertIn('中文正文里的［方括号］、（括号）、，逗号、＜小于＞、＝等号与字面 \\* 均不得改动；', out)
+        self.assertIn('`\\(［0，1］\\) \\(*\\* p \\le 0.01\\)`', out)
+        self.assertIn('```latex\n\\(［0，1］\\) \\(s_{S} ＜ s_{T}\\) \\(*\\* p \\le 0.01\\)\n```', out)
+
+        # 经由 sanitize_markdown_for_publish 后，\(*** p \lt 0.001\) 不得被误改为 ∗∗∗，且单次 \(** p \le 0.01\) 亦通过格式闸
+        single_star_body = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(
+                r'仅单一显著性阈值：\(*\* p \le 0.01\)，以及三星期望：\(*\*\* p \lt 0.001\)。'
+            )
+        )
+        self.assertIn(r'\(** p \le 0.01\)', single_star_body)
+        self.assertIn(r'\(*** p \lt 0.001\)', single_star_body)
+        self.assertEqual(
+            validate_markdown_format_gate('stars.md', {'title': 't', 'date': '2026-12-15'}, single_star_body),
+            [],
+        )
+        # 单个 \(** p \le 0.01\) 亦不得误报未配对 **；但数学外真实未闭合 ** 仍必须报错
+        only_one = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(r'阈值：\(*\* p \le 0.01\)。')
+        )
+        self.assertEqual(
+            validate_markdown_format_gate('one.md', {'title': 't', 'date': '2026-12-15'}, only_one),
+            [],
+        )
+        bad_unclosed = only_one + '\n\n正文存在 **未闭合加粗。'
+        bad_issues = validate_markdown_format_gate('bad.md', {'title': 't', 'date': '2026-12-15'}, bad_unclosed)
+        self.assertTrue(any('未配对' in item for item in bad_issues), bad_issues)
+
     def test_conference_inspect_html_enforces_math_fallback_for_new_dates_and_masks_non_currency_dollars(self):
         import protocol_codec as protocols
         author_contract = protocols.contract('api-reader-author-identity')

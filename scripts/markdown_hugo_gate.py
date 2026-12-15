@@ -1236,6 +1236,11 @@ def _mask_literal_markdown_image_alt_brackets(text):
     return ''.join(chars)
 
 
+_RENDERED_LITERAL_HUMDRUM_KERN_RE = re.compile(
+    r'(?<![A-Za-z0-9_*])\*\*kern(?![A-Za-z0-9_*])'
+)
+
+
 def math_and_emphasis_issues(text, label, *, rendered_html=False, reject_math_fallback=False):
     """Hugo 可能把语法渲染成破碎的纯文本时，这里按失败处理。"""
     base = text if rendered_html else strip_fenced_code_for_format_gate(text)
@@ -1287,7 +1292,14 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False, reject_math_fa
             r'\1',
             bold_clean,
         )
+        # Humdrum 乐谱格式名 **kern 在 Markdown 层已转义为 \*\*kern，Hugo/Goldmark
+        # 会按字面渲染为 **kern（可出现在含 <strong>/<code>/公式的段落、<li>、表头/单元格或图注 alt 中）。
+        # 仅在 rendered_html=True 时豁免独立字面 **kern，**kern**/***kern/**kernel/**foo 仍严格拦截。
+        bold_clean = _RENDERED_LITERAL_HUMDRUM_KERN_RE.sub('  kern', bold_clean)
     else:
+        # 闭合数学定界符内的 ** / ***（如 \(** p \le 0.01\)、\(*** p \lt 0.001\)）是数学星号，
+        # 不是 Markdown 加粗标记；未闭合数学定界符不在此遮罩，仍同时触发定界符与加粗校验。
+        bold_clean = re.sub(r'\\\[[\s\S]*?\\\]|\\\([^\n]*?\\\)', ' ', bold_clean)
         bold_clean = re.sub(
             r'(\|[ \t]*(?:[<>≤≥][ \t]*)?[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+−-]?\d+)?[ \t]*)(?<!\\)\*{2,4}(?=[ \t]*\|)',
             r'\1',
@@ -2543,7 +2555,11 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             gate_html, rendered_label, rendered_html=True,
             reject_math_fallback=reject_math_fallback,
         ))
-        if '**' in mask_closed_code_for_format_gate(gate_html, rendered_html=True):
+        residual_bold_html = _RENDERED_LITERAL_HUMDRUM_KERN_RE.sub(
+            '  kern',
+            mask_closed_code_for_format_gate(gate_html, rendered_html=True),
+        )
+        if '**' in residual_bold_html:
             issues.append(
                 f'{rendered_label} Hugo HTML 残留 Markdown 加粗标记 **'
             )

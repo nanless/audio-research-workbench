@@ -210,6 +210,74 @@ class PublicationLiteralDisplayTest(unittest.TestCase):
         self.assertEqual(decision['summary'].count(r'\*\*kern'), 2)
         self.assertEqual(sanitize_markdown_for_publish(decision['summary']), decision['summary'])
 
+    def test_rendered_html_gate_exempts_literal_humdrum_kern_across_rich_html_while_rejecting_stray_bold(self):
+        from markdown_hugo_gate import validate_hugo_rendered_html_gate
+
+        rich_html_body = (
+            '<p><strong>核心思路与方法架构：</strong>映射为 **kern 词元序列，'
+            '含 <code>&lt;COC&gt;</code> 与 <code>&lt;COR&gt;</code>。</p>'
+            '<p><img alt="原论文 Figure 1：One measure encoded in **kern and ABC" '
+            'src="https://example.test/fig-1.png" /></p>'
+            '<ul><li><strong>训练与评测数据</strong>：词表为 3,718 个 **kern 符号加 '
+            '<code>&lt;COC&gt;</code>。</li></ul>'
+            '<table><thead><tr><th>Fold</th><th>**kern SER</th><th>**kern CER</th></tr></thead>'
+            '<tbody><tr><td>1</td><td>**kern</td><td>50.85%</td></tr></tbody></table>'
+            '<p>LMX 或 **kern 符号序列，**kern 预测转为 MusicXML，且 **kern 轨道更稀疏。</p>'
+        )
+        source_md = (
+            '**核心思路与方法架构：** 映射为 \\*\\*kern 词元序列，含 `<COC>` 与 `<COR>`。\n\n'
+            '![原论文 Figure 1：One measure encoded in \\*\\*kern and ABC](https://example.test/fig-1.png)\n\n'
+            '- **训练与评测数据**：词表为 3,718 个 \\*\\*kern 符号加 `<COC>`。\n\n'
+            '| Fold | \\*\\*kern SER | \\*\\*kern CER |\n'
+            '| --- | --- | --- |\n'
+            '| 1 | \\*\\*kern | 50.85% |\n\n'
+            'LMX 或 \\*\\*kern 符号序列，\\*\\*kern 预测转为 MusicXML，且 \\*\\*kern 轨道更稀疏。\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='pd-kern-gate-') as tmp:
+            out_dir = Path(tmp)
+            page_dir = out_dir / 'posts' / 'kern-rich-html'
+            page_dir.mkdir(parents=True)
+            (page_dir / 'index.html').write_text(
+                f'<html><head><title>Kern Rich HTML</title></head>'
+                f'<body><div class="post-content">{rich_html_body}</div></body></html>',
+                encoding='utf-8',
+            )
+            artifact = {
+                'path': '/tmp/kern-rich-html.md',
+                'frontmatter': {
+                    'title': 'Kern Rich HTML',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': source_md,
+            }
+            self.assertEqual(validate_hugo_rendered_html_gate(out_dir, [artifact]), [])
+
+            # 反例：真实残留 **foo、未配对 **、**kern**、***kern、**kernel、a**kern 均须继续拦截
+            for bad_label, bad_snippet in (
+                ('stray-foo', '<p>残留 **foo 标记</p>'),
+                ('unpaired-bold', '<p>前面 **未闭合加粗</p>'),
+                ('unrendered-kern-bold', '<p>未渲染的 **kern** 粗体</p>'),
+                ('triple-star-kern', '<p>异常 ***kern 标记</p>'),
+                ('kern-prefix-word', '<p>未闭合 **kernel 词</p>'),
+                ('glued-prefix-kern', '<p>粘连 a**kern 词</p>'),
+            ):
+                with self.subTest(bad_label=bad_label):
+                    (page_dir / 'index.html').write_text(
+                        f'<html><head><title>Kern Rich HTML</title></head>'
+                        f'<body><div class="post-content">{rich_html_body}{bad_snippet}</div></body></html>',
+                        encoding='utf-8',
+                    )
+                    issues = validate_hugo_rendered_html_gate(out_dir, [artifact])
+                    self.assertTrue(
+                        any('残留 Markdown 加粗标记' in item or '未配对' in item for item in issues),
+                        (bad_label, issues),
+                    )
+
+        # 反例：Markdown 原文（rendered_html=False）中未转义的裸 **kern 仍必须被拦截
+        raw_md_issues = math_and_emphasis_issues('输出为 **kern 序列。', 'raw.md', rendered_html=False)
+        self.assertTrue(any('未配对' in item for item in raw_md_issues), raw_md_issues)
+
 
 if __name__ == '__main__':
     unittest.main()

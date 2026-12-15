@@ -6607,6 +6607,24 @@ def normalize_cjk_latin_spacing(text):
         out.append(line)
     return ''.join(out)
 
+_KATEX_MATH_SEGMENT_RE = re.compile(r'(\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)')
+_KATEX_FULLWIDTH_MATH_CHARS = '［］（），＜＞＝＋－：；'
+_KATEX_FULLWIDTH_MATH_TRANS = str.maketrans({
+    '［': '[',
+    '］': ']',
+    '（': '(',
+    '）': ')',
+    '，': ',',
+    '＜': '<',
+    '＞': '>',
+    '＝': '=',
+    '＋': '+',
+    '－': '-',
+    '：': ':',
+    '；': ';',
+})
+
+
 def _replace_katex_unsupported_segment(segment):
     for _greek in ('alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta',
                    'theta', 'iota', 'kappa', 'lambda', 'mu', 'nu', 'xi',
@@ -6618,14 +6636,26 @@ def _replace_katex_unsupported_segment(segment):
     # 会整式退回 math-fallback；原 PDF 中这些算子均为正体（如 2612.14667 式 1–5）。
     for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
         segment = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', segment)
-    # KaTeX 0.19.1 不接受数学定界符内的原始 Unicode ⊥ (U+22A5)，会整式退回 math-fallback
-    # （如 2612.18572 的 \(1-p_{j}(⊥)\)）；仅在 \(...\)/\[...\]/$$...$$ 内映射为 \bot，正文与代码块不受影响。
-    if '⊥' in segment:
-        segment = re.sub(
-            r'(\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)',
-            lambda m: re.sub(r'⊥(?=[A-Za-z])', r'\\bot ', m.group(1)).replace('⊥', r'\bot'),
-            segment,
-        )
+    # 仅在 \(...\)/\[...\]/$$...$$ 数学定界符内做 KaTeX 0.19.1 兼容投影（正文与代码块不受影响）：
+    # 1) 原始 Unicode ⊥ (U+22A5) -> \bot（如 2612.18572 的 \(1-p_{j}(⊥)\)）；
+    # 2) 全角 ASCII 数学标点（［］（），＜＞＝＋－：；）-> 半角 ASCII（如 ismir2026-141/370）；
+    # 3) LLM 在数学内误转义的 \* -> *（如 ismir2026-51 的 \(*\* p \le 0.01\)；保留 \\* 换行命令）。
+    if (
+        '⊥' in segment
+        or r'\*' in segment
+        or any(ch in segment for ch in _KATEX_FULLWIDTH_MATH_CHARS)
+    ):
+        def _sanitize_math_segment(match):
+            expr = match.group(1)
+            if '⊥' in expr:
+                expr = re.sub(r'⊥(?=[A-Za-z])', r'\\bot ', expr).replace('⊥', r'\bot')
+            if any(ch in expr for ch in _KATEX_FULLWIDTH_MATH_CHARS):
+                expr = expr.translate(_KATEX_FULLWIDTH_MATH_TRANS)
+            if r'\*' in expr:
+                expr = re.sub(r'(?<!\\)((?:\\\\)*)\\\*', r'\1*', expr)
+            return expr
+
+        segment = _KATEX_MATH_SEGMENT_RE.sub(_sanitize_math_segment, segment)
     return segment
 
 
@@ -6661,7 +6691,7 @@ def sanitize_katex_unsupported_commands(text):
                 fence = None
                 out_lines.append(line)
                 continue
-        if fence is not None or ('\\' not in line and '⊥' not in line):
+        if fence is not None or ('\\' not in line and '⊥' not in line and '$$' not in line):
             out_lines.append(line)
             continue
         line_end = line_start + len(line)
@@ -6734,9 +6764,10 @@ def sanitize_markdown_for_publish(text):
             if _line.lstrip().startswith('|') or '***' not in _line:
                 _star_lines.append(_line)
                 continue
-            _pieces = re.split(r'(`[^`\n]*`)', _line)
+            _pieces = re.split(r'(`[^`\n]*`|\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)', _line)
             _star_lines.append(''.join(
-                _p if _p.startswith('`') else re.sub(r'(?<=[ \t（(「“‘])\*\*\*(?=[ \t])', '∗∗∗', _p)
+                _p if (_p.startswith('`') or _p.startswith(r'\(') or _p.startswith(r'\[') or _p.startswith('$$'))
+                else re.sub(r'(?<=[ \t（(「“‘])\*\*\*(?=[ \t])', '∗∗∗', _p)
                 for _p in _pieces
             ))
         latex_body = ''.join(_star_lines)
