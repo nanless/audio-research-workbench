@@ -267,7 +267,7 @@ async function buildIdentitySupplement(options) {
         ...plan.queue.filter(i => i.route.kind === 'arxiv-fresh-fetch' && byId.get(i.paperId).status !== 'staged').slice(0,25),
         ...plan.queue.filter(i => i.route.kind === 'conference-local-pdf').slice(0,25)
     ]; else if (options.limit) selected = selected.slice(0,options.limit);
-    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot);
+    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot, plan.dailyPrimaryArxivBindings);
     const saved = savedIdentityFor(options, config, plan, planFileSha256);
     const header = saved ? saved.header : currentHeader();
     const reportHeader = saved ? saved.reportHeader : codec.recordHeader(REPORT, REPORT);

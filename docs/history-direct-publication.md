@@ -41,6 +41,28 @@
 
 附件不齐、其他页面共用路径、原始字节发生变化或引用身份不符时，先核对原始发布记录和暂存来源，保留冲突现场。不要通过删除旧文件来推进发布。普通同名图片和其他资源继续拒绝不同字节覆盖。安装前逐个文件核对原始摘要，后续审查和上线验收要求不变。
 
+### 补齐同一天遗漏的工作台单篇
+
+原日更重写计划和独立增补计划分别封存、分析并暂存自己的论文。原计划内已经完成的论文保留原编号、来源、稿件、审查记录和消耗。增补仅处理已由冻结清单、原始 Git 页面和新版身份字段共同确认的漏页。遇到原日仍有未覆盖单篇时，禁止用任一计划单独生成或发布缩小后的日汇总。
+
+先发布原计划中已完整覆盖的其他日期。原计划要求范围外的保留页逐字不变，其中包括本次补齐的论文。提前替换这些页会使其他批次的原始基线失效。双计划发布须一次选中准入记录中的所有补充日期，每个日期必须覆盖原计划及增补计划的全部论文和页面。其他保留页继续对照原始摘要。当前接口不接受已修改保留页的自动重绑定。
+
+使用对应工作区的绝对路径。下例中 `PLAN`、`REG`、`PROJ` 是原计划、注册表及汇总投影。`INVENTORY`、`RECEIPT`、`CATALOG` 分别是原冻结清单、清单凭证和原来源目录。`ADMISSION`、`EXTRA_PLAN`、`EXTRA_CATALOG` 是增补准入、计划和目录，`EXTRA_REG` 为增补实际执行的注册表。不得混用两份注册表或修改其原始状态。以下命令按步骤在 Bash 中预览。
+
+```bash
+inputs=(--plan-file "$PLAN" --registry-file "$REG" --projection-file "$PROJ"
+        --inventory-file "$INVENTORY" --receipt-file "$RECEIPT" --catalog-file "$CATALOG"
+        --supplement-admission "$ADMISSION" --supplement-plan-file "$EXTRA_PLAN"
+        --supplement-catalog-file "$EXTRA_CATALOG" --supplement-registry-file "$EXTRA_REG")
+npm run history:aggregate -- aggregate --dry-run "${inputs[@]}" --daily "$DAY"
+npm run history:publication -- plan --dry-run "${inputs[@]}" --publication-id "$PUB" --paper-ids "$IDS" --waive-visuals
+npm run history:publication -- generate --dry-run "${inputs[@]}" --publication-id "$PUB" --paper-ids "$IDS" --waive-visuals
+```
+
+先停止两份注册表的写入。对准入记录的每个日期 `DAY` 核对当日成员后，把该步的 `--dry-run` 改为 `--apply` 保存汇总。双计划记录使用 `joined-daily-YYYY-MM-DD.json`，由本次发布按准入摘要和原始文件重新核验，与既有单计划状态记录分开。
+
+`IDS` 为所有补充日期中原论文编号与增补编号的去重并集，以逗号分隔。`PUB` 为本次发布编号。每一步预览通过后再执行本步的 `--apply`，已有独立视觉处置时改用对应文件。生成后按下文常规步骤审查、推送和验站。准入或汇总通过均不能代替正式发布凭证。
+
 ## 已发会议怎样纠错
 
 先核对原会议的 `publish.json`、发布提交、原页面路径和论文来源。保留原会议记录与原网址。同步代码仓和博客仓的远端 `main` 后，用核实的来源和修正稿建立新的历史重写计划，再为这次发布建立独立的发布计划。旧会议的审查结果不能充当这次历史发布的批次凭证。

@@ -3,7 +3,7 @@
 
 const { requireExternalRuntime } = require('./env-loader.js');
 
-const USAGE = 'projection --dry-run|--apply --plan-file ABS --inventory-file ABS --output-name NAME [--scoped] [--arxiv-only] | aggregate --dry-run|--apply --plan-file ABS --registry-file ABS --projection-file ABS (--daily YYYY-MM-DD|--conference KEY)';
+const USAGE = 'projection --dry-run|--apply --plan-file ABS --inventory-file ABS --output-name NAME [--scoped] [--arxiv-only] | aggregate --dry-run|--apply --plan-file ABS --registry-file ABS --projection-file ABS (--daily YYYY-MM-DD|--conference KEY) [--supplement-admission ABS --supplement-plan-file ABS --supplement-registry-file ABS --supplement-catalog-file ABS --inventory-file ABS --receipt-file ABS --catalog-file ABS]';
 function parsePairs(argv, fields, booleanFlags = []) {
     const values = {};
     for (let index = 0; index < argv.length; index += 1) {
@@ -37,13 +37,16 @@ function parseArgs(argv) {
             arxivOnly: values['--arxiv-only'] === true
         };
     }
-    const values = parsePairs(argv.slice(2), ['--plan-file', '--registry-file', '--projection-file', '--daily', '--conference']);
+    const { supplementFlags, parseSupplement } = require('./lib/historical-direct-aggregate.js');
+    const values = parsePairs(argv.slice(2), ['--plan-file', '--registry-file', '--projection-file', '--daily', '--conference', ...supplementFlags]);
+    const supplement = parseSupplement(values);
+    if (supplement && !values['--daily']) throw new Error('双计划汇总只适用于日更');
     if (!absolute(values['--plan-file']) || !absolute(values['--registry-file']) || !absolute(values['--projection-file'])
         || (values['--daily'] === undefined) === (values['--conference'] === undefined)
         || values['--daily'] !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(values['--daily'])
         || values['--conference'] !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(values['--conference'])) throw new Error(`Use ${USAGE}`);
     return { command, apply: mode === '--apply', planFile: values['--plan-file'], registryFile: values['--registry-file'],
-        projectionFile: values['--projection-file'], daily: values['--daily'] || null, conference: values['--conference'] || null };
+        ...(supplement ? { supplement } : {}), projectionFile: values['--projection-file'], daily: values['--daily'] || null, conference: values['--conference'] || null };
 }
 function main(argv = process.argv.slice(2), runtime = {}) {
     requireExternalRuntime('historical-direct-aggregate.js');
@@ -65,6 +68,8 @@ function main(argv = process.argv.slice(2), runtime = {}) {
         console.log(JSON.stringify(output)); return output;
     }
     const inputs = api.loadDirectAggregateInputs({ planFile: options.planFile, registryFile: options.registryFile,
+        ...(options.supplement ? { supplement: { ...options.supplement, blogRoot: Config.PUBLISH_CONFIG.blogRepo },
+            selectedDates: [options.daily] } : {}),
         projectionFile: options.projectionFile, stagingRoot: Config.FILES.historicalDirectRewriteStagingDir,
         executionRoot: Config.FILES.historicalDirectRewriteExecutionDir,
         freshArxivSourceRoot: Config.FILES.freshArxivFetchedSourcesDir,

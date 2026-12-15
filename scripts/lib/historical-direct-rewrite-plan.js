@@ -98,7 +98,7 @@ function normalizeInventory(value) {
     return { ledgerSha256: value.ledgerSha256, pageSetSha256: value.pageSetSha256, pages };
 }
 
-function arxivPageProjections(inventory, knownPaperIds, primaryBindings = []) {
+function arxivPageProjections(inventory, knownPaperIds, primaryBindings = [], blogRoot) {
     const byPaperId = new Map();
     for (const page of inventory.pages) {
         if (page.scope?.type === 'conference') continue;
@@ -141,13 +141,14 @@ function arxivPageProjections(inventory, knownPaperIds, primaryBindings = []) {
             || !knownPaperIds.has(paperId)) {
             fail(`${binding.pageKey} 的日更主 arXiv 绑定与冻结清单或来源目录条目不一致`);
         }
+        dailyPrimaryArxiv.verifyDailyPrimaryArxivBinding({ binding, paper: page, blogRoot });
         const historicalArxivLink = { arxivId: binding.arxivId,
             canonicalUrl: `https://arxiv.org/abs/${binding.arxivId}`, hintSources: binding.candidateSources.slice() };
         const values = byPaperId.get(paperId) || [];
         if (values.some(item => item.pageKey === page.pageKey)) fail(`${page.pageKey} 重复对应同一篇 arXiv 论文`);
         values.push({ pageKey: page.pageKey, pagePath: page.pagePath, primaryUrl: page.primaryUrl,
             cohortDate: page.cohortDate, scope: page.scope, pageContentSha256: page.pageContentSha256,
-            mapping: dailyPrimaryArxiv.MAPPING, historicalArxivLink });
+            mapping: binding.mapping, historicalArxivLink });
         values.sort((left, right) => left.pageKey.localeCompare(right.pageKey)); byPaperId.set(paperId, values);
     }
     for (const pages of byPaperId.values()) pages.sort((left, right) => left.pageKey.localeCompare(right.pageKey));
@@ -300,7 +301,7 @@ function buildDirectRewritePlan({ catalog, catalogFileSha256, inventory, confere
     const conferenceByPaperId = new Map(conferenceArtifact.projections.map(item => [item.paperId, item]));
     dailyPrimaryArxiv.verifyBodyOnlyIdentityHints({ inventory, blogRoot });
     const knownArxiv = new Set(entries.filter(item => item.paperId.startsWith('arxiv:')).map(item => item.paperId));
-    const arxivByPaperId = arxivPageProjections(history, knownArxiv, currentCatalog.dailyPrimaryArxivBindings);
+    const arxivByPaperId = arxivPageProjections(history, knownArxiv, currentCatalog.dailyPrimaryArxivBindings, blogRoot);
     const allPageKeys = new Set(); const queue = []; const unprojectedCatalogEntries = [];
     for (const entry of entries) {
         const route = sourceRoute(entry); const isArxiv = route.kind === 'arxiv-fresh-fetch';
@@ -376,7 +377,10 @@ function normalizePlan(value) {
     const header = recordHeaderFor(value, 'historical-direct-rewrite-plan');
     const selection = Object.hasOwn(value, 'selectedConferencePaperIds')
         ? inputCatalogApi.selectedIds(value.selectedConferencePaperIds) : null;
-    exact(value, [...Object.keys(header), ...(selection ? ['selectedConferencePaperIds', 'selectedRetainedSha256'] : []),
+    const whole = Object.hasOwn(value, 'wholeConference');
+    if (whole && selection) fail('整会计划和选篇计划互斥');
+    exact(value, [...Object.keys(header), ...(whole ? ['wholeConference'] : []),
+        ...(selection ? ['selectedConferencePaperIds', 'selectedRetainedSha256'] : []),
         'catalogFileSha256', 'inventory', 'conferenceProjectionArtifactSha256',
         'queue', 'queueSha256', 'projectedPages', 'unprojectedCatalogEntries', 'unprojectedCatalogEntrySetSha256',
         'dailyPrimaryArxivBindings', 'dailyPrimaryArxivBindingSetSha256',
@@ -446,14 +450,14 @@ function normalizePlan(value) {
             if (!PAGE_KEY_RE.test(page.pageKey) || typeof page.pagePath !== 'string' || !page.pagePath
                 || !(page.primaryUrl === null || typeof page.primaryUrl === 'string') || typeof page.cohortDate !== 'string'
                 || !plain(page.scope) || typeof page.scope.type !== 'string' || typeof page.scope.key !== 'string'
-                || !validSha(page.pageContentSha256) || !['frozen-single-arxiv-identity-hint', dailyPrimaryArxiv.MAPPING,
+                || !validSha(page.pageContentSha256) || !['frozen-single-arxiv-identity-hint', ...dailyPrimaryArxiv.PRIMARY_MAPPINGS,
                     'retained-local-title-fingerprint', icmlPosterApi.DIRECT_PAGE_MAPPING,
                     icmlPosterApi.SUMMARY_SECTION_MAPPING].includes(page.mapping)
                 || pageKeys.has(page.pageKey)) fail('直接重写的论文与页面对应记录格式不正确或有重复');
             const historicalArxivLink = route.kind === 'arxiv-fresh-fetch'
                 ? normalizeHistoricalArxivLink(page.historicalArxivLink, route.arxivId)
                 : page.historicalArxivLink === null ? null : fail('会议论文对应的页面记录不能携带 arXiv 链接');
-            const arxivMapping = ['frozen-single-arxiv-identity-hint', dailyPrimaryArxiv.MAPPING].includes(page.mapping);
+            const arxivMapping = ['frozen-single-arxiv-identity-hint', ...dailyPrimaryArxiv.PRIMARY_MAPPINGS].includes(page.mapping);
             if ((route.kind === 'arxiv-fresh-fetch') !== arxivMapping
                 || [icmlPosterApi.DIRECT_PAGE_MAPPING, icmlPosterApi.SUMMARY_SECTION_MAPPING].includes(page.mapping)
                     && (route.kind !== 'conference-local-pdf' || page.scope.type !== 'daily'
@@ -508,13 +512,13 @@ function normalizePlan(value) {
         if (bindingPageKeys.has(normalized.pageKey)) fail('日更主 arXiv 绑定重复了同一页面');
         bindingPageKeys.add(normalized.pageKey); return normalized;
     }).sort((left, right) => left.pageKey.localeCompare(right.pageKey));
-    const mappedPrimaryPages = projectedPages.filter(page => page.mapping === dailyPrimaryArxiv.MAPPING);
+    const mappedPrimaryPages = projectedPages.filter(page => dailyPrimaryArxiv.PRIMARY_MAPPINGS.includes(page.mapping));
     if (value.dailyPrimaryArxivBindings.some((binding, index) => binding.pageKey !== dailyPrimaryArxivBindings[index].pageKey)
         || stableHash(dailyPrimaryArxivBindings) !== value.dailyPrimaryArxivBindingSetSha256
         || mappedPrimaryPages.length !== dailyPrimaryArxivBindings.length
         || mappedPrimaryPages.some(page => {
             const binding = dailyPrimaryArxivBindings.find(item => item.pageKey === page.pageKey);
-            return !binding || page.paperId !== `arxiv:${binding.arxivId}` || page.pagePath !== binding.pagePath
+            return !binding || binding.mapping !== page.mapping || page.paperId !== `arxiv:${binding.arxivId}` || page.pagePath !== binding.pagePath
                 || page.pageContentSha256 !== binding.pageContentSha256
                 || page.historicalArxivLink?.arxivId !== binding.arxivId
                 || stableHash(page.historicalArxivLink?.hintSources) !== stableHash(binding.candidateSources);
@@ -582,7 +586,11 @@ function normalizePlan(value) {
         || stableHash(value.paperPageCoverage) !== stableHash(expectedCoverage)) {
         fail('直接重写计划的队列、页面对应记录、覆盖统计或其 SHA 已变化');
     }
-    if (!selection && queue.some(item => item.route.kind === 'conference-local-pdf')
+    if (whole) {
+        if (unprojectedCatalogEntries.length) fail('整会计划不可含未映射来源');
+        require('./historical-whole-conference').validate(value.wholeConference, queue, projectedPages, uncoveredFrozenPaperPages);
+    }
+    if (!selection && !whole && queue.some(item => item.route.kind === 'conference-local-pdf')
         && uncoveredFrozenPaperPages.some(page => page.scope.type === 'conference')) {
         fail('未显式选篇的会议计划必须覆盖全部会议论文页');
     }
@@ -592,6 +600,7 @@ function normalizePlan(value) {
             || q.pages[0].scope.key !== q.paperId.split(':').slice(1, 3).join('-')
             || q.route.writerInputs.length !== 1))) fail('选篇计划范围与唯一会议映射不一致');
     const body = { ...header, catalogFileSha256: value.catalogFileSha256,
+        ...(whole ? { wholeConference: clone(value.wholeConference) } : {}),
         ...(selection ? { selectedConferencePaperIds: selection, selectedRetainedSha256: value.selectedRetainedSha256 } : {}),
         inventory: clone(value.inventory), conferenceProjectionArtifactSha256: value.conferenceProjectionArtifactSha256,
         queue, queueSha256: value.queueSha256, projectedPages, dailyPrimaryArxivBindings,
@@ -646,7 +655,7 @@ function buildArxivFreshFailureHandoff({ plan, paperId, generation, error, obser
     if (!item || item.route.kind !== 'arxiv-fresh-fetch') fail('arXiv 新抓取失败记录要求论文已列入计划的 arXiv 抓取队列');
     const normalizedGenerationValue = normalizedGeneration(generation); const failure = normalizedFailure(error);
     const pageBindings = handoffPageBindings(item);
-    const primaryPages = new Set(pageBindings.filter(page => page.mapping === dailyPrimaryArxiv.MAPPING)
+    const primaryPages = new Set(pageBindings.filter(page => dailyPrimaryArxiv.PRIMARY_MAPPINGS.includes(page.mapping))
         .map(page => page.pageKey));
     const primaryBindings = normalized.dailyPrimaryArxivBindings.filter(binding => primaryPages.has(binding.pageKey));
     const family = primaryPages.size ? 'historical-arxiv-primary-fresh-failure-handoff'
@@ -694,7 +703,7 @@ function normalizeArxivFreshFailureHandoff(value) {
             || !validSha(page.pageContentSha256) || !(page.primaryUrl === null || typeof page.primaryUrl === 'string')
             || typeof page.cohortDate !== 'string' || !plain(page.scope) || typeof page.scope.type !== 'string'
             || typeof page.scope.key !== 'string' || !['frozen-single-arxiv-identity-hint',
-                ...(primaryVersion ? [dailyPrimaryArxiv.MAPPING] : [])].includes(page.mapping)
+                ...(primaryVersion ? dailyPrimaryArxiv.PRIMARY_MAPPINGS : [])].includes(page.mapping)
             || seenPages.has(page.pageKey)) fail('arXiv 新抓取失败记录的页面对应项格式无效或重复');
         seenPages.add(page.pageKey);
         return { pageKey: page.pageKey, pagePath: page.pagePath, pageContentSha256: page.pageContentSha256,
@@ -705,13 +714,13 @@ function normalizeArxivFreshFailureHandoff(value) {
         || stableHash(pageBindings) !== value.pageBindingSetSha256) fail('arXiv 新抓取失败记录的页面对应集合或其 SHA 已变化');
     let primaryFields = {};
     if (primaryVersion) {
-        const pages = pageBindings.filter(page => page.mapping === dailyPrimaryArxiv.MAPPING);
+        const pages = pageBindings.filter(page => dailyPrimaryArxiv.PRIMARY_MAPPINGS.includes(page.mapping));
         if (!pages.length || !Array.isArray(value.dailyPrimaryArxivBindings)
             || value.dailyPrimaryArxivBindings.length !== pages.length) fail('主 arXiv 新抓取失败记录缺少完整页面对应项');
         const bindings = value.dailyPrimaryArxivBindings.map(binding => dailyPrimaryArxiv.normalize(binding));
         for (const [index, binding] of bindings.entries()) {
             const page = pages[index];
-            if (binding.pageKey !== page.pageKey || binding.pagePath !== page.pagePath
+            if (binding.mapping !== page.mapping || binding.pageKey !== page.pageKey || binding.pagePath !== page.pagePath
                 || binding.pageContentSha256 !== page.pageContentSha256 || page.scope.type !== 'daily'
                 || binding.arxivId !== value.arxivId
                 || stableHash(binding.candidateSources) !== stableHash(page.historicalArxivLink.hintSources)) {
@@ -1102,7 +1111,17 @@ async function bounded(work, concurrency, shouldPause = () => false, onProgress 
     return groups.flat();
 }
 
-function verifySelectedHistoricalIdentityLinks(items, blogRoot = require('../config.js').PUBLISH_CONFIG.blogRepo) {
+function verifySelectedHistoricalIdentityLinks(items, blogRoot = require('../config.js').PUBLISH_CONFIG.blogRepo,
+    primaryBindings = []) {
+    for (const item of items) for (const page of item.pages) {
+        if (!dailyPrimaryArxiv.PRIMARY_MAPPINGS.includes(page.mapping)) continue;
+        const binding = primaryBindings.find(entry => entry.pageKey === page.pageKey);
+        if (!binding || binding.mapping !== page.mapping || binding.arxivId !== item.route.arxivId
+            || stableHash(binding.candidateSources) !== stableHash(page.historicalArxivLink.hintSources)) {
+            fail('工作台主论文绑定与选中页面或来源不一致');
+        }
+        dailyPrimaryArxiv.verifyProjectedPrimaryPage({ binding, blogRoot, paper: page });
+    }
     const pages = items.filter(item => item.route.kind === 'arxiv-fresh-fetch').flatMap(item =>
         item.pages.filter(page => page.mapping === 'frozen-single-arxiv-identity-hint').map(page => ({
             kind: 'paper', path: page.pagePath, contentSha256: page.pageContentSha256,
@@ -1157,7 +1176,8 @@ async function prepareDirectSources({ plan, queue = 'all', arxivGeneration = 1,
         arxivId: item.route.arxivId, generation: arxivGeneration, sourceRoot: freshArxivSourceRoot || null })),
     conference: conferences.map(item => ({ paperId: item.paperId, runId: item.runId,
         localPdfSources: item.route.writerInputs.length, projectedPages: item.pageKeys.length })) };
-    verifySelectedHistoricalIdentityLinks(arxiv, blogRoot);
+    if (normalized.wholeConference) require('./historical-whole-conference').replay(normalized, blogRoot);
+    verifySelectedHistoricalIdentityLinks(arxiv, blogRoot, normalized.dailyPrimaryArxivBindings);
     if (arxiv.length && (typeof freshArxivSourceRoot !== 'string' || !path.isAbsolute(freshArxivSourceRoot)
         || typeof freshArxivFailureHandoffRoot !== 'string' || !path.isAbsolute(freshArxivFailureHandoffRoot))) {
         fail('arXiv 直接来源准备需要 freshArxivSourceRoot 和 freshArxivFailureHandoffRoot');

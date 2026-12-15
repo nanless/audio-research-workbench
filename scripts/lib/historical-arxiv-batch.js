@@ -40,10 +40,10 @@ function assertHandoffMatchesCrosswalk(state, handoff, blogRoot, inventoryRoot) 
             || !same(paper.scope, binding.scope)) {
             fail(`${handoff.arxivId} frozen page binding drifted`);
         }
-        if (binding.mapping === primaryArxiv.MAPPING) {
+        if (primaryArxiv.PRIMARY_MAPPINGS.includes(binding.mapping)) {
             const primary = handoff.dailyPrimaryArxivBindings?.find(item => item.pageKey === binding.pageKey);
             crosswalkApi.verifyPrimaryArxivDecisionBinding({ state, binding: primary, blogRoot, inventoryRoot });
-            if (primary.arxivId !== handoff.arxivId
+            if (primary.mapping !== binding.mapping || primary.arxivId !== handoff.arxivId
                 || !same(primary.candidateSources, binding.historicalArxivLink.hintSources)) {
                 fail('主 arXiv 交接与当前冻结候选不一致');
             }

@@ -180,3 +180,92 @@ test('未入选会议页按 YAML 标量复核身份，拒绝不同写法的重�
     f.seal();
     assert.equal(catalog.buildScopedCatalog(f.options).entries.length, 1);
 });
+
+function completeConferenceFixture(t) {
+    const fixtureData = fixture(t);
+    const { pages, dir, options, root } = fixtureData;
+    pages.splice(1, 1);
+    const [paper, summary, task] = pages;
+    for (const page of pages) Object.assign(page, { published: true, draft: false });
+    Object.assign(task, { legacyTaskKey: 'task-01', legacy: { tags: ['语音识别'] }, outboundPostLinks: [
+        { ordinal: 1, status: 'resolved', targetPageId: paper.pageId, targetRecordSha256: hash('target'),
+            targetRawSha256: hash('original') }] });
+    const inventory = fixtureData.seal();
+    const selected = catalog.buildScopedCatalog(options);
+    const args = { catalog: selected, catalogFileSha256: hash(catalog.prettyBytes(selected)), inventory, blogRoot: dir };
+    const base = plans.buildDirectRewritePlan({ ...args, conferencePageProjections: mappings.buildConferencePageMappings(args) });
+    const records = { generation: path.basename(root).slice('generation-'.length),
+        publish: { files: pages.map(page => ({ path: page.path, sourceSha256: page.contentSha256,
+            kind: page.kind === 'conference-summary' ? 'aggregate' : page.kind,
+            paperId: page === paper ? id : null, manifestSha256: hash(page.path) })) },
+        completion: { items: [{ paperId: id, sourceProof: { pdfSha256: base.queue[0].route.writerInputs[0].pdf.sha256 },
+            pageProof: { pagePath: paper.path, contentSha256: paper.contentSha256, manifestSha256: hash(paper.path) } }],
+            aggregate: { pagePath: summary.path, manifestSha256: hash(summary.path), markdownSha256: summary.contentSha256 } } };
+    const whole = require('../scripts/lib/historical-whole-conference');
+    const outputs = whole.verifyMembers(base, pages, 'emnlp-2026', records);
+    const { selectedConferencePaperIds, selectedRetainedSha256, planSha256, ...original } = base;
+    const wholeConference = require('../scripts/lib/protocol-codec').record('historical-whole-conference-scope', {
+        key: 'emnlp-2026', processId: crypto.randomUUID(), inventoryFile: options.inventoryFile,
+        receiptFile: path.join(dir, 'inventory.receipt.json'), inventorySha256: hash('inventory'),
+        receiptSha256: hash('receipt'), publishSha256: hash('publication'), memberSetSha256: catalog.stableHash(base.projectedPages),
+        retainedSha256: plans.retainedPageDigest([]), outputs
+    });
+    const body = { ...original, wholeConference };
+    const plan = plans.normalizePlan({ ...body, planSha256: catalog.stableHash(body) });
+    return { base, plan, inventory, pages, records, whole, dir };
+}
+
+test('整会须同时包含原独立页、原会议汇总与全部任务页，选篇不能代替整会发布', t => {
+    const { plan, inventory, dir, base } = completeConferenceFixture(t);
+    const projection = aggregate.buildAggregateProjection({ plan, inventory, scoped: true });
+    const result = aggregate.normalizeAggregateProjection(projection, plan);
+    assert.equal(result.pageCoverage.inScopePageCount, 3);
+    assert.equal(result.conference.length, 1);
+    assert.equal(result.conferenceTaskPages.length, 1);
+    assert.equal(aggregate.buildAggregateProjection({ plan: base, inventory, scoped: true }).conference.length, 0);
+    assert.throws(() => aggregate.buildAggregateProjection({ plan, inventory }), /scoped/);
+    const planFile = path.join(dir, 'conference.json');
+    fs.writeFileSync(planFile, JSON.stringify(plan));
+    assert.throws(() => publication.loadDirectAuthority({ planFile, registryFile: planFile, projectionFile: planFile,
+        selectedPaperIds: [id], waiveVisuals: true }), /整体发布/);
+    for (const change of [
+        p => { p.conferenceTaskPages = []; },
+        p => { p.conference[0].outputPage.path = 'content/posts/other.md'; },
+        p => { p.conferenceTaskPages[0].membershipEvidence.links[0].ordinal = 2; },
+        p => { p.conference = []; }
+    ]) {
+        const tampered = structuredClone(projection);
+        change(tampered);
+        assert.throws(() => aggregate.normalizeAggregateProjection(tampered, plan), /整会/);
+    }
+});
+
+test('整会拒绝缺页、原 PDF 改动、来源代次替换、错配出版目标和无正式凭证的伪造计划', t => {
+    const { base, plan, pages, records, whole, dir } = completeConferenceFixture(t);
+    const check = (pages, records) => whole.verifyMembers(base, pages, 'emnlp-2026', records);
+    for (const subset of [pages.slice(1), pages.slice(0, 2), [...pages, pages[1]]]) {
+        assert.throws(() => check(subset, records), /整会/);
+    }
+    for (const change of [
+        p => { p.generation = hash('another generation'); },
+        p => { p.completion.items[0].sourceProof.pdfSha256 = hash('another PDF'); },
+        p => { p.publish.files[0].sourceSha256 = hash('another paper'); },
+        p => { p.completion.aggregate.pagePath += '.other'; },
+        p => { p.completion.items[0].paperId += '-other'; }
+    ]) {
+        const next = structuredClone(records);
+        change(next);
+        assert.throws(() => check(pages, next), /整会/);
+    }
+    assert.throws(() => whole.replay(plan, dir));
+    const forged = structuredClone(plan);
+    forged.wholeConference.key = 'other-2026';
+    delete forged.planSha256;
+    forged.planSha256 = catalog.stableHash(forged);
+    assert.throws(() => plans.normalizePlan(forged), /整会/);
+    const args = ['--dry-run', '--catalog', '/c.json', '--inventory', '/i.json', '--conference-projections', '/f.json',
+        '--output', 'scope.json', '--whole-conference-process', crypto.randomUUID()];
+    const cli = require('../scripts/historical-direct-rewrite-plan');
+    assert.throws(() => cli.parseArgs(args));
+    assert.equal(cli.parseArgs([...args, '--inventory-receipt', '/i.receipt.json']).receiptFile, '/i.receipt.json');
+});

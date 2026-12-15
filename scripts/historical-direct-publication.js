@@ -7,7 +7,9 @@ const { writeImmutableFile } = require('./lib/immutable-file.js');
 const { requireExternalRuntime } = require('./env-loader.js');
 const api = require('./lib/historical-direct-publication.js');
 
+const { supplementFlags, parseSupplement } = require('./lib/historical-direct-aggregate.js');
 const USAGE = [
+    '双计划日更仅适用于 plan/generate，须同时提供 --paper-ids 和 ' + supplementFlags.join(' '),
     'visual-disposition --apply --plan-file ABS --mode excluded|waived --scope full-history-publication|selected-sample-publication --reason TEXT --output ABS.json',
     'plan --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--blog-repo ABS]',
     'generate --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--blog-repo ABS]',
@@ -63,10 +65,12 @@ function parseArgs(argv) {
         || !['--dry-run', '--apply'].includes(mode)) throw new Error(`命令写法不对，用法：${USAGE}`);
     const stageNeedsAuthority = ['plan', 'generate'].includes(action);
     const values = parsePairs(rest, stageNeedsAuthority
-        ? ['--publication-id', '--plan-file', '--registry-file', '--projection-file', '--visual-disposition', '--paper-ids', '--blog-repo']
+        ? ['--publication-id', '--plan-file', '--registry-file', '--projection-file', '--visual-disposition', '--paper-ids', '--blog-repo', ...supplementFlags]
         : ['--publication-id', '--message', '--blog-repo'],
         stageNeedsAuthority ? ['--waive-visuals'] : []);
     if (!api.UUID_RE.test(values['--publication-id'] || '')) throw new Error(`命令写法不对，用法：${USAGE}`);
+    const supplement = parseSupplement(values);
+    if (supplement && !values['--paper-ids']) throw new Error('双计划发布必须显式指定完整日成员');
     const waiveVisuals = values['--waive-visuals'] === true;
     if (stageNeedsAuthority) {
         if (['--plan-file', '--registry-file', '--projection-file'].some(flag => !absolute(values[flag]))) {
@@ -84,7 +88,7 @@ function parseArgs(argv) {
         registryFile: values['--registry-file'], projectionFile: values['--projection-file'],
         visualDispositionFile: values['--visual-disposition'],
         ...(waiveVisuals ? { waiveVisuals: true } : {}),
-        paperIds: parsePaperIds(values['--paper-ids']),
+        ...(supplement ? { supplement } : {}), paperIds: parsePaperIds(values['--paper-ids']),
         blogRepo: values['--blog-repo'] || null,
         message: values['--message'] || null };
 }
@@ -100,6 +104,7 @@ function buildPublicationInputOptions(options, Config) {
         visualDispositionFile: options.visualDispositionFile || null,
         ...(options.waiveVisuals ? { waiveVisuals: true } : {}),
         selectedPaperIds: options.paperIds || [],
+        ...(options.supplement ? { supplement: { ...options.supplement, blogRoot: options.blogRepo || Config.PUBLISH_CONFIG.blogRepo } } : {}),
         ...roots(Config) };
 }
 function rejectDisposition(message, details = {}) {

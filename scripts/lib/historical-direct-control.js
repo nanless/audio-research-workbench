@@ -430,7 +430,8 @@ function taskSnapshot({ aggregateProjectionRoot, plan } = {}) {
         const value = loaded.value;
         // 选篇只承认与该计划绑定的限域投影。全库仍沿用原协议集合。
         if (value?.planSha256 !== plan.planSha256) continue;
-        if (!plan.selectedConferencePaperIds && !codec.isContract(value?.contract, 'historical-direct-aggregate-projection')) continue;
+        if (!plan.selectedConferencePaperIds && !plan.wholeConference
+            && !codec.isContract(value?.contract, 'historical-direct-aggregate-projection')) continue;
         let normalized, selection;
         try {
             normalized = aggregateApi.normalizeAggregateProjection(value, plan);

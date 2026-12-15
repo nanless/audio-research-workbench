@@ -269,7 +269,7 @@ async function classifyRun(options) {
         selected=selected.filter(i=>options.onlyPaperIds.includes(i.paperId));
     }
     selected=selected.slice(0,options.limit||plan.queue.length);
-    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot);
+    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot, plan.dailyPrimaryArxivBindings);
     runner.sourcePrerequisiteSnapshot({ sourceRoot: config.FILES.freshArxivFetchedSourcesDir, plan, generation: 1, selected, required: true });
     const root = options.outputDirectory;
     supplementApi.writeImmutable(root,'selection.json',{...header('-selection'),planSha256:plan.planSha256,

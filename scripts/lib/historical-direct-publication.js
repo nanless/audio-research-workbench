@@ -187,16 +187,21 @@ function buildVisualDisposition({ plan, mode, reason, scope = 'full-history-publ
 }
 
 function aggregateKey(value) { return `${value.scope}:${value.key}`; }
-function scanDirectAggregates(aggregateRoot, plan) {
+function scanDirectAggregates(aggregateRoot, plan, supplement = null) {
     const root = safeRoot(aggregateRoot, '直接重写汇总根目录'); const found = new Map();
     for (const dirent of fs.readdirSync(root, { withFileTypes: true })) {
         if (dirent.isSymbolicLink() || !dirent.isDirectory() || !UUID_RE.test(dirent.name)) continue;
         const runRoot = safeRoot(path.join(root, dirent.name), '直接重写汇总运行目录');
         for (const entry of fs.readdirSync(runRoot, { withFileTypes: true })) {
-            if (entry.isSymbolicLink() || !entry.isFile() || !/^(?:daily|conference|conference-task)-[a-z0-9-]+\.json$/.test(entry.name)) continue;
+            const accepted = supplement ? /^joined-daily-\d{4}-\d{2}-\d{2}\.json$/ : /^(?:daily|conference|conference-task)-[a-z0-9-]+\.json$/;
+            if (entry.isSymbolicLink() || !entry.isFile() || !accepted.test(entry.name)) continue;
             const loaded = strictJsonFile(path.join(runRoot, entry.name), '直接重写汇总记录'); const value = loaded.value;
             if (!require('./protocol-codec').isContract(value.contract, 'historical-direct-aggregate') || value.status !== 'complete'
                 || value.source?.planSha256 !== plan.planSha256) continue;
+            if ((value.source?.supplement?.admissionSha256 || null) !== (supplement?.admissionSha256 || null)
+                || (supplement && (value.scope !== 'daily' || entry.name !== 'joined-daily-' + value.key + '.json'))) {
+                fail('汇总凭证不属于当前原计划和增补准入');
+            }
             require('./workflow-record-format').recordHeaderFor(value, 'historical-direct-aggregate');
             const body = clone(value); delete body.manifestSha256;
             if (!SHA_RE.test(String(value.manifestSha256 || '')) || stableHash(body) !== value.manifestSha256) fail('直接重写汇总记录的自身 SHA 已变化');
@@ -591,7 +596,7 @@ function loadStagedReviewContextForItem({ item, active, manifest, stagingDirecto
 }
 
 function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDispositionFile = null,
-    waiveVisuals = false, selectedPaperIds = [],
+    waiveVisuals = false, selectedPaperIds = [], supplement = null,
     stagingRoot, executionRoot, aggregateRoot, freshArxivSourceRoot = null,
     publicationMetadataRoot = null, readPublicationMetadata = null } = {}) {
     if (waiveVisuals && visualDispositionFile) {
@@ -602,6 +607,11 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         if (typeof filename !== 'string' || !path.isAbsolute(filename)) fail(`${label} 必须是绝对文件路径`);
     }
     const planLoaded = strictJsonFile(planFile, '直接重写计划'); const plan = planApi.normalizePlan(planLoaded.value);
+    aggregateApi.assertCompleteWorkbenchDays(plan);
+    if (plan.wholeConference) {
+        if (!Array.isArray(selectedPaperIds) || selectedPaperIds.length) fail('整会计划必须整体发布，不能再次选篇');
+        require('./historical-whole-conference').replay(plan, undefined, false);
+    }
     if (plan.selectedConferencePaperIds && (!Array.isArray(selectedPaperIds)
         || stableHash(selectedPaperIds.slice().sort((a, b) => String(a).localeCompare(String(b))))
             !== stableHash(plan.selectedConferencePaperIds))) {
@@ -619,14 +629,31 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
     }
     const sample = selectedPaperIds.length > 0;
     const selectedSet = new Set(selectedPaperIds);
-    const queueIds = new Set(plan.queue.map(item => item.paperId));
+    const selectedDates = [...new Set(plan.projectedPages.filter(page => page.scope.type === 'daily'
+        && (!sample || selectedSet.has(page.paperId))).map(page => page.scope.key))].sort();
+    if (supplement && !sample) fail('双计划发布必须显式指定完整增补日的论文集合');
+    const joinedInputs = supplement ? aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile,
+        stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata,
+        supplement, selectedDates, selectedPaperIds }) : null;
+    if (joinedInputs && (joinedInputs.registry.registrySha256 !== registry.registrySha256
+        || joinedInputs.registryFileSha256 !== registryLoaded.fileSha256 || joinedInputs.planFileSha256 !== planLoaded.fileSha256)) {
+        fail('重放增补时原登记表或计划发生变化');
+    }
+    const joined = joinedInputs?.joined;
+    const queue = joined ? [...plan.queue, ...[...joined.members.values()].map(m => m.item)] : plan.queue;
+    const queueIds = new Set(queue.map(item => item.paperId));
     if ([...selectedSet].some(id => !queueIds.has(id))) fail('入选论文 ID 不在直接重写计划中');
     if (!sample && registry.entries.some(entry => entry.status !== 'staged')) fail('直接重写登记表中的每篇论文都必须已暂存');
-    if (sample && selectedPaperIds.some(id => registry.entries.find(entry => entry.paperId === id)?.status !== 'staged')) {
+    if (!joined) aggregateApi.assertCompleteDailyScope(plan, new Set(selectedDates));
+    const byEntry = new Map(registry.entries.map(entry => [entry.paperId, entry]));
+    if (joined) for (const [id, member] of joined.members) byEntry.set(id, member.entry);
+    if (sample && selectedPaperIds.some(id => byEntry.get(id)?.status !== 'staged')) {
         fail('发布样本前，入选论文必须已暂存');
     }
     const projectionLoaded = strictJsonFile(projectionFile, '直接重写汇总页面对应记录');
     const projection = aggregateApi.normalizeAggregateProjection(projectionLoaded.value, plan);
+    if (joined && joinedInputs.projectionFileSha256 !== projectionLoaded.fileSha256) fail('增补期间原投影发生变化');
+    const coverage = joined?.coverage || projection;
     if ((!sample || plan.selectedConferencePaperIds) && (projection.pageCoverage?.publicationReady !== true || projection.pageCoverage?.uncoveredPageKeys?.length !== 0
         || projection.conferenceTaskCoverage?.publicationReady !== true)) {
         fail('汇总页面对应记录尚未满足完整页面发布条件');
@@ -646,11 +673,11 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
     if (visualDisposition.scope !== (sample ? 'selected-sample-publication' : 'full-history-publication')) {
         fail('图片任务处理范围与发布范围不同');
     }
-    const byEntry = new Map(registry.entries.map(entry => [entry.paperId, entry])); const byPath = new Map(); const stageProofs = [];
+    const byPath = new Map(); const stageProofs = [];
     const reviewContexts = new Map();
     const conferenceMemberFigureContexts = new Map();
-    for (const item of plan.queue.filter(item => !sample || selectedSet.has(item.paperId))) {
-        const active = byEntry.get(item.paperId); const manifest = runnerApi.replayDirectPageStaging({ plan, item, active,
+    for (const item of queue.filter(item => !sample || selectedSet.has(item.paperId))) {
+        const active = byEntry.get(item.paperId); const manifest = runnerApi.replayDirectPageStaging({ plan: joined?.members.get(item.paperId)?.plan || plan, item, active,
             stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
         const relocatedStagingDirectory = relocatePathWithinRoot(active.staging.directory, stagingRoot) || path.resolve(active.staging.directory);
         const relativeDirectory = path.relative(path.resolve(stagingRoot), relocatedStagingDirectory).split(path.sep).join('/');
@@ -764,7 +791,13 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
             manifestSha256: expected.manifestSha256, fileSha256: loaded.fileSha256,
             pageSha256: expected.outputPage.contentSha256 });
     };
-    if (!sample) {
+    if (joined) {
+        const stored = scanDirectAggregates(aggregateRoot, plan, joined.proof);
+        for (const day of joined.cohorts) {
+            const [expected] = aggregateApi.buildDirectAggregates({ inputs: joinedInputs, daily: day.key });
+            absorbExpectedAggregate(expected, stored);
+        }
+    } else if (!sample) {
         const inputs = aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile, stagingRoot, executionRoot,
             freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
         const rebuilt = aggregateApi.buildDirectAggregates({ inputs }); const stored = scanDirectAggregates(aggregateRoot, plan);
@@ -795,11 +828,16 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         producers: record.producers.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))) }))
         .sort((a, b) => a.path.localeCompare(b.path));
     const rewrittenPages = artifacts.filter(record => record.path.startsWith('content/posts/') && record.path.endsWith('.md'));
-    const pageCoverage = projection.pageCoverage;
+    if (joined) {
+        const expected = [...queue.filter(item => selectedSet.has(item.paperId)).flatMap(item => item.pages.map(page => page.pagePath)),
+            ...joined.cohorts.map(day => day.outputPage.path)].sort();
+        if (stableHash(expected) !== stableHash(rewrittenPages.map(row => row.path).sort())) fail('双计划实际页面与日期集合不同');
+    }
+    const pageCoverage = coverage.pageCoverage;
     const scopedContract = aggregateApi.SCOPED_PROJECTION_CONTRACT || 'historical-direct-aggregate-projection-scoped-v1';
     const isScopedProjection = projection.contract === scopedContract;
     const outOfScopeRetainedPages = isScopedProjection
-        ? (Array.isArray(projection.outOfScopeRetainedPages) ? projection.outOfScopeRetainedPages : [])
+        ? (Array.isArray(coverage.outOfScopeRetainedPages) ? coverage.outOfScopeRetainedPages : [])
         : [];
     const allRetainedPages = isScopedProjection
         ? [...projection.retainedPages, ...outOfScopeRetainedPages].sort((left, right) => left.pageKey.localeCompare(right.pageKey))
@@ -841,11 +879,12 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
                 : {})
         },
         projection: { fileSha256: projectionLoaded.fileSha256, projectionSha256: projection.projectionSha256 },
+        ...(joined ? { supplement: joined.proof, supplementDays: joined.days } : {}),
         stages: stageProofs, stageSetSha256: stableHash(stageProofs), aggregates: aggregateProofs,
         aggregateSetSha256: stableHash(aggregateProofs), retainedDisposition: {
             retainedPageSetSha256: projection.retainedPageSetSha256,
-            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: projection.outOfScopeRetainedPageSetSha256 } : {}),
-            pageCoverageSha256: projection.pageCoverageSha256,
+            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: coverage.outOfScopeRetainedPageSetSha256 } : {}),
+            pageCoverageSha256: coverage.pageCoverageSha256,
             pageCoverage: clone(pageCoverage), retainedCount: projection.retainedPages.length,
             ...(isScopedProjection ? { outOfScopeRetainedCount: outOfScopeRetainedPages.length } : {}),
             rewrittenPageCount: rewrittenPages.length },
@@ -853,7 +892,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
             mode: visualDisposition.mode, scope: visualDisposition.scope },
         publicationScope: sample ? 'selected-sample' : 'full-history', selectedPaperIds: selectedPaperIds.slice(),
         artifacts, artifactSetSha256: stableHash(artifacts) };
-    return { plan, registry, projection, retainedPages: allRetainedPages,
+    return { plan, registry, projection, ...(joined ? { coverage } : {}), retainedPages: allRetainedPages,
         ...(isScopedProjection ? { outOfScopeRetainedPages } : {}),
         visualDisposition, artifacts,
         publicationScope: sample ? 'selected-sample' : 'full-history', selectedPaperIds: selectedPaperIds.slice(),
@@ -1155,16 +1194,17 @@ function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'or
     const closing = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '完成规划时的博客状态');
     if (stableHash(closing) !== stableHash(opening)) fail('生成计划期间博客状态已变化');
     const scopedContract = aggregateApi.SCOPED_PROJECTION_CONTRACT || 'historical-direct-aggregate-projection-scoped-v1';
+    const coverage = authority.coverage || authority.projection;
     const isScopedProjection = authority.projection?.contract === scopedContract
         || authority.projection?.pageCoverage?.projectionMode === 'scoped-subset';
     const body = { ...currentHeader(PLAN_CONTRACT), publicationId, createdAt,
         authorityProof: authority.proof, authorityProofSha256: authority.proof.proofSha256,
         retainedDisposition: { mode: 'retain-unchanged', count: authority.retainedPages.length,
             retainedPageSetSha256: authority.projection.retainedPageSetSha256,
-            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: authority.projection.outOfScopeRetainedPageSetSha256 } : {}),
-            pageCoverageSha256: authority.projection.pageCoverageSha256,
-            inventoryPageCount: authority.projection.pageCoverage.inventoryPageCount,
-            coveredPageCount: authority.projection.pageCoverage.coveredPageCount,
+            ...(isScopedProjection ? { outOfScopeRetainedPageSetSha256: coverage.outOfScopeRetainedPageSetSha256 } : {}),
+            pageCoverageSha256: coverage.pageCoverageSha256,
+            inventoryPageCount: coverage.pageCoverage.inventoryPageCount,
+            coveredPageCount: coverage.pageCoverage.coveredPageCount,
             rewrittenPageCount: authority.artifacts.filter(item => item.path.startsWith('content/posts/')
                 && item.path.endsWith('.md')).length },
         visualDisposition: clone(authority.visualDisposition), blogBaseline: opening,
@@ -2247,8 +2287,21 @@ function defaultSemanticReview({ loadedPlan, generation, blogRepo, protocol, dep
     if (value.passed !== true) fail('页面内容审查未通过');
     return { receipt: value, fileSha256: loaded.fileSha256 };
 }
+// 禁止旧生成清单在升级后重新送审、激活或推送缩水的日汇总。
+// 只读 status 仍按原有已签凭证重放。
+function rejectPartialDailyReplacement(plan) {
+    const preserved = new Set(plan.retainedPages.map(item =>
+        /^content\/posts\/(\d{4}-\d{2}-\d{2})-.+\.md$/.exec(item.path)?.[1]).filter(Boolean));
+    for (const item of plan.files) {
+        const date = /^content\/posts\/(\d{4}-\d{2}-\d{2})\.md$/.exec(item.path)?.[1];
+        if (date && item.operation !== 'unchanged' && preserved.has(date)) {
+            fail(date + ' 的日汇总仍有未覆盖的原始单篇，禁止送审或发布');
+        }
+    }
+}
 function review({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true });
+    rejectPartialDailyReplacement(loaded.plan);
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
@@ -2763,6 +2816,7 @@ function withBlogPublicationLock(blogRepo, callback, dependencies = {}) {
 }
 function activate({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true }); const reviewReceipt = loadReview(loaded);
+    rejectPartialDailyReplacement(loaded.plan);
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);
@@ -2951,6 +3005,7 @@ function loadCommit(loadedPlan) {
 }
 function publish({ outputRoot, publicationId, blogRepo, remoteName = 'origin', apply = false, message = null } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const generation = loadGeneration(loaded, { forPublication: true });
+    rejectPartialDailyReplacement(loaded.plan);
     checkCorrectionState(generation);
     validatePublishedTagCatalogs(blogRepo, generation.manifest.files,
         record => readRegular(inside(generation.root, path.posix.join('bundle', record.path), '分类目录检查的生成页面')).bytes, dependencies);

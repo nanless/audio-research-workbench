@@ -366,6 +366,16 @@
       ]
     },
     {
+      "name": "historical-whole-conference-scope",
+      "currentVariant": "verified-published-conference",
+      "currentSchema": {
+        "members": "exact-published-paper-id-and-frozen-page-bijection",
+        "source": "original-conference-process-generation-and-pdf",
+        "projection": "all-summaries-and-task-pages-with-unchanged-outside-scope"
+      },
+      "historical": []
+    },
+    {
       "name": "historical-direct-rewrite-plan",
       "currentVariant": "page-routes",
       "currentSchema": {
@@ -5853,6 +5863,27 @@
           "variant": "path-and-primary-url"
         }
       ]
+    },
+    {
+      "name": "historical-daily-supplement-admission",
+      "currentVariant": "direct-arxiv-supplement",
+      "currentSchema": {
+        "parent": "inventory-receipt-git-commit-and-original-plan-projection",
+        "scope": "disjoint-complete-workbench-delta",
+        "members": "per-day-original-plus-supplement-exact-frozen-pages",
+        "authority": "planning-only"
+      },
+      "historical": []
+    },
+    {
+      "name": "historical-daily-workbench-arxiv-binding",
+      "currentVariant": "frozen-workbench-rank-row",
+      "currentSchema": {
+        "source": "frozen-page-and-exact-rank-row-byte-range",
+        "identity": "owned-paper-frontmatter-filename-title-and-rank-links",
+        "integrity": "full-identity-hints-and-original-bytes-sha256"
+      },
+      "historical": []
     },
     {
       "name": "historical-daily-primary-arxiv-binding",

@@ -217,3 +217,167 @@ test('正文 arXiv 链接容许句末句点，不能把扩展后缀当作句末'
         if (accepted) check(); else assert.throws(check, /旧截断提示/);
     }
 });
+
+function workbenchPage(t, { version = 1, change = text => text, legacy = false } = {}) {
+    const root = fixture(t);
+    const contract = 'researcher-workbench';
+    const schema = require('../scripts/lib/protocol-codec').recordHeader(contract, contract);
+    const target = '2611.29226' + (version === null ? '' : 'v' + version);
+    const url = 'https://arxiv.org/abs/' + target;
+    const rows = [
+        '---', 'title: "Original title"', 'date: 2026-11-24', 'draft: false',
+        'paper_digest_pipeline_owned: true', 'paper_digest_page_type: paper',
+        'paper_digest_arxiv_id: "2611.29226"',
+        ...(legacy ? ['paper_digest_workbench_contract: "researcher-workbench-v1"'] : [
+            'paper_digest_workbench_contract: "researcher-workbench"',
+            'paper_digest_workbench_schema_fingerprint: "' + schema.schemaFingerprint + '"'
+        ]),
+        'paper_digest_reader_title: "读者标题"', 'paper_digest_original_title: "Original title"',
+        'paper_digest_arxiv_version: ' + version,
+        'paper_digest_arxiv_versioned_id: ' + JSON.stringify(version === null ? null : target),
+        'paper_digest_arxiv_abs_url: "' + url + '"',
+        'paper_digest_arxiv_pdf_url: "https://arxiv.org/pdf/' + target + '.pdf"',
+        'paper_digest_rank_bucket: "前50%"', 'paper_digest_document_type: "方法研究"',
+        '---', '', '# 📄 读者标题', '', '> 英文题目：*[Original title](' + url + ')*', '',
+        'POISON_OLD_BODY https://arxiv.org/abs/2301.02111', '',
+        '<details>', '<summary>📎 论文与评分元数据</summary>', '',
+        '排名：前50% | 文档类型：方法研究 | [arXiv 原文](' + url + ')', '', '</details>', '',
+        '## ⚖️ 评分明细', ''
+    ];
+    const text = change(rows.join('\n'));
+    const page = writePage(root, 'content/posts/2026-11-24-paper-2611-29226.md', text);
+    page.scope.key = page.cohortDate = '2026-11-24';
+    page.identityHints = { status: 'conflict', candidates: [
+        { scheme: 'arxiv', value: '2301.02111', sources: ['body:arxiv-link'] },
+        { scheme: 'arxiv', value: '2611.29226', sources: ['body:arxiv-link', 'filename',
+            'frontmatter:paper_digest_arxiv_id', ...(version === null ? [] : ['frontmatter:paper_digest_arxiv_versioned_id'])] }
+    ] };
+    return { blogRoot: root, page, text, url };
+}
+
+test('新版日更逐字绑定标题与排名行，保留旧工作台空版本，并重放原候选集', t => {
+    for (const options of [{}, { legacy: true, version: 2 }, { legacy: true, version: null }]) {
+        const f = workbenchPage(t, options);
+        const proof = api.build(f);
+        assert.equal(proof.mapping, api.WORKBENCH_MAPPING);
+        assert.equal(proof.originalUrl, f.url);
+        assert.deepEqual(proof.identityHints, f.page.identityHints);
+        assert.equal(JSON.stringify(proof).includes('POISON_OLD_BODY'), false);
+        const segment = Buffer.from(f.text).subarray(proof.sourceByteStart, proof.sourceByteEnd);
+        assert.equal(hash(segment), proof.semanticLineSha256);
+        assert.equal(segment.toString(), '排名：前50% | 文档类型：方法研究 | [arXiv 原文](' + f.url + ')');
+        assert.deepEqual(api.verifyDailyPrimaryArxivBinding({ blogRoot: f.blogRoot, paper: f.page, binding: proof }), proof);
+        assert.throws(() => api.normalize({ ...proof, mapping: api.MAPPING }));
+        f.page.identityHints.candidates[0].value = '2301.12111';
+        assert.throws(() => api.verifyDailyPrimaryArxivBinding({ blogRoot: f.blogRoot, paper: f.page, binding: proof }));
+    }
+});
+
+test('工作台身份、正文、版本、原文链接或完整候选集合不一致时拒绝，即使新页 SHA 已重新计算', t => {
+    for (const [from, to] of [
+        ['pipeline_owned: true', 'pipeline_owned: false'],
+        ['page_type: paper', 'page_type: daily-summary'],
+        ['draft: false', 'draft: true'], ['date: 2026-11-24', 'date: 2026-11-25'],
+        ['workbench_schema_fingerprint: "', 'workbench_schema_fingerprint: "a'],
+        ['arxiv_id: "2611.29226"', 'arxiv_id: "2611.29226"\npaper_digest_arxiv_id: "2611.29226"'],
+        ['arxiv_id: "2611.29226"', 'arxiv_id: "2611.29226"\narxivId: "2301.02111"'],
+        ['arxiv_version: 1', 'arxiv_version: null'], ['arxiv_version: 1', 'arxiv_version: 2'],
+        ['versioned_id: "2611.29226v1"', 'versioned_id: "2611.29226v2"'],
+        ['2611.29226v1.pdf', '2611.29226.pdf'], ['abs/2611.29226v1"', 'abs/2611.29226v10"'],
+        ['*[Original title]', '*[Other paper]'], ['2611.29226v1)*', '2611.29226v2)*'],
+        ['排名：前50%', '排名：前25%'], ['arXiv 原文](https://arxiv.org/abs/2611.29226v1)', 'arXiv 原文](https://arxiv.org/abs/2611.292260v1)'],
+        ['POISON_OLD_BODY', '[arXiv 原文](https://arxiv.org/abs/2611.29226v1)'],
+        ['POISON_OLD_BODY', '[arxiv](https://arxiv.org/abs/2301.02111)'],
+        ['<summary>📎 论文与评分元数据</summary>', '<summary>参考文献</summary>'],
+        ['2301.02111', '2301.02112']
+    ]) {
+        const f = workbenchPage(t, { change: text => text.replace(from, to) });
+        assert.throws(() => api.build(f), { code: 'HISTORICAL_DAILY_PRIMARY_ARXIV_BINDING_INTEGRITY' }, from);
+    }
+    const f = workbenchPage(t);
+    const renamed = writePage(f.blogRoot, 'content/posts/2026-11-24-paper-2611-29227.md', f.text);
+    assert.throws(() => api.build({ ...f, page: { ...f.page, pagePath: renamed.pagePath } }));
+    f.page.identityHints.candidates.reverse();
+    assert.throws(() => api.build(f));
+});
+
+test('工作台论文的失败交接、计划重放和请求前复核均受原页字节约束', async t => {
+    const planner = require('../scripts/lib/historical-direct-rewrite-plan');
+    const catalogApi = require('../scripts/lib/historical-direct-rewrite-input-catalog');
+    const { page, blogRoot } = workbenchPage(t);
+    const inventory = { counts: { papers: 1 }, pageSetSha256: hash('pages'), ledgerSha256: hash('ledger'), pages: [
+        { kind: 'paper', pageId: page.pageKey, path: page.pagePath, contentSha256: page.pageContentSha256,
+            scope: page.scope, cohortDate: page.cohortDate, identityHints: page.identityHints }
+    ] };
+    const inventoryFile = path.join(blogRoot, 'inventory.json');
+    fs.writeFileSync(inventoryFile, JSON.stringify(inventory));
+    const catalog = catalogApi.buildScopedCatalog({ inventoryFile, blogRoot, arxivOnly: true });
+    const args = { inventory, blogRoot, catalog, catalogFileSha256: hash(catalogApi.prettyBytes(catalog)) };
+    const plan = planner.normalizePlan(planner.buildDirectRewritePlan(args));
+    assert.equal(plan.queue.length, 1);
+    assert.equal(plan.queue[0].paperId, 'arxiv:2611.29226');
+    assert.equal(plan.queue[0].pages[0].mapping, api.WORKBENCH_MAPPING);
+    const handoff = planner.buildArxivFreshFailureHandoff({ plan, generation: 1,
+        paperId: plan.queue[0].paperId, error: new Error('fixture') });
+    assert.deepEqual(planner.normalizeArxivFreshFailureHandoff(handoff).dailyPrimaryArxivBindings,
+        plan.dailyPrimaryArxivBindings);
+    planner.verifySelectedHistoricalIdentityLinks(plan.queue, blogRoot, plan.dailyPrimaryArxivBindings);
+    assert.throws(() => planner.verifySelectedHistoricalIdentityLinks(plan.queue, blogRoot));
+    fs.appendFileSync(path.join(blogRoot, page.pagePath), 'changed');
+    assert.throws(() => planner.buildDirectRewritePlan(args), /bytes differ/);
+    let calls = 0;
+    await assert.rejects(planner.prepareDirectSources({ plan, apply: true, blogRoot,
+        freshArxivSourceRoot: blogRoot, freshArxivFailureHandoffRoot: blogRoot },
+    { captureFreshArxivRewriteSource: () => { calls += 1; } }), /bytes differ/);
+    assert.equal(calls, 0);
+});
+
+test('不能把工作台绑定改写为旧版评分行绑定，新计划和请求前均拒绝重新计算摘要的降级记录', t => {
+    const planner = require('../scripts/lib/historical-direct-rewrite-plan');
+    const codec = require('../scripts/lib/protocol-codec');
+    const { page, blogRoot } = workbenchPage(t);
+    const binding = { ...api.build({ page, blogRoot }), ...codec.recordHeader(api.CONTRACT, api.CONTRACT),
+        mapping: api.MAPPING, linkLabel: 'arxiv' };
+    delete binding.identityHints;
+    delete binding.bindingSha256;
+    binding.bindingSha256 = planner.stableHash(binding);
+    // 旧结构和自哈希均合法，但真实文件没有旧评分行。
+    assert.deepEqual(api.normalize(binding), binding);
+    const paperId = 'arxiv:' + binding.arxivId;
+    assert.throws(() => planner.arxivPageProjections({ pages: [page] }, new Set([paperId]), [binding], blogRoot));
+    const item = { paperId, route: { kind: 'arxiv-fresh-fetch', arxivId: binding.arxivId },
+        pages: [{ ...page, mapping: api.MAPPING, historicalArxivLink: { hintSources: binding.candidateSources } }] };
+    assert.throws(() => planner.verifySelectedHistoricalIdentityLinks([item], blogRoot, [binding]));
+    assert.doesNotThrow(() => planner.verifySelectedHistoricalIdentityLinks([], blogRoot, [binding]));
+});
+
+test('旧协议只读重放保留签名，原页变化后仅阻断所选旧绑定', t => {
+    const planner = require('../scripts/lib/historical-direct-rewrite-plan');
+    const blogRoot = fixture(t);
+    const page = writePage(blogRoot, 'content/posts/old.md', post());
+    const binding = api.build({ blogRoot, page, identityHints: hints() });
+    const original = structuredClone(binding);
+    const item = { route: { kind: 'arxiv-fresh-fetch', arxivId: binding.arxivId },
+        pages: [{ ...page, mapping: api.MAPPING, historicalArxivLink: { hintSources: binding.candidateSources } }] };
+    planner.verifySelectedHistoricalIdentityLinks([item], blogRoot, [binding]);
+    fs.appendFileSync(path.join(blogRoot, page.pagePath), 'changed');
+    assert.doesNotThrow(() => planner.verifySelectedHistoricalIdentityLinks([], blogRoot, [binding]));
+    assert.throws(() => planner.verifySelectedHistoricalIdentityLinks([item], blogRoot, [binding]), /bytes differ/);
+    assert.deepEqual(api.normalize(binding), original);
+});
+
+test('不能删除正文里的其他候选，把工作台多候选伪装成单提示', t => {
+    const planner = require('../scripts/lib/historical-direct-rewrite-plan');
+    const { page, blogRoot } = workbenchPage(t);
+    const hint = page.identityHints.candidates[1];
+    for (const sources of [hint.sources, ['body:arxiv-link'], ['filename']]) {
+        const item = { route: { kind: 'arxiv-fresh-fetch', arxivId: hint.value },
+            pages: [{ ...page, mapping: 'frozen-single-arxiv-identity-hint', historicalArxivLink: { hintSources: sources } }] };
+        assert.throws(() => planner.verifySelectedHistoricalIdentityLinks([item], blogRoot), /实际候选|真实候选/);
+    }
+    const single = workbenchPage(t, { change: text => text.replace('https://arxiv.org/abs/2301.02111', '') });
+    const item = { route: { kind: 'arxiv-fresh-fetch', arxivId: hint.value },
+        pages: [{ ...single.page, mapping: 'frozen-single-arxiv-identity-hint',
+            historicalArxivLink: { hintSources: hint.sources } }] };
+    planner.verifySelectedHistoricalIdentityLinks([item], single.blogRoot);
+});

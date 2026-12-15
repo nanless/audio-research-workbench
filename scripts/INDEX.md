@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**564** 个运行时文件（顶层 Node 106 · 顶层 Python 126 · `lib/` 内部库 332）。
+总计：**567** 个运行时文件（顶层 Node 107 · 顶层 Python 126 · `lib/` 内部库 334）。
 
-## 顶层 Node 入口与共享模块（106）
+## 顶层 Node 入口与共享模块（107）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -61,6 +61,7 @@
 | `historical-arxiv-publication-metadata.js` | Node 流程入口或共享模块 |
 | `historical-conference-local-sources.js` | 只做本地来源收集。这条命令不依赖来源对照、网络、LLM、重写、发布或博客页面。 |
 | `historical-conference-page-projections.js` | Node 流程入口或共享模块 |
+| `historical-daily-supplement.js` | 为冻结日更清单中遗漏的工作台单篇建立独立增补计划。 |
 | `historical-direct-aggregate.js` | Node 流程入口或共享模块 |
 | `historical-direct-control.js` | Node 流程入口或共享模块 |
 | `historical-direct-publication.js` | Node 流程入口或共享模块 |
@@ -247,7 +248,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（332）
+## 内部支撑库（`scripts/lib/`）（334）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -388,7 +389,8 @@
 | `lib/historical-conference-page-projections.js` | 用清单元数据、本地元数据记录里的标题、以及页面 frontmatter 里的标题指纹， |
 | `lib/historical-correction-guard.js` | Node 内部共享支撑模块 |
 | `lib/historical-cover-records.js` | 退役成图的只读核验；不创建任务、不取图、不写资产。原数值仅用于重放旧记录。 |
-| `lib/historical-daily-primary-arxiv-binding.js` | 解析旧版每日汇总页里那个范围很窄的主论文标记。历史正文只作身份证据：调用方 |
+| `lib/historical-daily-primary-arxiv-binding.js` | 核验旧版评分行和工作台日更页的主论文身份。 |
+| `lib/historical-daily-supplement.js` | 从原始提交重放日更计划，只为缺失且身份可核实的独立页建立新队列。 |
 | `lib/historical-direct-aggregate.js` | 根据直接来源重写运行生成每日、会议和会议任务汇总。 |
 | `lib/historical-direct-control.js` | 给长时间运行的历史页面直接重写提供只读进度报告，以及显式的暂停/恢复标记。 |
 | `lib/historical-direct-page-staging.js` | 使用直接来源运行已保存并核验的来源、分析和论文解读记录生成页面文件。 |
@@ -405,6 +407,7 @@
 | `lib/historical-source-tag-assignment.js` | 根据来源证据选择的标签独立于正式论文分析、评分和解读文章， |
 | `lib/historical-tag-checkpoint-export.js` | Node 内部共享支撑模块 |
 | `lib/historical-visual-records.js` | 退役成图的只读核验；不创建任务、不取图、不写资产。原数值仅用于重放旧记录。 |
+| `lib/historical-whole-conference.js` | 只有原会议出版凭证与冻结页面逐项相符，才允许将显式选篇升级为整会计划。 |
 | `lib/history-conflict-identity.js` | 给冻结身份提示为 conflict 或 multiple 的历史页面提供人工裁定入口。这个模块 |
 | `lib/immutable-file.js` | Node 内部共享支撑模块 |
 | `lib/keyword-prefilter.js` | 在模型筛选前，根据标题、摘要和类别检查音频相关关键词。 |

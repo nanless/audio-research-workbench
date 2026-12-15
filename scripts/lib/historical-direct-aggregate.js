@@ -255,6 +255,15 @@ function cohortEntries(plan, scope, key) {
     return { requiredPaperIds: papers.map(item => item.paperId).sort(), requiredPageKeys: pageKeys };
 }
 
+// 新增的工作台身份只能补齐既有日更。不能把本轮新增论文单独当作全日成员。
+function assertCompleteWorkbenchDays(plan) {
+    const { WORKBENCH_MAPPING } = require('./historical-daily-primary-arxiv-binding');
+    const dates = new Set(plan.projectedPages.filter(p => p.mapping === WORKBENCH_MAPPING).map(p => p.scope.key));
+    if (dates.size && plan.uncoveredFrozenPaperPages.some(p => p.scope.type === 'daily' && dates.has(p.scope.key))) {
+        fail('工作台增补计划仍缺少同日原成员，禁止单独汇总或发布');
+    }
+}
+
 // 这里不读任何正文字节。只把冻结清单压缩成保留输出的
 // 路由/SHA 元数据，动手前绑到直接计划上。
 function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly = false, mode = null } = {}) {
@@ -263,6 +272,8 @@ function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly =
     }
     const isScoped = scoped === true || arxivOnly === true || mode === 'scoped-subset';
     const normalizedPlan = planApi.normalizePlan(plan);
+    assertCompleteWorkbenchDays(normalizedPlan);
+    if (normalizedPlan.wholeConference && !isScoped) fail('整会计划必须使用 scoped 投影');
     if (normalizedPlan.selectedConferencePaperIds && (!isScoped || mode === 'full-scope')) {
         fail('选篇会议计划仅允许 scoped 投影，保留原会议汇总与任务页');
     }
@@ -389,6 +400,7 @@ function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly =
             pageCoverage,
             pageCoverageSha256: stableHash(pageCoverage)
         };
+        if (normalizedPlan.wholeConference) require('./historical-whole-conference').verifyProjection(normalizedPlan, body);
         return { ...body, projectionSha256: stableHash(body) };
     }
     const selectedAggregatePageKeys = new Set([...daily, ...conference].map(item => item.outputPage.pageKey));
@@ -419,6 +431,7 @@ function buildAggregateProjection({ plan, inventory, scoped = false, arxivOnly =
 }
 function normalizeAggregateProjection(value, plan) {
     const normalizedPlan = planApi.normalizePlan(plan);
+    assertCompleteWorkbenchDays(normalizedPlan);
     const isScoped = value?.contract === SCOPED_PROJECTION_CONTRACT;
     const header = isScoped
         ? { contract: SCOPED_PROJECTION_CONTRACT, version: 1 }
@@ -448,6 +461,8 @@ function normalizeAggregateProjection(value, plan) {
         || !validSha(value.conferenceTaskPageSetSha256) || !validSha(value.conferenceTaskCoverageSha256)
         || !validSha(value.retainedPageSetSha256) || !validSha(value.pageCoverageSha256)
         || !validSha(value.projectionSha256)) fail('direct aggregate projection envelope is invalid');
+    assertCompleteWorkbenchDays(normalizedPlan);
+    if (normalizedPlan.wholeConference) require('./historical-whole-conference').verifyProjection(normalizedPlan, value);
     if (normalizedPlan.selectedConferencePaperIds && (!isScoped || value.conferenceTaskPages.length
         || value.retainedPages.length || value.daily.length || value.conference.length)) {
         fail('选篇会议投影不能改写汇总或任务页');
@@ -866,9 +881,113 @@ function loadStagedMember({ plan, registryEntry, item, stagingRoot, executionRoo
         sourceText: runnerApi.replayHistoricalReaderPdfSourceForStaging({ plan, item,
             sourceDescriptor: source, executionRoot, freshArxivSourceRoot, pdfLayoutCache }).sourceDetails.text };
 }
+// 两份计划只在同一天的汇总和发布阶段相遇，各自的注册表和执行身份始终独立。
+const supplementFiles = {
+    '--supplement-admission': 'admissionFile', '--supplement-plan-file': 'supplementPlanFile',
+    '--supplement-registry-file': 'supplementRegistryFile', '--supplement-catalog-file': 'supplementCatalogFile',
+    '--inventory-file': 'inventoryFile', '--receipt-file': 'receiptFile', '--catalog-file': 'catalogFile'
+};
+const supplementFlags = Object.freeze(Object.keys(supplementFiles));
+function parseSupplement(values) {
+    if (!supplementFlags.some(key => Object.hasOwn(values, key))) return null;
+    const options = {};
+    for (const [flag, field] of Object.entries(supplementFiles)) {
+        const value = values[flag];
+        if (!value || !path.isAbsolute(value) || value.includes('\0') || path.resolve(value) !== value) {
+            fail('双计划日汇总缺少规范的绝对路径 ' + flag);
+        }
+        options[field] = value;
+    }
+    return options;
+}
+
+function assertCompleteDailyScope(plan, dates) {
+    const unresolved = plan.uncoveredFrozenPaperPages.find(page =>
+        page.scope.type === 'daily' && dates.has(page.scope.key));
+    if (unresolved) fail(unresolved.scope.key + ' 仍有未覆盖的冻结单篇，禁止用部分论文替换日汇总');
+}
+function loadDailySupplement({ supplement, planFile, projectionFile, plan, planFileSha256,
+    projection, projectionFileSha256, selectedDates, selectedPaperIds = null }) {
+    const admission = require('./historical-daily-supplement').verifyAdmission({
+        ...supplement, planFile, projectionFile, selectedDates
+    });
+    const child = readJson(supplement.supplementPlanFile, '增补计划');
+    const extra = planApi.normalizePlan(child.value);
+    if (projection.contract !== SCOPED_PROJECTION_CONTRACT || projection.conference.length
+        || projection.conferenceTaskPages.length || !projection.pageCoverage.publicationReady
+        || plan.planSha256 !== admission.parentPlanSha256 || planFileSha256 !== admission.parentPlanFileSha256
+        || projectionFileSha256 !== admission.parentProjectionFileSha256
+        || projection.projectionSha256 !== admission.parentProjectionSha256
+        || child.fileSha256 !== admission.planFileSha256 || extra.planSha256 !== admission.planSha256
+        || stableHash(extra.inventory) !== stableHash(plan.inventory)) fail('原计划、增补或投影与准入依据不一致');
+    const loaded = readJson(supplement.supplementRegistryFile, '增补登记表');
+    const base = runnerApi.normalizeRegistry(loaded.value, extra);
+    const replay = runnerApi.replayRegistryJournal(supplement.supplementRegistryFile, base, extra);
+    const byId = new Map(replay.registry.entries.map(entry => [entry.paperId, entry]));
+    const dates = new Set(selectedDates);
+    const days = admission.days.filter(day => dates.has(day.key));
+    if (days.length !== dates.size || !dates.size) fail('增补日期不完整');
+    if (selectedPaperIds && days.length !== admission.days.length) fail('双计划发布须一次覆盖准入记录中的所有日期');
+    const cohorts = days.map(day => ({
+        key: day.key, scope: 'daily', outputPage: day.aggregate,
+        requiredPageKeys: [...day.originalPageKeys, ...day.supplementPageKeys].sort(),
+        requiredPaperIds: [...day.originalPaperIds, ...day.supplementPaperIds].sort()
+    }));
+    const ids = new Set(cohorts.flatMap(day => day.requiredPaperIds));
+    if (selectedPaperIds && stableHash(selectedPaperIds.slice().sort()) !== stableHash([...ids].sort())) {
+        fail('必须同时选定增补日内全部原论文和补充论文');
+    }
+    const members = new Map();
+    const originalIds = new Set(plan.queue.map(item => item.paperId));
+    const originalRuns = new Set(plan.queue.map(item => item.runId));
+    for (const item of extra.queue) {
+        if (originalIds.has(item.paperId) || originalRuns.has(item.runId)) fail('增补与原有执行身份重复');
+        if (ids.has(item.paperId)) members.set(item.paperId, { item, entry: byId.get(item.paperId), plan: extra });
+    }
+    const selected = [...plan.queue, ...extra.queue].filter(item => ids.has(item.paperId));
+    const pages = selected.flatMap(item => item.pages);
+    const pageKeys = pages.map(page => page.pageKey).sort();
+    if (selected.length !== ids.size || new Set(pageKeys).size !== pages.length
+        || new Set(pages.map(page => page.pagePath)).size !== pages.length
+        || pages.some(page => page.scope.type !== 'daily' || !dates.has(page.scope.key))
+        || stableHash(pageKeys) !== stableHash(cohorts.flatMap(day => day.requiredPageKeys).sort())) {
+        fail('所选单篇跨日、重叠或与冻结页集合不一致');
+    }
+    const promoted = new Map(extra.projectedPages.filter(page => ids.has(page.paperId)).map(p => [p.pageKey, p]));
+    const remaining = projection.outOfScopeRetainedPages.filter(old => {
+        const page = promoted.get(old.pageKey);
+        if (!page) return true;
+        if (old.kind !== 'paper' || old.path !== page.pagePath || old.previousContentSha256 !== page.pageContentSha256
+            || old.primaryUrl !== page.primaryUrl || stableHash(old.scope) !== stableHash(page.scope)) {
+            fail('增补页不符合冻结保留页的身份');
+        }
+        return false;
+    });
+    if (remaining.length + promoted.size !== projection.outOfScopeRetainedPages.length) fail('保留页未完整对应增补集合');
+    const inScope = [...plan.projectedPages.map(p => p.pageKey), ...projection.daily.map(d => d.outputPage.pageKey),
+        ...promoted.keys()].sort();
+    const covered = [...inScope, ...remaining.map(p => p.pageKey)].sort();
+    if (stableHash(covered) !== projection.pageCoverage.coveredPageSetSha256
+        || covered.length !== new Set(covered).size) fail('增补后冻结页面总体覆盖范围变化');
+    const outOfScopeRetainedPageSetSha256 = stableHash(remaining);
+    const pageCoverage = { ...projection.pageCoverage,
+        inScopePageCount: inScope.length, inScopePageSetSha256: stableHash(inScope),
+        paperPageCount: plan.projectedPages.length + promoted.size,
+        outOfScopeRetainedPageCount: remaining.length, outOfScopeRetainedPageSetSha256 };
+    const coverage = { outOfScopeRetainedPages: remaining, outOfScopeRetainedPageSetSha256,
+        pageCoverage, pageCoverageSha256: stableHash(pageCoverage) };
+    const proof = { admissionSha256: admission.admissionSha256, planSha256: extra.planSha256,
+        planFileSha256: child.fileSha256, registryFileSha256: loaded.fileSha256,
+        registrySha256: replay.registry.registrySha256, catalogFileSha256: admission.catalogFileSha256,
+        ...(replay.replayedCount ? { journalReplayedCount: replay.replayedCount,
+            journalFileSha256: conferencePageMappingsApi.readStableFile(replay.journalFile, '增补登记日志').fileSha256 } : {}) };
+    return { members, cohorts, coverage, proof, days };
+}
+
+
 function loadDirectAggregateInputs({ planFile, registryFile, projectionFile, stagingRoot, executionRoot,
     freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
-    currentRendererImplementationSha256 = null } = {}) {
+    currentRendererImplementationSha256 = null, supplement = null, selectedDates = null, selectedPaperIds = null } = {}) {
     if (typeof planFile !== 'string' || typeof registryFile !== 'string' || typeof projectionFile !== 'string') {
         fail('plan, registry, and aggregate projection files are required');
     }
@@ -893,7 +1012,11 @@ function loadDirectAggregateInputs({ planFile, registryFile, projectionFile, sta
         // 不相干的未完工作挡不住已完工的分组。
         members.set(item.paperId, { item, entry });
     }
-    return { plan, planFileSha256: planLoaded.fileSha256, registry, registryFileSha256: registryLoaded.fileSha256,
+    const joined = supplement ? loadDailySupplement({ supplement, planFile, projectionFile, plan,
+        planFileSha256: planLoaded.fileSha256, projection, projectionFileSha256: projectionLoaded.fileSha256,
+        selectedDates, selectedPaperIds }) : null;
+    if (joined) for (const [id, member] of joined.members) members.set(id, member);
+    return { ...(joined ? { joined } : {}), plan, planFileSha256: planLoaded.fileSha256, registry, registryFileSha256: registryLoaded.fileSha256,
         projection, projectionFileSha256: projectionLoaded.fileSha256, stagingRoot: staging, executionRoot: executions,
         freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata,
         currentRendererImplementationSha256: rendererSha256, members };
@@ -1257,7 +1380,7 @@ function buildCohort(inputs, cohort, sharedState = {}) {
         if (stagedMemberCache && stagedMemberCache.has(item.paperId)) {
             return stagedMemberCache.get(item.paperId);
         }
-        const loaded = loadStagedMember({ plan: inputs.plan, registryEntry: entry, item,
+        const loaded = loadStagedMember({ plan: inputs.joined?.members.get(item.paperId)?.plan || inputs.plan, registryEntry: entry, item,
             stagingRoot: inputs.stagingRoot, executionRoot: inputs.executionRoot,
             freshArxivSourceRoot: inputs.freshArxivSourceRoot,
             publicationMetadataRoot: inputs.publicationMetadataRoot,
@@ -1288,6 +1411,14 @@ function buildCohort(inputs, cohort, sharedState = {}) {
         ...cohort,
         ...(sharedState.precomputedTagPresentations ? { precomputedTagPresentations: sharedState.precomputedTagPresentations } : {})
     });
+    if (inputs.joined) {
+        for (const member of members) {
+            for (const page of member.renderedPages) {
+                const href = internalUrl(page.primaryUrl, '增补日单篇地址');
+                if (!markdown.includes('](' + href + ')')) fail('合并日汇总缺少已核实的单篇链接：' + href);
+            }
+        }
+    }
     const memberRecords = members.map(member => ({ rank: member.rank, paperId: member.item.paperId, runId: member.item.runId, route: member.item.route.kind,
         pageKeys: member.pages.map(page => page.pageKey).sort(), pagePaths: member.pages.map(page => page.pagePath).sort(),
         renderedPages: member.renderedPages.map(page => ({ pageKey: page.pageKey, stagedPath: page.stagedPath,
@@ -1310,6 +1441,8 @@ function buildCohort(inputs, cohort, sharedState = {}) {
             legacyTaskKey: cohort.legacyTaskKey, displayLabel: cohort.displayLabel,
             membershipEvidence: clone(cohort.membershipEvidence) } : {}),
         outputPage, source: { planSha256: inputs.plan.planSha256, planFileSha256: inputs.planFileSha256,
+            ...(inputs.joined ? { supplement: inputs.joined.proof,
+                dailyBinding: inputs.joined.days.find(day => day.key === cohort.key) } : {}),
             registrySha256: inputs.registry.registrySha256, registryFileSha256: inputs.registryFileSha256,
             aggregateProjectionSha256: inputs.projection.projectionSha256, aggregateProjectionFileSha256: inputs.projectionFileSha256,
             conferenceTaskCoverageSha256: inputs.projection.conferenceTaskCoverageSha256,
@@ -1327,7 +1460,9 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
         return value;
     };
     if (daily !== null && conference !== null) fail('select either one daily or one conference cohort per aggregate run');
-    const dailyCohorts = conference !== null ? [] : pick(inputs.projection.daily, daily, 'daily');
+    if (inputs.joined && (conference !== null || daily === null)) fail('双计划汇总须指定一个增补日');
+    const dailyCohorts = conference !== null ? [] : pick(inputs.joined?.cohorts || inputs.projection.daily, daily, 'daily');
+    if (!inputs.joined && dailyCohorts.length) assertCompleteDailyScope(inputs.plan, new Set(dailyCohorts.map(d => d.key)));
     const conferenceCohorts = daily !== null ? [] : pick(inputs.projection.conference, conference, 'conference');
     const taskCohorts = daily !== null ? [] : inputs.projection.conferenceTaskPages
         .filter(task => conference === null || task.conferenceKey === conference)
@@ -1346,7 +1481,7 @@ function buildDirectAggregates({ inputs, daily = null, conference = null, pdfLay
                 const found = inputs.members.get(paperId);
                 if (!found) fail(`${cohort.scope}:${cohort.key} is missing a direct plan member`);
                 stagedMemberCache.set(paperId, loadStagedMember({
-                    plan: inputs.plan,
+                    plan: inputs.joined?.members.get(paperId)?.plan || inputs.plan,
                     registryEntry: found.entry,
                     item: found.item,
                     stagingRoot: inputs.stagingRoot,
@@ -1391,8 +1526,11 @@ function writeDirectAggregates({ outputRoot, aggregateRunId, aggregates } = {}) 
             || !['daily', 'conference', 'conference-task'].includes(aggregate.scope) || !validSha(manifestSha256) || stableHash(expected) !== manifestSha256) {
             fail('refuses to write an invalid direct aggregate manifest');
         }
-        const name = `${aggregate.scope}-${aggregate.key}.json`;
-        if (!/^(?:daily|conference|conference-task)-[a-z0-9-]{1,160}\.json$/.test(name)) fail('direct aggregate output name is unsafe');
+        const name = aggregate.source?.supplement ? 'joined-daily-' + aggregate.key + '.json'
+            : aggregate.scope + '-' + aggregate.key + '.json';
+        if (!/^(?:joined-daily|daily|conference|conference-task)-[a-z0-9-]{1,160}\.json$/.test(name)
+            || (aggregate.source?.supplement && (aggregate.scope !== 'daily' || !DATE_RE.test(aggregate.key)
+                || !validSha(aggregate.source.supplement.admissionSha256)))) fail('direct aggregate output name is unsafe');
         if (typeof aggregate.outputPage?.stagedPath !== 'string' || !aggregate.outputPage.stagedPath.startsWith('pages/content/posts/')
             || !validSha(aggregate.outputPage.contentSha256) || aggregate.outputPage.contentSha256 !== aggregate.markdownSha256) {
             fail(`direct aggregate ${aggregate.scope}:${aggregate.key} output-page staging binding is invalid`);
@@ -1413,5 +1551,5 @@ function writeDirectAggregates({ outputRoot, aggregateRunId, aggregates } = {}) 
 
 module.exports = { CONTRACT, PROJECTION_CONTRACT, SCOPED_PROJECTION_CONTRACT,
     RETAIN_UNCHANGED_REASON, OUT_OF_SCOPE_RETAINED_REASON, HistoricalDirectAggregateError,
-    stableHash, buildAggregateProjection, normalizeAggregateProjection, writeAggregateProjection, loadDirectAggregateInputs, loadStagedMember,
+    stableHash, assertCompleteWorkbenchDays, assertCompleteDailyScope, parseSupplement, supplementFlags, buildAggregateProjection, normalizeAggregateProjection, writeAggregateProjection, loadDirectAggregateInputs, loadStagedMember,
     batchTagPresentationsForMembers, buildDirectAggregates, aggregateRunIdFor, writeDirectAggregates, renderAggregate };

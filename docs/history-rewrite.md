@@ -114,11 +114,32 @@ npm run history:plan -- --apply \
 
 `history:conference-projections` 记录论文与历史会议页面的对应关系。程序名中的 projection 在这里就是这份对应记录：一篇论文可能对应多个旧页面，后续必须全部覆盖。它核对冻结页面、论文信息和 PDF 的 SHA；如果完整 inline TeX 曾被 Hugo 确定性省略，还会检查论文信息中对应省略形式的指纹。任一形式对应多个会议论文身份时都会拒绝，不能用标题相似度选择。这种页面对应关系不赋予旧 crosswalk 身份确认权限。
 
-`history:plan` 生成当前 `historical-direct-rewrite-plan` 计划（旧 `historical-direct-rewrite-plan-v5` 标签按原格式读取，更旧的清单会被拒绝）。页面对应关系和计划都使用生成来源清单时使用的完整严格校验。计划对部分 `conflict/multiple` 日汇总页，只使用唯一严格评分行中的主 arXiv 链接，并记录字节区间和 SHA。计划重新核对该记录的自哈希、页面 SHA、原身份状态及候选集合，不能按候选优先级猜测。
+`history:plan` 生成当前 `historical-direct-rewrite-plan` 计划（旧 `historical-direct-rewrite-plan-v5` 标签按原格式读取，更旧的清单会被拒绝）。页面对应关系和计划都使用生成来源清单时使用的完整严格校验。日更独立页若含多个身份线索（`conflict/multiple`），只有以下两种证据可以确定主论文。两种方式都记录原行的字节区间和 SHA，核对绑定自哈希、原页面 SHA 和冻结候选，不按出现顺序猜测。
+
+- 旧版只接受唯一严格评分行中的主 arXiv 链接，文件名和页头已有的编号也须吻合。
+- 工作台独立页还须核对已登记的工作台格式、日期和原路径。页头编号、版本字段、摘要和 PDF 地址必须相互吻合，且与文件名编号、英文标题链接和评分元数据中的唯一原文链接一致。只在版本和带版本编号同时为 `null`、所有原文链接均不带版本时接受未声明版本的记录。重读正文得到的完整候选及来源必须与冻结清单一致。正文仅用于核实身份。
+
+建立计划时，两种绑定均须用冻结原文件重放。抓取和分析前只重读本次选中的原页。旧签名仍按原格式读取，禁止通过更换绑定格式套用另一类页面规则。新增身份须另建来源目录和计划，不能以新目录替换在途计划、沿用旧计划的运行编号或抹除已发生的费用。
 
 主评分行路线抓取失败时写入 `historical-arxiv-primary-fresh-failure-handoff` 备用记录（旧 `historical-arxiv-fresh-failure-crosswalk-handoff-v2` 标签按原格式读取），附完整评分行绑定；原单提示路线写入 `historical-arxiv-fresh-failure-crosswalk-handoff`（旧 `-v1` 标签按原格式读取），仍使用原字节格式。备用 `history:arxiv-batch` 在新请求前读取当前配置下的冻结清单与凭证，核对 crosswalk 的完整候选集合，再按原页面 SHA 和评分行字节重建绑定。只有这些检查全部通过，才生成携带该绑定的 crosswalk 决策，并在锁内应用前再次重核；普通多候选页面仍须走显式身份裁定。缺少冻结清单、原页或证明时明确停止，不按候选优先级选择论文。
 
 没有冻结历史页面对应关系的来源记录不进入抓取、crosswalk 或模型队列。反过来，没有可用来源的冻结论文页须出现在 `uncoveredFrozenPaperPages` 和 `paperPageCoverage`，记录页面与内容 SHA、范围及身份线索状态，并按范围和状态统计。`none/conflict/multiple` 是待处理问题，不能据此猜身份。`--apply` 还会保存与计划 SHA 绑定的不可变 `historical-direct-rewrite-unprojected-catalog-report`（旧 `-v1` 标签按原格式读取），记录未找到对应冻结历史页面的来源所涉及的论文 ID、来源类型和原因；该报告不是待执行任务清单。
+
+### 为在途计划增补遗漏的日更单篇
+
+`history:daily-supplement` 只接受原计划未覆盖、能通过工作台主论文身份核验、且原队列中没有同一论文 ID 的完整新增集合。适用范围是有日汇总和原成员的 arXiv 批次。它逐项验证原冻结清单与凭证、Git 提交和文章树、旧目录、旧计划及汇总投影，按原始页面字节重建身份。门户后续更新过其他页面时仍能重放原计划。新增目标本身须同时与冻结页、门户当前提交和工作树的字节一致。只读重放会短暂解出通过哈希核验的 Markdown，退出时清理本次临时目录。
+
+下例中 `I`、`RECEIPT`、`C`、`T`、`A` 与 `B` 分别为原冻结清单、清单凭证、来源目录文件、计划文件、投影文件和门户根目录的绝对路径。`IDS` 是所有新增论文的规范 ID，用英文逗号分隔，形如 `arxiv:2611.29226,arxiv:2611.34277`。缺项、多项、重复、原计划已有的 ID，以及两份计划合并后同日仍有缺页的集合均会被拒绝。
+
+```bash
+npm run history:daily-supplement -- --dry-run \
+  --inventory "$I" --receipt "$RECEIPT" --catalog "$C" \
+  --plan "$T" --projection "$A" --blog-root "$B" --paper-ids "$IDS"
+```
+
+核清目标和原任务状态后，沿正式流程将 `--dry-run` 换为 `--apply`。新文件名由准入记录摘要派生。程序分别写入不可覆盖的增补来源目录、未对应来源报告和独立计划，最后保存 `admissionFile`，记录原始文件的 SHA 及各日期两份计划的论文和页面集合。已有产物必须逐字相同才能复用。旧 `current.json`、计划、执行登记表、来源、计数和费用全部保留。中断时沿原命令重验，缺少准入记录不得继续。
+
+只把新计划交给 `history:sources` 和 `history:run`，两者指定 `--queue arxiv`，按需要用 `--paper-ids` 分批调度。沿用正常的来源、元数据和分析资格检查。增补准入仅证明计划范围，不能代替来源、付款、审查或发布证据。单独用增补计划生成或读取汇总投影以及选篇或整批发布均会被拒绝。后续须在支持双计划的发布流程中逐一核验两份原始登记表、真实来源、暂存结果和完整日期范围。禁止把新成员写回旧登记表、重签旧稿或按增补成员单独生成日汇总。
 
 ### 只更正已核实的会议论文
 
@@ -143,6 +164,30 @@ npm run history:sources -- --dry-run --plan "$T" --queue conference --paper-ids 
 选篇目录须单独命名，不更新全量来源的当前指针。每个 ID 须唯一对应一份已核实的来源和一个冻结会议单篇页。标题、会议身份、论文身份或文件摘要不符时，先回查原始材料。省略 `--conference-paper-ids` 时，仍按原范围核对来源覆盖率。
 
 确认计划中只有指定的会议论文、没有 arXiv 任务，并逐一核对保留页。再按下文准备来源、运行分析和暂存。选篇不替代原会议汇总和任务页的复核。只有已明确选定发布范围，才能按[历史发布流程](history-direct-publication.md)建立相同范围的发布计划。保留页也有错误时先核实范围，不得把它算作已更正。
+
+### 只改写一个已发布会议的全部页面
+
+普通 `--conference-paper-ids` 选篇仍保留原会议汇总和任务页。若要同时改写一场已发布会议的全部单篇、唯一汇总和原有任务页，先把上节的 `P` 设为该场全部规范论文 ID 的完整列表，重放同一来源代次、冻结清单和页面对应关系。本入口只处理有完整正式会议出版记录的范围。不能用目录数相同、论文标题相似或任意一份同名 PDF 确认整会。
+
+`PROCESS` 是原会议发布记录中的进程 UUID，`RECEIPT` 是 `I` 对应的清单凭证。原生成、审查、发布、会议完成凭证、Git 提交和工作树必须与冻结页面逐一对应。冻结后已改动的目标页、同一会议缺少的论文、额外论文、来源代次或 PDF 摘要变化都会阻断。历史归档和旧选篇计划保持原样。为新计划和投影使用未占用的文件名。
+
+```bash
+npm run history:plan -- --dry-run --catalog "$C" --inventory "$I" \
+  --conference-projections "$F" --output whole-conference.json \
+  --whole-conference-process "$PROCESS" --inventory-receipt "$RECEIPT"
+```
+
+核验通过后按正常流程用 `--apply` 保存，将实际计划绝对路径赋给 `T`。下列命令仅核对拟执行范围。
+
+```bash
+npm run history:aggregate -- projection --dry-run --scoped \
+  --plan-file "$T" --inventory-file "$I" --output-name whole-projection.json
+npm run history:sources -- --dry-run --plan "$T" --queue conference
+npm run history:run -- --dry-run --plan "$T" --queue conference
+```
+
+来源和分析可以分批。全部成员通过资格和暂存核验后，沿下文汇总步骤使用 `--conference` 生成该会议及任务汇总。整会发布必须覆盖本次全部目标，不再提供选篇参数。其他会议与每日页面保持原字节。原会议凭证只证明本次使用的来源和对应范围，不能代替本次改写后的生成、审查、远端推送、部署与逐页核验。
+
 
 ## 获取和检查论文来源
 

@@ -2883,7 +2883,8 @@ async function runDirectRewrite(options = {}, dependencies = {}) {
         ...(readerRetryEpoch !== undefined ? { readerRetryEpoch, ...(readerRetryReason ? { readerRetryReason } : {}) } : {}),
         paperCount: selected.length, paperIds: selected.map(item => item.paperId), selection, pauseFile, operationLockTarget: lockTarget,
         operationLockPath: lockTarget === null ? null : `${lockTarget}.lock`, sourcePrerequisite };
-    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot);
+    if (plan.wholeConference) require('./historical-whole-conference').replay(plan, options.blogRoot);
+    planApi.verifySelectedHistoricalIdentityLinks(selected, options.blogRoot, plan.dailyPrimaryArxivBindings);
     for (const key of ['registryRoot', 'executionRoot', 'stagingRoot', 'freshArxivSourceRoot', 'publicationMetadataRoot']) {
         if (typeof options[key] !== 'string' || !path.isAbsolute(options[key])) fail(`${key} is required`);
     }
