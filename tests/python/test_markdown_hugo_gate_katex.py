@@ -916,6 +916,10 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
                 '和弦标注 \\(F\\sharp\\)、\\(C\\sharp m7\\)、\\(B\\flat\\)、\\(B\\flat m7\\)、\\(C\\natural\\)、\\(C\\natural m\\)。',
             ),
             (
+                '时间偏移 \\(τ◦_n\\) 与复合算子 \\(f◦g\\)、\\(f∘g\\)。',
+                '时间偏移 \\(τ\\circ_n\\) 与复合算子 \\(f\\circ g\\)、\\(f\\circ g\\)。',
+            ),
+            (
                 r'\[C△7 + ▽y\]',
                 r'\[C\triangle7 + \triangledown y\]',
             ),
@@ -932,9 +936,9 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
                 self.assertEqual(twice, expected)
 
         negative_unchanged_cases = [
-            '纯中文正文里的 C△7、△x、▽y、F♯、B♭、C♮ 保持原样。',
-            '行内代码 `\\(C△7\\) \\(△x\\) \\(▽y\\) \\(F♯\\) \\(B♭\\) \\(C♮\\)` 保持原样。',
-            '```tex\n\\(C△7\\) + \\(▽x\\) + \\(F♯\\) + \\(B♭\\) + \\(C♮\\)\n```\n',
+            '纯中文正文里的 C△7、△x、▽y、τ◦_n、f∘g、F♯、B♭、C♮ 保持原样。',
+            '行内代码 `\\(C△7\\) \\(△x\\) \\(▽y\\) \\(τ◦_n\\) \\(F♯\\) \\(B♭\\) \\(C♮\\)` 保持原样。',
+            '```tex\n\\(C△7\\) + \\(▽x\\) + \\(τ◦_n\\) + \\(F♯\\) + \\(B♭\\) + \\(C♮\\)\n```\n',
             '---\ntitle: "Chord \\(C△7\\) and \\(F♯\\)"\ndate: 2026-12-15\n---\n\n正文无公式。\n',
         ]
         for raw in negative_unchanged_cases:
@@ -949,9 +953,9 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
         import publish_common
 
         raw_repaired = (
-            '例如 \\(G7\\) 到 \\(C△7\\)，差分 \\(△x\\) 与 \\(▽x\\)，'
+            '例如 \\(G7\\) 到 \\(C△7\\)，差分 \\(△x\\) 与 \\(▽x\\)，时间 \\(τ◦_n\\) 与 \\(f∘g\\)，'
             '和弦 \\(F♯\\)、\\(C♯m7\\)、\\(B♭\\)、\\(C♮\\)。\n'
-            '正文非公式 C△7 与行内代码 `\\(C△7\\)` 保持原样。\n'
+            '正文非公式 C△7、τ◦_n 与行内代码 `\\(C△7\\) \\(τ◦_n\\)` 保持原样。\n'
         )
         sanitized_repaired = publish_common.sanitize_markdown_for_publish(
             publish_common.sanitize_katex_unsupported_commands(raw_repaired)
@@ -965,11 +969,13 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
         self.assertIn(r'\(C\triangle7\)', sanitized_repaired)
         self.assertIn(r'\(\triangle x\)', sanitized_repaired)
         self.assertIn(r'\(\triangledown x\)', sanitized_repaired)
+        self.assertIn(r'\(τ\circ_n\)', sanitized_repaired)
+        self.assertIn(r'\(f\circ g\)', sanitized_repaired)
         self.assertIn(r'\(F\sharp\)', sanitized_repaired)
         self.assertIn(r'\(C\sharp m7\)', sanitized_repaired)
         self.assertIn(r'\(B\flat\)', sanitized_repaired)
         self.assertIn(r'\(C\natural\)', sanitized_repaired)
-        self.assertIn('正文非公式 C△7 与行内代码 `\\(C△7\\)` 保持原样。', sanitized_repaired)
+        self.assertIn('正文非公式 C△7、τ◦_n 与行内代码 `\\(C△7\\) \\(τ◦_n\\)` 保持原样。', sanitized_repaired)
 
         raw_broken = r'真实破损公式：\(\unknownChordCmd{C}\)。' + '\n'
         sanitized_broken = publish_common.sanitize_markdown_for_publish(

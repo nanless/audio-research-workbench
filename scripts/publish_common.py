@@ -6633,6 +6633,8 @@ _KATEX_UNICODE_MATH_COMMANDS = (
     ('⊥', r'\bot'),
     ('△', r'\triangle'),
     ('▽', r'\triangledown'),
+    ('◦', r'\circ'),
+    ('∘', r'\circ'),
     ('♯', r'\sharp'),
     ('♭', r'\flat'),
     ('♮', r'\natural'),
@@ -6930,6 +6932,7 @@ def _replace_katex_unsupported_segment(segment):
     #    ⊥ (U+22A5) -> \bot（如 2612.18572 的 \(1-p_{j}(⊥)\)）；
     #    △ (U+25B3) -> \triangle（如 ismir2026-397 的 \(C△7\)，KaTeX 0.19.1 拒收）；
     #    ▽ (U+25BD) -> \triangledown（KaTeX 0.19.1 拒收）；
+    #    ◦/∘ (U+25E6/U+2218) -> \circ（如 ismir2026-7 的 \(τ◦_n\)，KaTeX 0.19.1 拒收）；
     #    ♯/♭/♮ (U+266F/U+266D/U+266E) -> \sharp/\flat/\natural；
     # 2) 全角 ASCII 数学标点（［］（），＜＞＝＋－：；）-> 半角 ASCII（如 ismir2026-141/370）；
     # 3) LLM 在数学内误转义的 \* -> *（如 ismir2026-51 的 \(*\* p \le 0.01\)；保留 \\* 换行命令）；
