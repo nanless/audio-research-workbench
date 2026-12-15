@@ -899,6 +899,146 @@ class KaTeXDisplayFormulaExtractionTests(unittest.TestCase):
             broken_issues = gate.validate_hugo_rendered_html_gate(root / 'public', [broken_artifact])
             self.assertTrue(any('math-fallback' in item for item in broken_issues), broken_issues)
 
+    def test_unicode_geometric_and_music_math_symbols_sanitized_only_inside_math(self):
+        import publish_common
+
+        positive_cases = [
+            (
+                '例如 \\(G7\\) 到 \\(C△7\\) 被记为三元组。',
+                '例如 \\(G7\\) 到 \\(C\\triangle7\\) 被记为三元组。',
+            ),
+            (
+                '前向差分 \\(△x\\) 与后向差分 \\(▽x\\) 以及 \\(C▽7\\)。',
+                '前向差分 \\(\\triangle x\\) 与后向差分 \\(\\triangledown x\\) 以及 \\(C\\triangledown7\\)。',
+            ),
+            (
+                '和弦标注 \\(F♯\\)、\\(C♯m7\\)、\\(B♭\\)、\\(B♭m7\\)、\\(C♮\\)、\\(C♮m\\)。',
+                '和弦标注 \\(F\\sharp\\)、\\(C\\sharp m7\\)、\\(B\\flat\\)、\\(B\\flat m7\\)、\\(C\\natural\\)、\\(C\\natural m\\)。',
+            ),
+            (
+                r'\[C△7 + ▽y\]',
+                r'\[C\triangle7 + \triangledown y\]',
+            ),
+            (
+                r'$$C△7 + F♯ + B♭ + C♮$$',
+                r'$$C\triangle7 + F\sharp + B\flat + C\natural$$',
+            ),
+        ]
+        for raw, expected in positive_cases:
+            with self.subTest(kind='positive', raw=raw):
+                once = publish_common.sanitize_katex_unsupported_commands(raw)
+                twice = publish_common.sanitize_katex_unsupported_commands(once)
+                self.assertEqual(once, expected)
+                self.assertEqual(twice, expected)
+
+        negative_unchanged_cases = [
+            '纯中文正文里的 C△7、△x、▽y、F♯、B♭、C♮ 保持原样。',
+            '行内代码 `\\(C△7\\) \\(△x\\) \\(▽y\\) \\(F♯\\) \\(B♭\\) \\(C♮\\)` 保持原样。',
+            '```tex\n\\(C△7\\) + \\(▽x\\) + \\(F♯\\) + \\(B♭\\) + \\(C♮\\)\n```\n',
+            '---\ntitle: "Chord \\(C△7\\) and \\(F♯\\)"\ndate: 2026-12-15\n---\n\n正文无公式。\n',
+        ]
+        for raw in negative_unchanged_cases:
+            with self.subTest(kind='negative', raw=raw):
+                once = publish_common.sanitize_katex_unsupported_commands(raw)
+                twice = publish_common.sanitize_katex_unsupported_commands(once)
+                self.assertEqual(once, raw)
+                self.assertEqual(twice, raw)
+
+    @unittest.skipUnless(shutil.which('hugo'), 'Hugo not installed')
+    def test_real_hugo_katex_ssr_unicode_triangle_and_music_symbols_pass_while_broken_fails(self):
+        import publish_common
+
+        raw_repaired = (
+            '例如 \\(G7\\) 到 \\(C△7\\)，差分 \\(△x\\) 与 \\(▽x\\)，'
+            '和弦 \\(F♯\\)、\\(C♯m7\\)、\\(B♭\\)、\\(C♮\\)。\n'
+            '正文非公式 C△7 与行内代码 `\\(C△7\\)` 保持原样。\n'
+        )
+        sanitized_repaired = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(raw_repaired)
+        )
+        self.assertEqual(
+            sanitized_repaired,
+            publish_common.sanitize_markdown_for_publish(
+                publish_common.sanitize_katex_unsupported_commands(sanitized_repaired)
+            ),
+        )
+        self.assertIn(r'\(C\triangle7\)', sanitized_repaired)
+        self.assertIn(r'\(\triangle x\)', sanitized_repaired)
+        self.assertIn(r'\(\triangledown x\)', sanitized_repaired)
+        self.assertIn(r'\(F\sharp\)', sanitized_repaired)
+        self.assertIn(r'\(C\sharp m7\)', sanitized_repaired)
+        self.assertIn(r'\(B\flat\)', sanitized_repaired)
+        self.assertIn(r'\(C\natural\)', sanitized_repaired)
+        self.assertIn('正文非公式 C△7 与行内代码 `\\(C△7\\)` 保持原样。', sanitized_repaired)
+
+        raw_broken = r'真实破损公式：\(\unknownChordCmd{C}\)。' + '\n'
+        sanitized_broken = publish_common.sanitize_markdown_for_publish(
+            publish_common.sanitize_katex_unsupported_commands(raw_broken)
+        )
+        self.assertEqual(sanitized_broken, raw_broken)
+
+        with tempfile.TemporaryDirectory(prefix='pd-real-hugo-unicode-math-') as tmp:
+            root = Path(tmp)
+            (root / 'content' / 'posts').mkdir(parents=True)
+            (root / 'layouts' / '_default' / '_markup').mkdir(parents=True)
+            (root / 'hugo.toml').write_text(
+                'baseURL = "https://example.test/"\n'
+                '[markup.goldmark.extensions.passthrough]\n'
+                'enable = true\n'
+                '[markup.goldmark.extensions.passthrough.delimiters]\n'
+                'block = [["\\\\[", "\\\\]"], ["$$", "$$"]]\n'
+                'inline = [["\\\\(", "\\\\)"]]\n',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / 'single.html').write_text(
+                '<html><head><title>{{ .Title }}</title></head>'
+                '<body><div class="post-content">{{ .Content }}</div></body></html>',
+                encoding='utf-8',
+            )
+            (root / 'layouts' / '_default' / '_markup' / 'render-passthrough.html').write_text(
+                '{{- $inner := .Inner -}}\n'
+                '{{- $opts := dict "displayMode" (eq .Type "block") "output" "htmlAndMathml" "throwOnError" true -}}\n'
+                '{{- $res := try (transform.ToMath $inner $opts) -}}\n'
+                '{{- with $res.Err -}}<code class="math-fallback">{{ $inner }}</code>{{- else -}}{{ $res.Value | safeHTML }}{{- end -}}',
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'unicode-math-repaired.md').write_text(
+                '---\ntitle: "Unicode Math Repaired"\ndate: 2026-12-15\n---\n\n' + sanitized_repaired,
+                encoding='utf-8',
+            )
+            (root / 'content' / 'posts' / 'unicode-math-broken.md').write_text(
+                '---\ntitle: "Unicode Math Broken"\ndate: 2026-12-15\n---\n\n' + sanitized_broken,
+                encoding='utf-8',
+            )
+            completed = subprocess.run(
+                [shutil.which('hugo'), '--source', str(root), '--destination', str(root / 'public'),
+                 '--cacheDir', str(root / 'cache'), '--quiet'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+            repaired_artifact = {
+                'path': str(root / 'content' / 'posts' / 'unicode-math-repaired.md'),
+                'frontmatter': {
+                    'title': 'Unicode Math Repaired',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_repaired,
+            }
+            broken_artifact = {
+                'path': str(root / 'content' / 'posts' / 'unicode-math-broken.md'),
+                'frontmatter': {
+                    'title': 'Unicode Math Broken',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': sanitized_broken,
+            }
+            self.assertEqual(gate.validate_hugo_rendered_html_gate(root / 'public', [repaired_artifact]), [])
+            broken_issues = gate.validate_hugo_rendered_html_gate(root / 'public', [broken_artifact])
+            self.assertTrue(any('math-fallback' in item for item in broken_issues), broken_issues)
+
 
 if __name__ == '__main__':
     unittest.main()

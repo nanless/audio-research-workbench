@@ -6629,6 +6629,15 @@ def normalize_cjk_latin_spacing(text):
     return ''.join(out)
 
 _KATEX_MATH_SEGMENT_RE = re.compile(r'(\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)')
+_KATEX_UNICODE_MATH_COMMANDS = (
+    ('⊥', r'\bot'),
+    ('△', r'\triangle'),
+    ('▽', r'\triangledown'),
+    ('♯', r'\sharp'),
+    ('♭', r'\flat'),
+    ('♮', r'\natural'),
+)
+_KATEX_UNICODE_MATH_CHARS = ''.join(ch for ch, _cmd in _KATEX_UNICODE_MATH_COMMANDS)
 _KATEX_FULLWIDTH_MATH_CHARS = '［］（），＜＞＝＋－：；'
 _KATEX_FULLWIDTH_MATH_TRANS = str.maketrans({
     '［': '[',
@@ -6917,12 +6926,16 @@ def _replace_katex_unsupported_segment(segment):
     for _operator in ('CrossAttn', 'SelfAttn', 'Softmax', 'GELU', 'Concat'):
         segment = re.sub(r'\\' + _operator + r'(?![A-Za-z])', r'\\operatorname{' + _operator + '}', segment)
     # 仅在 \(...\)/\[...\]/$$...$$ 数学定界符内做 KaTeX 0.19.1 兼容投影（正文与代码块不受影响）：
-    # 1) 原始 Unicode ⊥ (U+22A5) -> \bot（如 2612.18572 的 \(1-p_{j}(⊥)\)）；
+    # 1) 原始 Unicode 数学/几何/乐理符号 -> 标准 TeX 命令：
+    #    ⊥ (U+22A5) -> \bot（如 2612.18572 的 \(1-p_{j}(⊥)\)）；
+    #    △ (U+25B3) -> \triangle（如 ismir2026-397 的 \(C△7\)，KaTeX 0.19.1 拒收）；
+    #    ▽ (U+25BD) -> \triangledown（KaTeX 0.19.1 拒收）；
+    #    ♯/♭/♮ (U+266F/U+266D/U+266E) -> \sharp/\flat/\natural；
     # 2) 全角 ASCII 数学标点（［］（），＜＞＝＋－：；）-> 半角 ASCII（如 ismir2026-141/370）；
     # 3) LLM 在数学内误转义的 \* -> *（如 ismir2026-51 的 \(*\* p \le 0.01\)；保留 \\* 换行命令）；
     # 4) LLM 在数学集合花括号漏转义导致的单边 `{...\} ` 或 `\{...}` 错配（如 acmmm2026-3835759 L137）。
     if (
-        '⊥' in segment
+        any(ch in segment for ch in _KATEX_UNICODE_MATH_CHARS)
         or r'\*' in segment
         or r'\{' in segment
         or r'\}' in segment
@@ -6930,8 +6943,13 @@ def _replace_katex_unsupported_segment(segment):
     ):
         def _sanitize_math_segment(match):
             expr = match.group(1)
-            if '⊥' in expr:
-                expr = re.sub(r'⊥(?=[A-Za-z])', r'\\bot ', expr).replace('⊥', r'\bot')
+            for _u_char, _tex_cmd in _KATEX_UNICODE_MATH_COMMANDS:
+                if _u_char in expr:
+                    expr = re.sub(
+                        re.escape(_u_char) + r'(?=[A-Za-z])',
+                        lambda _m, cmd=_tex_cmd: cmd + ' ',
+                        expr,
+                    ).replace(_u_char, _tex_cmd)
             if any(ch in expr for ch in _KATEX_FULLWIDTH_MATH_CHARS):
                 expr = expr.translate(_KATEX_FULLWIDTH_MATH_TRANS)
             if r'\*' in expr:
@@ -6976,7 +6994,11 @@ def sanitize_katex_unsupported_commands(text):
                 fence = None
                 out_lines.append(line)
                 continue
-        if fence is not None or ('\\' not in line and '⊥' not in line and '$$' not in line):
+        if fence is not None or (
+            '\\' not in line
+            and '$$' not in line
+            and not any(ch in line for ch in _KATEX_UNICODE_MATH_CHARS)
+        ):
             out_lines.append(line)
             continue
         line_end = line_start + len(line)
