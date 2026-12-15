@@ -568,7 +568,7 @@
 | `lib/source-classification-scheduler.js` | Node 内部共享支撑模块 |
 | `lib/source-evidence-snippets.js` | Node 内部共享支撑模块 |
 | `lib/source-input-format.js` | Node 内部共享支撑模块 |
-| `lib/strict-json.js` | 跨协议共用的严格 JSON 读取：拒绝损坏编码与重复字段。 |
+| `lib/strict-json.js` | 迭代扫描 JSON 字符串以检测重复对象键：避免 `"(?:\\[\s\S]／[^"\\])*"` 正则在多 MB base64 字符串上触发 V8 回溯栈溢出。 |
 | `lib/table-extrema-verifier.js` | Node 内部共享支撑模块 |
 | `lib/tag-catalog-change.js` | 比较新旧词表，判断已有分类记录能否继续沿用。判断依据是词表内容， |
 | `lib/tag-catalog.js` | Node 内部共享支撑模块 |
