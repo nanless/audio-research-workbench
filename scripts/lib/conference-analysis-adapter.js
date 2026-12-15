@@ -1029,6 +1029,13 @@ function loadConferenceReaderRevisionWithOriginalChecks({ analysisRoot, executio
             ...loaded, revision: loaded.revision, parent }) : null;
     const resourcePreflight = body.mode === 'normal-analysis' ? null
         : readReaderResourcePreflight({ ...loaded, analysis: parent.analysis }, body.resourcePreflightFileSha256, body.mode);
+    const progress=loaded.analysis.readerRevisionProgress;
+    if (progress && Object.hasOwn(progress, 'scoringTransportRecovery')) {
+        if (!readerReview?.unissuedScoringRecovery) throw new Error('缺少评分前重探的原始准入凭证');
+        const effective = require('./conference-reader-review-maintenance').actualScoringPreflight(loaded,
+            readJsonRecord(path.join(loaded.directory, 'reader-resource-preflight.json')), progress);
+        return { ...loaded, resourcePreflight: effective, readerReview };
+    }
     return { ...loaded, resourcePreflight, readerReview };
 }
 async function refreshConferenceReader({ analysisRoot, parentExecutionId, planHandle, sourceRoot,
@@ -1649,13 +1656,20 @@ async function continueConferenceRevision({ loaded, parent, planHandle, sourceRo
         const failedStages = loaded.revision.mode === 'normal-analysis' && progress.attempts > 0
             ? [...new Set([...retainedBlockedStages,
                 ...stageRequests.failedAuxiliaryStages(loaded.analysis.papers[0].analysisManifest)])].sort() : [];
-        if (loaded.resourcePreflight && !savedScoring) paper.apiReaderResources = clone(loaded.resourcePreflight);
+        const scoringReprobe = loaded.readerReview?.unissuedScoringRecovery && !savedScoring
+            && progress.failures[0]?.code === 'PUBLICATION_EVIDENCE_REVIEW'
+            ? await require('./analysis-stop-control').withModelRequestsForbidden(() => withVerifiedSource(() =>
+                require('./conference-reader-review-maintenance').reprobeUnissuedScoringResource(loaded)))
+            : null;
+        if (loaded.resourcePreflight && !savedScoring) paper.apiReaderResources = clone(scoringReprobe?.identity || loaded.resourcePreflight);
         if (loaded.readerReview?.unissuedScoringRecovery && !savedScoring) paper = require('./conference-reader-review-maintenance')
             .prepareUnissuedScoringPaper(loaded, paper);
         const rejectedReaderInput = loaded.readerReview
             ? require('./conference-reader-review-maintenance').rejectedReaderRetryInput(loaded) : null;
         let current = { ...loaded.analysis, generation: loaded.analysis.generation + 1,
             readerRevisionProgress: { ...progress, attempts: progress.attempts + 1,
+                ...(progress.failures[0]?.code === 'PUBLICATION_EVIDENCE_REVIEW' && !savedScoring && scoringReprobe
+                    ? { scoringTransportRecovery: scoringReprobe.pin } : {}),
                 ...(loaded.revision.mode === 'normal-analysis' ? { blockedAuxiliaryModelStages: failedStages } : {}) } };
         const analysisFile = path.join(loaded.directory, 'analysis.json');
         replaceJson(analysisFile, current, loaded.analysisFileSha256);

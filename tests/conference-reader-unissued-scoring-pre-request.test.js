@@ -165,3 +165,117 @@ test('last batch guard cannot hide a historical temporary mutation before proof 
 test('historical tmp allowance never permits a current scoring request',t=>{
  const f=fixture(t);historicalTemporary(f);f.fee({kind:'request'});assert.throws(()=>f.c.inspect(f.loaded),/actual scoring request/);
 });
+
+function transportFixture(t) {
+    const f=fixture(t), {loaded,c,canonical}=f;
+    // Synthetic failure dated 2026-10-19. Keep the fixture independent of the machine clock.
+    c.Date=class extends Date {
+        static now(){return Date.parse('2026-10-22T00:00:00.000Z');}
+        constructor(...args){super(...(args.length?args:[c.Date.now()]));}
+    };
+    const url='https://huggingface.co/lab/model';
+    const old={originalUrl:url,finalUrl:url,redirects:[],status:null,availability:'temporarily_unreachable',
+        retryable:true,origin:'paper_source',type:'model',failureCode:'ECONNRESET'};
+    const urlResult={originalUrl:url,finalUrl:url,redirects:[],status:200,availability:'available',retryable:false};
+    const {failureCode,...rest}=old;
+    const listing={url,status:200,ok:true,hasWeightFiles:true,gated:false,privateRepo:false};
+    const identity=r=>({resources:[r],identitySha256:stable({resources:[r]})});
+    const current=identity(old),prior=identity({...rest,...urlResult});
+    const originalPaper={id:PAPER_ID,science:'fixed',apiReaderResources:prior,
+        analysisManifest:{stages:{demoLinkScan:{artifactProbes:[listing]}}}};
+    const modelIssue='model unavailable L4';
+    Object.assign(f.first,{category:'paper',systemic:false,code:'PUBLICATION_EVIDENCE_REVIEW',message:modelIssue});
+    const get=name=>path.join(loaded.directory,name);
+    const save=(name,value)=>{
+        fs.writeFileSync(get(name),JSON.stringify(value),{mode:0o600});
+        return f.read(get(name));
+    };
+    loaded.parent.analysis.papers=[originalPaper];
+    loaded.analysis.executionId=loaded.run.executionId;loaded.analysis.paperId=loaded.run.paperId;
+    loaded.analysis.papers=[{...originalPaper,apiReaderResources:current}];
+    loaded.resourcePreflight=current;
+    const pre=save('reader-resource-preflight.json',current);
+    loaded.revision.resourcePreflightFileSha256=pre.sha256;loaded.revision.revisionSha256='revision';
+    const revision=save('reader-revision.json',loaded.revision);
+    c.parentReaderSeedHandles.get(loaded.readerReview.parentSeedHandle).revisionFileSha256=revision.sha256;
+    loaded.analysisFileSha256=save('analysis.json',loaded.analysis).sha256;
+    f.raw.analysisFileSha256=loaded.analysisFileSha256;
+    Object.assign(canonical,structuredClone(loaded));
+    const origAdmission=c.readScoringAdmission;
+    c.readScoringAdmission=()=>{const x=origAdmission();x.receipt.preflight=pre;return x;};
+    const state={lock:true,afterProbe:null,urlResult:structuredClone(urlResult),listing:structuredClone(listing),calls:[]};
+    const previous=c.require;
+    c.require=name=>{
+        if(name==='../analysis-engine')return {paperAnalysisLockHeld:()=>state.lock};
+        if(name==='./analysis-stop-control')return {isAnalysisStopRequested:()=>false};
+        if(name==='./public-resource-probe')return {
+            parseValidHuggingFaceResourceUrl:u=>u===url?{kind:'model'}:null,
+            verifyApiReaderResourceUrl:async u=>{assert.equal(u,url);state.calls.push('link');return state.urlResult;},
+            probeHuggingFaceResourceMetadata:async u=>{assert.equal(u,url);state.calls.push('metadata');
+                if(state.afterProbe)state.afterProbe();return state.listing;}
+        };
+        if(name==='./publication-score')return {
+            preflightPublication(r) {
+                if(same(r,current))throw Object.assign(Error(modelIssue),{code:'PUBLICATION_EVIDENCE_REVIEW',
+                    pending:[{type:'model',status:'unavailable',lines:[4],addressSha256:sha(url)}]});
+                assert(same(r,prior));return [{fact:{status:'files-observed'}}];
+            }
+        };
+        return previous(name);
+    };
+    c.exact=(name,value)=>{fs.mkdirSync(path.dirname(name),{recursive:true});
+        fs.writeFileSync(name,JSON.stringify(value,null,2)+'\n',{mode:0o600,flag:'wx'});};
+    const adapter=c.adapter;
+    c.adapter=()=>({...adapter(),writeBytesAtomic:require('../scripts/lib/conference-analysis-adapter').writeBytesAtomic});
+    return {...f,get,state,prior,pre,inspect:()=>c.inspect(loaded),probe:()=>c.reprobeUnissuedScoringResource(loaded),
+        cold:pin=>c.actualScoringPreflight(loaded,pre,{attempts:2,failures:[f.first],scoringTransportRecovery:pin})};
+}
+test('temporary model probe requires original lock and both new HTTP and weight evidence',async t=>{
+    const f=transportFixture(t);
+    await assert.rejects(f.probe(),/paper lock/);
+    assert.deepEqual(f.state.calls,[]);
+    assert(f.inspect());const {pin,identity}=await f.probe();
+    assert.deepEqual(f.state.calls,['link','metadata']);assert(same(identity,f.prior));assert(same(f.cold(pin),identity));
+    assert.equal(f.read(f.get('analysis.json')).value.readerRevisionProgress.attempts,1);
+    assert.equal(f.read(f.get('reader-resource-preflight.json')).sha256,f.pre.sha256);
+    await assert.rejects(f.probe(),/paper lock/);
+});
+for(const [name,change] of [
+    ['missing file',f=>f.state.listing.hasWeightFiles=false],
+    ['changed file count',f=>f.state.listing.fileCount=9],
+    ['other URL',f=>f.state.urlResult.finalUrl+='/x'],
+    ['gated',f=>f.state.listing.gated=true],
+    ['rate limited',f=>f.state.urlResult.status=429],
+    ['still disconnected',f=>f.state.urlResult.availability='temporarily_unreachable'],
+    ['late reader request',f=>f.state.afterProbe=()=>f.fee({stage:'apiReaderArticle'})],
+    ['late scoring request',f=>f.state.afterProbe=()=>f.fee({})],
+    ['stale original child',f=>f.state.afterProbe=()=>f.canonical.analysisFileSha256='changed'],
+    ['different archive',f=>fs.writeFileSync(f.get('first-scoring-transport-failure.json'),'{}',{mode:0o600})],
+    ['lost lock',f=>f.state.lock=false]
+])test('no scoring after '+name,async t=>{
+    const f=transportFixture(t);assert(f.inspect());change(f);await assert.rejects(f.probe());
+    assert.equal(f.read(f.get('analysis.json')).sha256,f.loaded.analysisFileSha256);
+    assert.equal(f.read(f.get('reader-resource-preflight.json')).sha256,f.pre.sha256);
+});
+for(const [name,change] of [
+    ['transport archive',f=>fs.appendFileSync(f.get('first-scoring-transport-failure.json'),' ')],
+    ['raw probe missing',(f,pin)=>fs.unlinkSync(f.get('scoring-resource-probes/'+pin.observationSha256+'.json'))],
+    ['raw probe bytes',(f,pin)=>fs.appendFileSync(f.get('scoring-resource-probes/'+pin.observationSha256+'.json'),' ')],
+    ['wrong revision',(f,pin)=>pin.revisionSha256='wrong'],
+    ['preflight pin',f=>f.pre.sha256='other'],
+    ['wrong attempt',f=>f.first.message='wrong'],
+    ['changed parent',f=>f.loaded.parent.analysis.papers[0].science='drift']
+])test('transport recheck cold replay rejects '+name,async t=>{
+    const f=transportFixture(t);assert(f.inspect());const {pin}=await f.probe();change(f,pin);
+    assert.throws(()=>f.cold(pin));
+});
+
+for(const [name,timestamp] of [['future','2999-12-01T10:00:00.000Z'],['invalid','not-a-timestamp'],
+    ['non-canonical','2026-10-20 10:00:00Z'],['before failure','2026-10-19T10:00:00.000Z']])
+test('cold recheck rejects '+name+' time with recomputed observation hashes',async t=>{
+    const f=transportFixture(t);assert(f.inspect());const {pin}=await f.probe();
+    pin.observation.probedAt=timestamp;
+    pin.observationSha256=stable(pin.observation);
+    f.c.exact(f.get('scoring-resource-probes/'+pin.observationSha256+'.json'),pin.observation);
+    assert.throws(()=>f.cold(pin),/fresh model URL/);
+});

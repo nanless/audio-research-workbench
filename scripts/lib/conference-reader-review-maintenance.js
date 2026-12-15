@@ -1932,9 +1932,137 @@ function unissuedScoringPreRequestCandidate(loaded) {
     return loaded.analysis?.status==='partial'&&loaded.revision?.mode==='scoring-and-reader'
         &&loaded.revision.maxAttempts===3&&loaded.revision.readerReviewMaintenance?.window===null
         &&progress?.attempts===1&&progress.scoringCheckpoint===undefined&&failures?.length===1
-        &&first?.code==='CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
-        &&first.message==='Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt'
-        &&first.category==='run'&&first.systemic===true&&first.retryable===false;
+        &&first?.retryable===false&&(
+            first.code==='CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
+            &&first.message==='Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt'
+            &&first.category==='run'&&first.systemic===true
+            ||first.code==='PUBLICATION_EVIDENCE_REVIEW'&&first.category==='paper'&&first.systemic===false
+            &&loaded.resourcePreflight?.resources?.some(r=>r.type==='model'&&r.failureCode==='ECONNRESET'
+                &&r.availability==='temporarily_unreachable'&&r.retryable===true));
+}
+const transportEligible=new WeakMap();
+// The failed preflight and admission stay immutable. A transport-only retry is
+// available exclusively to the first unissued scoring attempt, before model I/O.
+function scoringTransportTarget(loaded, original, first) {
+    const parent=loaded.parent.analysis.papers[0],source=loaded.source.sourceDetails.text;
+    const prior=parent.apiReaderResources;
+    const deep=require('../deep-analyzer');
+    deep.replayVerifiedReaderResourceIdentity(original,source);
+    deep.replayVerifiedReaderResourceIdentity(prior,source);
+    const unavailable=original.resources.filter(r=>r.availability==='temporarily_unreachable');
+    const target=unavailable[0];
+    check(unavailable.length===1&&target.type==='model'&&target.origin==='paper_source'
+        &&target.failureCode==='ECONNRESET'&&target.retryable===true&&target.status===null
+        &&target.originalUrl===target.finalUrl&&same(target.redirects,[])
+        &&require('./public-resource-probe').parseValidHuggingFaceResourceUrl(target.originalUrl)?.kind==='model',
+        'scoring transport recovery requires one paper-bound model connection reset');
+    const probes=parent.analysisManifest.stages.demoLinkScan.artifactProbes;
+    const score=require('./publication-score');
+    let issue;
+    try {score.preflightPublication(original,source,probes,parent.id);}
+    catch(error){issue=error;}
+    check(issue?.code==='PUBLICATION_EVIDENCE_REVIEW'&&issue.pending?.length===1
+        &&issue.pending[0].type==='model'&&issue.pending[0].status==='unavailable'
+        &&issue.pending[0].addressSha256===sha(target.originalUrl)&&issue.pending[0].lines.length>0
+        &&same(first,{category:'paper',code:issue.code,message:issue.message,systemic:false,retryable:false,at:first.at}),
+        'scoring failure does not replay from the original resource and source');
+    const found=probes.filter(row=>row.url===target.originalUrl);
+    check(found.length===1&&found[0].ok===true&&found[0].hasWeightFiles===true
+        &&found[0].status===200&&found[0].gated===false&&found[0].privateRepo===false,
+        'missing signed weight listing');
+    const expected={originalUrl:target.originalUrl,finalUrl:target.originalUrl,redirects:[],
+        status:200,availability:'available',retryable:false};
+    const {failureCode,...rest}=target;
+    const {identitySha256,...body}=original;
+    const index=body.resources.indexOf(target);
+    const identityBody={...body,resources:body.resources.with(index,{...rest,...expected})};
+    check(same({...identityBody,identitySha256:stable(identityBody)},prior)
+        &&score.preflightPublication(prior,source,probes,parent.id)[index].fact.status==='files-observed',
+        'resource drift beyond model transport or missing publication evidence');
+    return {index,expected,listing:found[0]};
+}
+function recoveredScoringIdentity(loaded, original, first, observation) {
+    const {index,expected,listing}=scoringTransportTarget(loaded,original,first);
+    check(same(observation.urlResult,expected)&&same(observation.listing,listing)
+        &&typeof observation.probedAt==='string'&&Number.isFinite(Date.parse(observation.probedAt))
+        &&new Date(observation.probedAt).toISOString()===observation.probedAt
+        &&Date.parse(observation.probedAt)>=Date.parse(first.at)&&Date.parse(observation.probedAt)<=Date.now()
+        &&same(Object.keys(observation).sort(),['listing','probedAt','urlResult']),
+        'fresh model URL and file probe results differ from the signed resource evidence');
+    // Use the new network observation, never transfer the parent's HTTP status.
+    const {identitySha256,...body}=structuredClone(original);
+    delete body.resources[index].failureCode;
+    Object.assign(body.resources[index],observation.urlResult);
+    const identity={...body,identitySha256:stable(body)};
+    require('../deep-analyzer').replayVerifiedReaderResourceIdentity(identity,loaded.source.sourceDetails.text);
+    return identity;
+}
+function scoringFailureArchive(loaded) {
+    return path.join(loaded.directory,'first-scoring-transport-failure.json');
+}
+function actualScoringPreflight(loaded,record,progress) {
+    if(!progress||!Object.hasOwn(progress,'scoringTransportRecovery')) {
+        check(!(progress?.attempts>1&&progress.failures?.[0]?.code==='PUBLICATION_EVIDENCE_REVIEW'
+            &&record.value.resources?.some(r=>r.type==='model'&&r.failureCode==='ECONNRESET')),
+            'missing scoring transport observation');
+        return record.value;
+    }
+    const pin=progress.scoringTransportRecovery;
+    const first=progress.failures?.[0],failure=read(scoringFailureArchive(loaded));
+    check(pin&&Number.isSafeInteger(progress.attempts)&&progress.attempts>=2&&progress.attempts<=3
+        &&loaded.revision?.mode==='scoring-and-reader'&&loaded.revision.maxAttempts===3
+        &&loaded.revision.readerReviewMaintenance?.window===null&&first?.code==='PUBLICATION_EVIDENCE_REVIEW'
+        &&failure.sha256===pin.failedAnalysisFileSha256&&record.sha256===loaded.revision.resourcePreflightFileSha256
+        &&failure.value.executionId===loaded.run.executionId&&failure.value.paperId===loaded.run.paperId
+        &&failure.value.status==='partial'&&failure.value.generation===3
+        &&same(failure.value.readerRevisionProgress,{attempts:1,failures:[first]})
+        &&same(failure.value.papers,[{...loaded.parent.analysis.papers[0],apiReaderResources:record.value}])
+        &&same(pin,{failedAnalysisFileSha256:failure.sha256,revisionSha256:loaded.revision.revisionSha256,
+            observation:pin.observation,observationSha256:stable(pin.observation)}),
+        'scoring transport recovery does not match the original attempt, parent or revision');
+    const file=read(path.join(loaded.directory,'scoring-resource-probes',stable(pin.observation)+'.json'));
+    check(file.bytes.equals(Buffer.from(JSON.stringify(pin.observation,null,2)+'\n')),
+        'scoring transport observation file changed');
+    return recoveredScoringIdentity(loaded,record.value,first,pin.observation);
+}
+async function reprobeUnissuedScoringResource(loaded) {
+    const stop=require('./analysis-stop-control');
+    const active=require('./conference-analysis-context').getConferenceAnalysisContext();
+    const permitted=transportEligible.get(loaded);
+    check(transportEligible.delete(loaded)&&permitted===loaded.analysisFileSha256
+        &&active?.executionId===loaded.run.executionId&&active.executionDir===loaded.directory
+        &&active.paperId===loaded.run.paperId&&active.readerPdfSourceHandle
+        &&unissuedScoringPreRequestCandidate(loaded)
+        &&loaded.analysis.readerRevisionProgress.failures[0].code==='PUBLICATION_EVIDENCE_REVIEW'
+        &&require('../analysis-engine').paperAnalysisLockHeld({id:loaded.run.paperId}),
+        'scoring transport reprobe requires the own child source and paper lock');
+    const progress=loaded.analysis.readerRevisionProgress,first=progress.failures[0];
+    const {expected}=scoringTransportTarget(loaded,loaded.resourcePreflight,first);
+    const probe=require('./public-resource-probe');
+    const urlResult=await probe.verifyApiReaderResourceUrl(expected.originalUrl);
+    const listing=same(urlResult,expected)
+        ?await probe.probeHuggingFaceResourceMetadata(expected.originalUrl):null;
+    const observation={probedAt:new Date().toISOString(),urlResult,listing};
+    const bytes=read(path.join(loaded.directory,'analysis.json'));
+    check(bytes.sha256===loaded.analysisFileSha256&&!stop.isAnalysisStopRequested(),
+        'failed child changed or stop requested during scoring reprobe');
+    // Preserve non-model probes separately, including unsuccessful ones.
+    exact(path.join(loaded.directory,'scoring-resource-probes',stable(observation)+'.json'),observation);
+    let identity;
+    try {identity=recoveredScoringIdentity(loaded,loaded.resourcePreflight,first,observation);}
+    catch(error) {
+        if(urlResult?.availability==='temporarily_unreachable'||listing?.ok===false)
+            throw Object.assign(new Error('会议评分前的同址模型或文件仍未核验成功，保留原失败及重探记录'),{
+                code:'CONFERENCE_SCORING_MODEL_REPROBE_UNCONFIRMED',category:'paper',scope:'paper',retryable:false});
+        throw error;
+    }
+    const proof=inspectUnissuedScoringPreRequestRecovery(loaded);
+    transportEligible.delete(loaded);
+    check(proof?.analysisFileSha256===bytes.sha256,'scoring recheck requires unchanged zero-request proof');
+    adapter().writeBytesAtomic(scoringFailureArchive(loaded),bytes.bytes);
+    check(read(scoringFailureArchive(loaded)).sha256===bytes.sha256,'scoring transport failure archive changed');
+    return {identity,pin:{failedAnalysisFileSha256:bytes.sha256,revisionSha256:loaded.revision.revisionSha256,
+        observation,observationSha256:stable(observation)}};
 }
 function readHistoricalPreRequestUsageTemporary(file,since) {
     check(/^\.[a-f0-9-]{36}\.tmp$/u.test(path.basename(file))&&UUID.test(path.basename(file).slice(1,-4)),
@@ -1980,10 +2108,17 @@ function inspectUnissuedScoringPreRequestRecovery(loaded) {
         &&same(active.sourceDetails,loaded.source.sourceDetails),
         'pre-request scoring recovery requires actual own-child PDF/source scope');
     require('./conference-source-context').readerPdfSourceForContext(active.readerPdfSourceHandle);
+    const transport=first.code==='PUBLICATION_EVIDENCE_REVIEW';
+    if(transport) {
+        check(loaded.analysis.generation===3&&same(loaded.analysis.papers,
+            [{...loaded.parent.analysis.papers[0],apiReaderResources:loaded.resourcePreflight}]),
+            'transport recovery requires the untouched failed child');
+        scoringTransportTarget(loaded,loaded.resourcePreflight,first);
+    }
     check(same(Object.keys(progress).sort(),['attempts','failures'])
-        &&same(first,{category:'run',code:'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY',
+        &&(transport||same(first,{category:'run',code:'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY',
             message:'Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt',
-            systemic:true,retryable:false,at:first.at})
+            systemic:true,retryable:false,at:first.at}))
         &&Number.isFinite(Date.parse(first.at))&&Number.isFinite(Date.parse(loaded.run.createdAt))
         &&Date.parse(first.at)>=Date.parse(loaded.run.createdAt),
         'pre-request scoring recovery requires the sole actual original pre-I/O failure');
@@ -2076,6 +2211,7 @@ function inspectUnissuedScoringPreRequestRecovery(loaded) {
             &&typeof value.stage==='string'&&value.stage!=='unknown'
             &&['request_started','request','disposition'].includes(value.kind),
             'pre-request scoring usage identity is unknown or changed');
+        if(transport)check(false,'model activity already exists for the scoring transport failure');
         check(value.stage!=='scoringAudit',
             'pre-request scoring recovery cannot reopen any actual scoring request or disposition');
         targetRows.push({file,sha256:record.sha256});
@@ -2102,6 +2238,7 @@ function inspectUnissuedScoringPreRequestRecovery(loaded) {
     for(const row of targetRows)check(read(row.file).sha256===row.sha256,'pre-request scoring usage changed at final fence');
     assertCurrentBatch(batch);
     assertHistoricalTemporaries(collectUsageEntries(usageDirectory).tmpFiles);
+    if(transport)transportEligible.set(loaded,loaded.analysisFileSha256);
     // Selection only. The adapter repeats this under its actual paper lock;
     // the normal scoring path consumes the next original outer attempt.
     return {...codec.recordHeader('conference-unissued-scoring-pre-request-readmission','conference-unissued-scoring-pre-request-readmission'),
@@ -2117,6 +2254,9 @@ async function readmitUnissuedScoringPreRequestChild(batch,member,actual,shared,
     if(selected.window!==null)return false;
     check(selected.executionId===actual.child.run.executionId&&member.paperId===actual.child.run.paperId,
         'pre-request scoring selection changed actual ordinary child');
+    // A transport failure is only queued here. The adapter performs the full
+    // lock, source and ledger checks before any re-probe and before dispatch.
+    if(actual.child.analysis.readerRevisionProgress.failures[0].code==='PUBLICATION_EVIDENCE_REVIEW')return true;
     const stop=require('./analysis-stop-control');
     return stop.withModelRequestsForbidden(()=>deps.engine.withPaperAnalysisLock({id:member.paperId},()=>{
         const original=shared.retainedSources?.get(member.parentExecutionId),loaded=actual.child;
@@ -2136,10 +2276,13 @@ function readVerifiedUnissuedScoringResources(handle,options) {
     const {loaded,batch,member}=bound.scientificReplay;
     const admitted=readScoringAdmission(batch,member,loaded.parent,loaded);
     const record=read(path.join(loaded.directory,'reader-resource-preflight.json'));
-    check(record.sha256===admitted.receipt.preflight.sha256&&same(record.value,options.paper.apiReaderResources),
+    const progress=loaded.analysis?.readerRevisionProgress?.failures?.[0]?.code==='PUBLICATION_EVIDENCE_REVIEW'
+        ? read(path.join(loaded.directory,'analysis.json')).value.readerRevisionProgress : null;
+    const identity=actualScoringPreflight(loaded,record,progress);
+    check(record.sha256===admitted.receipt.preflight.sha256&&same(identity,options.paper.apiReaderResources),
         'normal scoring input must retain its first fixed resource preflight');
-    require('../deep-analyzer').replayVerifiedReaderResourceIdentity(record.value,options.sourceText);
-    return structuredClone(record.value);
+    require('../deep-analyzer').replayVerifiedReaderResourceIdentity(identity,options.sourceText);
+    return structuredClone(identity);
 }
 function assertActualUnissuedScoringCheckpoint(loaded,paper) {
     check(loaded.readerReview?.unissuedScoringRecovery,'new scoring requires actual unissued issuance receipt');
@@ -2148,7 +2291,8 @@ function assertActualUnissuedScoringCheckpoint(loaded,paper) {
     const preflight=read(path.join(loaded.directory,'reader-resource-preflight.json'));
     check(preflight.sha256===loaded.revision.resourcePreflightFileSha256
         &&preflight.sha256===loaded.readerReview.unissuedScoringRecovery.newPreflightFileSha256
-        &&same(preflight.value,paper.apiReaderResources),'new scoring changed its fixed original resource preflight');
+        &&same(actualScoringPreflight(loaded,preflight,current.analysis.readerRevisionProgress),paper.apiReaderResources),
+        'new scoring changed its fixed original resource preflight');
     const expected={revisionSha256:loaded.revision.revisionSha256,sourceSha256:paper.sourceSha256,
         resourceIdentitySha256:paper.apiReaderResources?.identitySha256,
         analysisSha256:sha(paper.analysis),scoringStageSha256:stable(stage)};
@@ -3186,5 +3330,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};
