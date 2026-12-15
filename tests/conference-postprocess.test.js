@@ -840,6 +840,25 @@ test('多层标签统计分别计算每一级的直接使用篇数和包含下�
     assert.equal(lines.some(line => line.startsWith('#### 应用')), false);
 });
 
+test('同一标签兼作主任务和其他任务时，直接计数旁列出主任务数，保留原计数和子树去重', () => {
+    const registry = tagCatalogApi.loadTagCatalog(TAG_CATALOG_PATH);
+    const hierarchy = api.aggregateHierarchy(registry, [
+        ['task.asr', 'method.transformer'],
+        ['task.asr', 'task.av-asr', 'method.transformer'],
+        ['task.lip-reading']]);
+    const original = structuredClone(hierarchy);
+    const labels = Object.fromEntries(registry.facets.map(facet => [facet.id, facet.id]));
+    const primary = new Map([['task.asr', 1], ['task.av-asr', 1], ['task.lip-reading', 1]]);
+    for (const unit of ['篇', '条']) {
+        const rows = api.hierarchyLines(hierarchy, labels, unit, primary);
+        assert.equal(rows.filter(line => line.includes('以此为主任务')).length, 1);
+        assert.ok(rows.includes(`- [#语音识别](${api.conceptHref('task.asr')}) — 直接 2 ${unit}（其中 1 ${unit}以此为主任务） · 含子树 3 ${unit}`));
+    }
+    assert.deepEqual(hierarchy, original);
+    assert.throws(() => api.hierarchyLines(hierarchy, labels, '篇', new Map([['task.asr', 3]])),
+        /主任务计数与直接标签计数不符/);
+});
+
 test('汇总页展示逐级展开的标签，并把标签层级写进清单', t => {
     const tagged = tag => validAnalysisText().replaceAll('#语音识别', tag);
     const f = fixture(t, [
@@ -893,6 +912,7 @@ test('汇总页展示逐级展开的标签，并把标签层级写进清单', t 
     assert.equal(result.manifest.registrySha256, registry.registrySha256);
     // 排版：热门方向表之后、评分排行榜之前，分面分节 + 缩进层级 + 可点开链接。
     const markdown = result.manifest.markdown;
+    assert.match(markdown, /焦点方向和热门方向只统计主任务。多级标签统计还计入其他任务标签/);
     assert.ok(markdown.indexOf('### 🏷️ 热门方向') < markdown.indexOf('### 🏷️ 多级标签统计'));
     assert.ok(markdown.indexOf('### 🏷️ 多级标签统计') < markdown.indexOf('## 📊 论文评分排行榜'));
     const section = markdown.split('### 🏷️ 多级标签统计')[1].split('## 📊 论文评分排行榜')[0];

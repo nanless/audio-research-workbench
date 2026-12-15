@@ -711,6 +711,23 @@ function buildFormulaEvidenceRecord(source) {
     return { ...body, evidenceSha256: stableHash(body) };
 }
 
+// 仅识别跨行拆词且有列错位的续行，或夹在两段行名间的无名数值行。
+// 本处只选择需要回放的整表。列归属、各段原文和数字由 Python 对照原 PDF 线框逐格证明。
+function needsPdfRowReplay(matrix) {
+    if (!Array.isArray(matrix) || matrix.length < 4 || !Array.isArray(matrix[0]) || matrix[0].length < 3
+        || matrix.some(row => !Array.isArray(row) || row.length !== matrix[0].length
+            || row.some(cell => typeof cell !== 'string'))) return false;
+    const onlyLabel = row => row?.[0] && row.slice(1).every(cell => !cell);
+    return matrix.some((row, i) => {
+        if (i === 0 || i + 1 === matrix.length) return false;
+        const next = matrix[i + 1];
+        return (onlyLabel(next) && /^[a-z]{2}/u.test(next[0])
+                && row.slice(1).some(cell => /[a-z]{2}-$/iu.test(cell)))
+            || (onlyLabel(matrix[i - 1]) && onlyLabel(next) && /^\([^)]+\)$/u.test(next[0])
+                && !row[0] && row.slice(1).every(cell => /^\d+\.\d+$/u.test(cell)));
+    });
+}
+
 function collapsedPdfHeaderInput(loaded) {
     if (!loaded.readerPdfSourceHandle || stableHash(loaded.run.capabilities) !== stableHash(PDF_VISUAL_TABLES)) return null;
     const paper = loaded.analysis.papers[0];
@@ -718,12 +735,17 @@ function collapsedPdfHeaderInput(loaded) {
     const hasCollapsedTeX = text => typeof text === 'string'
         && (text.match(/\\text\s*\{/gu) || []).length >= 2 && (text.match(/[↑↓]/gu) || []).length >= 2;
     const tables = (paper.apiReaderPlan?.tableBindings || []).flatMap(binding => {
-        if (binding?.sourceType !== 'artifact_table' || !binding.cellBindings?.some(cell =>
-            cell.renderedRow === 0 && hasCollapsedTeX(cell.renderedText))) return [];
+        if (binding?.sourceType !== 'artifact_table') return [];
         const source = artifacts.tables.find(table => table.ordinal === binding.sourceTableOrdinal
             && table.sourceDomSha256 === binding.sourceTableDomSha256);
         const header = source?.matrix?.[0];
-        if (!Array.isArray(header) || !header.slice(1).includes('') || !header.some(hasCollapsedTeX)) return [];
+        if (/^TABLE [IVXLCDM]+ /u.test(source?.caption) && needsPdfRowReplay(source.matrix)
+            && binding.cellBindings?.length === source.matrix.length * header.length) {
+            return [{ tableIndex: binding.tableIndex, sourceTableOrdinal: source.ordinal,
+                sourceTableDomSha256: source.sourceDomSha256, caption: source.caption, wrappedRows: true }];
+        }
+        if (!Array.isArray(header) || !header.slice(1).includes('') || !header.some(hasCollapsedTeX)
+            || !binding.cellBindings?.some(cell => cell.renderedRow === 0 && hasCollapsedTeX(cell.renderedText))) return [];
         return [{ tableIndex: binding.tableIndex, sourceTableOrdinal: source.ordinal,
             sourceTableDomSha256: source.sourceDomSha256, caption: source.caption }];
     });
@@ -1369,7 +1391,7 @@ function conceptHref(id) {
     return `${base}/papers/?concept=${encodeURIComponent(id)}`;
 }
 
-function hierarchyLines(hierarchy, facetDisplayLabels, countUnit = '篇') {
+function hierarchyLines(hierarchy, facetDisplayLabels, countUnit = '篇', primaryById = new Map()) {
     if (!facetDisplayLabels || typeof facetDisplayLabels !== 'object' || Array.isArray(facetDisplayLabels)
         || hierarchy.facets.some(facet => typeof facetDisplayLabels[facet.id] !== 'string'
             || !facetDisplayLabels[facet.id].trim())) {
@@ -1382,8 +1404,14 @@ function hierarchyLines(hierarchy, facetDisplayLabels, countUnit = '篇') {
     const used = hierarchy.facets.filter(facet => facet.nodes.length);
     const walk = nodes => {
         for (const node of nodes) {
+            const primary = primaryById.get(node.id);
+            if (primary !== undefined && (!Number.isSafeInteger(primary) || primary < 1 || primary > node.directCount)) {
+                fail(`主任务计数与直接标签计数不符：${node.id}`);
+            }
+            const detail = primary !== undefined && primary < node.directCount
+                ? `（其中 ${primary} ${countUnit}以此为主任务）` : '';
             lines.push(`${'  '.repeat(node.level)}- [#${md(node.label)}](${conceptHref(node.id)})`
-                + ` — 直接 ${node.directCount} ${countUnit} · 含子树 ${node.subtreeCount} ${countUnit}`);
+                + ` — 直接 ${node.directCount} ${countUnit}${detail} · 含子树 ${node.subtreeCount} ${countUnit}`);
             walk(node.children);
         }
     };
@@ -1752,7 +1780,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
         hasRepeatedPdf
             ? `已完成 ${members.length} 条官方会议记录的分析与单篇解读${independentPaperCount === null ? '' : `，涉及 ${independentPaperCount} 篇独立论文`}。本页提供 ${linkCount} 个单篇解读链接。`
             : `本汇总收录已核验计划中全部 ${members.length} 篇已完成分析、标签分配和单篇页面生成的论文。`, '',
-        '🏷️ 标签说明：本期标签来自新版词表；热门方向只统计主任务。', '',
+        '🏷️ 本期标签来自新版词表。焦点方向和热门方向只统计主任务。多级标签统计还计入其他任务标签，因此同一方向的直接计数可能更高。', '',
         '## ⚡ 会议概览', '', hasRepeatedPdf
             ? `${independentPaperCount === null ? '' : '独立论文数按封存的官方 PDF 去重。'}同一篇论文可以对应多条会议记录。以下评分、方向、标签和资源统计以会议记录为单位。`
             : `计划入选的 ${members.length} 篇论文已完成深度分析、读者文章和单篇页面生成。`, '',
@@ -1780,7 +1808,8 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     }
     // 热门方向表之后给出同一 registry 的多级下钻统计；排版保持与现有表格
     // 一致的中文克制风格（分面小节 + 缩进层级列表 + 概念子树筛选链接）。
-    lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels, countUnit));
+    const primaryById = new Map(directions.map(([label, count]) => [taskConceptByLabel.get(label).id, count]));
+    lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels, countUnit, primaryById));
     lines.push('', hasRepeatedPdf ? '## 📊 论文评分排行榜（按会议记录）' : '## 📊 论文评分排行榜', '',
         '| 排名 | 论文 | 中文导览 | 总分 | 分档 | 文档类型 | 主任务 | 资源 |',
         '|---|---|---|---:|---|---|---|---|');

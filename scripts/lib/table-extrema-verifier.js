@@ -198,6 +198,8 @@ const PAIRWISE_LOWER_OP_SRC = '(?:均低于|全部低于|略低于|明显低于|
 const PAIRWISE_OP_RE = new RegExp(`(?<![不未并非无])(${PAIRWISE_HIGHER_OP_SRC}|${PAIRWISE_LOWER_OP_SRC})`, 'gu');
 const PAIRWISE_NEGATED_PREFIX_RE = /(?:并非|不是|并不|不再|未|并未|没有|无|不(?!但|仅|只)|难以|未能|无法|是否|能否|若|如果)\s*$/u;
 const PAIRWISE_DELTA_AFTER_OP_RE = /^\s*(?:了|约|近|大约|多达|至少|超过|不足|不到)\s*[+-]?\d/u;
+// “低于 s 为 1.5 的 5.376”中，参数限定实验条件，右值跟在“的”后面。
+const RHS_CONDITION_PREFIX_RE = /^\s*[A-Za-z][A-Za-z0-9_]{0,15}\s*(?:=|为|等于)\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?=的\s*[+-]?(?:\d|\.\d))/u;
 const PAIRWISE_DELTA_UNIT_AFTER_NUM_RE = /^\s*(?:个百分点|pp(?![A-Za-z])|倍|x(?![A-Za-z])|×|次|个|项|类|组|层|步|轮|帧|小时|分钟|h(?![A-Za-z])|min(?![A-Za-z]))/iu;
 const NUM_TOKEN_SRC = '[+-]?(?:\\d+(?:,\\d{3})*(?:\\.\\d+)?|\\.\\d+)(?:\\s*(?:%|dB|ms|secs?|s|k?M?G?Hz|k?M?bps|[KMG]i?B)(?![A-Za-z0-9_]))?';
 const TUPLE_BODY_SRC = `${NUM_TOKEN_SRC}(?:\\s*(?:\\/|、|，|,|与|和)\\s*${NUM_TOKEN_SRC})+`;
@@ -274,7 +276,9 @@ function findPairwiseComparisonIssues(text, context = {}) {
             // never when a new metric/value clause intervened between the two operators!).
             const hasPrevOp = opIdxInSent > 0 && lastOpEnd >= 0;
             const prevOpInSameOrPrevClause = hasPrevOp && (lastOpEnd >= prevClauseStart);
-            const isChainedOp = prevOpInSameOrPrevClause && (
+            // “，另一项为 0.229 亦低于…”已给出新的左值，不沿用上一次比较的主语。
+            const hasNewClauseValue = lastClauseSepIdx >= lastOpEnd && /\d/u.test(immediateBefore);
+            const isChainedOp = prevOpInSameOrPrevClause && !hasNewClauseValue && (
                 CHAINED_CONNECTOR_BEFORE_OP_RE.test(immediateBefore)
                 || PURE_CONNECTOR_CLAUSE_RE.test(immediateBefore)
             );
@@ -355,10 +359,13 @@ function findPairwiseComparisonIssues(text, context = {}) {
             let rightNum = null;
 
             const matchSafeRightScalar = () => {
+                // 原句用于识别条件，取值仍用已排除数量、图号等非比较数字的等长文本。
+                const prefix = RHS_CONDITION_PREFIX_RE.exec(sentence.slice(opEnd));
+                const scalarTail = prefix ? ' '.repeat(prefix[0].length) + afterOp.slice(prefix[0].length) : afterOp;
                 const rm = new RegExp(
                     `^([^，,。；;\\n\\d]{0,36}?(?:的|为|是|=|得分|结果|数值|表现|水平|指标|[（(])\\s*)(${NUM_TOKEN_SRC})(?![A-Za-z0-9_.])`,
                     'iu'
-                ).exec(afterOp);
+                ).exec(scalarTail);
                 if (!rm) return null;
                 const gapText = rm[1];
                 if (RIGHT_GAP_FORBIDDEN_RE.test(gapText)) return null;

@@ -5,6 +5,8 @@ if __name__ == '__main__':
     require_external_runtime('conference_pdf_table_header_display.py')
     raise SystemExit('此模块只供会议页面渲染器导入。')
 
+from contextlib import redirect_stdout
+import sys
 import hashlib
 import re
 
@@ -151,12 +153,95 @@ def projected_header(pdf_bytes, table, source_caption):
         return _reconstruct(doc[page_index], caption, table)
 
 
+
+def _merge_grid_lines(matrix, grid):
+    '''每个 PDF 单元格内的行片段须与原矩阵一一对应，顺序不变。'''
+    width = len(matrix[0])
+    _require(len(grid) < len(matrix) and all(len(row) == width for row in [*matrix, *grid]),
+             '原表行列数不支持合并')
+    cursor = 0
+    result = []
+    for logical in grid:
+        parts = [(cell or '').splitlines() for cell in logical]
+        expected = sum(map(len, parts))
+        _require(expected > 0, '原 PDF 含空行')
+        consumed = [0] * width
+        while sum(consumed) < expected:
+            _require(cursor < len(matrix), '原表缺少续行')
+            row = matrix[cursor]
+            cursor += 1
+            fragments = [(i, text) for i, text in enumerate(row) if text]
+            _require(fragments, '原表含未解释的空行')
+            for i, text in fragments:
+                # 单独落入首列的片段只允许接续同一行已出现过的唯一非首列。
+                if len(fragments) == 1 and i == 0:
+                    targets = [j for j, lines in enumerate(parts) if (not j or consumed[j])
+                               and lines[consumed[j]:consumed[j] + 1] == [text]]
+                    _require(len(targets) == 1, '错列续行没有唯一归属')
+                    i = targets[0]
+                _require(parts[i][consumed[i]:consumed[i] + 1] == [text],
+                         'PDF 单元格与原始片段、数字或单位不一致')
+                consumed[i] += 1
+        _require(consumed == list(map(len, parts)), 'PDF 单元格片段未完整覆盖')
+        result.append([re.sub(r'(?<=[A-Za-z])-\n(?=[a-z])', '', cell or '').replace('\n', ' ')
+                       for cell in logical])
+    _require(cursor == len(matrix), '原表存在未覆盖的数据行')
+    return result
+
+
+def _wrapped_pdf_rows(raw, caption, table, binding):
+    matrix = [table['header'], *table['rows']]
+    width = len(matrix[0])
+    cells = binding.get('cellBindings') or []
+    _require(len(cells) == len(matrix) * width and all(len(row) == width for row in matrix),
+             '原表不完整')
+    for position, cell in enumerate(cells):
+        row, col = divmod(position, width)
+        _require(cell['renderedRow'] == cell['sourceRow'] == row
+                 and cell['renderedColumn'] == cell['sourceColumn'] == col
+                 and cell['renderedText'] == cell['sourceText'] == matrix[row][col],
+                 '原始单元格坐标、顺序或内容不一致')
+    _require(re.match(r'^TABLE [IVXLCDM]+ ', caption), '未识别的表题')
+    with fitz.open(stream=raw, filetype='pdf') as doc:
+        _require(len(doc) <= 256, '原 PDF 超过核验页数限制')
+        hits = [(p.number, b) for p in doc for b in p.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT)
+                if normalize_quote(b[4]) == normalize_quote(caption)]
+        _require(len(hits) == 1, '原表标题未唯一定位')
+        number, box = hits[0]
+        page = doc[number]
+        # PyMuPDF 首次调用 find_tables 时可能向 stdout 打印提示，不能污染 JSON 通道。
+        with redirect_stdout(sys.stderr):
+            finder = page.find_tables(vertical_strategy='lines_strict', horizontal_strategy='lines_strict')
+        candidates = [t for t in finder.tables
+                      if 0 <= t.bbox[1] - box[3] <= 20 and t.bbox[0] < cx(box) < t.bbox[2]]
+        _require(len(candidates) == 1, '表题下方没有唯一线框')
+        target = candidates[0]
+        _require(target.col_count == width and target.row_count >= 2, 'PDF 线框行列数不符')
+        header = target.rows[0].cells
+        _require(all(header), 'PDF 表头列边界不完整')
+        for row in target.rows:
+            if all(cell is None for cell in row.cells[1:]):
+                _require(row.cells[0] and row.cells[0][::2] == target.bbox[::2], '分组行未横跨全表')
+            else:
+                _require(all(cell and cell[::2] == head[::2] for cell, head in zip(row.cells, header)),
+                         '数据行列边界与表头不一致')
+        grid = target.extract()
+        for physical, cells in zip(target.rows, grid, strict=True):
+            for rect, text in zip(physical.cells, cells, strict=True):
+                if rect is not None:
+                    words = page.get_text('words', clip=fitz.Rect(rect), flags=fitz.TEXTFLAGS_TEXT)
+                    _require(''.join(w[4] for w in words) == ''.join((text or '').split()),
+                             '线框中的文字与提取结果不一致')
+        return _merge_grid_lines(matrix, grid)
+
+
 def project_article_headers(article, plan, raw, records, extract_tables):
     """Change a header only after the normal Reader validation and PDF replay."""
     tables = extract_tables(article)
     lines = article.split('\n')
     bindings = plan.get('tableBindings', [])
     seen = set()
+    replacements = []
     for record in records:
         index = record['tableIndex']
         _require(type(index) is int and 1 <= index <= min(len(tables), len(bindings)) and index not in seen,
@@ -169,8 +254,16 @@ def project_article_headers(article, plan, raw, records, extract_tables):
                  and binding['sourceTableDomSha256'] == record['sourceTableDomSha256']
                  and binding['renderedTableSha256'] == hashlib.sha256(rendered.encode()).hexdigest(),
                  '原表绑定、序号或付费稿表格已变化')
+        if record.get('wrappedRows') is True:
+            rows = _wrapped_pdf_rows(raw, record['caption'], table, binding)
+            formatted = ['| ' + ' | '.join(row) + ' |' for row in rows]
+            formatted.insert(1, lines[table['start_line'] + 1])
+            replacements.append((table['start_line'], table['end_line'] + 1, formatted))
+            continue
         headers = projected_header(raw, table, record['caption'])
         line = lines[table['start_line']]
         indent = line[:len(line) - len(line.lstrip(' \t'))]
         lines[table['start_line']] = indent + '| ' + ' | '.join(headers) + ' |'
+    for start, end, replacement in sorted(replacements, reverse=True):
+        lines[start:end] = replacement
     return '\n'.join(lines)

@@ -230,6 +230,23 @@ test('W2-1: verifyApiReaderResourceUrl retries transient failures with backoff, 
 // W2-3: table-extrema-verifier.js
 // ═══════════════════════════════════════════════════════
 
+test('比较同一指标在不同参数下的结果时，匹配指标值并在新分句中更新主语', () => {
+    const line = 'VQ 上 s 为 2.0 的 3.354 略高于 s 为 1.5 的 3.332，'
+        + 'AQ 上 s 为 2.0 的 5.353 略低于 s 为 1.5 的 5.376，'
+        + 'JavisScore 上 s 为 2.0 的 0.229 亦低于 s 为 1.5 的 0.232。';
+    const pairs = text => tableExtrema.findPairwiseComparisonIssues(text)
+        .map(issue => [issue.claimedLeft, issue.claimedRight]);
+    assert.deepEqual(pairs(line), []);
+    assert.deepEqual(pairs(line.replace('略高于', '略低于')), [['3.354', '3.332']]);
+    assert.deepEqual(pairs(line.replace('略低于', '略高于')), [['5.353', '5.376']]);
+    assert.deepEqual(pairs(line.replace('亦低于', '亦高于')), [['0.229', '0.232']]);
+    assert.deepEqual(pairs('延迟 120 ms 低于 k=4 的 0.085 s。'), [['120 ms', '0.085 s']]);
+    assert.deepEqual(pairs('延迟 85 ms 低于 k=4 的 0.12 s。'), []);
+    assert.deepEqual(pairs('结果 3.2 低于 s 为 1.5。'), [['3.2', '1.5']]);
+    assert.deepEqual(pairs('结果 3.2 低于 s 为 1.5 的 2 个模型。'), []);
+    assert.deepEqual(pairs('结果 3.2 低于 s 为 1.5 的 4.5，也低于基线的 3.1。'), [['3.2', '3.1']]);
+});
+
 test('W2-3: pairwise scalar & parallel-vector comparator catches EMNLP 665 60.0 < 60.7 with zero FP on deltas', () => {
     // Positive 1: EMNLP 665 scalar contradiction (60.0 < 60.7 written as 略高于)
     const emnlp665 = tableExtrema.findPairwiseComparisonIssues(
