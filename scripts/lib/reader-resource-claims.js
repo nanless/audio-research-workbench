@@ -1405,6 +1405,39 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         if (type === 'code' && bounded(/(?:代码仓库|仓库链接|代码链接)(?:在本次(?:证据|核验)中)?未被确认为(?:当前)?可用/gu)) return true;
         if (type === 'dataset' && (bounded(/数据集中单性别可用数据的最大时长/gu)
             || bounded(/(?:部分)?标为公开的数据集实际上通过所给链接无法获取或只部分发布/gu))) return true;
+        // 采样/划分语境下「各数据集中可用的最小每类切分数」「跨所有折与数据集观察到的每类最小可用切分数」等
+        // 仅描述数据内部可供抽样的条目数量或子集规模，并非声称数据集本身对外开源或可下载；
+        // 仅在命中词为裸「可用」且局部子句不含发布/开源/下载等第一方开放措辞时豁免该闭合数量短语。
+        if (type === 'dataset' && value.slice(matchIndex, matchEnd) === '可用') {
+            const countQualifier = '(?:观察到的|观测到的|统计到的|可比的|实际|有效|单性别|单类|每类|各类|每折|各折|所有折|全部折|训练折|验证折|测试折|最小|最少|最大|最多|总|剩余|全部|所有)';
+            const quantityQualifier = '(?:实际|有效|单性别|单类|每类|各类|最小|最少|最大|最多|总|剩余)';
+            const countNoun = '(?:(?:切分|样本|片段|音频|语音|录音|话语|条|段|例|说话人|小时|分钟)(?:数|量|数量|集合|子集|时长|长度|规模)?|数据(?:的?(?:最大|最小|总)?(?:数|量|数量|集合|子集|时长|长度|规模)))';
+            const datasetAvailableCountRe = new RegExp(
+                `(?:数据集|语料库)(?:(?:中|内|里|上|观察到的|观测到的|统计到的|可比的)?(?:${countQualifier}的?){0,4}可用(?:(?:的)?(?:${countQualifier}的?){0,3}${countNoun}|(?:数|量|数量)))`,
+                'gu'
+            );
+            const hasInternalAnchorRe = /(?:数据集|语料库)(?:中|内|里|上|观察到的|观测到的|统计到的|可比的)/u;
+            const hasQuantityQualifierRe = new RegExp(quantityQualifier, 'u');
+            const hasQuantityCueRe = /(?:实际|有效|单性别|单类|每类|各类|最小|最少|最大|最多|总|剩余|(?:切分|样本|片段|音频|语音|录音|话语|说话人|数据)(?:的?(?:最大|最小|总)?)?(?:数|量|数量|集合|子集|时长|长度|规模)$|(?:小时|分钟|条|段|例)$)/u;
+            const bareAvailableCountRequiresQualifierRe = /可用(?:数|量|数量)$/u;
+            const releaseWordingRe = /(?:开源|公开|开放|发布|下载|可获取|可访问|上传|托管|免费|对外|现已|已经|当前可用|目前可用|链接|地址|仓库|网址|(?:本文|本论文|本研究|本工作|作者(?:团队)?|论文作者|项目团队|我们)[^。！？!?；;，,]{0,12}(?:提供|给出|放出|推出|公布|自建|新建))/u;
+            for (const span of value.matchAll(datasetAvailableCountRe)) {
+                if (!contains(span) || !safe(span) || !hasQuantityCueRe.test(span[0])) continue;
+                if ((!hasInternalAnchorRe.test(span[0]) || bareAvailableCountRequiresQualifierRe.test(span[0]))
+                    && !hasQuantityQualifierRe.test(span[0])) continue;
+                const clauseStart = Math.max(
+                    value.lastIndexOf('，', span.index),
+                    value.lastIndexOf(',', span.index),
+                    value.lastIndexOf('：', span.index)
+                ) + 1;
+                const nextCnComma = value.indexOf('，', span.index + span[0].length);
+                const nextEnComma = value.indexOf(',', span.index + span[0].length);
+                const clauseEnd = [nextCnComma, nextEnComma].filter(i => i >= 0)
+                    .reduce((min, i) => Math.min(min, i), value.length);
+                if (releaseWordingRe.test(value.slice(clauseStart, clauseEnd))) continue;
+                return true;
+            }
+        }
         const property = '(?:代码(?:开源|公开|可得|可跑|可运行)|开源代码|包可下载|(?:模型)?权重(?:可下载|下载)|(?:端到端)?系统可(?:一键)?运行|演示可听|开源|可运行)';
         const properties = property + '(?:(?:、|与|和)' + property + '){1,3}';
         for (const span of value.matchAll(new RegExp('(?:因此)?(?:应|需|要)把('

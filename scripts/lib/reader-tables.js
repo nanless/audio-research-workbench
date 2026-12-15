@@ -429,6 +429,39 @@ function isClockTimestamp(text, compact, doubled) {
     return false;
 }
 
+function isPipeDelimitedIntegerTuple(text, compact, doubled) {
+    // 整个单元格完全复写（如 `(18\|1\|1)(18\|1\|1)` 或 `20(18\|1\|1)20(18\|1\|1)`）直接拒绝。
+    if (/^(.{4,})\1$/.test(compact)) return false;
+    const prefixPipe = /^(\\?\|)(\d+)$/.exec(doubled[1]);
+    const suffixPipe = /^(\d+)(\\?\|)$/.exec(doubled[1]);
+    if (!prefixPipe && !suffixPipe) return false;
+    const sep = prefixPipe ? prefixPipe[1] : suffixPipe[2];
+    const escSep = sep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // 仅放行括号内管道分隔的非负整数元组（如 `(18\|1\|1)`、`(14\|4\|1)`、`(18|12|12)`），
+    // 要求分隔符一致且至少 3 项整数；保留对未加括号小数列表（如 `6.7 \| 6.7 \| 6.7`）、
+    // 截断管道或相邻复写整组元组的拦截。
+    const tupleRe = new RegExp(`(?:\\(|（)(\\d+(?:${escSep}\\d+){2,})(?:\\)|）)`, 'g');
+    const doubledStart = doubled.index;
+    const doubledEnd = doubled.index + doubled[0].length;
+    for (const match of compact.matchAll(tupleRe)) {
+        const tupleStart = match.index;
+        const tupleEnd = match.index + match[0].length;
+        const innerStart = tupleStart + 1;
+        const innerEnd = tupleEnd - 1;
+        if (doubledStart < innerStart || doubledEnd > innerEnd) continue;
+        if (prefixPipe && doubledStart <= innerStart) continue;
+        if (suffixPipe && doubledEnd >= innerEnd) continue;
+        if (compact.slice(tupleEnd).startsWith(match[0])) return false;
+        const spacedCompact = String(text || '').trim().replace(/\s*(\\?\|)\s*/g, '$1');
+        const escTuple = match[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`${escTuple}[\\s,，;；/]*${escTuple}`).test(spacedCompact)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 function isVerifiedRepeatedResolutionAxis(text, compact, context, duplicate) {
     if (!context.verifiedSourceCell || !Array.isArray(context.sourceTexts) || !context.sourceTexts.includes(text)
         || !/\bresolution\b/i.test(context.header?.[context.columnIndex] || '')) return false;
@@ -482,6 +515,7 @@ function findReaderTablePasteDuplication(cell, context = {}) {
         if (isMultiplicativeDimensionChain(text, compact, doubled)) continue;
         if (isArrowProgressionChain(text, compact, doubled)) continue;
         if (isClockTimestamp(text, compact, doubled)) continue;
+        if (isPipeDelimitedIntegerTuple(text, compact, doubled)) continue;
         if (isVerifiedRepeatedResolutionAxis(text, compact, context, doubled)) continue;
         // 原文分别报告速度，以及体裁和真人吉他音色共享的跳过率。
         // 三个值在表格中按操作顺序各显示一次，不是粘贴重复。

@@ -550,3 +550,36 @@ test('2026-11-24 真实稿“未披露/公开状态未披露/尚无可验证/未
         '代码与权重公开状态已确认可用。'
     ]) assert.ok(issues(text).length > 0, text);
 });
+
+test('数据集内部抽样可用条目数（如各数据集中可用的最小每类切分数）不误判为数据集公开声明，真实发布声明仍严格拦截', () => {
+    const source = 'Few-shot adaptation uses the minimum number of available segments observed across all folds and datasets (49).';
+    const body = { contract: 'api-reader-resource-identity-v1', sourceTextSha256: sha(source), resources: [] };
+    const identity = { ...body, identitySha256: deep.stableFingerprint(body) };
+    const issues = text => deep.readerResourceClaimIssues({
+        sections: [{ kind: 'component', body: text }]
+    }, identity, source);
+    for (const text of [
+        '每类 49 个切分取自各折与各数据集中可用的最小每类切分数，保证各组适配条件一致。',
+        '第三，层选择按验证准确率逐对确定，小样本量固定为跨所有折与数据集观察到的每类最小可用切分数 49，保证各组适配数据量一致。',
+        '\\(k\\) 取 49 的原因是所有折与数据集中可用的每类最小片段数，以保证各组的小样本条件相同。',
+        '\\(k\\) 取全部折与数据集中每类最少可用片段数 49 以保证各实验相同。',
+        '\\(k\\) 取全部折与数据集中最小每类可用段数 49，以保证各实验条件相同。',
+        'k 样本适配取每类 49 个目标语言片段，为跨折与跨数据集可比的最小每类可用数，基础模型仍冻结。',
+        '合并集由源语言训练折扩展每类 49 个目标语言片段构成，取跨折与跨数据集最小每类可用数以保证可比。',
+        '各数据集可用的总样本量为 1200 条，各折保持均衡。'
+    ]) assert.deepEqual(issues(text), [], text);
+    for (const text of [
+        '本文数据集已可用。',
+        '该数据集公开可用。',
+        '可下载数据集。',
+        '本文数据集当前可用。',
+        '本文数据集可用样本。',
+        '本文数据集已可用切分数为 49。',
+        '各数据集中公开可用的最小每类切分数为 49。',
+        '各数据集中可下载的最小每类切分数为 49。',
+        '本文发布的数据集中可用的最小每类切分数为 49。',
+        '本文提供的数据集中可用的最小每类切分数为 49。',
+        '每类 49 个切分取自各折与各数据集中可用的最小每类切分数，且本文数据集现已公开可用。',
+        '“各数据集中可用的最小每类切分数为 49”这一说法是错误的，本文数据集已可用。'
+    ]) assert.ok(issues(text).length > 0, text);
+});
