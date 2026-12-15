@@ -2653,20 +2653,67 @@ function parseApiReaderArticleResultUnchecked(raw, options = {}) {
     if (workflowLeak) {
         throw new Error(`读者文章泄漏了流程或证据元话语：${workflowLeak[0]}`);
     }
-    if (options.compileCurrent === true && Array.isArray(value.tableBindings) && Array.isArray(options.structuredArtifacts?.tables)) {
+    if (options.compileCurrent === true) {
         const readerTables = require('./lib/reader-tables');
-        for (const binding of value.tableBindings) {
-            if (binding?.sourceType !== 'artifact_table' || !Number.isInteger(binding.sourceTableOrdinal)) continue;
-            const sourceTable = options.structuredArtifacts.tables.find(item => item.ordinal === binding.sourceTableOrdinal);
-            if (!sourceTable) continue;
-            const completeEligibility = readerTables.assessReaderCompleteTableEligibility(sourceTable);
-            const hasShiftedRow = Boolean(readerTables.findShiftedPdfTableRow(
-                sourceTable.matrix,
-                Array.isArray(sourceTable.headerRows) && sourceTable.headerRows.length ? sourceTable.headerRows : [0]
-            ));
-            const hasMojibakeCell = Boolean(readerTables.findPdfToUnicodeMojibakeCell(sourceTable.matrix));
-            if ((hasShiftedRow || hasMojibakeCell) && !completeEligibility.eligible) {
-                throw new Error(readerTables.readerSourceTableError(binding.tableIndex, sourceTable, completeEligibility));
+        const renderedTables = extractMarkdownTables(article);
+        if (Array.isArray(value.tableBindings) && Array.isArray(options.structuredArtifacts?.tables)) {
+            for (const [bindingIndex, binding] of value.tableBindings.entries()) {
+                if (binding?.sourceType !== 'artifact_table' || !Number.isInteger(binding.sourceTableOrdinal)) continue;
+                const sourceTable = options.structuredArtifacts.tables.find(item => item.ordinal === binding.sourceTableOrdinal);
+                if (!sourceTable) continue;
+                const completeEligibility = readerTables.assessReaderCompleteTableEligibility(sourceTable);
+                const effectiveHeaderRows = readerTables.effectiveReaderTableRows(sourceTable).headerRows;
+                const hasShiftedRow = Boolean(readerTables.findShiftedPdfTableRow(
+                    sourceTable.matrix,
+                    effectiveHeaderRows
+                ));
+                const hasMojibakeCell = Boolean(readerTables.findPdfToUnicodeMojibakeCell(sourceTable.matrix));
+                const wrappedSourceRow = readerTables.findWrappedHyphenatedPdfTableRow(sourceTable.matrix, [0]);
+                const renderedTable = renderedTables[binding.tableIndex - 1];
+                const renderedMatrix = renderedTable ? [renderedTable.header, ...renderedTable.rows] : null;
+                const hasWrappedHyphenRow = Boolean(
+                    (renderedMatrix && readerTables.findWrappedHyphenatedPdfTableRow(renderedMatrix, [0]))
+                    || (wrappedSourceRow && (!Array.isArray(binding.cellBindings)
+                        || binding.cellBindings.some(cell => cell?.sourceRow === wrappedSourceRow.row)))
+                );
+                if ((hasShiftedRow || hasMojibakeCell || hasWrappedHyphenRow) && !completeEligibility.eligible) {
+                    const error = readerTables.readerSourceTableError(binding.tableIndex, sourceTable, completeEligibility);
+                    const located = require('./lib/reader-draft-order').locateReaderDraftTables({ sections: normalizedSections })
+                        .find(node => !node.marker && node.tableIndex === binding.tableIndex);
+                    if (error.readerIssues?.[0]) {
+                        error.readerIssues[0] = { ...error.readerIssues[0], path: `/tableBindings/${bindingIndex}` };
+                        if (located && Number.isInteger(located.sectionIndex) && located.sectionIndex >= 0) {
+                            error.readerIssues.push({
+                                ...error.readerIssues[0],
+                                path: `/sections/${located.sectionIndex}/body`,
+                                bindingPath: `/tableBindings/${bindingIndex}`
+                            });
+                        }
+                    }
+                    throw error;
+                }
+            }
+        }
+        for (const [tablePos, renderedTable] of renderedTables.entries()) {
+            const renderedMatrix = [renderedTable.header, ...renderedTable.rows];
+            const wrappedRenderedRow = readerTables.findWrappedHyphenatedPdfTableRow(renderedMatrix, [0]);
+            if (wrappedRenderedRow) {
+                const tableIndex = tablePos + 1;
+                const located = require('./lib/reader-draft-order').locateReaderDraftTables({ sections: normalizedSections })
+                    .find(node => !node.marker && node.tableIndex === tableIndex);
+                const message = `读者文章第 ${tableIndex} 张 Markdown 表格存在 PDF 跨行断词残片`
+                    + `（row=${wrappedRenderedRow.row}, column=${wrappedRenderedRow.column}），不能把跨行断词拆成两行展示；`
+                    + '请合并为完整单行或改选其他干净原表。';
+                const error = new Error(message);
+                error.code = 'READER_TABLE_WRAPPED_HYPHEN_FRAGMENT';
+                if (located && Number.isInteger(located.sectionIndex) && located.sectionIndex >= 0) {
+                    error.readerIssues = [{
+                        code: 'reader_table_wrapped_hyphen_fragment',
+                        path: `/sections/${located.sectionIndex}/body`,
+                        message
+                    }];
+                }
+                throw error;
             }
         }
     }

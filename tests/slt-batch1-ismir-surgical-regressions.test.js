@@ -255,4 +255,184 @@ describe('SLT 2026 + Batch 1 + ISMIR 2026 surgical regressions', () => {
         assert.equal(tablesApi.assessReaderTableSelectionEligibility(cleanHyphenTable).eligible, true);
         assert.equal(tablesApi.assessReaderCompleteTableEligibility(cleanHyphenTable).eligible, true);
     });
+
+    it('ACM MM 2026 (acmmm2026-3836468): sealed PDF cross-row hyphenated table is blocked across eligibility, handwritten artifact_table, and source_quotes while clean tables pass', () => {
+        const acmmmTable2Matrix = [
+            ['Task', 'Model Prediction', 'Ground Truth', 'Result'],
+            ['', 'Case 1: Hey, delete my doctor appointment reminder for tomorrow morning at 8 AM!', '', ''],
+            ['SFC', 'delete_reminder(content = "doctor appointment", time = "2025-', 'delete_reminder(content = "doctor appointment", time = "2025-', '✓'],
+            ['', '03-20 08:00:00")', '03-20 08:00:00")', ''],
+            ['SLU', '"intent": "delete_reminder", "slots": { "content": "doctor appoint-', '"intent": "delete_reminder", "slots": { "content": "doctor appoint-', '✗'],
+            ['', 'ment" }', 'ment", "time": "2025-03-20 08:00:00" }', '']
+        ];
+        const wrappedTable2 = makeCompleteTable(acmmmTable2Matrix, [0], 2);
+        // Simulate real sealed source where headerRows may be numeric 1 (inferred top header)
+        wrappedTable2.headerRows = 1;
+        assert.deepEqual(tablesApi.findWrappedHyphenatedPdfTableRow(wrappedTable2.matrix, [0]), { row: 4, column: 1 });
+        assert.equal(tablesApi.assessReaderTableSelectionEligibility(wrappedTable2).eligible, false);
+        assert.ok(tablesApi.assessReaderTableSelectionEligibility(wrappedTable2).reasonCodes.includes('source_display_cleanup_required'));
+        assert.equal(tablesApi.assessReaderCompleteTableEligibility(wrappedTable2).eligible, false);
+        assert.ok(tablesApi.assessReaderCompleteTableEligibility(wrappedTable2).reasonCodes.includes('source_display_cleanup_required'));
+
+        // Orphan first-data-row PDF wrap fragment parity with markdown_hugo_gate.py
+        const orphanFirstRowTable = makeCompleteTable([
+            ['Method', 'Notes', 'Score'],
+            ['', 'ments', ''],
+            ['Model A', 'complete', '91.2']
+        ], [0], 3);
+        assert.deepEqual(tablesApi.findWrappedHyphenatedPdfTableRow(orphanFirstRowTable.matrix, [0]), { row: 1, column: 1 });
+        assert.equal(tablesApi.assessReaderTableSelectionEligibility(orphanFirstRowTable).eligible, false);
+        assert.equal(tablesApi.assessReaderCompleteTableEligibility(orphanFirstRowTable).eligible, false);
+
+        // Multi-row header [0, 1] whose row 1/2 split into hyphenated fragments must still fail completeTable eligibility
+        // because renderReaderCompleteTable renders row 0 as Markdown header and rows 1..N as data rows.
+        const multiHeaderWrapped = makeCompleteTable([
+            ['Task', 'Prediction', 'Result'],
+            ['SLU', 'doctor appoint-', '✗'],
+            ['', 'ment" }', '']
+        ], [0, 1], 4);
+        assert.equal(tablesApi.assessReaderCompleteTableEligibility(multiHeaderWrapped).eligible, false);
+        assert.ok(tablesApi.assessReaderCompleteTableEligibility(multiHeaderWrapped).reasonCodes.includes('source_display_cleanup_required'));
+
+        // Negative controls: numeric date wrap (2025- / 03-20), clean single-row JSON, and dense rows pass
+        const cleanJsonTable = makeCompleteTable([
+            ['Task', 'Model Prediction', 'Ground Truth', 'Result'],
+            ['SFC', 'delete_reminder(content = "doctor appointment", time = "2025-', 'delete_reminder(content = "doctor appointment", time = "2025-', '✓'],
+            ['', '03-20 08:00:00")', '03-20 08:00:00")', ''],
+            ['SLU', '"intent": "delete_reminder", "slots": { "content": "doctor appointment" }', '"intent": "delete_reminder", "slots": { "content": "doctor appointment", "time": "2025-03-20 08:00:00" }', '✗']
+        ], [0], 5);
+        assert.equal(tablesApi.findWrappedHyphenatedPdfTableRow(cleanJsonTable.matrix, [0]), null);
+        assert.equal(tablesApi.assessReaderTableSelectionEligibility(cleanJsonTable).eligible, true);
+        assert.equal(tablesApi.assessReaderCompleteTableEligibility(cleanJsonTable).eligible, true);
+
+        const denseNonContinuation = makeCompleteTable([
+            ['Task', 'Col A', 'Col B', 'Col C'],
+            ['Row 1', 'pre-', 'val1', 'ok'],
+            ['Row 2', 'fixed', 'val2', 'ok']
+        ], [0], 6);
+        assert.equal(tablesApi.findWrappedHyphenatedPdfTableRow(denseNonContinuation.matrix, [0]), null);
+        assert.equal(tablesApi.assessReaderCompleteTableEligibility(denseNonContinuation).eligible, true);
+
+        // End-to-end compileCurrent=true gate: handwritten artifact_table on wrapped Table 2 MUST NOT bypass
+        const codec = require('../scripts/lib/protocol-codec');
+        const sample = require('./reader-signed-draft-fixture').fixture({ noFigures: true });
+        const buildCurrentDraft = () => {
+            const draft = { ...codec.recordHeader('reader-draft', 'reader-draft'), ...structuredClone(sample.draft) };
+            delete draft.version;
+            const keepKinds = ['background', 'problem', 'method_overview', 'component', 'training',
+                'result', 'ablation', 'limitation', 'synthesis'];
+            draft.sections = draft.sections.filter(section => keepKinds.includes(section.kind));
+            for (const section of draft.sections) {
+                section.body = section.body.replace(/\[\[CONCEPT_BRIDGE_\d+\]\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+                section.body = section.body.split(/\n\n+/).filter(block => !block.startsWith('| 比较条件')).join('\n\n');
+            }
+            draft.conceptBridges = draft.conceptBridges.slice(0, 2)
+                .map((bridge, index) => ({ ...bridge, marker: `[[CONCEPT_BRIDGE_${index + 1}]]` }));
+            draft.sections.find(section => section.kind === 'method_overview').body
+                += '\n\n[[CONCEPT_BRIDGE_1]]\n\n[[CONCEPT_BRIDGE_2]]';
+            draft.tableBindings = draft.tableBindings.slice(0, 1);
+            const pad = '补充说明：这一节在核对时还要确认比较对象是否处于同一数据划分，指标是否按同一方向读取，'
+                + '失败案例是否覆盖训练、验证和部署三种场景；只有这些前提一致，后续差异才可以归因到方法本身，'
+                + '而不是口径或采样噪声。';
+            for (const section of draft.sections) section.body += '\n\n' + pad;
+            return draft;
+        };
+
+        const toMdTable = matrix => [
+            `| ${matrix[0].join(' | ')} |`,
+            `| ${matrix[0].map(() => '---').join(' | ')} |`,
+            ...matrix.slice(1).map(row => `| ${row.join(' | ')} |`)
+        ].join('\n');
+
+        const mdWrapped = toMdTable(acmmmTable2Matrix);
+        const handwrittenDraft = buildCurrentDraft();
+        const problemIdx = handwrittenDraft.sections.findIndex(s => s.kind === 'problem');
+        handwrittenDraft.sections[problemIdx].body += `\n\n${mdWrapped}`;
+        handwrittenDraft.tableBindings = [
+            {
+                tableIndex: 1,
+                sourceType: 'artifact_table',
+                sourceTableOrdinal: 2,
+                cellBindings: acmmmTable2Matrix.flatMap((row, r) => row.map((_cell, c) => ({
+                    renderedRow: r, renderedColumn: c, sourceRow: r, sourceColumn: c
+                }))),
+                sourceQuotes: []
+            },
+            { ...handwrittenDraft.tableBindings[0], tableIndex: 2 }
+        ];
+        const artifactsWithTable2 = {
+            ...structuredClone(sample.sourceDetails.structuredArtifacts),
+            tables: [
+                ...(sample.sourceDetails.structuredArtifacts?.tables || []),
+                wrappedTable2
+            ]
+        };
+        assert.throws(
+            () => deep.parseApiReaderArticleResult(JSON.stringify(handwrittenDraft), {
+                compileCurrent: true,
+                requiredProfile: 'integrated-article',
+                requireSourceBindings: true,
+                sourceText: sample.sourceDetails.text,
+                structuredArtifacts: artifactsWithTable2,
+                availableFigureOrdinals: [],
+                allowDeterministicQuoteRepair: true,
+                allowDeterministicUnsupportedClaimPruning: true
+            }),
+            err => {
+                assert.equal(err.code, 'READER_SOURCE_TABLE_UNRENDERABLE');
+                assert.match(err.message, /source_display_cleanup_required/);
+                assert.match(err.message, /sourceTableOrdinal=2/);
+                assert.ok(Array.isArray(err.readerIssues) && err.readerIssues.length === 2);
+                assert.equal(err.readerIssues[0].path, '/tableBindings/0');
+                assert.equal(err.readerIssues[1].path, `/sections/${problemIdx}/body`);
+                assert.equal(err.readerIssues[1].bindingPath, '/tableBindings/0');
+                return true;
+            }
+        );
+
+        // source_quotes fallback also MUST NOT sneak a broken cross-row hyphenated table past compileCurrent=true
+        const sourceQuotesWrappedDraft = buildCurrentDraft();
+        sourceQuotesWrappedDraft.sections[problemIdx].body += `\n\n${mdWrapped}`;
+        sourceQuotesWrappedDraft.tableBindings = [
+            {
+                tableIndex: 1,
+                sourceType: 'source_quotes',
+                sourceTableOrdinal: null,
+                cellBindings: [],
+                sourceQuotes: ['Case 1: Hey, delete my doctor appointment reminder for tomorrow morning at 8 AM!']
+            },
+            { ...sourceQuotesWrappedDraft.tableBindings[0], tableIndex: 2 }
+        ];
+        assert.throws(
+            () => deep.parseApiReaderArticleResult(JSON.stringify(sourceQuotesWrappedDraft), {
+                compileCurrent: true,
+                requiredProfile: 'integrated-article',
+                requireSourceBindings: true,
+                sourceText: sample.sourceDetails.text + '\nCase 1: Hey, delete my doctor appointment reminder for tomorrow morning at 8 AM!',
+                structuredArtifacts: sample.sourceDetails.structuredArtifacts,
+                availableFigureOrdinals: [],
+                allowDeterministicQuoteRepair: true,
+                allowDeterministicUnsupportedClaimPruning: true
+            }),
+            err => {
+                assert.equal(err.code, 'READER_TABLE_WRAPPED_HYPHEN_FRAGMENT');
+                assert.equal(err.readerIssues?.[0]?.path, `/sections/${problemIdx}/body`);
+                return true;
+            }
+        );
+
+        // Negative control: clean draft with clean tables still passes compileCurrent=true
+        const cleanDraft = buildCurrentDraft();
+        const parsedClean = deep.parseApiReaderArticleResult(JSON.stringify(cleanDraft), {
+            compileCurrent: true,
+            requiredProfile: 'integrated-article',
+            requireSourceBindings: true,
+            sourceText: sample.sourceDetails.text,
+            structuredArtifacts: sample.sourceDetails.structuredArtifacts,
+            availableFigureOrdinals: [],
+            allowDeterministicQuoteRepair: true,
+            allowDeterministicUnsupportedClaimPruning: true
+        });
+        assert.ok(parsedClean.article.length > 0);
+    });
 });

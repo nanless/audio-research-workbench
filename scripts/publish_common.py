@@ -6163,18 +6163,37 @@ _TECHNICAL_NOTATION_ASTERISK = re.compile(
 )
 
 
+# 严格窄列 Humdrum 音乐表示脊柱（exclusive interpretation）专用词元，
+# 避开 text/pitch/midi/harm/deg 等常见英文或音频词，避免掩盖真实未闭合加粗。
+HUMDRUM_SPINE_TOKENS = (
+    'kern',
+    'ekern',
+    'bekern',
+    'cdata',
+    'dynam',
+    'recip',
+    'mens',
+    'silbe',
+    'solfa',
+    'mxhm',
+)
+_HUMDRUM_SPINE_ALT = '|'.join(HUMDRUM_SPINE_TOKENS)
+_LITERAL_HUMDRUM_SPINE_RE = re.compile(
+    rf'(?<![A-Za-z0-9_\\*])\*\*(?P<token>{_HUMDRUM_SPINE_ALT})(?![A-Za-z0-9_*])'
+)
+
+
 def escape_technical_notation_asterisks(text):
     """转义 ``H1*`` 这类紧凑技术记号里的字面星号。
 
     声学记号把星号当作名称的一部分（例如 ``H1*-H2*``），不是 Markdown 强调。
-    同时转义独立的 Humdrum 格式名 ``**kern``；代码、公式和真实加粗保持原样。
+    同时转义独立的 Humdrum 脊柱格式名（如 ``**kern``、``**cdata``）；代码、公式和真实加粗保持原样。
     只转义以星号结尾的字母/数字记号，既保留作者写的强调，也避免 CommonMark
     把这个记号与周围的粗体标记配成一对。YAML frontmatter 保持字节不变，
     因为双引号 YAML 标量里的反斜杠会改变含义。这个操作是幂等的。
     """
     opening, frontmatter, sep, closing, body = _split_starting_frontmatter(text)
     prefix = opening + frontmatter + sep + closing
-    literal_kern = re.compile(r'(?<![A-Za-z0-9_\\*])\*\*kern(?![A-Za-z0-9_*])')
     code_math_url_protected = markdown_inline_code_ranges(body)
     code_math_url_protected.extend((match.start(), match.end()) for match in re.finditer(
         r'(?<!\\)\\\([\s\S]*?\\\)|(?<!\\)\\\[[\s\S]*?\\\]|https?://[^\s<>]+', body))
@@ -6183,9 +6202,11 @@ def escape_technical_notation_asterisks(text):
     # content edges, permitting a soft line break and nested single emphasis.
     # Never cross a blank paragraph or an intervening double-star delimiter;
     # whitespace before a later independent opener cannot close this pair,
-    # and a closing ** must not be the opener of another bare Humdrum **kern token.
+    # and a closing ** must not be the opener of another bare Humdrum spine token.
     protected.extend((match.start(), match.end()) for match in re.finditer(
-        r'(?<![\\*])\*\*(?=\S)(?:(?!\r?\n[ \t]*\r?\n)[^*]|\*(?!\*))+?(?<=\S)\*\*(?!\*|kern(?![A-Za-z0-9_*]))', body))
+        rf'(?<![\\*])\*\*(?=\S)(?:(?!\r?\n[ \t]*\r?\n)[^*]|\*(?!\*))+?(?<=\S)\*\*(?!\*|(?:{_HUMDRUM_SPINE_ALT})(?![A-Za-z0-9_*]))',
+        body,
+    ))
     # A terminal nested single-emphasis span closes with one star immediately
     # before the outer strong pair. Recognize this exact three-star run only;
     # neither segment can skip another star delimiter or a blank paragraph.
@@ -6210,10 +6231,10 @@ def escape_technical_notation_asterisks(text):
             continue
         if fence is None:
             edits = []
-            for match in literal_kern.finditer(line):
+            for match in _LITERAL_HUMDRUM_SPINE_RE.finditer(line):
                 pos = offset + match.start()
                 if not any(start <= pos < end for start, end in protected):
-                    edits.append((match.start(), match.end(), r'\*\*kern'))
+                    edits.append((match.start(), match.end(), rf"\*\*{match.group('token')}"))
             for match in _TECHNICAL_NOTATION_ASTERISK.finditer(line):
                 pos = offset + match.start()
                 if not any(start <= pos < end for start, end in code_math_url_protected):

@@ -278,6 +278,123 @@ class PublicationLiteralDisplayTest(unittest.TestCase):
         raw_md_issues = math_and_emphasis_issues('输出为 **kern 序列。', 'raw.md', rendered_html=False)
         self.assertTrue(any('未配对' in item for item in raw_md_issues), raw_md_issues)
 
+    def test_humdrum_cdata_and_narrow_spine_tokens_escaped_and_exempted_while_generic_words_stay_strict(self):
+        from markdown_hugo_gate import validate_hugo_rendered_html_gate, validate_markdown_format_gate
+        from publish_common import sanitize_markdown_for_publish
+
+        # 正例（acmmm2026-3835653）：同段出现 **kern 与 **cdata（含已转义 **kern 配未转义 **cdata，
+        # 以及两个裸脊柱名紧邻标点出现时均不得互配为假粗体），且完全幂等。
+        raw_both = '第三步合并旋律与和弦事件并按时间切片生成 **kern 与 **cdata 双列，另附 **recip、**dynam 与 **mxhm。'
+        raw_mixed = r'第三步合并旋律与和弦事件并按时间切片生成 \*\*kern 与 **cdata 双列，无新事件列以点号占位。'
+        raw_punct = '同步生成 **kern、**cdata 与 **ekern 双脊柱输出。'
+        for raw, expected_tokens in (
+            (raw_both, ('kern', 'cdata', 'recip', 'dynam', 'mxhm')),
+            (raw_mixed, ('kern', 'cdata')),
+            (raw_punct, ('kern', 'cdata', 'ekern')),
+        ):
+            with self.subTest(raw=raw[:28]):
+                once = sanitize_markdown_for_publish(raw)
+                twice = sanitize_markdown_for_publish(once)
+                self.assertEqual(once, twice)
+                for tok in expected_tokens:
+                    self.assertNotIn(f'**{tok}', once)
+                    self.assertIn(rf'\*\*{tok}', once)
+                self.assertEqual(
+                    validate_markdown_format_gate('cdata-test.md', {'title': 't', 'date': '2026-12-15'}, once),
+                    [],
+                )
+
+        # 正例：纯文本段落经 mask_source_bound_literal_asterisks 逐段绑定豁免
+        escaped_p = r'第三步合并旋律与和弦事件并按时间切片生成 \*\*kern 与 \*\*cdata 双列。'
+        rendered_p = '<p>第三步合并旋律与和弦事件并按时间切片生成 **kern 与 **cdata 双列。</p>'
+        self.assertNotIn('**', mask_source_bound_literal_asterisks(rendered_p, {'body': escaped_p}))
+
+        # 正例：富 HTML（<strong>/<code>/<li>/<th>/<td>/img alt）渲染后的 **cdata 与 **kern 均通过 Hugo HTML 门禁
+        rich_html = (
+            '<p><strong>核心思路：</strong>经四步转换生成 **kern 与 **cdata 双列，'
+            '以 <code>.</code> 占位。</p>'
+            '<p><img alt="原论文 Figure 2：Joint **kern and **cdata representation" '
+            'src="https://example.test/fig-2.png" /></p>'
+            '<ul><li><strong>训练数据</strong>：输出 **kern 与 **cdata 脊柱。</li></ul>'
+            '<table><thead><tr><th>Spine</th><th>**kern SER</th><th>**cdata SER</th></tr></thead>'
+            '<tbody><tr><td>Word</td><td>38.62</td><td>22.28</td></tr></tbody></table>'
+        )
+        source_md = (
+            '**核心思路：** 经四步转换生成 \\*\\*kern 与 \\*\\*cdata 双列，以 `.` 占位。\n\n'
+            '![原论文 Figure 2：Joint \\*\\*kern and \\*\\*cdata representation](https://example.test/fig-2.png)\n\n'
+            '- **训练数据**：输出 \\*\\*kern 与 \\*\\*cdata 脊柱。\n\n'
+            '| Spine | \\*\\*kern SER | \\*\\*cdata SER |\n'
+            '| --- | --- | --- |\n'
+            '| Word | 38.62 | 22.28 |\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='pd-cdata-gate-') as tmp:
+            out_dir = Path(tmp)
+            page_dir = out_dir / 'posts' / 'cdata-rich-html'
+            page_dir.mkdir(parents=True)
+            (page_dir / 'index.html').write_text(
+                f'<html><head><title>Cdata Rich HTML</title></head>'
+                f'<body><div class="post-content">{rich_html}</div></body></html>',
+                encoding='utf-8',
+            )
+            artifact = {
+                'path': '/tmp/cdata-rich-html.md',
+                'frontmatter': {
+                    'title': 'Cdata Rich HTML',
+                    'date': '2026-12-15',
+                    'paper_digest_api_reader_contract': 'beginner-researcher-v3',
+                },
+                'body': source_md,
+            }
+            self.assertEqual(validate_hugo_rendered_html_gate(out_dir, [artifact]), [])
+
+            # 反例：常见英文/音频词（**text/**pitch/**midi/**harm/**foo）与畸形 **cdata 均须严格拦截
+            for bad_label, bad_snippet in (
+                ('generic-text', '<p>未闭合 **text 段落</p>'),
+                ('generic-pitch', '<p>未闭合 **pitch 曲线</p>'),
+                ('generic-midi', '<p>未闭合 **midi 音符</p>'),
+                ('generic-harm', '<p>未闭合 **harm 词</p>'),
+                ('stray-foo', '<p>残留 **foo 标记</p>'),
+                ('unrendered-cdata-bold', '<p>未渲染的 **cdata** 粗体</p>'),
+                ('triple-star-cdata', '<p>异常 ***cdata 标记</p>'),
+                ('cdata-prefix-word', '<p>未闭合 **cdatax 词</p>'),
+                ('glued-prefix-cdata', '<p>粘连 a**cdata 词</p>'),
+            ):
+                with self.subTest(bad_label=bad_label):
+                    (page_dir / 'index.html').write_text(
+                        f'<html><head><title>Cdata Rich HTML</title></head>'
+                        f'<body><div class="post-content">{rich_html}{bad_snippet}</div></body></html>',
+                        encoding='utf-8',
+                    )
+                    issues = validate_hugo_rendered_html_gate(out_dir, [artifact])
+                    self.assertTrue(
+                        any('残留 Markdown 加粗标记' in item or '未配对' in item for item in issues),
+                        (bad_label, issues),
+                    )
+
+        # 反例：真实加粗、代码、公式、URL、YAML frontmatter 与非白名单词元在 sanitizer 中保持原样
+        for unchanged in (
+            '这是 **cdata** 说明。',
+            '这是 **cdata 格式**。',
+            '`**cdata`',
+            '```text\n**cdata\n```',
+            r'\(**cdata\)',
+            'https://example.test/**cdata',
+            '---\nname: "**cdata"\n---\n',
+            'a**cdata',
+            '**cdatax',
+            '***cdata',
+            '这是未闭合 **text 示例。',
+            '这是未闭合 **pitch 示例。',
+            '这是未闭合 **midi 示例。',
+            '这是未闭合 **foo 示例。',
+        ):
+            with self.subTest(unchanged=unchanged):
+                self.assertEqual(escape_technical_notation_asterisks(unchanged), unchanged)
+
+        # 反例：Markdown 原文（rendered_html=False）中未转义的裸 **cdata 仍必须被门禁拦截
+        raw_cdata_issues = math_and_emphasis_issues('生成 **cdata 双列。', 'raw.md', rendered_html=False)
+        self.assertTrue(any('未配对' in item for item in raw_cdata_issues), raw_cdata_issues)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from publish_common import (
+    HUMDRUM_SPINE_TOKENS,
     MANUAL_DEPTH_FACT_COVERAGE_CONTRACT,
     PublishDataValidationError,
     publish_table_currency_spans,
@@ -1236,8 +1237,13 @@ def _mask_literal_markdown_image_alt_brackets(text):
     return ''.join(chars)
 
 
-_RENDERED_LITERAL_HUMDRUM_KERN_RE = re.compile(
-    r'(?<![A-Za-z0-9_*])\*\*kern(?![A-Za-z0-9_*])'
+_HUMDRUM_SPINE_ALT = '|'.join(HUMDRUM_SPINE_TOKENS)
+_RENDERED_LITERAL_HUMDRUM_SPINE_RE = re.compile(
+    rf'(?<![A-Za-z0-9_*])\*\*(?P<token>{_HUMDRUM_SPINE_ALT})(?![A-Za-z0-9_*])'
+)
+_RENDERED_LITERAL_HUMDRUM_KERN_RE = _RENDERED_LITERAL_HUMDRUM_SPINE_RE
+_ESCAPED_LITERAL_HUMDRUM_SPINE_RE = re.compile(
+    rf'(?<![A-Za-z0-9_*])\\\*\\\*(?P<token>{_HUMDRUM_SPINE_ALT})(?![A-Za-z0-9_*])'
 )
 
 
@@ -1292,10 +1298,11 @@ def math_and_emphasis_issues(text, label, *, rendered_html=False, reject_math_fa
             r'\1',
             bold_clean,
         )
-        # Humdrum 乐谱格式名 **kern 在 Markdown 层已转义为 \*\*kern，Hugo/Goldmark
-        # 会按字面渲染为 **kern（可出现在含 <strong>/<code>/公式的段落、<li>、表头/单元格或图注 alt 中）。
-        # 仅在 rendered_html=True 时豁免独立字面 **kern，**kern**/***kern/**kernel/**foo 仍严格拦截。
-        bold_clean = _RENDERED_LITERAL_HUMDRUM_KERN_RE.sub('  kern', bold_clean)
+        # Humdrum 乐谱脊柱格式名（如 **kern、**cdata）在 Markdown 层已转义为 \*\*kern / \*\*cdata，
+        # Hugo/Goldmark 会按字面渲染为 **kern / **cdata（可出现在含 <strong>/<code>/公式的段落、<li>、
+        # 表头/单元格或图注 alt 中）。仅在 rendered_html=True 时豁免窄列独立字面脊柱名，
+        # **kern**/***kern/**kernel/**cdata**/**foo/**text 等仍严格拦截。
+        bold_clean = _RENDERED_LITERAL_HUMDRUM_SPINE_RE.sub(r'  \g<token>', bold_clean)
     else:
         # 闭合数学定界符内的 ** / ***（如 \(** p \le 0.01\)、\(*** p \lt 0.001\)）是数学星号，
         # 不是 Markdown 加粗标记；未闭合数学定界符不在此遮罩，仍同时触发定界符与加粗校验。
@@ -2153,13 +2160,13 @@ def mask_source_bound_literal_asterisks(rendered, artifact):
     source = str(artifact.get('body') or '')
     protected = mask_protected_markdown_table_regions(source, protect_quotes=False)
     expected = {}
-    kern = r'\*\*kern'
     for paragraph in re.split(r'\n[ \t]*\n', protected):
         paragraph = paragraph.strip()
-        if kern not in paragraph or '\n' in paragraph or paragraph.startswith(('#', '>', '|')):
+        if (not _ESCAPED_LITERAL_HUMDRUM_SPINE_RE.search(paragraph)
+                or '\n' in paragraph or paragraph.startswith(('#', '>', '|'))):
             continue
-        plain = paragraph.replace(kern, '**kern')
-        remainder = paragraph.replace(kern, '')
+        plain = _ESCAPED_LITERAL_HUMDRUM_SPINE_RE.sub(r'**\g<token>', paragraph)
+        remainder = _ESCAPED_LITERAL_HUMDRUM_SPINE_RE.sub('', paragraph)
         if re.search(r'[*_`<>\\\[\]]', remainder):
             continue
         key = ('p', html.unescape(plain))
@@ -2555,8 +2562,8 @@ def validate_hugo_rendered_html_gate(output_dir, source_artifacts):
             gate_html, rendered_label, rendered_html=True,
             reject_math_fallback=reject_math_fallback,
         ))
-        residual_bold_html = _RENDERED_LITERAL_HUMDRUM_KERN_RE.sub(
-            '  kern',
+        residual_bold_html = _RENDERED_LITERAL_HUMDRUM_SPINE_RE.sub(
+            r'  \g<token>',
             mask_closed_code_for_format_gate(gate_html, rendered_html=True),
         )
         if '**' in residual_bold_html:

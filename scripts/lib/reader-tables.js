@@ -798,8 +798,9 @@ function findPdfToUnicodeMojibakeCell(matrix) {
     return null;
 }
 
-// PDF 表格抽取时，单元格内英文词被连字符断行拆分到相邻两行（且下一行大多为空格续行，
-// 如 `Contextual use case or situa-` / `tional role of the music`）会被后续 Markdown 门禁拒绝；
+// PDF 表格抽取时，首行数据仅剩孤立续行碎片（如 `["", "ments", ""]`）或单元格内英文词被连字符
+// 断行拆分到相邻两行（且下一行大多为空格续行，如 `Contextual use case or situa-` / `tional role of the music`
+// 或 `"content": "doctor appoint-` / `ment" }`）会被后续 Markdown 门禁拒绝；
 // 在选表资格阶段提前标记 source_display_cleanup_required，避免原样复制断词残片。
 function findWrappedHyphenatedPdfTableRow(matrix, headerRows = [0]) {
     if (!Array.isArray(matrix) || matrix.length < 2) return null;
@@ -807,6 +808,17 @@ function findWrappedHyphenatedPdfTableRow(matrix, headerRows = [0]) {
     const dataRows = [];
     for (let row = 0; row < matrix.length; row += 1) {
         if (!headerSet.has(row)) dataRows.push({ row, cells: matrix[row] });
+    }
+    if (dataRows.length > 0) {
+        const firstRow = dataRows[0].cells;
+        if (Array.isArray(firstRow) && firstRow.length >= 3 && !String(firstRow[0] || '').trim()) {
+            const nonEmptyFirst = firstRow
+                .map((cell, col) => ({ col, text: String(cell || '').trim() }))
+                .filter(item => item.text);
+            if (nonEmptyFirst.length === 1 && /^[a-z]{2,15}[.,;:]?$/.test(nonEmptyFirst[0].text)) {
+                return { row: dataRows[0].row, column: nonEmptyFirst[0].col };
+            }
+        }
     }
     for (let pos = 0; pos < dataRows.length - 1; pos += 1) {
         const cur = dataRows[pos].cells;
@@ -973,7 +985,7 @@ function assessReaderCompleteTableEligibility(table) {
             if (shiftedCompleteRow) add('source_display_cleanup_required', shiftedCompleteRow);
             const mojibakeCompleteCell = findPdfToUnicodeMojibakeCell(surfaces);
             if (mojibakeCompleteCell) add('source_display_cleanup_required', mojibakeCompleteCell);
-            const wrappedHyphenCompleteRow = findWrappedHyphenatedPdfTableRow(surfaces, effectiveReaderTableRows(table).headerRows);
+            const wrappedHyphenCompleteRow = findWrappedHyphenatedPdfTableRow(surfaces, [0]);
             if (wrappedHyphenCompleteRow) add('source_display_cleanup_required', wrappedHyphenCompleteRow);
         }
     }
