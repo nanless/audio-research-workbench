@@ -749,7 +749,11 @@ function collapsedPdfHeaderInput(loaded) {
         return [{ tableIndex: binding.tableIndex, sourceTableOrdinal: source.ordinal,
             sourceTableDomSha256: source.sourceDomSha256, caption: source.caption }];
     });
-    if (!tables.length) return null;
+    // 旧封存图题中可能已记录附录号，但 label 是回退的 DOM 序号。
+    // 仅传入已核验原 PDF，由渲染器独立核对原图题、页码和原图身份。
+    const appendix = (paper.apiReaderFigures || []).some(f =>
+        f.label === 'Figure ' + f.ordinal && /^Figure [A-Z]\.?\d+: .+$/u.test(f.caption));
+    if (!tables.length && !appendix) return null;
     const source = require('./conference-source-context').readerPdfSourceForContext(loaded.readerPdfSourceHandle);
     const snapshot = loaded.source.sourceSnapshotBinding;
     const pdfSha256 = snapshot.sourceBinding.pdfSha256;

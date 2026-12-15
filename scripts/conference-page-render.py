@@ -270,12 +270,69 @@ def validate_reader_source_records(paper, manifest, stage, capabilities):
     return plan, article, authors['authors'], resources['resources']
 
 
+_APPENDIX_FIGURE = re.compile(r'^Figure ([A-Z]\.?\d+): (.+)$')
+
+
+def _appendix_figures(paper):
+    return [f for f in paper.get('apiReaderFigures') or []
+            if _APPENDIX_FIGURE.fullmatch(f.get('caption') or '')
+            and f.get('label') == f"Figure {f.get('ordinal')}"]
+
+
+def _appendix_display(article, figures, pdf, source_text, paper_id):
+    """只校正已绑定的单图替代文本和紧邻图注。保留论文图序号和段落中的引文。"""
+    import fitz
+
+    def need(ok, reason):
+        if not ok:
+            raise ValueError(f'会议附录图号无法由原 PDF 唯一核验：{reason}')
+
+    def compact(text):
+        # 原图注抽取可能合并换行断词，公式中的空格也会随 PDF 阅读顺序变化。
+        return re.sub(r'\s+', '', re.sub(r'(?<=[A-Za-z])-\n(?=[a-z])', '', text))
+
+    lines = article.split('\n')
+    sealed = compact(source_text)
+    with fitz.open(stream=pdf, filetype='pdf') as doc:
+        need(len(doc) <= 256, '原 PDF 超出页数限制')
+        captions = [(page.number + 1, compact(b[4])) for page in doc
+                    for b in page.get_text('blocks', flags=fitz.TEXTFLAGS_TEXT) if b[4].startswith('Figure ')]
+    for f in figures:
+        ordinal, label, caption = f['ordinal'], f['label'], f['caption']
+        number, text = _APPENDIX_FIGURE.fullmatch(caption).groups()
+        matches = [(page, value) for page, value in captions if value.startswith(f'Figure{number}:')]
+        need(len(matches) == 1 and matches[0][1] == compact(caption)
+             and sealed.count(compact(caption)) == 1, '印刷号、完整图题或封存原文不唯一')
+        source_ref = f'pdf:figure:{number}:page:{matches[0][0]}'
+        asset = f.get('asset') or {}
+        need(isinstance(asset.get('base64'), str)
+             and hashlib.sha256(base64.b64decode(asset['base64'], validate=True)).hexdigest() == asset.get('sha256')
+             and stable_sha({'kind': 'pdf-figure', 'sourceRef': source_ref, 'caption': caption,
+                             'assetSha256': asset['sha256']}) == f.get('sourceDomSha256'),
+             '图题、页码或原像素与来源绑定不一致')
+        url = f"conference-pdf-figure://{quote(paper_id, safe='')}/{ordinal}"
+        suffix = f']({url})'
+        positions = [i for i, line in enumerate(lines) if line.endswith(suffix)]
+        need(f.get('url') == url and len(positions) == 1, '原始图片 URL 未唯一定位')
+        i = positions[0]
+        prefix = f'![原论文 {label}：Figure {number}: '
+        alt = lines[i][len(prefix):-len(suffix)]
+        leader = f"*论文图 {ordinal}：{f['chineseCaption']}（原论文 "
+        need(lines[i].startswith(prefix) and alt.removesuffix('…')
+             and text.startswith(alt.removesuffix('…'))
+             and lines[i + 1:i + 3] == ['', f'{leader}{label}）。*'],
+             '替代文本或相邻中文图注不是已绑定单图')
+        lines[i] = f'![原论文 Figure {number}：{alt}{suffix}'
+        lines[i + 2] = f'{leader}Figure {number}）。*'
+    return '\n'.join(lines)
+
+
 def authenticated_table_pdf(evidence, paper, assignment, stage, source_text):
     """Bind a display replay to the original source plan and the completed Reader."""
     if not isinstance(evidence, dict) \
             or set(evidence) != {'pdfBase64', 'pdfSha256', 'sourceSnapshotBinding', 'tables'} \
             or not isinstance(evidence.get('pdfBase64'), str) \
-            or not isinstance(evidence.get('tables'), list) or not evidence['tables']:
+            or not isinstance(evidence.get('tables'), list) or not (evidence['tables'] or _appendix_figures(paper)):
         raise ValueError('缺少原 PDF 表头核验资料')
     snapshot = evidence['sourceSnapshotBinding']
     if not protocols.has_valid_header(snapshot, 'conference-source-snapshot-binding') \
@@ -4916,12 +4973,17 @@ def merge_pdf_wrapped_table_hyphens(article):
 
 def _project_reader_display(article, plan, publisher, packet, capabilities, paper, assignment, stage):
     wrapped = []
+    appendix = _appendix_figures(paper) if capabilities == PDF_VISUAL_TABLES else []
+    if appendix and 'pdfTableHeaderInput' not in packet:
+        raise ValueError('会议附录图号缺少认证 PDF')
     if 'pdfTableHeaderInput' in packet:
         from conference_pdf_table_header_display import project_article_headers
         if capabilities != PDF_VISUAL_TABLES:
             raise ValueError('合并的 PDF 表头仅可按真实 PDF 表格来源重建。')
         evidence = packet['pdfTableHeaderInput']
         raw = authenticated_table_pdf(evidence, paper, assignment, stage, packet.get('sourceText'))
+        if appendix:
+            article = _appendix_display(article, appendix, raw, packet['sourceText'], paper['paper_id'])
         headers = [record for record in evidence['tables'] if record.get('wrappedRows') is not True]
         wrapped = [record for record in evidence['tables'] if record.get('wrappedRows') is True]
         if headers:
