@@ -1556,6 +1556,33 @@ function bindApiReaderSourceEvidence(article, declaredTableBindings, declaredFor
                 || !Array.isArray(binding.cellBindings) || binding.sourceQuotes?.length !== 0) {
                 throw new Error(`读者文章 tableBindings[${index}] 原始表绑定不完整`);
             }
+            // 与 Python blog_reader_binding_verifier.py 的 ambiguous_header(rendered['header']) 对齐：
+            // 无论经过首轮、局部修复、还是候选复验，只要渲染表头仍混入数据行或重复歧义指标，
+            // 都在解析阶段立即阻断并给出结构化 reader_source_table_unrenderable，防止穿透到渲染期失败。
+            const renderedHeaderProblem = options.allowAmbiguousArtifactHeader === true
+                ? '' : require('./reader-column-identity').headerIssue(rendered.header);
+            if (renderedHeaderProblem) {
+                const tablesApi = require('./reader-tables');
+                const eligibility = tablesApi.assessReaderCompleteTableEligibility(sourceTable);
+                const alternatives = (structuredArtifacts.tables || []).filter(candidate => Number.isInteger(candidate?.ordinal)
+                    && candidate.ordinal >= 1 && candidate.ordinal !== binding.sourceTableOrdinal
+                    && tablesApi.assessReaderTableSelectionEligibility(candidate).eligible).map(candidate => candidate.ordinal);
+                const message = `tableBindings[${index}] ${renderedHeaderProblem}；sourceTableOrdinal=${binding.sourceTableOrdinal}`
+                    + `；其他可选择原表序号=${JSON.stringify(alternatives)}。`
+                    + '该原表表头本身存在数据行混入或歧义，不能使用 selection、completeTable 或 artifact_table 绑定，'
+                    + '请改选上述合格原表，或改为基于全文逐字引文的 source_quotes，或删除该坏表改用正文叙述。';
+                throw Object.assign(new Error(message), {
+                    code: 'READER_TABLE_COLUMN_IDENTITY_INVALID',
+                    readerIssues: [{
+                        code: tablesApi.READER_SOURCE_TABLE_ISSUE_CODE,
+                        path: `/tableBindings/${index}`,
+                        sourceTableOrdinal: binding.sourceTableOrdinal,
+                        reasonCodes: eligibility.reasonCodes.length ? eligibility.reasonCodes : ['header_identity_unavailable'],
+                        sourceTableEligibility: eligibility,
+                        message
+                    }]
+                });
+            }
             const pdfEvidence = require('./reader-table-pdf-evidence').evidence(sourceTable);
             const compiledPdfSelection = pdfEvidence && require('./reader-table-pdf-evidence')
                 .compiledSelectionDisplayMatches(sourceTable, binding, renderedRows, structuredArtifacts);

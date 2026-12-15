@@ -20,6 +20,9 @@ COMPLETE_DECLARATION = re.compile(r'(.+?)\s*(?:\(\s*(' + UNIT + r'|M|B)\s*\)|\[\
 COMPLETE_NUMBER = re.compile(r'[∼~]?[+−-]?\d+(?:\.\d+)?\Z')
 DELTA_TOKEN = re.compile(r'\([+−-]?\d+(?:\.\d+)?%?\)\Z')
 GENERALIZED_NUMBER = re.compile(r'[∼~]?[+−-]?\d+(?:\.\d+)?%?(?:±\d+(?:\.\d+)?%?)?\Z')
+EXTENDED_GENERALIZED_NUMBER = re.compile(
+    r'(?:[-–—]|[∼~]?[+−-]?\d+(?:\.\d+)?(?:[%*]|[KMB])?(?:±\d+(?:\.\d+)?%?)?)\Z'
+)
 GENERALIZED_ATTACHED_DELTA = re.compile(r'([∼~]?[+−-]?\d+(?:\.\d+)?%?(?:±\d+(?:\.\d+)?%?)?)(\([+−-]?\d+(?:\.\d+)?%?\))\Z')
 TABLE_NUMBER = r'(?:\d+|(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))'
 TABLE_CAPTION = re.compile(r'^\s*Table\s+' + TABLE_NUMBER + r'\s*[:.]', re.I)
@@ -69,20 +72,25 @@ def merge_split_parenthetical_tokens(words):
     return merged
 
 
-def generalized_numeric_row(words):
+def generalized_numeric_row(words, *, allow_extended_cells=False):
     """Read a numeric suffix supporting inline parenthetical relative deltas like 68.4 (+0.5%) or 68.4(+0.5%)."""
+    num_re = EXTENDED_GENERALIZED_NUMBER if allow_extended_cells else GENERALIZED_NUMBER
     tokens = merge_split_parenthetical_tokens(words)
     index, cells = len(tokens), []
     while index:
         word = tokens[index - 1]
         if DELTA_TOKEN.fullmatch(word[4]):
-            if index < 2 or not GENERALIZED_NUMBER.fullmatch(tokens[index - 2][4]):
+            if index < 2 or not num_re.fullmatch(tokens[index - 2][4]):
+                # In relaxed typography mode, an unsigned parenthesized integer (e.g. year "(2025)"
+                # in "Diffusion Buffer (2025)") ends the numeric suffix instead of aborting the row.
+                if allow_extended_cells and len(cells) >= 2 and not re.match(r'^\([+−-]|%\)$', word[4]):
+                    break
                 return None
             pair = tokens[index - 2:index]
             cells.insert(0, [min(w[0] for w in pair), min(w[1] for w in pair),
                              max(w[2] for w in pair), max(w[3] for w in pair), literal(pair)])
             index -= 2
-        elif GENERALIZED_ATTACHED_DELTA.fullmatch(word[4]) or GENERALIZED_NUMBER.fullmatch(word[4]):
+        elif GENERALIZED_ATTACHED_DELTA.fullmatch(word[4]) or num_re.fullmatch(word[4]):
             cells.insert(0, word)
             index -= 1
         else:
@@ -106,7 +114,7 @@ def extract_horizontal_rules(page):
     return rules
 
 
-def locate_table_rules(page, cap, rules, allow_bottom_caption=False):
+def locate_table_rules(page, cap, rules, allow_bottom_caption=False, rule_tolerance=.1):
     """Locate enclosing top/bottom/full rules below a top caption or above a bottom caption."""
     tops = [r for r in rules if 0 <= r[1] - cap[3] <= 40 and r[0] <= (cap[0] + cap[2]) / 2 <= r[2]]
     if tops:
@@ -114,7 +122,8 @@ def locate_table_rules(page, cap, rules, allow_bottom_caption=False):
         following = [b[1] for b in page.get_text('blocks') if NEXT_CAPTION.match(b[4])
                      and b[1] > cap[3] and max(b[0], top[0]) < min(b[2], top[2])]
         limit = min(following or [page.rect.height])
-        full_rules = sorted(set(r[1] for r in rules if abs(r[0] - top[0]) < .1 and abs(r[2] - top[2]) < .1
+        full_rules = sorted(set(r[1] for r in rules
+                                if abs(r[0] - top[0]) <= rule_tolerance and abs(r[2] - top[2]) <= rule_tolerance
                                 and top[1] <= r[1] < limit))
         need(len(full_rules) >= 3, 'complete_table_rules_missing')
         return top, full_rules[-1], full_rules, 'top'
@@ -128,7 +137,8 @@ def locate_table_rules(page, cap, rules, allow_bottom_caption=False):
                  and b[3] < cap[1] and max(b[0], bottom_rule[0]) < min(b[2], bottom_rule[2])]
     upper_limit = max(preceding or [0.0])
     candidate_rules = sorted(set(r[1] for r in rules
-                                 if abs(r[0] - bottom_rule[0]) < .1 and abs(r[2] - bottom_rule[2]) < .1
+                                 if abs(r[0] - bottom_rule[0]) <= rule_tolerance
+                                 and abs(r[2] - bottom_rule[2]) <= rule_tolerance
                                  and upper_limit <= r[1] <= bottom_rule[1]))
     # Walk upward from bottom_rule and stop at any blank inter-table gap (or prose block)
     # separating a preceding top-captioned table from this bottom-captioned table.
@@ -159,16 +169,22 @@ def locate_table_rules(page, cap, rules, allow_bottom_caption=False):
     return top, full_rules[-1], full_rules, 'bottom'
 
 
-def generalized_table_grid(page, caption, document):
+def generalized_table_grid(page, caption, document, *, relaxed_typography=False):
     """Generalized 2D PDF table grid supporting bottom captions, wrapped col-0 labels,
     inline/wrapped parenthetical relative deltas, and sub-group horizontal divider rows."""
     cap = caption[:4]
     rules = extract_horizontal_rules(page)
-    top, bottom, full_rules, caption_position = locate_table_rules(page, cap, rules, allow_bottom_caption=True)
+    rule_tol = 1.0 if relaxed_typography else .1
+    y_tol = 2.0 if relaxed_typography else 1.25
+    top, bottom, full_rules, caption_position = locate_table_rules(
+        page, cap, rules, allow_bottom_caption=True, rule_tolerance=rule_tol
+    )
     words = [list(w[:5]) for w in page.get_text('words', sort=False, flags=fitz.TEXTFLAGS_TEXT)
-             if top[0] < cx(w) < top[2] and top[1] < cy(w) < bottom]
-    lines = rows_of(words)
-    data = [(y, ws, generalized_numeric_row(ws)) for y, ws in lines if generalized_numeric_row(ws)]
+             if top[0] < cx(w) < top[2] and top[1] < cy(w) < bottom
+             and (not relaxed_typography or not w[4].isspace())]
+    lines = rows_of(words, y_tol=y_tol)
+    data = [(y, ws, generalized_numeric_row(ws, allow_extended_cells=relaxed_typography))
+            for y, ws in lines if generalized_numeric_row(ws, allow_extended_cells=relaxed_typography)]
     need(2 <= len(data) <= 64, 'complete_numeric_rows_missing')
     width = len(data[0][2][1])
     need(2 <= width <= 15 and all(len(r[2][1]) == width for r in data), 'data_columns_incomplete')
@@ -196,7 +212,7 @@ def generalized_table_grid(page, caption, document):
         for y, ws in lines:
             if y >= first_y:
                 continue
-            chars = [g for g in glyphs if abs((g['bbox'][1] + g['bbox'][3]) / 2 - y) <= 1.25]
+            chars = [g for g in glyphs if abs((g['bbox'][1] + g['bbox'][3]) / 2 - y) <= y_tol]
             cells = []
             for c in range(width):
                 group = [g for g in chars if bounds[c + 1] < (g['bbox'][0] + g['bbox'][2]) / 2 < bounds[c + 2]]
@@ -277,7 +293,7 @@ def generalized_table_grid(page, caption, document):
         return aligned
 
     body_lines = [(y, ws) for y, ws in lines if y > leaf_y + 2]
-    parsed_body = [(y, ws, generalized_numeric_row(ws)) for y, ws in body_lines]
+    parsed_body = [(y, ws, generalized_numeric_row(ws, allow_extended_cells=relaxed_typography)) for y, ws in body_lines]
     data_ys = [y for y, _, p in parsed_body if p is not None]
 
     # Classify each body line: data row, sub-group horizontal divider, or wrapped label/delta continuation.
@@ -492,10 +508,10 @@ def cy(word):
     return (word[1] + word[3]) / 2
 
 
-def rows_of(words):
+def rows_of(words, y_tol=1.25):
     rows = []
     for word in sorted(words, key=lambda w: (cy(w), w[0])):
-        matches = [r for r in rows if abs(r[0] - cy(word)) <= 1.25]
+        matches = [r for r in rows if abs(r[0] - cy(word)) <= y_tol]
         need(len(matches) <= 1, 'ambiguous_pdf_baseline')
         if matches:
             matches[0][1].append(word)
@@ -948,6 +964,10 @@ def map_view(grid, table, quotes, document):
         if label_columns:
             need(all(numeric(row[i]) == numeric(original['cells'][c['sourceColumn'] - 1]['text']) for i, c in all_columns),
                  'rendered_numeric_values_changed')
+        for c in columns:
+            if c['unit'] not in ('k', 'm', 'b'):
+                need(not re.search(r'[KMB]\Z', surface(original['cells'][c['sourceColumn']]['text'])),
+                     'unit_column_magnitude_suffix_conflict')
         mapped.append({'row': index, 'sourceRow': original['sourceRow'], 'rowLabel': original['rowLabel'],
                        'values': [{'column': c['column'], 'sourceColumn': c['sourceColumn'] + 1,
                                    'value': row[c['column']], 'sourceValue': original['cells'][c['sourceColumn']]['text'], 'unit': c['unit']}
@@ -1055,7 +1075,12 @@ def prove_pdf_bytes(raw, table, quotes):
                                     columns, rows = map_view(grid, table, quotes, document)
                                     candidates.append({'grid': grid, 'columns': columns, 'rows': rows})
                                 except ValueError:
-                                    continue
+                                    try:
+                                        grid = generalized_table_grid(page, block, document, relaxed_typography=True)
+                                        columns, rows = map_view(grid, table, quotes, document)
+                                        candidates.append({'grid': grid, 'columns': columns, 'rows': rows})
+                                    except ValueError:
+                                        continue
         if not candidates and pdf_sha == VGGSOUND_ABLATION_PDF_SHA256:
             candidates.append(vggsound_ablation_view(doc, table, quotes, document))
     need(len(candidates) == 1, 'complete_hierarchical_table_not_unique:' + str(len(candidates)))

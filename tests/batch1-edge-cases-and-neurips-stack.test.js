@@ -98,6 +98,10 @@ describe('Issue 1: Batch 1 resource-claim validator false positives & fail-close
             []
         );
         assert.deepEqual(
+            checkSection('在 Podonos 榜单上，11 个可下载权重系统中 9 个准确率仅为 47.63% 至 62.89%，在类别均衡时接近随机猜测，还有一个把全部片段判为伪造。'),
+            []
+        );
+        assert.deepEqual(
             checkSection('下表为该版本完整 28 行，类型中 A 为 Neural Defend ARCAS，C 为其他商业系统，O 为可下载权重开源模型，其中 Pella Research（pellav2）兼具两类。'),
             []
         );
@@ -132,7 +136,9 @@ describe('Issue 1: Batch 1 resource-claim validator false positives & fail-close
     it('still fails closed on genuine first-party open-source claims and bypass attempts', () => {
         const mustBlock = [
             '本文在 Podonos 榜单上发布的 11 个可下载权重系统现已开源。',
+            '本文在 Podonos 榜单上，11 个可下载权重系统已公开。',
             '在 Podonos 榜单上 11 个可下载权重系统中表现领先，本文模型权重已公开。',
+            '在 Podonos 榜单上，11 个可下载权重系统中表现领先，本文模型权重已公开。',
             '类型中 O 为可下载权重开源模型，本文模型权重也已公开。',
             '本文模型权重已发布。',
             '推理沿用本文已发布模型权重与采样器；',

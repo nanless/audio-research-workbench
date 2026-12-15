@@ -2068,6 +2068,10 @@ function findMissingComparisonUnits(text, options = {}) {
             // 只屏蔽这两类实际名称；旁边的错误率结果仍须有单位。
             .replace(/(?<![A-Za-z0-9_.-])(?:XLSR-[1-9]\d*(?![A-Za-z0-9_.-])|wav2vec\s+2\.0(?![A-Za-z0-9_.]))/giu,
                 match => ' '.repeat(match.length))
+            // 常见带分辨率/类别数连字符后缀的数据集名称（如 ImageNet-64、CIFAR-10、ESC-50、AudioSet-2M）
+            // 是基准标识而非百分比指标值；保留两侧词界，绝不屏蔽普通 Accuracy-75 或同句其他裸指标。
+            .replace(/(?<![A-Za-z0-9_.-])(?:ImageNet|CIFAR|LSUN|FFHQ|CelebA(?:-HQ)?|ESC|MNIST|SVHN|STL|Caltech|CUB|Places|SpeechCommands|LibriSpeech|LibriTTS|LibriLight|VCTK|MUSDB|VoxCeleb|DCASE|TUT|FSD|UrbanSound|GTZAN|AudioSet|VGGSound|Clotho|AudioCaps)-(?:[1-9]\d*(?:x[1-9]\d*)?(?:[KMB])?)(?![A-Za-z0-9_.-])/giu,
+                match => ' '.repeat(match.length))
             // 明确命名的超参数值是实验设置，不能冒充同句的百分比结果。
             // 只屏蔽实际参数表达式；其他结果数字继续走原有单位检查。
             .replace(

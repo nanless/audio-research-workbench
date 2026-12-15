@@ -3,6 +3,7 @@
 // The flag is an instruction to recheck the original table. Never split a
 // sealed cell into invented labels and measurements.
 function headerIssue(header) {
+    if (!Array.isArray(header) || !header.length) return '';
     const cells = header.map(v => String(v || '').trim());
     if (cells.filter(name => /^pass$/i.test(name)).length > 1) return '重复 pass 指标无法区分统计定义，请核对上标与分母';
     const measurements = cells.slice(1).filter(v =>

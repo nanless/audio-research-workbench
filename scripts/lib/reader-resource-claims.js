@@ -1638,10 +1638,10 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
                 return true;
             }
-            // (e) 第三方榜单/排行榜上被评测的可下载权重系统集合（如“在 Podonos 榜单上 11 个可下载权重系统中…”
+            // (e) 第三方榜单/排行榜上被评测的可下载权重系统集合（如“在 Podonos 榜单上，11 个可下载权重系统中…”
             // 或“榜单中的可下载权重系统不含这两款”），描述的是榜单中的外部对比系统，而非本文自身模型权重已开源；
             // 拒绝第一方归属、已完成发布断言，且无计数的“榜单中的可下载权重系统”须紧跟明确排除词。
-            const leaderboardSystems = /(?:在\s*[^。！？!?；;，,]{1,40}(?:榜单|排行榜|评测榜|基准榜)(?:上|中))\s*(?:的)?\d+\s*(?:个|款|套|种)(?:可下载权重|开放权重|公开权重|开源)(?:开源)?(?:系统|模型)(?:中|里)?/gu;
+            const leaderboardSystems = /(?:在\s*[^。！？!?；;，,]{1,40}(?:榜单|排行榜|评测榜|基准榜)(?:上|中))\s*(?:[，,]\s*)?(?:的)?\d+\s*(?:个|款|套|种)(?:可下载权重|开放权重|公开权重|开源)(?:开源)?(?:系统|模型)(?:中|里)?/gu;
             for (const span of value.matchAll(leaderboardSystems)) {
                 if (!contains(span) || !safeRecoverySpan(span)) continue;
                 const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);

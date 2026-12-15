@@ -1457,3 +1457,25 @@ describe('显式双轴中的轮次分箱与准确率数值按角色分别核验'
         }
     });
 });
+
+describe('带连字符分辨率或类别数的数据集名不误判为缺少比较单位', () => {
+    it('exempts hyphenated dataset names like ImageNet-64 / CIFAR-10 / ESC-50 in qualitative coverage sentences', () => {
+        for (const text of [
+            '在 1,000 张 ImageNet-64 图像的合成实验中，覆盖率随 \\(\\ell{x}\\) 增大明显下降而似然保持在真实样本水平。',
+            '在 CIFAR-10 与 CIFAR-100 测试集上，分类准确率随正则项增强明显提升。',
+            '在 ESC-50 与 AudioSet-2M 评测中，事件检测召回率在低信噪比条件下显著下降。'
+        ]) {
+            assert.deepEqual(findMissingComparisonUnits(text, { editorialProfile: 'structured_editorial' }), [], text);
+        }
+    });
+
+    it('still flags real bare percentage numbers in the same dataset sentence and non-dataset metric hyphens', () => {
+        for (const text of [
+            '在 1,000 张 ImageNet-64 图像的合成实验中，覆盖率从 85 下降到 62。',
+            '在 CIFAR-10 测试集上，准确率提升至 92.4。',
+            '在合成实验中，准确率 Accuracy-75 较基线明显下降。'
+        ]) {
+            assert.ok(findMissingComparisonUnits(text, { editorialProfile: 'structured_editorial' }).length > 0, text);
+        }
+    });
+});

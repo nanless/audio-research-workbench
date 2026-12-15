@@ -258,6 +258,82 @@ class GeneralizedHierarchicalPdfTableTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rule.prove_pdf_bytes(raw, bad_subset, [quotes[2]])
 
+    def test_relaxed_typography_word_pdf_square_bracket_units_and_negative_guards(self):
+        """Support Word/LibreOffice PDFs with 0.5pt rule insets, 1.4pt subscript baseline shift,
+        parenthesized years in model names, dashes, significance asterisks, and K/M/B params."""
+        def build_word_style_pdf(*, params_in_unit_col=False):
+            doc = rule.fitz.open()
+            page = doc.new_page(width=560, height=400)
+            page.insert_text((40, 45), 'Table 1: Benchmark results on VoiceBank-DEMAND.', fontsize=9)
+            # Word/LibreOffice stroke-cap insets differ by 0.25-0.5pt across rules
+            page.draw_line((40.0, 60), (500.0, 60))
+            page.draw_line((40.25, 78), (499.75, 78))
+            page.draw_line((40.125, 96), (499.875, 96))
+            page.draw_line((40.5, 162), (499.5, 162))
+
+            xs = [210, 270, 325, 385, 445]
+            page.insert_text((40, 72), 'Model', fontsize=9)
+            page.insert_text((xs[0], 72), 'PESQ[8khz]', fontsize=9)
+            page.insert_text((xs[1], 72), 'SISDR', fontsize=9)
+            # Simulate subscript baseline shift of 1.4pt on Lalgo[ms]
+            page.insert_text((xs[2], 73.4), 'Lalgo[ms]', fontsize=9)
+            page.insert_text((xs[3], 72), 'Fs[kHz]', fontsize=9)
+            page.insert_text((xs[4], 72), 'Params', fontsize=9)
+
+            rows = [
+                ('Noisy Input', ['1.97', '8.4', '-', '-', '-']),
+                ('Diffusion Buffer (2025)', ['2.45', '14.5', '176M' if params_in_unit_col else '176', '16', '2.2M']),
+                ('VELLSE v1.0alpha', ['2.51*', '16.0*', '1.98', '48', '1.5M']),
+            ]
+            for idx, (label, vals) in enumerate(rows):
+                y = 90 + idx * 24
+                page.insert_text((40, y), label, fontsize=9)
+                for x, val in zip(xs, vals):
+                    page.insert_text((x, y), val, fontsize=9)
+
+            raw = doc.tobytes()
+            doc.close()
+            header = ['Model', 'PESQ[8khz]', 'SISDR', 'Lalgo[ms]', 'Fs[kHz]', 'Params']
+            rendered = {
+                'header': header,
+                'rows': [[label, *vals] for label, vals in rows],
+            }
+            rendered['markdown'] = (
+                '| ' + ' | '.join(header) + ' |\n'
+                + '| ' + ' | '.join(['---'] * len(header)) + ' |\n'
+                + '\n'.join('| ' + ' | '.join(r) + ' |' for r in rendered['rows'])
+            )
+            quotes = [
+                'Table 1: Benchmark results on VoiceBank-DEMAND.',
+                '\n'.join(['Model PESQ[8khz] SISDR Lalgo[ms] Fs[kHz] Params'] + [' '.join([l, *v]) for l, v in rows]),
+            ]
+            return raw, rendered, quotes
+
+        # Positive: exact verbatim table with square-bracket units succeeds uniquely
+        raw, rendered, quotes = build_word_style_pdf()
+        proof = rule.prove_pdf_bytes(raw, rendered, quotes)
+        self.assertEqual([(c['metric'], c['unit']) for c in proof['columns']], [('Lalgo', 'ms'), ('Fs', 'khz')])
+        self.assertEqual(len(proof['rows']), 3)
+
+        # Negative 1: tampered numeric value in unit column fails
+        tampered = copy.deepcopy(rendered)
+        tampered['rows'][2][3] = '2.98'
+        tampered['markdown'] = tampered['markdown'].replace('| 1.98 |', '| 2.98 |')
+        with self.assertRaises(ValueError):
+            rule.prove_pdf_bytes(raw, tampered, quotes)
+
+        # Negative 2: mismatched unit in header (Lalgo[s] instead of Lalgo[ms]) fails
+        bad_unit = copy.deepcopy(rendered)
+        bad_unit['header'][3] = 'Lalgo[s]'
+        bad_unit['markdown'] = bad_unit['markdown'].replace('Lalgo[ms]', 'Lalgo[s]')
+        with self.assertRaises(ValueError):
+            rule.prove_pdf_bytes(raw, bad_unit, quotes)
+
+        # Negative 3: K/M/B magnitude suffix inside a unit-bearing column (Lalgo[ms]) must be rejected
+        bad_raw, bad_rendered, bad_quotes = build_word_style_pdf(params_in_unit_col=True)
+        with self.assertRaises(ValueError):
+            rule.prove_pdf_bytes(bad_raw, bad_rendered, bad_quotes)
+
 
 if __name__ == '__main__':
     unittest.main()
