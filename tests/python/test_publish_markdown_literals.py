@@ -169,6 +169,47 @@ class PublicationLiteralDisplayTest(unittest.TestCase):
         self.assertTrue(math_and_emphasis_issues(masked, 'bad', rendered_html=True))
         self.assertIn('**other', mask_source_bound_literal_asterisks('<p>**other</p>', {'body': r'\*\*other'}))
 
+    def test_multiple_bare_kern_tokens_in_same_paragraph_do_not_pair_into_broken_bold(self):
+        # Item 9 (ISMIR 2026 ismir2026-60 / ismir2026-72 / conference-ismir-2026.md):
+        # 同一段出现多个紧贴中文标点的 **kern 时，后一个 **kern 的开头不得与前一个配成假粗体对；
+        # 真实加粗（**kernel** / **kern** / **kern 格式**）保持不变，且 sanitize_markdown_for_publish 严格幂等。
+        from markdown_hugo_gate import validate_markdown_format_gate
+        from publish_common import sanitize_markdown_for_publish
+
+        cases = [
+            '识别沿卷积或 Transformer 编码器-解码器直接生成线性化 MusicXML（Linearized MusicXML, LMX）或 **kern 符号序列，**kern 预测经 music21 转为 MusicXML，LMX 增 30 个词而 **kern 增 2,298 个词。',
+            '合成侧 LMXE 保留 13,240 张，**kern 保留 12,505 张，ABC 保留 10,434 张。扫描侧 LMXE 保留 11,304 张，**kern 保留 10,691 张，ABC 保留 8,850 张。**kern 约损失 5%。',
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw[:32]):
+                once = sanitize_markdown_for_publish(raw)
+                twice = sanitize_markdown_for_publish(once)
+                self.assertEqual(once, twice)
+                self.assertNotIn('**kern', once)
+                self.assertEqual(once.count(r'\*\*kern'), raw.count('**kern'))
+                self.assertEqual(validate_markdown_format_gate('kern-test.md', {'title': 't', 'date': '2026-12-15'}, once), [])
+
+        # 反例：真实加粗 **kernel**、**kern** 与 **kern 格式** 不得被破坏
+        for real_bold in ['这是 **kernel** 说明。', '这是 **kern** 说明。', '这是 **kern 格式**。']:
+            with self.subTest(real_bold=real_bold):
+                self.assertEqual(escape_technical_notation_asterisks(real_bold), real_bold)
+
+        # 会议汇总摘要（paper_reader_presentation.resolve_reader_decision_display）也必须同步转义 **kern
+        import types
+        import paper_reader_presentation as prp
+        raw_summary = '**核心思路：** 输出 LMX 或 **kern 符号序列，**kern 预测转为 MusicXML。'
+        fake_pub = types.SimpleNamespace(
+            render_verified_reader_resources=lambda resources, paper=None: '',
+            render_verified_reader_scoring_notes=lambda paper, parsed=None: '',
+            _validated_detailed_core_summary=lambda paper, parsed, source_text=None: raw_summary,
+        )
+        decision = prp.resolve_reader_decision_display(
+            fake_pub, {}, plan={}, resources=[], parsed={}, source_text=None
+        )
+        self.assertNotIn('**kern', decision['summary'])
+        self.assertEqual(decision['summary'].count(r'\*\*kern'), 2)
+        self.assertEqual(sanitize_markdown_for_publish(decision['summary']), decision['summary'])
+
 
 if __name__ == '__main__':
     unittest.main()

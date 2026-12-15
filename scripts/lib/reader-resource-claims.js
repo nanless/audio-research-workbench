@@ -1638,10 +1638,28 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
                 return true;
             }
-            // (e) 第三方榜单/排行榜上被评测的可下载权重系统集合（如“在 Podonos 榜单上 11 个可下载权重系统中…”），
-            // 描述的是榜单中的外部对比系统，而非本文自身模型权重已开源；拒绝第一方归属与已完成发布断言。
+            // (e) 第三方榜单/排行榜上被评测的可下载权重系统集合（如“在 Podonos 榜单上 11 个可下载权重系统中…”
+            // 或“榜单中的可下载权重系统不含这两款”），描述的是榜单中的外部对比系统，而非本文自身模型权重已开源；
+            // 拒绝第一方归属、已完成发布断言，且无计数的“榜单中的可下载权重系统”须紧跟明确排除词。
             const leaderboardSystems = /(?:在\s*[^。！？!?；;，,]{1,40}(?:榜单|排行榜|评测榜|基准榜)(?:上|中))\s*(?:的)?\d+\s*(?:个|款|套|种)(?:可下载权重|开放权重|公开权重|开源)(?:开源)?(?:系统|模型)(?:中|里)?/gu;
             for (const span of value.matchAll(leaderboardSystems)) {
+                if (!contains(span) || !safeRecoverySpan(span)) continue;
+                const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
+                return true;
+            }
+            const leaderboardExcludedSystems = /(?:(?:在\s*[^。！？!?；;，,]{1,40})?(?:榜单|排行榜|评测榜|基准榜)(?:上|中)(?:的)?)\s*(?:可下载权重|开放权重|公开权重)(?:开源)?(?:系统|模型)(?:并)?(?:不含|不包括|不包含|未含|未包括|未包含|排除|之外|以外)/gu;
+            for (const span of value.matchAll(leaderboardExcludedSystems)) {
+                if (!contains(span) || !safeRecoverySpan(span)) continue;
+                const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);
+                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
+                return true;
+            }
+            // (e2) 多厂商基准/榜单版本构成中的商用条目与外部可下载权重系统计数对比
+            // （如“包括 16 个厂商的 18 个商用条目与 11 个可下载权重系统”），
+            // 仅豁免该闭合计数对比短语，拒绝第一方归属与已完成发布断言。
+            const benchmarkBreakdownSystems = /(?:包括|包含|含|覆盖|共列|共有|涵盖)\s*(?:\d+\s*(?:家|个)厂商(?:的)?\s*)?\d+\s*(?:个|款|项|条)(?:商用|商业|闭源)(?:条目|系统|模型|接口)\s*(?:与|和|及)\s*\d+\s*(?:个|款|套|种)(?:可下载权重|开放权重|公开权重|开源)(?:开源)?(?:系统|模型)/gu;
+            for (const span of value.matchAll(benchmarkBreakdownSystems)) {
                 if (!contains(span) || !safeRecoverySpan(span)) continue;
                 const before = value.slice(0, span.index).split(/[。！？!?；;，,]/u).at(-1);
                 if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|新发布|已发布|已开源|已公开|现已)/u.test(before + span[0])) continue;
@@ -1760,13 +1778,19 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 if (/(?:开源|可下载|下载|可获取|获取|托管|上传|仓库|链接|地址|Hugging\s*Face|GitHub|ModelScope|Zenodo|checkpoints?|检查点|模型权重|预训练权重|微调权重)/i.test(segment)) {
                     return false;
                 }
-                if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们)[^。！？!?；;，,]{0,20}(?:已(?:经)?|现已|公开|开源)?(?:发布|开源|公开|提供)(?:了)?(?:的)?权重/u.test(segment)) {
+                const firstPartyWeightReleaseRe = /(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们)[^。！？!?；;，,]{0,20}(?:已(?:经)?|现已|公开|开源)?(?:发布|开源|公开|提供)(?:了)?(?:的)?权重/gu;
+                for (const releaseMatch of segment.matchAll(firstPartyWeightReleaseRe)) {
+                    // 「对比手工调度在已发布权重与我们常数下的表现」里「在已发布权重」是标量引导基线条件，
+                    // 而非「我们/本文已发布权重」的动宾发布声明；「正在发布权重」等进行态仍按第一方发布拦截。
+                    if (/在已发布权重$/u.test(releaseMatch[0]) && !/正在已发布权重$/u.test(releaseMatch[0])) {
+                        continue;
+                    }
                     return false;
                 }
                 const mathWeightPrefix = /(?:加权|最优|最佳|平均|目标|损失|注意力|滤波(?:器)?|门控|融合|插值|正则(?:化)?|惩罚|采样|重采样|重加权|自适应|动态|静态|固定|均值|均方误差|方差匹配|引导|分类器自由引导|CFG|空间|时间|频域|频带|通道|帧级|词级|分支|路径|先验|后验|重要性|归一化|softmax|线性|非线性|标量|系数)的?权重/i;
-                const mathWeightSuffix = /权重(?:求和|之和|加权|系数|向量|矩阵|分布|曲线|数值|取值|大小|比例|占比|分配|归一化|衰减|更新|项|因子|值|从\s*[-+]?\d|(?:远)?(?:大于|小于|高于|低于|等于|接近|超过)\s*[-+]?\d)/u;
+                const mathWeightSuffix = /权重(?:求和|之和|加权|系数|向量|矩阵|分布|曲线|数值|取值|大小|比例|占比|分配|归一化|衰减|更新|尺度|项|因子|值|从\s*[-+]?\d|(?:远)?(?:大于|小于|高于|低于|等于|接近|超过)\s*[-+]?\d)/u;
                 if (mathWeightPrefix.test(segment) || mathWeightSuffix.test(segment)) return true;
-                const scalarGuidanceAnchor = /(?:均方误差最优权重|最优权重|方差匹配权重|引导权重|区间引导|TV-CFG|线性调度|逐噪声调度|平均权重\s*[+-]?\d|损失权重|注意力权重|滤波权重|权重数值|权重取值|权重曲线|权重分布|权重求和|权重从\s*[-+]?\d|闭式(?:二次)?方程|加权求和|不引导情形|无引导情形|推离均值|补回(?:缺失的)?方差|对数纵轴展示[^。！？!?；;]{0,24}误差)/u;
+                const scalarGuidanceAnchor = /(?:均方误差最优权重|最优权重|方差匹配权重|引导权重|基权重|均值\s*\\\(\s*w\s*\\\)|区间引导|TV-CFG|线性调度|逐噪声调度|平均权重\s*[+-]?\d|损失权重|注意力权重|滤波权重|权重数值|权重取值|权重曲线|权重分布|权重求和|权重从\s*[-+]?\d|闭式(?:二次)?方程|加权求和|不引导情形|无引导情形|推离均值|补回(?:缺失的)?方差|对数纵轴展示[^。！？!?；;]{0,24}误差)/u;
                 return /已发布权重/u.test(segment) && scalarGuidanceAnchor.test(value);
             };
             let associatedTypes = coordinatedResourceTypes(

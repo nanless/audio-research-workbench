@@ -6,7 +6,7 @@ const EXPLICIT_CONTENT_CODE_RE = /^(?:READER_|ANALYSIS_|CONTRACT_|SCORING_|TAG_|
 
 function isExplicitContentFailure(error, code) {
     if (error?.scope === 'run') return false;
-    if (error?.category && error.category !== 'content') return false;
+    if (error?.category && error.category !== 'content' && error.category !== 'reader_recovery') return false;
     if (error?.category === 'content') return true;
     return Boolean(code && EXPLICIT_CONTENT_CODE_RE.test(code));
 }
@@ -44,8 +44,8 @@ function classifyFailure(error, now) {
     else if (['CONFERENCE_POSTPROCESS_INTEGRITY', 'CONFERENCE_SOURCE_CONTEXT_INTEGRITY',
         'CONFERENCE_EXTRACTION_RECEIPT_INTEGRITY', 'ARXIV_SOURCE_AUTHORITY_INTEGRITY',
         'FRESH_ANALYSIS_INTEGRITY', 'READER_IMAGE_SOURCE_INTEGRITY'].includes(code)) category = 'integrity';
-    // 明确携带内容/校验错误码或 category=content 的单篇拒稿，短路跳过后续传输/鉴权词法匹配，
-    // 防止论文原文中的 speaker authentication / proxy metric / speech integrity 等术语误停整批。
+    // 明确携带内容/校验错误码或 category=content/reader_recovery 的单篇拒稿，短路跳过后续传输/鉴权词法匹配，
+    // 防止论文原文或 conflictExcerpt 中的 speaker authentication / proxy metric / 代理 等术语误停整批。
     else if (isExplicitContentFailure(error, code)) category = 'paper';
     // 保留对上游真实 billing 错误与历史记录的兼容，仅排除学术语境（billing dataset/records/clinical billing）。
     else if (/insufficient.balance|GoUsageLimitError|quota.*exhaust|(?<!clinical\s)(?<!medical\s)\bbilling\b(?!\s+(?:dataset|datasets|record|records|code|codes|note|notes|document|documents)\b)|ACCOUNT_POOL.*EXHAUST/i.test(`${code} ${message}`)) category = 'quota';

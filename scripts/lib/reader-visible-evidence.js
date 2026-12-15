@@ -154,13 +154,45 @@ function assertVisibleSelections(draft, evidence, artifacts, previous) {
         }
         if (!selection && Array.isArray(table.matrix[0])) {
             const issue = require('./reader-column-identity').headerIssue(table.matrix[0]);
-            if (issue) throw new Error('tableBindings[' + index + '] ' + issue);
+            if (issue) {
+                const tablesApi = require('./reader-tables');
+                const eligibility = tablesApi.assessReaderCompleteTableEligibility(table);
+                const alternatives = (artifacts.tables || []).filter(candidate => Number.isInteger(candidate?.ordinal)
+                    && candidate.ordinal >= 1 && candidate.ordinal !== id
+                    && tablesApi.assessReaderTableSelectionEligibility(candidate).eligible).map(candidate => candidate.ordinal);
+                const message = `tableBindings[${index}] ${issue}；sourceTableOrdinal=${id}`
+                    + `；其他可选择原表序号=${JSON.stringify(alternatives)}。`
+                    + '该原表表头本身存在数据行混入或歧义，不能使用 selection、completeTable 或 artifact_table 绑定，'
+                    + '请改选上述合格原表，或改为基于全文逐字引文的 source_quotes，或删除该坏表改用正文叙述。';
+                throw Object.assign(new Error(message), {
+                    code: 'READER_TABLE_COLUMN_IDENTITY_INVALID',
+                    readerIssues: [{
+                        code: tablesApi.READER_SOURCE_TABLE_ISSUE_CODE,
+                        path: `/tableBindings/${index}`,
+                        sourceTableOrdinal: id,
+                        reasonCodes: eligibility.reasonCodes.length ? eligibility.reasonCodes : ['header_identity_unavailable'],
+                        sourceTableEligibility: eligibility,
+                        message
+                    }]
+                });
+            }
         }
         if (selection && Array.isArray(selection.sourceColumns) && Array.isArray(rows)
             && Array.isArray(table.matrix[rows[0]])) {
             const issue = require('./reader-column-identity').columnIdentityIssue(
                 table, rows[0], selection.sourceColumns);
-            if (issue) throw new Error('tableBindings[' + index + '] ' + issue);
+            if (issue) {
+                const message = `tableBindings[${index}] ${issue}；sourceTableOrdinal=${id}`;
+                throw Object.assign(new Error(message), {
+                    code: 'READER_TABLE_COLUMN_IDENTITY_INVALID',
+                    readerIssues: [{
+                        code: 'reader_table_column_identity_invalid',
+                        path: `/tableBindings/${index}`,
+                        sourceTableOrdinal: id,
+                        message
+                    }]
+                });
+            }
         }
     }
 }

@@ -877,36 +877,100 @@ _OTHER_ROW_ID_COLUMNS = frozenset({
 })
 
 
+def _reader_table_method_citations(rendered):
+    """提取单张表格内 {method_base: set(citation_tuple)}，供跨表核对与封存原表比对。"""
+    found = {}
+    if not isinstance(rendered, dict):
+        return found
+    headings = [str(cell).strip().casefold() for cell in rendered.get('header') or []]
+    methods = [column for column, heading in enumerate(headings) if heading in _METHOD_COLUMNS]
+    if not methods and (not headings or headings[0] not in _OTHER_ROW_ID_COLUMNS):
+        methods = [0]
+    references = [column for column, heading in enumerate(headings)
+                  if heading in _CITATION_COLUMNS and len(methods) == 1]
+    for row in rendered.get('rows') or []:
+        if not isinstance(row, (list, tuple)):
+            continue
+        for column in methods:
+            if column >= len(row):
+                continue
+            label = str(row[column]).strip()
+            base = _METHOD_VENUE_TRAILER.sub('', _ROW_CITATION.sub('', label)).strip()
+            if not base:
+                continue
+            citations = _ROW_CITATION.findall(label)
+            for ref in references:
+                if ref < len(row):
+                    citations.extend(_ROW_CITATION.findall(str(row[ref])))
+            if citations:
+                normalized = tuple(sorted({re.sub(r'\s+', ' ', value).strip() for value in citations}))
+                found.setdefault(base, set()).add(normalized)
+    return found
+
+
 def _reader_table_citation_conflicts(tables):
     """比较方法标签及专用引用列中的作者年份，保留其所在表序号。"""
     seen = {}
     for index, rendered in enumerate(tables or [], 1):
-        if not isinstance(rendered, dict):
-            continue
-        headings = [str(cell).strip().casefold() for cell in rendered.get('header') or []]
-        methods = [column for column, heading in enumerate(headings) if heading in _METHOD_COLUMNS]
-        if not methods and (not headings or headings[0] not in _OTHER_ROW_ID_COLUMNS):
-            methods = [0]
-        references = [column for column, heading in enumerate(headings)
-                      if heading in _CITATION_COLUMNS and len(methods) == 1]
-        for row in rendered.get('rows') or []:
-            if not isinstance(row, (list, tuple)):
-                continue
-            for column in methods:
-                if column >= len(row):
-                    continue
-                label = str(row[column]).strip()
-                base = _METHOD_VENUE_TRAILER.sub('', _ROW_CITATION.sub('', label)).strip()
-                if not base:
-                    continue
-                citations = _ROW_CITATION.findall(label)
-                for ref in references:
-                    if ref < len(row):
-                        citations.extend(_ROW_CITATION.findall(str(row[ref])))
-                if citations:
-                    normalized = tuple(sorted({re.sub(r'\s+', ' ', value).strip() for value in citations}))
-                    seen.setdefault(base, {}).setdefault(normalized, []).append(index)
+        for base, citation_sets in _reader_table_method_citations(rendered).items():
+            for normalized in citation_sets:
+                seen.setdefault(base, {}).setdefault(normalized, []).append(index)
     return {base: groups for base, groups in seen.items() if len(groups) > 1}
+
+
+def _sealed_source_table_method_citations(source_table):
+    """从封存原表矩阵提取逐字存在的 {method_base: set(citation_tuple)}。"""
+    matrix = source_table.get('matrix') if isinstance(source_table, dict) else None
+    if not isinstance(matrix, list) or len(matrix) < 2:
+        return {}
+    header_rows = [
+        idx for idx in (source_table.get('headerRows') or [0])
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(matrix)
+    ] or [0]
+    header_set = set(header_rows)
+    data_rows = [row for idx, row in enumerate(matrix) if idx not in header_set]
+    merged = {}
+    for header_idx in header_rows:
+        per_header = _reader_table_method_citations({'header': matrix[header_idx], 'rows': data_rows})
+        for base, citation_sets in per_header.items():
+            merged.setdefault(base, set()).update(citation_sets)
+    return merged
+
+
+def _filter_source_verbatim_citation_conflicts(citation_conflicts, table_bindings, source_tables_by_ordinal):
+    """仅当冲突中的每一种作者/年份写法都在对应 artifact_table 绑定的封存原表中逐字出现时豁免。
+
+    任何 LLM 改写、source_quotes 跨表矛盾或未由对应封存原表逐字证明的引用差异一律保留阻断。
+    """
+    if not citation_conflicts or not source_tables_by_ordinal:
+        return citation_conflicts
+    cache = {}
+    remaining = {}
+    for base, groups in citation_conflicts.items():
+        all_source_verbatim = True
+        for citation_tuple, table_indices in groups.items():
+            for table_idx in table_indices:
+                if not isinstance(table_idx, int) or table_idx < 1 or table_idx > len(table_bindings):
+                    all_source_verbatim = False
+                    break
+                binding = table_bindings[table_idx - 1]
+                if not isinstance(binding, dict) or binding.get('sourceType') != 'artifact_table':
+                    all_source_verbatim = False
+                    break
+                ordinal = binding.get('sourceTableOrdinal')
+                if ordinal not in source_tables_by_ordinal:
+                    all_source_verbatim = False
+                    break
+                if ordinal not in cache:
+                    cache[ordinal] = _sealed_source_table_method_citations(source_tables_by_ordinal[ordinal])
+                if citation_tuple not in cache[ordinal].get(base, ()):
+                    all_source_verbatim = False
+                    break
+            if not all_source_verbatim:
+                break
+        if not all_source_verbatim:
+            remaining[base] = groups
+    return remaining
 
 
 def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
@@ -2749,6 +2813,24 @@ def _validate_api_reader_source_bindings(paper, article=None, *, publication_tab
 
         rendered_tables = _H._api_reader_markdown_tables(article)
         citation_conflicts = _reader_table_citation_conflicts(rendered_tables)
+        if citation_conflicts and plan.get('structuredSourcePayload') is not None:
+            try:
+                source_artifacts = _H._reader_source_payload_artifacts(
+                    plan.get('structuredSourcePayload'), structured_sha, source_sha
+                )
+            except _H.PublishDataValidationError:
+                source_artifacts = None
+            if isinstance(source_artifacts, dict) and isinstance(source_artifacts.get('tables'), list):
+                source_tables_by_ordinal = {
+                    table['ordinal']: table
+                    for table in source_artifacts['tables']
+                    if isinstance(table, dict)
+                    and isinstance(table.get('ordinal'), int)
+                    and not isinstance(table.get('ordinal'), bool)
+                }
+                citation_conflicts = _filter_source_verbatim_citation_conflicts(
+                    citation_conflicts, table_bindings, source_tables_by_ordinal
+                )
         if citation_conflicts:
             detail = '；'.join(
                 f'{base}: ' + ' vs '.join(' / '.join(citations) for citations in groups)

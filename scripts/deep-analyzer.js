@@ -1667,8 +1667,12 @@ function isReaderTextOnlyPaper(paper) {
 
 function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '', options = {}) {
     assertApiReaderConceptsAssembled(readerResult.article);
-    if (options.textOnly === true) {
-        // 纯文本回退：正文不得残留未装配的图片标记，也不注入任何图片。
+    const placements = Array.isArray(readerResult.plan?.figurePlacements)
+        ? readerResult.plan.figurePlacements
+        : [];
+    if (options.textOnly === true && placements.length === 0) {
+        // 纯文本回退仅在 figurePlacements 为空时生效：允许 0 图通过，同时仍禁止正文残留未装配图标记。
+        // 若模型已生成非空 figurePlacements，则正常执行原图注入与校验，避免误拒合法配图（如 2612.01745）。
         assertApiReaderFiguresAssembled(readerResult.article);
         return { ...readerResult, figures: [] };
     }
@@ -1679,9 +1683,6 @@ function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '',
     }
     let article = readerResult.article;
     const sections = readerResult.plan.sections || [];
-    const placements = Array.isArray(readerResult.plan.figurePlacements)
-        ? readerResult.plan.figurePlacements
-        : [];
     const used = [];
     const skipped = [];
     // 收到像素却没声明 figurePlacements 时不能再按序号猜小节裸插图片：
@@ -1976,8 +1977,9 @@ const STRUCTURED_FIG_ARCH_CUES_RE = /(?:\b(?:system\s+architecture|model\s+archi
 // Broad result/metric context used only to avoid false-positive architecture rejections in result/ablation sections.
 const STRUCTURED_FIG_RESULT_CONTEXT_RE = /\b(?:ablation(?:\s+(?:study|results?|analysis))?|bar\s+(?:chart|plot)|box\s*plot|scatter\s*plot|confusion\s+matrix|roc\s+curve|precision[- ]recall|pareto|vs\.?\s+(?:bitrate|latency|parameter|epoch|step|snr|noise|size)|learning\s+curve|loss\s+curve|scaling\s+law|trade[- ]?off(?:\s+curve)?|t-?sne|umap|heatmap\s+of\s+(?:error|accuracy|wer|mos)|(?:wer|cer|mos|pesq|stoi|visqol|fid|fvd|f1|accuracy|precision|recall|auc|ap|brier|ece|latency|rtf|throughput|benchmark|evaluation\s+results?|experimental\s+results?|performance\s+comparison|error\s+rate|human\s+preference|elo))\b/i;
 // Strict pure quantitative plot/ablation cues used to keep evaluation plots out of method/problem sections
-// without blocking legitimate method/training diagrams (e.g. low-latency architecture, training loss curves).
-const STRUCTURED_FIG_PURE_QUANT_PLOT_RE = /\b(?:ablation(?:\s+(?:study|results?|analysis))?|bar\s+(?:chart|plot)|box\s*plot|scatter\s*plot|confusion\s+matrix|roc\s+curve|precision[- ]recall\s+curve|pareto\s+(?:front|frontier|curve)|vs\.?\s+(?:bitrate|latency|parameter|epoch|step|snr|noise|size)|scaling\s+law|trade[- ]?off\s+curve|t-?sne|umap|heatmap\s+of\s+(?:error|accuracy|wer|mos)|(?:evaluation|experimental|benchmark|quantitative)\s+results?|performance\s+comparison)\b/i;
+// without blocking legitimate method/training diagrams (e.g. low-latency architecture, training loss curves,
+// or method diagrams whose algorithm itself performs head/feature ablation such as fig0_method.svg).
+const STRUCTURED_FIG_PURE_QUANT_PLOT_RE = /(?:\b(?:(?:component|module|feature|loss|layer|architecture|design|hyperparameter)\s+ablation|ablation\s+(?:study|studies|results?|analysis|analyses|experiments?|plots?|charts?|curves?|tests?|comparisons?|of|on|for|across|over)|bar\s+(?:chart|plot)|box\s*plot|scatter\s*plot|confusion\s+matrix|roc\s+curve|precision[- ]recall\s+curve|pareto\s+(?:front|frontier|curve)|vs\.?\s+(?:bitrate|latency|parameter|epoch|step|snr|noise|size)|scaling\s+law|trade[- ]?off\s+curve|t-?sne|umap|heatmap\s+of\s+(?:error|accuracy|wer|mos)|(?:evaluation|experimental|benchmark|quantitative)\s+results?|performance\s+comparison)\b|^(?:Figure|Fig\.?)\s*\d+[:.\s]+(?:The\s+)?ablation\b)/i;
 const STRUCTURED_FIG_QUAL_OR_TEASER_CUES_RE = /\b(?:spectrogram|waveform|mel[- ]spectrogram|attention\s+map|qualitative|visualization|case\s+study|example\s+output|(?:audio|generated|output|qualitative)\s+samples?|teaser|comparison\s+of\s+(?:generated|reconstructed|synthesized))\b/i;
 
 function validateStructuredFigurePlacement(placement, index, structuredArtifacts) {
@@ -5705,8 +5707,12 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
                 visibleEvidence.assertVisibleSelections(candidate, repairContext ? repairContext.evidence : fullRegenerationEvidence,
                     options.structuredArtifacts, repairContext ? beforeResponse : null);
             } catch (error) {
-                candidate = beforeResponse;
-                raw = previousDraft;
+                // 对首轮完整生成命中可见原表列头污染（READER_TABLE_COLUMN_IDENTITY_INVALID）时保留 candidate，
+                // 让后续局部修复只替换/移除坏表绑定，避免丢弃整篇草稿陷入无进展全量重写死循环。
+                if (error?.code !== 'READER_TABLE_COLUMN_IDENTITY_INVALID' || repairContext || beforeResponse) {
+                    candidate = beforeResponse;
+                    raw = previousDraft;
+                }
                 throw error;
             }
             normalizeCandidate();
@@ -14779,6 +14785,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
 module.exports = {
     restoreCompletedCoreInput,
     isReaderTextOnlyPaper,
+    validateStructuredFigurePlacement,
     findUnassembledApiReaderFigureMarker,
     findUnassembledApiReaderConceptMarker,
     normalizeReaderSourceCell,

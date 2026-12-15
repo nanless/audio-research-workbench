@@ -82,3 +82,50 @@ test('shared policy keeps the existing sanitized persisted failure shape', () =>
     assert.doesNotMatch(actual.message, /user:pass|example\.test|secret/);
     assert.equal(Object.hasOwn(actual, 'status'), false, 'do not rewrite legacy receipt schemas');
 });
+
+test('reader_recovery content exhaustion codes with surrogate prose do not trip transport batch halt', () => {
+    // Positive (slt2026-522): reader_recovery + READER_* code containing Chinese "代理" (surrogate)
+    // must classify as non-systemic, non-retryable paper failure, NOT systemic transport.
+    for (const code of [
+        'READER_REPAIR_NO_PROGRESS',
+        'READER_REPAIR_ATTEMPTS_EXHAUSTED',
+        'READER_FULL_ATTEMPTS_EXHAUSTED'
+    ]) {
+        const error = Object.assign(
+            new Error('读者文章同一组校验问题连续两次未改善：conflictExcerpt="惩罚项同样只用排序，因此不同动态范围的代理可用同一权重尺度扫描。"'),
+            { code, category: 'reader_recovery', scope: 'paper', retryable: false }
+        );
+        const actual = policy.classifyFailure(error, now);
+        assert.equal(actual.category, 'paper', code);
+        assert.equal(actual.systemic, false, code);
+        assert.equal(actual.retryable, false, code);
+        assert.equal(actual.code, code);
+    }
+
+    // Negative guards: real proxy/transport/auth/integrity/run-scoped errors MUST stay strictly classified.
+    const realProxy = new Error('HTTPS_PROXY 代理连接失败');
+    assert.equal(policy.classifyFailure(realProxy, now).category, 'transport');
+    assert.equal(policy.classifyFailure(realProxy, now).systemic, true);
+
+    const untypedReaderRecoveryProxy = Object.assign(new Error('代理连接超时'), { category: 'reader_recovery' });
+    assert.equal(policy.classifyFailure(untypedReaderRecoveryProxy, now).category, 'transport');
+    assert.equal(policy.classifyFailure(untypedReaderRecoveryProxy, now).systemic, true);
+
+    const nonContentCodeRecovery = Object.assign(new Error('HTTP 503 upstream'), {
+        code: 'UPSTREAM_HTTP_503', category: 'reader_recovery'
+    });
+    assert.equal(policy.classifyFailure(nonContentCodeRecovery, now).category, 'transport');
+    assert.equal(policy.classifyFailure(nonContentCodeRecovery, now).systemic, true);
+
+    const runScoped = Object.assign(new Error('代理隧道中断'), {
+        code: 'READER_REPAIR_NO_PROGRESS', category: 'reader_recovery', scope: 'run'
+    });
+    assert.equal(policy.classifyFailure(runScoped, now).category, 'transport');
+    assert.equal(policy.classifyFailure(runScoped, now).systemic, true);
+
+    const integrityCode = Object.assign(new Error('封存图片哈希异常'), {
+        code: 'READER_IMAGE_SOURCE_INTEGRITY', category: 'reader_recovery', scope: 'paper'
+    });
+    assert.equal(policy.classifyFailure(integrityCode, now).category, 'integrity');
+    assert.equal(policy.classifyFailure(integrityCode, now).retryable, false);
+});

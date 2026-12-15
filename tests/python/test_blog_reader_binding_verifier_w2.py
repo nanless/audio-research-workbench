@@ -274,6 +274,58 @@ class BlogReaderBindingVerifierW2Tests(unittest.TestCase):
         with self.assertRaisesRegex(publish.PublishDataValidationError, '公式'):
             publish._validate_api_reader_source_bindings(missing)
 
+    def test_source_verbatim_cross_table_author_typo_allowed_while_hallucinated_still_rejected(self):
+        # Item 8 (arxiv:2611.39332): 原论文封存原表自身在 Table 1 与 Table 3 分别写了
+        # DICE-Talk (Tan et al., 2025) 与 DICE-Talk (Tu et al., 2025)；
+        # 仅当每张冲突表均为 artifact_table 且对应封存原表逐字存在该写法时放行。
+        import blog_reader_binding_verifier as verifier
+        rendered_tables = [
+            {'header': ['Method', 'FID'], 'rows': [['DICE-Talk (ACM MM’25) (Tan et al., 2025)', '192.87']]},
+            {'header': ['Method', 'FID'], 'rows': [['DICE-Talk (Tu et al., 2025)', '1.63']]},
+        ]
+        raw_conflicts = verifier._reader_table_citation_conflicts(rendered_tables)
+        self.assertIn('DICE-Talk', raw_conflicts)
+
+        bindings = [
+            {'tableIndex': 1, 'sourceType': 'artifact_table', 'sourceTableOrdinal': 1},
+            {'tableIndex': 2, 'sourceType': 'artifact_table', 'sourceTableOrdinal': 3},
+        ]
+        sealed_sources = {
+            1: {'ordinal': 1, 'headerRows': [0], 'matrix': [
+                ['Method', 'FID'], ['DICE-Talk (ACM MM’25) (Tan et al., 2025)', '192.87']
+            ]},
+            3: {'ordinal': 3, 'headerRows': [0], 'matrix': [
+                ['Method', 'FID'], ['DICE-Talk (Tu et al., 2025)', '1.63']
+            ]},
+        }
+        # 正例：两侧均为 artifact_table 且与对应封存原表逐字一致 -> 豁免
+        self.assertEqual(
+            verifier._filter_source_verbatim_citation_conflicts(raw_conflicts, bindings, sealed_sources),
+            {},
+        )
+        # 反例 1：若任一表为 source_quotes -> 严格保留阻断
+        sq_bindings = [bindings[0], {'tableIndex': 2, 'sourceType': 'source_quotes', 'sourceTableOrdinal': None}]
+        self.assertIn(
+            'DICE-Talk',
+            verifier._filter_source_verbatim_citation_conflicts(raw_conflicts, sq_bindings, sealed_sources),
+        )
+        # 反例 2：若封存原表实际同为 Tan et al., 2025（Tu 为 LLM 臆造）-> 严格保留阻断
+        hallucinated_sources = {
+            1: sealed_sources[1],
+            3: {'ordinal': 3, 'headerRows': [0], 'matrix': [
+                ['Method', 'FID'], ['DICE-Talk (Tan et al., 2025)', '1.63']
+            ]},
+        }
+        self.assertIn(
+            'DICE-Talk',
+            verifier._filter_source_verbatim_citation_conflicts(raw_conflicts, bindings, hallucinated_sources),
+        )
+        # 反例 3：若无封存原表字典 -> 严格保留阻断
+        self.assertIn(
+            'DICE-Talk',
+            verifier._filter_source_verbatim_citation_conflicts(raw_conflicts, bindings, {}),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

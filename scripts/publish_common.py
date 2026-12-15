@@ -6182,9 +6182,10 @@ def escape_technical_notation_asterisks(text):
     # Use the same closed **...** shape as the format gate, with nonblank
     # content edges, permitting a soft line break and nested single emphasis.
     # Never cross a blank paragraph or an intervening double-star delimiter;
-    # whitespace before a later independent opener cannot close this pair.
+    # whitespace before a later independent opener cannot close this pair,
+    # and a closing ** must not be the opener of another bare Humdrum **kern token.
     protected.extend((match.start(), match.end()) for match in re.finditer(
-        r'(?<![\\*])\*\*(?=\S)(?:(?!\r?\n[ \t]*\r?\n)[^*]|\*(?!\*))+?(?<=\S)\*\*(?!\*)', body))
+        r'(?<![\\*])\*\*(?=\S)(?:(?!\r?\n[ \t]*\r?\n)[^*]|\*(?!\*))+?(?<=\S)\*\*(?!\*|kern(?![A-Za-z0-9_*]))', body))
     # A terminal nested single-emphasis span closes with one star immediately
     # before the outer strong pair. Recognize this exact three-star run only;
     # neither segment can skip another star delimiter or a blank paragraph.

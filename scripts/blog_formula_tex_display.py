@@ -1514,12 +1514,58 @@ def reader_cell_comparison(value, *, normalize_source_cell=None, hooks: Mapping 
     return norm_fn(_TRAILING_DIRECTION_RUN.sub(r'\1', projected))
 
 
+_MD_TABLE_SEPARATOR_RE = re.compile(r'^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$')
+_KNOWN_UPPERCASE_TEX_COMMANDS = frozenset({
+    # 大写希腊字母
+    'Delta', 'Gamma', 'Theta', 'Lambda', 'Xi', 'Pi', 'Sigma',
+    'Upsilon', 'Phi', 'Psi', 'Omega',
+    # 常见大写数学算子、箭头、定界符与标准 TeX/LaTeX 宏
+    'Re', 'Im', 'Pr', 'Vert',
+    'Leftarrow', 'Rightarrow', 'Leftrightarrow',
+    'Longleftarrow', 'Longrightarrow', 'Longleftrightarrow',
+    'Uparrow', 'Downarrow', 'Updownarrow',
+    'Big', 'Bigg', 'Bigl', 'Bigr', 'Bigm', 'Biggl', 'Biggr', 'Biggm',
+    'Box', 'Diamond', 'Join', 'Finv', 'Game', 'Bbbk',
+    'TeX', 'LaTeX',
+    'AA', 'AE', 'OE', 'DH', 'DJ', 'NG', 'TH', 'S', 'P', 'H', 'L', 'O',
+})
+_DIAGONAL_TABLE_HEADER_CELL_RE = re.compile(
+    r'^[A-Za-z][A-Za-z0-9()/%#\- ]{0,40}[A-Za-z0-9)]'
+    r'\\'
+    r'([A-Z][a-z]{2,}|[A-Z]{2,6})(?:[A-Za-z0-9()/%#\- ]{0,40})?$'
+)
+
+
+def _is_diagonal_table_corner_header_cell(cell_text):
+    r"""识别 PDF 表格左上角对角拆分表头（如 Statistics\Train Dataset、Metric\Dataset）。
+
+    仅放行单反斜杠纯 ASCII 英文表头且右侧词元不属于真实大写 TeX/LaTeX 命令的情形；
+    含花括号/上下标/美元符、小写 TeX 命令（\frac/\alpha/\mathrm 等）或已知大写 TeX 宏均拒绝。
+    """
+    cell = str(cell_text or '').strip()
+    if not cell or cell.count('\\') != 1:
+        return False
+    if any(ch in cell for ch in '{}^_$'):
+        return False
+    match = _DIAGONAL_TABLE_HEADER_CELL_RE.fullmatch(cell)
+    if not match:
+        return False
+    return match.group(1) not in _KNOWN_UPPERCASE_TEX_COMMANDS
+
+
 def _rendered_table_bare_tex(article):
     r"""返回渲染后表格里仍未解释的裸 TeX（排除 \(...\)、$...$、\[...\] 与转义竖线）。"""
-    for line in str(article or '').splitlines():
+    lines = str(article or '').splitlines()
+    for idx, line in enumerate(lines):
         if not line.startswith('|'):
             continue
         text = line.replace('\\|', '')
+        # 仅在表格表头行（下一行为 Markdown 分隔行）的首列单元格豁免纯 ASCII 对角表头
+        # （如 Statistics\Train Dataset），同表其余列及数据行继续严格拦截裸 TeX。
+        if idx + 1 < len(lines) and _MD_TABLE_SEPARATOR_RE.match(lines[idx + 1]):
+            pipes = [m.start() for m in re.finditer(r'\|', text)]
+            if len(pipes) >= 2 and _is_diagonal_table_corner_header_cell(text[pipes[0] + 1:pipes[1]]):
+                text = text[:pipes[0] + 1] + text[pipes[1]:]
         text = re.sub(r'\\\(.*?\\\)', '', text)
         text = re.sub(r'\$[^$]*\$', '', text)
         text = re.sub(r'\\\[.*?\\\]', '', text)

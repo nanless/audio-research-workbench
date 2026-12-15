@@ -798,6 +798,35 @@ function findPdfToUnicodeMojibakeCell(matrix) {
     return null;
 }
 
+// PDF 表格抽取时，单元格内英文词被连字符断行拆分到相邻两行（且下一行大多为空格续行，
+// 如 `Contextual use case or situa-` / `tional role of the music`）会被后续 Markdown 门禁拒绝；
+// 在选表资格阶段提前标记 source_display_cleanup_required，避免原样复制断词残片。
+function findWrappedHyphenatedPdfTableRow(matrix, headerRows = [0]) {
+    if (!Array.isArray(matrix) || matrix.length < 2) return null;
+    const headerSet = new Set(Array.isArray(headerRows) ? headerRows : [0]);
+    const dataRows = [];
+    for (let row = 0; row < matrix.length; row += 1) {
+        if (!headerSet.has(row)) dataRows.push({ row, cells: matrix[row] });
+    }
+    for (let pos = 0; pos < dataRows.length - 1; pos += 1) {
+        const cur = dataRows[pos].cells;
+        const nxt = dataRows[pos + 1].cells;
+        if (!Array.isArray(cur) || !Array.isArray(nxt) || cur.length !== nxt.length || cur.length < 2) {
+            continue;
+        }
+        const emptyNext = nxt.filter(cell => !String(cell || '').trim()).length;
+        if (emptyNext < Math.max(1, nxt.length - 2)) continue;
+        for (let col = 0; col < cur.length; col += 1) {
+            const curText = String(cur[col] || '').trim();
+            const nxtText = String(nxt[col] || '').trim();
+            if (/[A-Za-z]{2,}-$/.test(curText) && /^[a-z]{2,}/.test(nxtText)) {
+                return { row: dataRows[pos].row, column: col };
+            }
+        }
+    }
+    return null;
+}
+
 function assessReaderTableSelectionEligibility(table) {
     const reasons = [];
     const add = (code, detail = {}) => reasons.push({ code, ...detail });
@@ -837,9 +866,19 @@ function assessReaderTableSelectionEligibility(table) {
                 }
             }
         }
+        const hasDomCells = Array.isArray(table.cells) && table.cells.length > 0;
         for (const [row, cells] of matrix.entries()) {
             const headerRow = (effectiveReaderTableRows(table).headerRows || []).includes(row);
             for (const [column, text] of cells.entries()) {
+                if (hasDomCells) {
+                    const domCells = table.cells.filter(cell => Number.isInteger(cell?.row)
+                        && Number.isInteger(cell?.column) && row >= cell.row
+                        && row < cell.row + Number(cell.rowspan || 1) && column >= cell.column
+                        && column < cell.column + Number(cell.colspan || 1));
+                    if (domCells.length !== 1 || !sha256(domCells[0]?.sourceDomSha256)) {
+                        add('source_cell_identity_unavailable', { row, column, domCellCount: domCells.length });
+                    }
+                }
                 // 判定口径（用户 2026-11-14 要求调整）：按显示投影后的文本检查重复。
                 // 投影会把「可见值 + TeX 副本」折成最终展示形态，不会改变任何数值；
                 // 按原始单元格判会让这类表永远不可选。
@@ -856,6 +895,8 @@ function assessReaderTableSelectionEligibility(table) {
         if (shiftedSelectionRow) add('source_display_cleanup_required', shiftedSelectionRow);
         const mojibakeSelectionCell = findPdfToUnicodeMojibakeCell(matrix);
         if (mojibakeSelectionCell) add('source_display_cleanup_required', mojibakeSelectionCell);
+        const wrappedHyphenSelectionRow = findWrappedHyphenatedPdfTableRow(matrix, effectiveReaderTableRows(table).headerRows);
+        if (wrappedHyphenSelectionRow) add('source_display_cleanup_required', wrappedHyphenSelectionRow);
     }
     const complete = reasons.length ? assessReaderCompleteTableEligibility(table) : null;
     return { contract: READER_TABLE_ELIGIBILITY_CONTRACT, eligible: reasons.length === 0,
@@ -932,6 +973,8 @@ function assessReaderCompleteTableEligibility(table) {
             if (shiftedCompleteRow) add('source_display_cleanup_required', shiftedCompleteRow);
             const mojibakeCompleteCell = findPdfToUnicodeMojibakeCell(surfaces);
             if (mojibakeCompleteCell) add('source_display_cleanup_required', mojibakeCompleteCell);
+            const wrappedHyphenCompleteRow = findWrappedHyphenatedPdfTableRow(surfaces, effectiveReaderTableRows(table).headerRows);
+            if (wrappedHyphenCompleteRow) add('source_display_cleanup_required', wrappedHyphenCompleteRow);
         }
     }
     return { contract: READER_COMPLETE_TABLE_ELIGIBILITY_CONTRACT, eligible: reasons.length === 0,
@@ -1550,7 +1593,8 @@ module.exports = { READER_TABLE_SELECTION_CONTRACT, originalTableSelectionDomain
     READER_RESULT_COVERAGE_CONTRACT, readerResultTableRequirement, validateReaderResultTableCoverage,
     hasExplicitRepeatedScientificMeasurement, bracketedNumericVectors,
     hasSourceBoundRepeatedNumericVector, hasSourceBoundRepeatedRangeChain,
-    findReaderTablePasteDuplication, findShiftedPdfTableRow, findPdfToUnicodeMojibakeCell, assessReaderTableSelectionEligibility,
+    findReaderTablePasteDuplication, findShiftedPdfTableRow, findPdfToUnicodeMojibakeCell,
+    findWrappedHyphenatedPdfTableRow, assessReaderTableSelectionEligibility,
     effectiveReaderTableRows, effectiveReaderTableHeaderRows, putReaderTableHeaderFirst,
     renderReaderTableSelection, readCompiledReaderTableSelection, repairUniqueReaderTableSelectionHeader,
     readerTableCellDisplay, projectReaderCellForValidation, escapeMarkdownTableCell, unescapeMarkdownTableCell,

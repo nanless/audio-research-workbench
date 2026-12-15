@@ -575,6 +575,59 @@ class PublicationSourceDisplayTests(unittest.TestCase):
             '[0pt][0pt]',
         )
 
+    def test_diagonal_pdf_table_corner_header_exempt_while_real_tex_remains_blocked(self):
+        # Bug 3 (slt2026-380): PDF 左上角对角表头（如 Statistics\Train Dataset）不是裸 TeX，
+        # 仅在表头行首列放行；真实 TeX 宏、其余列及数据行必须严格阻断。
+        for corner in [
+            r'Statistics\Train Dataset',
+            r'Metric\Dataset',
+            r'Method\Task',
+            r'Model\Split',
+            r'Task\SNR',
+        ]:
+            with self.subTest(corner=corner):
+                table = (
+                    f'| {corner} | Real Dataset | Simulated Dataset |\n'
+                    '| --- | --- | --- |\n'
+                    '| Source | AMI | VoxCeleb 2 dev |\n'
+                )
+                blog._assert_rendered_tables_have_no_bare_tex(table)
+
+        # 反例：大写/小写 TeX 命令、带花括号或上下标、非首列、数据行与同行其他列裸 TeX 均须严格拦截
+        must_reject = [
+            r'| Metric\Delta | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Sigma | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Omega | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Pi | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Gamma | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Lambda | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Theta | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Phi | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Psi | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Xi | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Upsilon | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Re | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Im | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Pr | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Leftarrow | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Rightarrow | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Downarrow | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Uparrow | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\Vert | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\frac{1}{2} | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\alpha | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Metric\mathrm{x} | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Statistics\Train{x} | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Statistics\Train_1 | A |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Method | Statistics\Train Dataset |' + '\n| --- | --- |\n| x | 1 |\n',
+            r'| Method | Value |' + '\n| --- | --- |\n| Statistics\Train Dataset | 1 |\n',
+            r'| Statistics\Train Dataset | FDPANNs\mathrm{FD}↓ |' + '\n| --- | --- |\n| x | 1 |\n',
+        ]
+        for bad_table in must_reject:
+            with self.subTest(bad_table=bad_table.splitlines()[0]):
+                with self.assertRaises(blog.PublishDataValidationError):
+                    blog._assert_rendered_tables_have_no_bare_tex(bad_table)
+
 
 if __name__ == '__main__':
     unittest.main()
