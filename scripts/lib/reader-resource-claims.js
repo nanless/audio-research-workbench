@@ -1206,7 +1206,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         }
         return false;
     };
-    const isSourceBackedPriorModelEvaluation = (value, type, matchIndex) => {
+    const isSourceBackedPriorModelEvaluation = (value, type, matchIndex, matchEnd = matchIndex) => {
         if (type !== 'model'
             || /(?:本文|本论文|本研究|本工作|作者团队)[^。！？!?；;，,]{0,24}(?:模型|权重|检查点)[^。！？!?；;，,]{0,16}(?:已|现已|已经)(?:开源|公开|发布)/.test(value)) return false;
         // Evaluating released checkpoints describes prior experimental inputs,
@@ -1241,6 +1241,44 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         if (/^(?:前[两三二]者|前者|这些基线)是开放权重/.test(value)) {
             const names = value.match(/(?:Qwen[ -]?3(?:[- ]Omni)?|Audio Flamingo|Whisper|HuBERT|WavLM)/g) || [];
             return names.length > 0 && names.every(name => String(sourceText || '').includes(name));
+        }
+        // 固定测试集/划分下对已发布检查点的确定性评测（用于说明为何未报告多次运行误差条或置信区间），
+        // 描述的是基准评测协议而非作者当前提供模型权重下载；严格限定于该闭合评测短语本身，
+        // 且须由原文中非否定、非假设的确定性评测或基线复现语句背书，拒绝第一方归属、引述及撤回。
+        const deterministicEvalPatterns = [
+            /固定(?:测试集|测试划分|评测集|评估集|划分|基准)(?:上|下|中)(?:对)?(?:已发布|已公开)的?(?:检查点|模型检查点)的?确定性(?:评测|评估|测试)/gu,
+            /(?:已发布|已公开)的?(?:检查点|模型检查点)在固定(?:测试集|测试划分|评测集|评估集|划分|基准)(?:上|下|中)的?确定性(?:评测|评估|测试)/gu
+        ];
+        const compactSource = source.replace(/\s+/g, ' ');
+        const deterministicSourcePatterns = [
+            /\bdeterministic\s+evaluations?\s+of\s+(?:the\s+)?(?:released|published|public)\s+(?:model\s+)?checkpoints?\s+on\s+fixed\s+(?:test\s+sets?|evaluation\s+splits?|splits?)\b/giu,
+            /\b(?:all\s+)?baseline(?:\s+(?:numbers|results|models|methods|systems))?\s+(?:are|were)\s+(?:reproduced|evaluated|assessed|tested|benchmarked)\s+(?:using|with|from)\s+(?:the\s+)?(?:released|published|public)\s+(?:model\s+)?checkpoints?\b/giu
+        ];
+        const hasSourceDeterministicEval = () => deterministicSourcePatterns.some(pattern => [...compactSource.matchAll(pattern)].some(span => {
+            const before = compactSource.slice(Math.max(0, span.index - 220), span.index)
+                .split(/[.!?;,]|\bbecause\b/iu).at(-1);
+            if (/\b(?:not|never|no|if|unless|would|could|might|may|will|future|planned|plans?|hypothetical|false|untrue|incorrect|inaccurate|quotes?|quoted|quotation|alleged)\b/iu.test(before)) return false;
+            if (/\b(?:we|the\s+authors?)\s+(?:release|publish|provide|open[- ]source)\b/iu.test(before)) return false;
+            const tail = compactSource.slice(span.index + span[0].length);
+            const end = tail.search(/[.!?]/u);
+            const continuation = end < 0 ? tail : tail.slice(0, end);
+            const next = end < 0 ? '' : tail.slice(end + 1).replace(/^[\s.!?]+/u, '');
+            return !/\b(?:if|unless|hypothetical|not\s+true|false|incorrect)\b/iu.test(continuation)
+                && !/^(?:This|That|The|These|Those|Above)(?:\s+(?:statement|claim|assertion|description))?\s+(?:(?:is|are|was|were)\s+(?:false|untrue|incorrect|inaccurate|not\s+true|withdrawn|revoked)|(?:has|have)\s+been\s+(?:withdrawn|revoked|denied))\b/iu.test(next);
+        }));
+        for (const pattern of deterministicEvalPatterns) for (const evalSpan of value.matchAll(pattern)) {
+            if (!Number.isInteger(matchIndex) || matchIndex < evalSpan.index
+                || matchEnd > evalSpan.index + evalSpan[0].length) continue;
+            const beforeAll = value.slice(0, evalSpan.index);
+            const quoted = [['“', '”'], ['‘', '’'], ['「', '」']].some(([open, close]) =>
+                beforeAll.lastIndexOf(open) > beforeAll.lastIndexOf(close))
+                || ['"', "'", '`'].some(quote => beforeAll.split(quote).length % 2 === 0);
+            if (quoted) continue;
+            const beforeClause = beforeAll.split(/[。！？!?；;，,：:]/u).at(-1);
+            if (/(?:本文|本论文|本研究|本工作|本项目|作者(?:团队)?|论文作者|项目团队|我们|自有|自研|官方|开源|可下载|可获取|上传|托管|并非|不是|否认|否定|反驳|证伪|推翻|所谓)/u.test(beforeClause)) continue;
+            const afterSpan = value.slice(evalSpan.index + evalSpan[0].length).replace(/^[\s，,*_~]+/u, '');
+            if (/^(?:[“”‘’「」"'`]|(?:这(?:一|种|个)?|该|上述|的)?(?:说法|判断|结论|声明|否定|区分)?(?:本身|其实|实际)?(?:是|为)?(?:错误|不成立|不属实|不正确|不准确)|(?:这(?:一|种|个)?|该|上述)?(?:说法|判断|结论|声明|否定|区分)(?:已经|已)?(?:被)?(?:撤回|撤销|推翻|否定))/u.test(afterSpan)) continue;
+            if (hasSourceDeterministicEval()) return true;
         }
         return false;
     };
@@ -1854,7 +1892,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 || isReportedReleaseWithCurrentQualification(value, type, match.index, match.index + match[0].length)
                 || isSourceBackedDependencyUseOrPriorDatasetAccess(value, type, match.index)
                 || isSourceBackedBaselineUsage(value, type, match.index)
-                || isSourceBackedPriorModelEvaluation(value, type, match.index)
+                || isSourceBackedPriorModelEvaluation(value, type, match.index, match.index + match[0].length)
                 || isSourceBackedPublicTeacherCheckpointUsage(segment, type)
                 || isPostfixedNonEquivalence(
                     value.slice(segmentStart), localMatchIndex, localMatchEnd

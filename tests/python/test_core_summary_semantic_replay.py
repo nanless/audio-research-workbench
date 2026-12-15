@@ -55,7 +55,7 @@ class CoreSummarySemanticReplayTests(unittest.TestCase):
             self.assertEqual(info.st_nlink, 1)
             self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
             self.assertTrue(stat.S_ISREG(info.st_mode))
-            self.assertLessEqual(info.st_size, 16 * 1024 * 1024)
+            self.assertLessEqual(info.st_size, 128 * 1024 * 1024)
             self.assertEqual(args[-1], str(fd))
             self.assertNotIn('NODE_OPTIONS', kwargs['env'])
             self.assertNotIn('NODE_PATH', kwargs['env'])
@@ -176,6 +176,30 @@ class CoreSummarySemanticReplayTests(unittest.TestCase):
                 self.assertEqual(run.call_count, index)
             self.assertIsNone(publish._source_bound_core_summary_semantic_issue(self.paper, self.summary))
             self.assertEqual(run.call_count, 4)
+
+    def test_stage_replay_accepts_large_reader_payload_above_16mib_and_still_rejects_above_128mib(self):
+        # Positive: paper with >16 MiB apiReaderPlan (like neurips2026-139141) replays end-to-end.
+        large_paper = copy.deepcopy(self.paper)
+        large_paper['analysisStageCheckpoints'] = {'structureRepair': large_paper['analysis']}
+        large_paper['apiReaderPlan'] = {'structuredSourcePayload': 'x' * (17 * 1024 * 1024)}
+        source_text = self.source.read_text(encoding='utf-8')
+        issue = publish._run_core_summary_node_replay(
+            large_paper, self.summary, source_text, stage_replay=True,
+            core_summary=large_paper['analysisManifest']['contracts']['coreSummary'],
+        )
+        self.assertIsNone(issue)
+        # Negative: payload exceeding 128 MiB must still fail closed before launching Node.
+        oversized = b'x' * (128 * 1024 * 1024 + 1)
+        with mock.patch.object(publish, '_daily_fresh_compact_json_bytes', return_value=oversized), \
+                mock.patch.object(publish, '_run_bounded_subprocess') as run_sub, \
+                mock.patch.object(publish, '_run_node_replay_cli') as run_worker, \
+                self.assertRaisesRegex(PublishDataValidationError, '核心摘要只读重放输入超过上限'):
+            publish._run_core_summary_node_replay(
+                self.paper, self.summary, source_text, stage_replay=True,
+                core_summary=self.paper['analysisManifest']['contracts']['coreSummary'],
+            )
+        run_sub.assert_not_called()
+        run_worker.assert_not_called()
 
 
 @unittest.skipUnless(REAL_AUDIT, 'actual private source audit opt-in')

@@ -1495,6 +1495,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
 
 
 _CORE_SUMMARY_NODE_REPLAY_CACHE = {}
+CORE_SUMMARY_REPLAY_MAX_INPUT_BYTES = 128 * 1024 * 1024
 
 
 def _source_bound_core_summary_semantic_issue(paper, summary, *, source_text=None):
@@ -1576,7 +1577,7 @@ def _run_core_summary_node_replay(paper, summary, source_text, *, stage_replay, 
     payload = _H._daily_fresh_compact_json_bytes(
         {'mode': 'stage-binding', 'paper': paper, 'sourceText': source_text}
         if stage_replay else semantic_body)
-    if len(payload) > 16 * 1024 * 1024:
+    if len(payload) > CORE_SUMMARY_REPLAY_MAX_INPUT_BYTES:
         raise _H.PublishDataValidationError('核心摘要只读重放输入超过上限。')
     node = _H.shutil.which('node')
     if not node:

@@ -60,15 +60,29 @@ test('非测试运行加载真实日志器时诊断只走stderr，最终stdout�
     assert.equal(missing.status, 0); assert.match(missing.value.issue, /阶段记录缺失/);
     assert.equal(missing.stdout, JSON.stringify(missing.value));
 });
-test('桥拒公开文件、硬链、16MiB超限、字段篡改、沙箱及实际网络调用', () => {
+test('桥拒公开文件、硬链、128MiB超限、字段篡改、沙箱及实际网络调用', () => {
     const input = { summary: '本文效果很好。', sourceText: '' };
     for (const [value, options] of [[input, { mode: 0o644 }], [input, { hardlink: true }],
-        [input, { size: 16 * 1024 * 1024 + 1 }], [{ ...input, approved: true }, {}],
+        [input, { size: 128 * 1024 * 1024 + 1 }], [{ ...input, approved: true }, {}],
         [{ summary: [], sourceText: '' }, {}], ['not JSON', {}], [input, { env: { CODEX_SANDBOX: 'seatbelt' } }],
         [input, { networkProbe: true }]]) {
         const result = execute(value, options); assert.equal(result.status, 1); assert.equal(typeof result.value.issue, 'string');
     }
     assert.match(execute(input, { networkProbe: true }).value.issue, /forbids network access/);
+});
+test('阶段绑定模式接受超过16MiB且不超过128MiB的含大Reader载荷论文并按原规则校验', () => {
+    const largePaper = {
+        apiReaderPlan: { structuredSourcePayload: 'x'.repeat(17 * 1024 * 1024) },
+        apiReaderFigures: []
+    };
+    const input = { mode: 'stage-binding', paper: largePaper, sourceText: '' };
+    const serialized = JSON.stringify(input);
+    assert.ok(Buffer.byteLength(serialized, 'utf8') > 16 * 1024 * 1024);
+    assert.ok(Buffer.byteLength(serialized, 'utf8') < 128 * 1024 * 1024);
+    const result = execute(serialized);
+    assert.equal(result.status, 0);
+    assert.deepEqual(result.value, { issue: contract.validateCoreSummaryStageBinding(largePaper, { sourceText: '' }) });
+    assert.match(result.value.issue, /阶段记录缺失/);
 });
 test('显式阶段模式调用完整公共绑定检查，拒绝缺阶段及语义豁免字段', () => {
     const input = { mode: 'stage-binding', paper: {}, sourceText: '' };

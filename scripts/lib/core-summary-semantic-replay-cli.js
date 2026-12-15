@@ -2,6 +2,7 @@
 // Local publisher replay of the same semantic contract used during analysis.
 const fs = require('node:fs');
 const path = require('node:path');
+const MAX_INPUT_BYTES = 128 * 1024 * 1024;
 
 function denyNetwork() {
     const deny = () => { throw new Error('Core summary semantic replay forbids network access'); };
@@ -36,7 +37,7 @@ function runReplayFd(fd) {
         const stat = fs.fstatSync(fd);
         const uidOk = typeof process.getuid === 'function' ? stat.uid === process.getuid() : true;
         if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600
-            || !uidOk || stat.size < 2 || stat.size > 16 * 1024 * 1024) {
+            || !uidOk || stat.size < 2 || stat.size > MAX_INPUT_BYTES) {
             throw new Error('Input must be a bounded private regular file');
         }
         const input = JSON.parse(fs.readFileSync(fd, 'utf8'));
@@ -86,7 +87,7 @@ function runReplayFd(fd) {
     }
 }
 
-module.exports = { runReplayFd, formatReplayError };
+module.exports = { runReplayFd, formatReplayError, MAX_INPUT_BYTES };
 
 if (require.main === module || path.basename(process.argv[1] || '') === 'core-summary-semantic-replay-cli.js') {
     process.env.VERIFY_PROJECT_DISABLE_FILE_LOGS = '1';

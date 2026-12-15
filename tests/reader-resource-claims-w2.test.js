@@ -179,3 +179,73 @@ describe('PC-P1-8: reader-prose-normalization Arabic frequency unit normalizatio
         );
     });
 });
+
+describe('NeurIPS 154021: source-backed deterministic benchmark evaluation of released checkpoints', () => {
+    const sourceWithDeterministicEval = [
+        'All baseline numbers are reproduced using released checkpoints under a unified evaluation pipeline.',
+        'However, the main phone-recognition benchmark tables do not yet include run-level error bars, confidence intervals, or significance tests, because the principal comparisons are reported as deterministic evaluations of released\ncheckpoints on fixed test sets.'
+    ].join('\n\n');
+
+    it('accepts deterministic evaluation protocol descriptions when backed by non-negated source text', () => {
+        const identity = makeIdentity(sourceWithDeterministicEval, []);
+        const check = body => claims.readerResourceClaimIssues(
+            { sections: [{ kind: 'limitations', body }] },
+            identity,
+            sourceWithDeterministicEval
+        );
+
+        const validStatements = [
+            '主识别基准为固定测试集上已发布检查点的确定性评测，未报告多次运行的误差条或置信区间，仅在失真调度分析中报告斯皮尔曼相关及其对应检验。',
+            '除失真分析报告 Spearman 相关及对应 p 值外，主表为固定划分下已发布检查点的确定性评估，未报告多次运行误差条与置信区间。',
+            '统计上除失真分析报告 Spearman 相关及 p 值外，主表为固定划分下已发布检查点的确定性评估，未报告多次运行误差条与置信区间，解读最优时须限定在展示行与同组同列的可比范围内。',
+            '主表采用已发布检查点在固定测试集上的确定性评测，未报告多次运行的误差条。'
+        ];
+        for (const text of validStatements) {
+            assert.deepEqual(check(text), [], `Should accept source-backed deterministic eval protocol: ${text}`);
+        }
+    });
+
+    it('rejects first-party checkpoint claims, unbacked sources, quoted/retracted protocols, and adjacent release tails', () => {
+        const identity = makeIdentity(sourceWithDeterministicEval, []);
+        const check = (body, src = sourceWithDeterministicEval) => claims.readerResourceClaimIssues(
+            { sections: [{ kind: 'limitations', body }] },
+            makeIdentity(src, []),
+            src
+        );
+
+        // Negative 1: First-party ownership / release inside or before the clause
+        const firstPartyClaims = [
+            '主识别基准为固定测试集上本文已发布检查点的确定性评测，未报告误差条。',
+            '本文模型在主识别基准为固定测试集上已发布检查点的确定性评测，未报告误差条。',
+            '作者团队已发布检查点用于固定测试集上的确定性评测。',
+            '主识别基准为固定测试集上已发布检查点的确定性评测，且本文模型权重现已公开可下载。',
+            '主识别基准为固定测试集上已发布检查点的确定性评测，上述检查点现已公开。',
+            '主识别基准为固定测试集上已发布检查点的确定性评测且可下载。',
+            '“固定测试集上已发布检查点的确定性评测”这一说法不成立。',
+            '并非固定测试集上已发布检查点的确定性评测。'
+        ];
+        for (const text of firstPartyClaims) {
+            assert.ok(check(text).length > 0, `Must fail closed on first-party/adjacent/quoted claim: ${text}`);
+        }
+
+        // Negative 2: Source text lacks deterministic-eval / baseline-checkpoint evidence (only first-party release claim)
+        const firstPartyOnlySource = 'We release our own model checkpoints for phone recognition on GitHub.';
+        assert.ok(
+            check('主识别基准为固定测试集上已发布检查点的确定性评测，未报告误差条。', firstPartyOnlySource).length > 0,
+            'Must fail closed when source only mentions first-party release and not baseline/deterministic evaluation'
+        );
+
+        // Negative 3: Source text negates, quotes, or retracts deterministic evaluation
+        const negatedSources = [
+            'The comparisons are not deterministic evaluations of released checkpoints on fixed test sets.',
+            'We quote "deterministic evaluations of released checkpoints on fixed test sets" from another paper.',
+            'The principal comparisons are reported as deterministic evaluations of released checkpoints on fixed test sets. This claim is false.'
+        ];
+        for (const badSource of negatedSources) {
+            assert.ok(
+                check('主识别基准为固定测试集上已发布检查点的确定性评测，未报告误差条。', badSource).length > 0,
+                `Must fail closed when source is negated/quoted/retracted: ${badSource}`
+            );
+        }
+    });
+});
