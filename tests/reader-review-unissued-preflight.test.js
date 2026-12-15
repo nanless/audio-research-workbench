@@ -4,6 +4,53 @@ process.env.VERIFY_PROJECT_DISABLE_FILE_LOGS='1';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{Module}=require('node:module');
 const realAdapter=require('../scripts/lib/conference-analysis-adapter'),{stable,sha}=require('../scripts/lib/conference-reader-review-maintenance-evidence');
 const {recordHeader}=require('../scripts/lib/protocol-codec');
+test('未签发资源模式失败仅允许同源且单独漏掉已验证的跨行模型地址时重探', () => {
+ const filename = path.resolve(__dirname,'../scripts/lib/conference-reader-review-maintenance.js');
+ const m = new Module(filename,module);
+ m.filename = filename;
+ m.paths = Module._nodeModulePaths(path.dirname(filename));
+ m._compile(fs.readFileSync(filename,'utf8')+'\nmodule.exports.checkMissing=canReprobeMissingBoundModel;',filename);
+ const deep = require('../scripts/deep-analyzer');
+ const token = 'https://huggingface.co/\nexample/model-name';
+ const quote = 'Model weights are available for download at: ' + token;
+ const other = 'https://example.org/project';
+ const text = quote + '.\nReference: ' + other;
+ const model = {type:'model',origin:'paper_source',sourceQuote:quote,sourceQuoteSha256:sha(quote),
+   sourceUrlBindingContract:'paper-source-repository-url-normalization-v1',sourceUrlToken:token,
+   sourceUrlTokenSha256:sha(token),originalUrl:token.replace('\n',''),finalUrl:token.replace('\n',''),
+   redirects:[],status:200,availability:'available',retryable:false};
+ const retained = {type:'third_party',origin:'paper_source',sourceQuote:other,sourceQuoteSha256:sha(other),
+   originalUrl:other,finalUrl:other,redirects:[],status:200,availability:'available',retryable:false};
+ const identity = resources => {
+   const data = {...recordHeader('api-reader-resource-identity','api-reader-resource-identity'),sourceTextSha256:sha(text),resources};
+   return {...data,identitySha256:stable(data)};
+ };
+ const failure = {code:'CONFERENCE_READER_REVIEW_MAINTENANCE_RESOURCE_DRIFT',
+   message:'Text maintenance cannot change resources or scoring',systemic:false};
+ const paper = {analysis:'## 机器摘要\nhas_code: 否\nhas_model: 是\nhas_dataset: 否\n\n## 开源详情\n- 模型权重：<'+model.originalUrl+'>',apiReaderResources:identity([model,retained])};
+ const old = identity([retained]);
+ deep.replayVerifiedReaderResourceIdentity(old,text);
+ const eligible = (update={},prior=old,source=text,rejection=failure) =>
+    m.exports.checkMissing({...paper,apiReaderResources:identity([{...model,...update},retained])},
+      prior,source,rejection,deep);
+ {
+   const flags = id => require('../scripts/utils').parseAnalysis(deep.applyApiReaderResourceAvailability(paper.analysis,id));
+   assert.equal(flags(old).hasModel,'否');
+   assert.equal(flags(paper.apiReaderResources).hasModel,'是');
+   assert.equal(eligible(),true);
+   for (const update of [{type:'third_party'},{type:'dataset'},{status:404},{retryable:true},
+     {origin:'validated_demo'},{availability:'unavailable'},{finalUrl:other},{sourceUrlToken:other},
+     {authenticatedPdfFootnoteEvidence:{}},{sourceUrlTokenSha256:'0'.repeat(64)}]) {
+     assert.equal(eligible(update),false);
+   }
+   assert.equal(eligible({},identity([])),false);
+   assert.equal(eligible({},identity([{...retained,status:201}])),false);
+   assert.equal(eligible({},old,text+'changed'),false);
+   assert.equal(eligible({},old,text,{...failure,systemic:true}),false);
+   assert.equal(eligible({},old,text,{...failure,code:'other'}),false);
+   assert.throws(()=>eligible({sourceQuoteSha256:'0'.repeat(64)}),/资源身份/);
+ }
+});
 function setup(t){
  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'unissued-reader-fixture-')));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const write=(file,value)=>{fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n',{mode:0o600})};

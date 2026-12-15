@@ -2670,6 +2670,32 @@ function unissuedResourceMode(paper,identity) {
     const before=parse(paper.analysis),after=parse(deep.applyApiReaderResourceAvailability(paper.analysis,identity));
     return ['hasCode','hasModel','hasDataset'].some(key=>before[key]!==after[key])?'scoring-and-reader':'reader-only';
 }
+// A failed HTTP probe may omit the resource entirely. A signed parent's
+// single missing model can justify one normal probe, never a status or a score.
+function canReprobeMissingBoundModel(paper, old, sourceText, failure, deep) {
+    const prior = paper.apiReaderResources;
+    if (failure.code !== 'CONFERENCE_READER_REVIEW_MAINTENANCE_RESOURCE_DRIFT'
+        || failure.message !== 'Text maintenance cannot change resources or scoring'
+        || failure.systemic !== false || !Array.isArray(prior?.resources)
+        || prior.resources.length !== old.resources.length + 1
+        || old.sourceTextSha256 !== sha(sourceText) || prior.sourceTextSha256 !== old.sourceTextSha256
+        || prior.contract !== old.contract || prior.schemaFingerprint !== old.schemaFingerprint) return false;
+    const missing = prior.resources.filter(item => !old.resources.some(row => row.originalUrl === item.originalUrl));
+    if (missing.length !== 1) return false;
+    const model = missing[0];
+    if (model.type !== 'model' || model.origin !== 'paper_source' || model.availability !== 'available'
+        || model.status !== 200 || model.retryable !== false || model.finalUrl !== model.originalUrl
+        || !same(model.redirects, []) || model.authenticatedPdfFootnoteEvidence
+        || model.sourceUrlBindingContract !== 'paper-source-repository-url-normalization-v1'
+        || !/^https:\/\/huggingface\.co\/[\w.-]+\/[\w.-]+$/u.test(model.originalUrl)
+        || typeof model.sourceUrlToken !== 'string' || !model.sourceUrlToken.includes('\n')
+        || model.sourceUrlToken.replace(/\s+/gu, '') !== model.originalUrl
+        || model.sourceUrlTokenSha256 !== sha(model.sourceUrlToken)
+        || !model.sourceQuote?.includes(model.sourceUrlToken) || !sourceText.includes(model.sourceQuote)
+        || !same(prior.resources.filter(row => row !== model), old.resources)) return false;
+    deep.replayVerifiedReaderResourceIdentity(prior, sourceText);
+    return unissuedResourceMode(paper, prior) === 'reader-only';
+}
 async function recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared) {
     const selected=effectiveMember(batch,member),saved=progressFor(batch).value.members[member.paperId];
     const messages=['Text maintenance cannot change resources or scoring',
@@ -2751,7 +2777,8 @@ async function recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared) 
         const sourceOperation=async()=>{
             deep.replayVerifiedReaderResourceIdentity(old,source.text);
             if(unissuedResourceMode(paper,old)!=='reader-only') {
-                check(old.resources.some(resource=>resource.availability==='temporarily_unreachable'&&resource.retryable===true),
+                check(old.resources.some(resource=>resource.availability==='temporarily_unreachable'&&resource.retryable===true)
+                    || canReprobeMissingBoundModel(paper,old,source.text,saved.failure,deep),
                     'unissued scoring input changed without a temporary resource failure');
                 identity=savedProbe?savedProbe.value:await deep.buildApiReaderResourceIdentity(paper.analysis,source.text,paper.analysisManifest?.stages?.demoLinkScan,
                     {paper,structuredArtifacts:source.structuredArtifacts});probeInvocations=1;
