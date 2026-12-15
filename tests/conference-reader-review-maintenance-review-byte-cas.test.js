@@ -24,3 +24,30 @@ test('first full semantic admission; repeated call still reads bytes but no repe
 test('every private pin detects changed bytes despite same size/mtime, private644 and symlink',t=>{const h=fixture(t);h.api.assertCanonicalReviewEvidence(h.batch);for(const file of h.pins){const b=fs.readFileSync(file),st=fs.statSync(file),changed=Buffer.from(b);changed[changed.length-2]^=1;fs.writeFileSync(file,changed);fs.utimesSync(file,st.atime,st.mtime);assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/bytes changed/);fs.writeFileSync(file,b);fs.chmodSync(file,0o644);assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/private/);fs.chmodSync(file,0o600);}const file=h.passFile,other=file+'.original';fs.renameSync(file,other);fs.symlinkSync(other,file);assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/symlink/);});
 test('canonical publisher644 permitted only exact original; ambiguity/newwrongbytes/hardlink rejected',t=>{const h=fixture(t);h.api.assertCanonicalReviewEvidence(h.batch);const b=fs.readFileSync(h.canonical),sup=path.join(path.dirname(h.canonical),'generation.superseded-'+sha(b).slice(0,12)+'.json');fs.writeFileSync(sup,b,{mode:0o644});assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/ambiguous/);fs.unlinkSync(sup);fs.appendFileSync(h.canonical,' ');assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/different bytes/);fs.writeFileSync(h.canonical,b);fs.linkSync(h.canonical,sup);assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/single-link/);});
 test('first semantic bad pass cannot mint byte cache; changed manifest identity rejected',t=>{const h=fixture(t);const p=JSON.parse(fs.readFileSync(h.passFile));p.protocol='not-valid';delete p.resultSha256;p.resultSha256=stable(p);h.put(h.passFile,p);assert.throws(()=>h.api.assertCanonicalReviewEvidence(h.batch),/canonical page pass/);const g=fixture(t);g.api.assertCanonicalReviewEvidence(g.batch);g.batch.m.reviewBatchFileSha256='0'.repeat(64);assert.throws(()=>g.api.assertCanonicalReviewEvidence(g.batch),/identity changed/);});
+test('pre-LLM markdown gate batch passes canonical review evidence without page-review-passes, while non-markdown or forged pass rows still fail',t=>{
+ const h=fixture(t);
+ fs.unlinkSync(h.passFile);
+ const mdPass={path:'paper.md',sha256:'b'.repeat(64),passed:true};
+ const mdFail={passed:false,stage:'markdown',failureKind:'content',failureSha256:'c'.repeat(64)};
+ const mdReview={batchSha256:'e'.repeat(64),pages:[mdPass,mdFail]};
+ const r=h.put(path.join(h.batch.p.root,'review-batch.json'),mdReview);
+ h.put(path.join(path.dirname(h.canonicalReview),mdReview.batchSha256+'.json'),mdReview);
+ h.batch.m.reviewBatchFileSha256=r;
+ h.api.assertCanonicalReviewEvidence(h.batch);
+ // 负向：若含 text 失败，缺少 page-review-passes 必须拒绝
+ const h2=fixture(t);
+ fs.unlinkSync(h2.passFile);
+ const textReview={batchSha256:'f'.repeat(64),pages:[mdPass,{passed:false,stage:'text',failureKind:'content',failureSha256:'c'.repeat(64)}]};
+ const r2=h2.put(path.join(h2.batch.p.root,'review-batch.json'),textReview);
+ h2.put(path.join(path.dirname(h2.canonicalReview),textReview.batchSha256+'.json'),textReview);
+ h2.batch.m.reviewBatchFileSha256=r2;
+ assert.throws(()=>h2.api.assertCanonicalReviewEvidence(h2.batch),/ENOENT/);
+ // 负向：Markdown 门禁批次中若通过行夹带额外字段，同样必须拒绝
+ const h3=fixture(t);
+ fs.unlinkSync(h3.passFile);
+ const forgedReview={batchSha256:'9'.repeat(64),pages:[{...mdPass,protocol:'a'.repeat(64)},mdFail]};
+ const r3=h3.put(path.join(h3.batch.p.root,'review-batch.json'),forgedReview);
+ h3.put(path.join(path.dirname(h3.canonicalReview),forgedReview.batchSha256+'.json'),forgedReview);
+ h3.batch.m.reviewBatchFileSha256=r3;
+ assert.throws(()=>h3.api.assertCanonicalReviewEvidence(h3.batch),/ENOENT/);
+});

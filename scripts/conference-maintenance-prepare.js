@@ -448,8 +448,10 @@ function prepareMaintenance(options) {
     }
 
     const members = [];
+    const preReviewGateBatch = evidence.isPreReviewGateBatch(reviewBatch.value);
     for (const row of reviewBatch.value.pages) {
         if (row.passed === true) {
+            if (preReviewGateBatch) continue;
             const passKey = evidence.stable({ path: row.path, sha256: row.sha256 });
             const passPath = path.join(publications, 'page-review-passes', `${passKey}.json`);
             passCaches[passKey] = readRegularJson(passPath, `页面通过缓存 ${passKey}`);

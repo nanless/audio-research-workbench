@@ -3187,3 +3187,208 @@ test('授权新 epoch 刷新 Reader 后若暂存仍失败，同 epoch 后续轮�
     assert.equal(refreshCallsEpoch7, 2);
     assert.equal(analyzeBatchCallsEpoch7, 0, '瞬时失败转 analysis_partial 后再次续跑仍必须复用已完成主分析，不得调用 analyzeBatch');
 });
+
+test('replayHistoricalReaderPdfSource 支持带有效完成分析的 failed 登记项并保持 compactSourceDescriptor 键序，同时拒绝缺失/篡改/未完成项', async t => {
+    const f = fixture(t);
+    const roots = files(f.root);
+    const item = f.plan.queue.find(entry => entry.paperId === 'arxiv:2601.00001');
+    const { hashDraft } = require('../scripts/lib/reader-draft-hash.js');
+    const cfg = require('../scripts/config.js');
+
+    // 先写入真实 4 文件封存 arXiv 来源（含真实 %PDF- 字节）
+    const bodyText = [
+        'Fresh official title', 'Abstract',
+        'DIRECT_GATE_FRESH_ARXIV_ABSTRACT '.repeat(8),
+        'Keywordsspeech, audio', '1 Introduction',
+        'DIRECT_GATE_FRESH_ARXIV_TEXT '.repeat(80),
+    ].join('\n');
+    const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+    await freshSource.captureFreshArxivRewriteSource({
+        rootDir: roots.freshArxivSourceRoot,
+        arxivId: item.route.arxivId,
+        generation: 1
+    }, {
+        fetchText: async id => ({
+            text: bodyText,
+            source: 'html',
+            sourceId: id,
+            url: `https://arxiv.org/html/${id}`,
+            fetchedAt: '2026-09-07T00:00:01.000Z'
+        }),
+        fetchPdf: async id => ({
+            bytes: pdfBytes,
+            url: `https://arxiv.org/pdf/${id}.pdf`,
+            fetchedAt: '2026-09-07T00:00:02.000Z'
+        })
+    });
+    const readSealed = () => freshSource.readFreshArxivRewriteSource({
+        rootDir: roots.freshArxivSourceRoot,
+        arxivId: item.route.arxivId,
+        generation: 1
+    });
+
+    // 先将 plan 写入独立目录供 replayHistoricalReaderPdfSource 发现
+    const planDir = path.join(f.root, 'runtime', 'plans');
+    fs.mkdirSync(planDir, { recursive: true });
+    fs.writeFileSync(path.join(planDir, 'test-plan.json'), `${JSON.stringify(f.plan, null, 2)}\n`, { mode: 0o600 });
+
+    const originalFiles = {
+        historicalDirectRewritePlanDir: cfg.FILES.historicalDirectRewritePlanDir,
+        historicalDirectRewriteRegistryDir: cfg.FILES.historicalDirectRewriteRegistryDir,
+        historicalDirectRewriteExecutionDir: cfg.FILES.historicalDirectRewriteExecutionDir,
+        freshArxivFetchedSourcesDir: cfg.FILES.freshArxivFetchedSourcesDir
+    };
+    cfg.FILES.historicalDirectRewritePlanDir = planDir;
+    cfg.FILES.historicalDirectRewriteRegistryDir = roots.registryRoot;
+    cfg.FILES.historicalDirectRewriteExecutionDir = roots.executionRoot;
+    cfg.FILES.freshArxivFetchedSourcesDir = roots.freshArxivSourceRoot;
+    t.after(() => Object.assign(cfg.FILES, originalFiles));
+
+    let liveSourceIdentity = null;
+    let liveSourceIdentityDraftHash = null;
+    let savedExecutionDir = null;
+
+    // 模拟首轮主分析完成但暂存失败 -> 落盘为 status: 'failed' 且保留完整 active.analysis
+    const initial = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId]
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: async () => readSealed(),
+        renderDirectPage: () => { throw new Error('simulated cold staging failure'); },
+        analyze: async ({ sourceDescriptor, sourceDetails, executionDirectory }) => {
+            savedExecutionDir = executionDirectory;
+            liveSourceIdentity = {
+                contract: 'historical-direct-reader-pdf-source-v1',
+                planSha256: f.plan.planSha256,
+                runId: item.runId,
+                paperId: item.paperId,
+                route: item.route.kind,
+                sourceDescriptor: structuredClone(sourceDescriptor)
+            };
+            liveSourceIdentityDraftHash = hashDraft(liveSourceIdentity);
+            const record = sealedAnalysis(item, sourceDescriptor, sourceDetails);
+            record.apiReaderPlan.tableBindings = record.apiReaderPlan.tableBindings || [];
+            record.apiReaderResources.resources = record.apiReaderResources.resources || [];
+            return record;
+        }
+    });
+    assert.equal(initial.results[0].status, 'failed');
+
+    const regPath = initial.registryFile;
+    const regOnDisk = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+    const failedEntry = regOnDisk.entries.find(e => e.paperId === item.paperId);
+    assert.equal(failedEntry.status, 'failed');
+    assert.ok(failedEntry.analysis, `暂存失败后登记项必须保留已完成 analysis 凭证: ${initial.results[0].error}`);
+    // 确认落盘 JSON 的 source 键序已被 canonical() 按字母重排（与 live compactSourceDescriptor 不同）
+    assert.notEqual(
+        JSON.stringify(failedEntry.source),
+        JSON.stringify(liveSourceIdentity.sourceDescriptor),
+        '落盘 registry 的 source 键序已字母重排'
+    );
+
+    // 正向 1：replayHistoricalReaderPdfSourceForStaging 重放句柄的 sourceIdentity 键序与 live 分析逐字节一致
+    const stagingReplay = runner.replayHistoricalReaderPdfSourceForStaging({
+        plan: f.plan, item, sourceDescriptor: failedEntry.source,
+        executionRoot: roots.executionRoot,
+        freshArxivSourceRoot: roots.freshArxivSourceRoot
+    });
+    const stagingReplayIdentity = runner.readVerifiedHistoricalReaderPdfSource(stagingReplay.readerPdfSourceHandle).sourceIdentity;
+    assert.equal(hashDraft(stagingReplayIdentity), liveSourceIdentityDraftHash,
+        '冷重放必须以 compactSourceDescriptor 键序构造 sourceIdentity，确保 hashDraft 与原分析一致');
+
+    // 为 replayHistoricalReaderPdfSource 注入 requiresHistoricalSourceScope 标记（模拟带 PDF 证明的已保存分析）
+    const analysisFile = path.join(savedExecutionDir, 'analysis.json');
+    const diskPaper = JSON.parse(fs.readFileSync(analysisFile, 'utf8'));
+    const resealRegistry = mutateEntry => {
+        const updated = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        const idx = updated.entries.findIndex(e => e.paperId === item.paperId);
+        mutateEntry(updated.entries[idx]);
+        const body = { ...updated }; delete body.registrySha256;
+        updated.registrySha256 = runner.stableHash(body);
+        fs.writeFileSync(regPath, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+    };
+
+    // 使用带真实 PDF 作用域需求的已保存分析（用 tableBindings 占位会触发 PDF 解析，改为让 replayCompletedAnalysisForStaging 验证核心路径：
+    // 先验证 ordinary paper 通过 replayHistoricalReaderPdfSource 会因无 handle 被拒，再验证带 handle 的 replayCompletedAnalysisForStaging）
+    const replayedCompleted = await runner.replayCompletedAnalysisForStaging({
+        plan: f.plan, item, active: failedEntry, generation: 1,
+        executionRoot: roots.executionRoot,
+        freshArxivSourceRoot: roots.freshArxivSourceRoot,
+        readFreshArxivSource: freshSource.readFreshArxivRewriteSource
+    });
+    assert.equal(replayedCompleted.analysis.directPaperId, item.paperId);
+
+    // 临时 mock engine 校验以构造带 authenticatedPdfTableEvidence 占位且不依赖外部 PyMuPDF 的纯单测，验证 replayHistoricalReaderPdfSource 全路径
+    const markedPaper = structuredClone(diskPaper);
+    markedPaper.apiReaderPlan.tableBindings = [{ authenticatedPdfTableEvidence: { sourceIdentity: liveSourceIdentity } }];
+    const markedBytes = Buffer.from(`${JSON.stringify(markedPaper, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(analysisFile, markedBytes, { mode: 0o600 });
+    resealRegistry(entry => {
+        entry.analysis.analysisFileSha256 = sha(markedBytes);
+        entry.analysis.analysisRecordSha256 = runner.stableHash(markedPaper);
+    });
+
+    t.mock.method(engine, 'isSuccessfulAnalysisRecord', () => true);
+    t.mock.method(engine, 'hasValidIntegratedApiReaderRecords', () => true);
+
+    // 正向 2：status='failed' + 有效 active.analysis -> replayHistoricalReaderPdfSource 通过，且返回句柄键序与 live 完全一致
+    const handleFromFailed = await runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity);
+    const replayedFromFailed = runner.readVerifiedHistoricalReaderPdfSource(handleFromFailed);
+    assert.ok(replayedFromFailed);
+    assert.equal(hashDraft(replayedFromFailed.sourceIdentity), liveSourceIdentityDraftHash,
+        'failed 状态的冷重放句柄 sourceIdentity 必须与原分析保持完全一致的 hashDraft');
+
+    // 正向 3：status='analysis_complete' 和 'staged' 同样通过
+    for (const okStatus of ['analysis_complete', 'staged']) {
+        resealRegistry(entry => { entry.status = okStatus; });
+        const handle = await runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity);
+        assert.equal(hashDraft(runner.readVerifiedHistoricalReaderPdfSource(handle).sourceIdentity), liveSourceIdentityDraftHash);
+    }
+
+    // 负向 1：status='failed' 但缺少 active.analysis -> 必须拒绝
+    resealRegistry(entry => { entry.status = 'failed'; delete entry.analysis; });
+    await assert.rejects(
+        () => runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity),
+        /historical PDF cold source lacks one completed original registry entry/
+    );
+
+    // 负向 2：未完成状态（analyzing / analysis_partial）即使携带 active.analysis -> 必须拒绝
+    for (const badStatus of ['analyzing', 'analysis_partial', 'source_ready']) {
+        resealRegistry(entry => {
+            entry.status = badStatus;
+            entry.analysis = {
+                directory: savedExecutionDir,
+                analysisFileSha256: sha(markedBytes),
+                analysisRecordSha256: runner.stableHash(markedPaper),
+                sourceSnapshotSha256: failedEntry.source.sourceSnapshotSha256
+            };
+        });
+        await assert.rejects(
+            () => runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity),
+            /historical PDF cold source lacks one completed original registry entry/
+        );
+    }
+
+    // 负向 3：status='failed' 但 active.source 哈希与 sourceIdentity.sourceDescriptor 不匹配 -> 必须拒绝
+    resealRegistry(entry => {
+        entry.status = 'failed';
+        entry.source = { ...entry.source, pdfSha256: '0'.repeat(64) };
+    });
+    await assert.rejects(
+        () => runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity),
+        /historical PDF cold source lacks one completed original registry entry/
+    );
+
+    // 负向 4：status='failed' 且 active.source 匹配，但 analysis.json 字节被篡改 -> 必须拒绝
+    resealRegistry(entry => {
+        entry.status = 'failed';
+        entry.source = failedEntry.source;
+    });
+    const tamperedBytes = Buffer.from(`${JSON.stringify({ ...markedPaper, title: 'Tampered' }, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(analysisFile, tamperedBytes, { mode: 0o600 });
+    await assert.rejects(
+        () => runner.replayHistoricalReaderPdfSource(markedPaper, liveSourceIdentity),
+        /completed analysis bytes drifted/
+    );
+});

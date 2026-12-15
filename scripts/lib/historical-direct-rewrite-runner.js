@@ -144,7 +144,8 @@ async function replayHistoricalReaderPdfSource(paper, sourceIdentity) {
         for (const name of fs.readdirSync(registryRoot).filter(name => new RegExp(`^${plan.planSha256}\\.arxiv-generation-[0-9]{6}\\.json$`).test(name))) {
             const filename = path.join(registryRoot, name), loaded = loadRegistryWithJournal(filename, plan);
             const active = loaded.registry.entries.find(value => value.paperId === item.paperId);
-            if (!['analysis_complete', 'staged'].includes(active?.status) || !active.analysis
+            if (!['analysis_complete', 'staged', 'failed'].includes(active?.status)
+                || !active.analysis || typeof active.analysis !== 'object' || Array.isArray(active.analysis)
                 || stableHash(active.source) !== stableHash(sourceIdentity.sourceDescriptor)) continue;
             matches.push({ filename, record: { sha256: loaded.baseSha256 }, active, generation: Number(name.match(/generation-([0-9]{6})/)[1]) });
         }
@@ -1381,7 +1382,8 @@ function replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescripto
     }
     source.paperId = item.paperId;
     const sourceDetails = source.sourceDetails || source.runtimeDetails || fallbackArxivDetails(source);
-    if (stableHash(compactSourceDescriptor(item.route.kind, source, item)) !== stableHash(sourceDescriptor)) {
+    const replayedDescriptor = compactSourceDescriptor(item.route.kind, source, item);
+    if (stableHash(replayedDescriptor) !== stableHash(sourceDescriptor)) {
         fail('historical PDF cold replay no longer reproduces the original source descriptor');
     }
     bindVerifiedHistoricalArxivAuthorSource({
@@ -1393,7 +1395,7 @@ function replayHistoricalReaderPdfSourceForStaging({ plan, item, sourceDescripto
         sourceDetails
     });
     return { sourceDetails, readerPdfSourceHandle: historicalReaderPdfSource({ plan, item, source,
-        sourceDetails, descriptor: sourceDescriptor, freshArxivSourceRoot, executionRoot }) };
+        sourceDetails, descriptor: replayedDescriptor, freshArxivSourceRoot, executionRoot }) };
 }
 
 async function ephemeralArxivMaterializer(arxivId, figures, dependencies = {}) {
@@ -1959,7 +1961,8 @@ async function replayCompletedAnalysisForStaging({ plan, item, active, generatio
                         arxivId: item.route.arxivId, generation }) : await extractConferenceSource(item);
                 source.paperId = item.paperId;
                 sourceDetails = source.sourceDetails || source.runtimeDetails || fallbackArxivDetails(source);
-                if (stableHash(compactSourceDescriptor(item.route.kind, source, item)) !== stableHash(sourceDescriptor)) {
+                const replayedDescriptor = compactSourceDescriptor(item.route.kind, source, item);
+                if (stableHash(replayedDescriptor) !== stableHash(sourceDescriptor)) {
                     fail('completed historical PDF source no longer reproduces its original descriptor');
                 }
                 bindVerifiedHistoricalArxivAuthorSource({
@@ -1971,7 +1974,7 @@ async function replayCompletedAnalysisForStaging({ plan, item, active, generatio
                     sourceDetails
                 });
                 return historicalReaderPdfSource({ plan, item, source, sourceDetails,
-                    descriptor: sourceDescriptor, freshArxivSourceRoot, executionRoot });
+                    descriptor: replayedDescriptor, freshArxivSourceRoot, executionRoot });
             });
         }
         assertDirectAnalysisReadyForStaging({ item, sourceDescriptor, analysis, sourceDetails, readerPdfSourceHandle });

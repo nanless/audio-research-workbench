@@ -544,6 +544,94 @@ describe('1. conference:maintenance:prepare', () => {
             '--runtime-root', runtime, '--apply'
         ])), /活动操作锁/);
     });
+
+    it('Markdown 预审查门禁失败批次在无 page-review-passes 缓存时可正常 prepare，而完整审查批次缺缓存仍须拒绝', t => {
+        const runtime = makeTempDir(t, 'conf-maint-prepare-md-gate-');
+        const exec1 = createSealedExecution(runtime, { executionId: EXEC_1, paperId: PAPER_1 });
+        const exec2 = createSealedExecution(runtime, { executionId: EXEC_2, paperId: PAPER_2 });
+
+        const page1File = writePrivateText(path.join(runtime, 'staged', 'p1.md'), '# Paper 1\nBody 1\n');
+        const page2File = writePrivateText(path.join(runtime, 'staged', 'p2.md'), '# Paper 2\nBody 2\n');
+        const aggFile = writePrivateText(path.join(runtime, 'staged', 'agg.md'), '# Aggregate\n');
+
+        const state = buildCompleteState(runtime, {
+            [PAPER_1]: {
+                paperId: PAPER_1, status: 'complete', analysisRunId: EXEC_1,
+                sourceProof: { textSha256: exec1.textSha, pdfSha256: exec1.pdfSha },
+                analysisProof: {
+                    analysisSha256: exec1.analysisWritten.sha256,
+                    completionReceiptSha256: exec1.completionReceipt.receiptSha256,
+                    sourceSnapshotSha256: exec1.sourceSnapshotSha256
+                },
+                pageProof: { pagePath: PAGE_1, contentSha256: page1File.sha256, manifestSha256: sha256('pm1') }
+            },
+            [PAPER_2]: {
+                paperId: PAPER_2, status: 'complete', analysisRunId: EXEC_2,
+                sourceProof: { textSha256: exec2.textSha, pdfSha256: exec2.pdfSha },
+                analysisProof: {
+                    analysisSha256: exec2.analysisWritten.sha256,
+                    completionReceiptSha256: exec2.completionReceipt.receiptSha256,
+                    sourceSnapshotSha256: exec2.sourceSnapshotSha256
+                },
+                pageProof: { pagePath: PAGE_2, contentSha256: page2File.sha256, manifestSha256: sha256('pm2') }
+            }
+        });
+
+        buildSealedGeneration(runtime, {
+            completionReceiptSha256: state.completionReceiptSha256,
+            files: [
+                { kind: 'paper', paperId: PAPER_1, path: PAGE_1, sourcePath: page1File.path, sourceSha256: page1File.sha256, manifestSha256: sha256('pm1') },
+                { kind: 'paper', paperId: PAPER_2, path: PAGE_2, sourcePath: page2File.path, sourceSha256: page2File.sha256, manifestSha256: sha256('pm2') },
+                { kind: 'aggregate', paperId: null, path: AGG_PAGE, sourcePath: aggFile.path, sourceSha256: aggFile.sha256, manifestSha256: sha256('aggm') }
+            ]
+        });
+
+        const mdFailure = buildFailureRecord(runtime, {
+            pagePath: PAGE_1, pageSha: page1File.sha256, paperId: PAPER_1, stage: 'markdown',
+            issues: ['公式定界符 \\(…\\) 未配对: 开=10, 闭=11']
+        });
+
+        // 模拟 publish-conference.py L3099：Markdown 预审查门禁通过页仅写 { path, sha256, passed: true }，不生成 page-review-passes/
+        const mdBatch = buildReviewBatch(runtime, [
+            { ...mdFailure.value, message: 'Markdown gate 失败' },
+            { path: PAGE_2, sha256: page2File.sha256, passed: true },
+            { path: AGG_PAGE, sha256: aggFile.sha256, passed: true }
+        ]);
+        assert.equal(fs.existsSync(path.join(runtime, 'conference-publications', 'page-review-passes')), false);
+
+        const dry = maintPrepare.prepareMaintenance(maintPrepare.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--batch-sha', mdBatch.value.batchSha256, '--batch-id', BATCH_ID,
+            '--runtime-root', runtime
+        ]));
+        assert.equal(dry.dryRun, true);
+        assert.equal(dry.counts.members, 1);
+        assert.equal(dry.members[0].paperId, PAPER_1);
+        assert.equal(dry.manifest.markdownClassifications.length, 1);
+
+        const applied = maintPrepare.prepareMaintenance(maintPrepare.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--batch-sha', mdBatch.value.batchSha256, '--batch-id', BATCH_ID,
+            '--runtime-root', runtime, '--apply'
+        ]));
+        assert.equal(applied.applied, true);
+        assert.equal(fs.existsSync(applied.manifestPath), true);
+
+        // 负向：完整 LLM 审查批次（含 text 失败）若缺 page-review-passes/<key>.json，仍必须直接失败
+        const textFailure = buildFailureRecord(runtime, {
+            pagePath: PAGE_1, pageSha: page1File.sha256, paperId: PAPER_1, stage: 'text'
+        });
+        const fullBatchMissingPass = buildReviewBatch(runtime, [
+            { ...textFailure.value, message: 'text rejected' },
+            { path: PAGE_2, sha256: page2File.sha256, passed: true },
+            { path: AGG_PAGE, sha256: aggFile.sha256, passed: true }
+        ]);
+        assert.throws(() => maintPrepare.prepareMaintenance(maintPrepare.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--batch-sha', fullBatchMissingPass.value.batchSha256,
+            '--runtime-root', runtime
+        ])), /页面通过缓存/);
+    });
 });
 
 describe('2. conference:maintenance:window', () => {

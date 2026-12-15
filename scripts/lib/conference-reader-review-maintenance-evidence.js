@@ -44,6 +44,21 @@ function existingNode(draft, pointer) {
     }
     return node;
 }
+function isPreReviewGatePassedRow(row) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+    return isDeepStrictEqual(Object.keys(row).sort(), ['passed', 'path', 'sha256'])
+        && row.passed === true
+        && typeof row.path === 'string' && row.path.length > 0
+        && SHA.test(row.sha256 || '');
+}
+function isPreReviewGateBatch(review) {
+    if (!review || typeof review !== 'object' || !Array.isArray(review.pages) || review.pages.length === 0) return false;
+    const failed = review.pages.filter(row => row?.passed === false);
+    const passed = review.pages.filter(row => row?.passed === true);
+    if (failed.length === 0 || failed.length + passed.length !== review.pages.length) return false;
+    if (!failed.every(row => row.stage === 'markdown' && row.failureKind === 'content')) return false;
+    return passed.length > 0 && passed.every(isPreReviewGatePassedRow);
+}
 function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: review, state,
     actualPhysicalShas, failures, parents, surfaces, imageClassifications = {},markdownClassifications = {},aggregateClassifications = {},nativeReviewClassifications = {},aggregateMarkdown = null,passCaches = {} }) {
     check(codec.hasValidHeader(m, 'conference-reader-review-maintenance-batch'), 'maintenance contract');
@@ -63,11 +78,16 @@ function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: revie
     uniqueIds(review.pages.map(row => row.path), 'duplicate reviewed page');
     equalIds(pages.map(row => row.path), review.pages.map(row => row.path), 'review did not finish exact full generation');
     const byPath = new Map(pages.map(row => [row.path, row]));
+    const preReviewGateBatch = isPreReviewGateBatch(review);
     const selected = [],imageFailures=[],markdownFailures=[],aggregateFailures=[],nativeFailures=[];
     for (const row of review.pages) {
         const page = byPath.get(row.path);
         check(row.sha256 === page.sourceSha256, 'review page bytes drift');
         if (row.passed === true) {
+            if (preReviewGateBatch) {
+                check(isPreReviewGatePassedRow(row), 'pre-review gate pass row identity');
+                continue;
+            }
             const saved=passCaches[stable({path:row.path,sha256:row.sha256})];
             check(saved&&SHA.test(saved.fileSha256||'')&&isDeepStrictEqual(saved.value,row),'real canonical page pass cache required');
             selfHash(saved.value,'resultSha256');
@@ -278,4 +298,4 @@ function validateDocuments(input) {
 // Identity-only validates original review and parent/source CAS; it is NEVER
 // an opaque permission or full page/view qualification. Only the private loader
 // can issue a history-purpose token and then require actual view replay.
-module.exports = { validateDocuments, validateReviewIdentity, stable, sha, draftHash, rawReviewFeedback };
+module.exports = { validateDocuments, validateReviewIdentity, isPreReviewGateBatch, isPreReviewGatePassedRow, stable, sha, draftHash, rawReviewFeedback };

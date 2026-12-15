@@ -1306,7 +1306,9 @@ function assertCanonicalReviewEvidence(batch) {
     const canonicalReview=pinnedRead(path.join(roots.publication,'page-review-batch-failures',review.value.batchSha256+'.json'));
     check(canonicalReview.sha256===review.sha256&&review.sha256===m.reviewBatchFileSha256,
         'canonical finished review batch differs from archive');
+    const preReviewGateBatch = evidence.isPreReviewGateBatch(review.value);
     for(const row of review.value.pages)if(row.passed===true) {
+        if(preReviewGateBatch){check(evidence.isPreReviewGatePassedRow(row),'pre-review gate pass row identity');continue;}
         const key=stable({path:row.path,sha256:row.sha256}),original=pinnedRead(path.join(roots.publication,'page-review-passes',key+'.json'));
         self(original.value,'resultSha256');check(require('./protocol-codec').hasValidHeader(original.value,'conference-page-content-review')
             &&SHA.test(original.value.protocol||'')&&same(original.value,row),'canonical page pass differs from finished batch');
@@ -1354,7 +1356,9 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     const review=read(path.join(p.root,'review-batch.json'));
     const parents={},surfaces={},failures={},imageClassifications={},markdownClassifications={},aggregateClassifications={},nativeReviewClassifications={},passCaches={};
     const publicationRoot=require('../config').FILES.conferencePublicationDir;
+    const preReviewGateBatch = evidence.isPreReviewGateBatch(review.value);
     for(const row of review.value.pages)if(row.passed===true) {
+        if(preReviewGateBatch)continue;
         const key=stable({path:row.path,sha256:row.sha256}),file=read(path.join(publicationRoot,'page-review-passes',key+'.json'));
         passCaches[key]={value:file.value,fileSha256:file.sha256};
     }

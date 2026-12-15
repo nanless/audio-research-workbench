@@ -356,3 +356,40 @@ test('来源绑定的表格旧句只开放实际包含该句的原节点', () =>
     assert.deepEqual(buildRepairTargets(draft, rejectedMaintenanceDraftIssues(
         draft, quote, [{path: '/sections/0/body', quote}])), []);
 });
+
+test('pre-LLM markdown gate batch failure accepts minimal 3-key passing rows without page-review-passes cache', () => {
+    const makePreReviewInput = () => {
+        const input = markdownInput('normal-reader');
+        const aggregate = input.generation.files.find(x => x.kind === 'aggregate');
+        input.reviewBatch.pages = [
+            input.reviewBatch.pages[0],
+            { path: aggregate.path, sha256: aggregate.sourceSha256, passed: true }
+        ];
+        input.passCaches = {};
+        input.resealBatch();
+        return input;
+    };
+    const input = makePreReviewInput();
+    assert.deepEqual(validateDocuments(input).paperIds, [actualLouroRejection.paperId]);
+
+    // 负向 1：Markdown 通过行的 sha256 与 generation 漂移时仍必须拒绝
+    const drifted = makePreReviewInput();
+    drifted.reviewBatch.pages[1].sha256 = sha('drifted-page-bytes');
+    drifted.resealBatch();
+    assert.throws(() => validateDocuments(drifted), /review page bytes drift/);
+
+    // 负向 2：Markdown 通过行伪造额外字段（冒充 LLM 审查通过）时必须走严格 passCaches 校验并拒绝
+    const forgedExtra = makePreReviewInput();
+    forgedExtra.reviewBatch.pages[1].issues = [];
+    forgedExtra.resealBatch();
+    assert.throws(() => validateDocuments(forgedExtra), /real canonical page pass cache required/);
+
+    // 负向 3：完整 LLM 审查批次（含 text 阶段失败）即使把通过行裁剪成 3 键也不能绕过 page-review-passes 缓存要求
+    const fullReview = fixture();
+    const passIdx = fullReview.reviewBatch.pages.findIndex(x => x.passed === true);
+    const passRow = fullReview.reviewBatch.pages[passIdx];
+    fullReview.reviewBatch.pages[passIdx] = { path: passRow.path, sha256: passRow.sha256, passed: true };
+    fullReview.passCaches = {};
+    fullReview.resealBatch();
+    assert.throws(() => validateDocuments(fullReview), /real canonical page pass cache required/);
+});
