@@ -1037,7 +1037,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
         rf'(?:(?<![A-Za-z0-9_])(?:(?:cp|tcp)?WER|SWER|AER|CER|PER|DER|JER|F1|F[- ]?Scores?|BLEU|COMET|ROUGE|MOS(?:[- ]?[PT])?|CCC(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|{ascii_model_words}))|PCC|FAD(?:CLAP|Vggish)|CQT1-PCC|LPAPS|CDPAM|PESQ|STOI|SI-SDR|CA-SDRi|SDRi|SNRi|SDR|SNR|EER|UAR|PPL|NLL|negative[ -]log[ -]likelihood|false[ -]acceptance[ -]rate|unsafe[ -]response[ -]rate|safety[ -]understanding[ -]rate|deepfake[ ]+FAR|TNR|TPR|LSD|ILD[ -]+error|Human[ ]+S|ILD[- ]W|ASR|mAP|gAP|AUROC|AUC|GMR|GMC|ECE|mIoU|IoU|J&F|MJ|MF|Jaccard|LangRank|Exact Match|Pearson|Spearman|Kendall|PSNR|SSIM|MSE|MAE|RMSE|FGD|BeatAlign|Diversity|R1@(?:0(?:\.\d+)?|1(?:\.0+)?)(?![.\d@])|R@\d+(?:\.\d+)?|SAR|DAR|PISR|RtA|NBS|OIC|PAR|Fair[ -]?Rate|BMSR|JSR|RSF|OH|n?TVD|SpkSim|LPS|SBS|UTMOS|PLCMOS|precision|recall|MSR|FVD|FID|Acc(?:[_ -]?(?:macro|num))?|CLAP(?:[_ -](?:MS|LAION))?|VISQOL|MCD|SPK[_ -]?SIM|Mel(?:[ -]Dist(?:ance)?)?|STFT(?:[ -]Dist(?:ance)?)?|DeSync|MotionQ|IB|accuracy|error rate|success rate|win rate|compression[ -](?:ratio|rate)|real[ -]time factor|scores?|latency|throughput|RTF|FPS|performance|metrics?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])E2E(?=[ ]*(?:比例|命中率|成功率))|(?:皮尔逊(?:积矩)?相关系数|斯皮尔曼(?:秩)?相关系数|肯德尔(?:秩相关|和谐|协调|一致性)系数)(?!\s*(?:的)?(?:模型|方法|基线|算法|网络))|一致性相关系数(?![ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|{ascii_model_words}))|字错率|评估损失(?:终值)?(?=[^。；\n]{{0,90}}(?:[二两三四五六七八九十百1-9][0-9]*(?:\.\d+)?倍|(?:为|是|从)\s*\d+(?:\.\d+)?))|不安全回答率|安全理解率|伪造假接受率|耳间强度差(?:Wasserstein)?距离|平均绝对误差|端到端命中率|有用性偏好率|均方根误差|词(?:字)?错率|困惑度|负对数似然|攻击成功率|准确率|正确率|错误率|误差率|期望校准误差|召回率|精确率|总体分|总分|得分|分数|胜率|成功率|延迟|吞吐|实时率|对数谱失真|两耳声级差误差|正确拒绝率|真负率|真阳性率|检出率|(?:人类|人工)(?:语义)?评分|主观评分|客观评分|相似度|相似分数|性能|指标)',
         re.IGNORECASE | re.ASCII,
     )
-    additional_metric_name = r'(?:DAP|DLP|AMLt|F-measure|F-Measure|Fmeasure|Fmeter|MV2H[45]|OMR-NED|R(?:²|\^2)(?:_[VA])?|MSS|决定系数(?:[ \t]*R(?:²|\^2)(?:_[VA])?)?|(?:目标字|字符|音节|音素|单词)时长(?:均值|平均值)|自然度平均意见分)'
+    additional_metric_name = r'(?:DAP|DLP|AMLt|F-measure|F-Measure|Fmeasure|Fmeter|MV2H[45]|OMR-NED|R(?:²|\^2)(?:_[VA])?|MSS|FMD|Fr[eé]chet[ -]+Music[ -]+Distance|Fr[eé]chet\s*音乐距离|轨道直径比|决定系数(?:[ \t]*R(?:²|\^2)(?:_[VA])?)?|(?:目标字|字符|音节|音素|单词)时长(?:均值|平均值)|自然度平均意见分)'
     model_suffix_pattern = rf'(?:模型|方法|系统|基线(?![ \t]*[-+]?[0-9])|算法|网络|{ascii_model_words})'
     additional_metric = re.compile(
         rf'(?<![A-Za-z0-9_]){additional_metric_name}(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?{model_suffix_pattern})',
@@ -1139,7 +1139,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             or re.search(r'\bwithin\s+[0-9]+(?:\.[0-9]+)?\s*(?:km|m)\b[^.\n]{0,100}\b(?:hit|hits|place[sd]?)\b', src, re.IGNORECASE | re.ASCII)
         )
     comparison = re.compile(
-        r'(?:from\b[^。！？!?]{0,50}\bto\b|improv(?:e|es|ed|ement)|outperform(?:s|ed)?|reduc(?:e|es|ed|tion)|increase[sd]?|decrease[sd]?|degrad(?:e|es|ed|ation)|on par|comparable|(?:由|从)[^。！？!?]{0,40}(?:升至|升到|降至|降到|提升至|提高到)|相比|相较|优于|超过|反超|低于|高于|提升|提高|改善|改进|降低|下降|减少|达到|增至|减至|领先|持平|相当|接近)',
+        r'(?:from\b[^。！？!?]{0,50}\bto\b|improv(?:e|es|ed|ement)|outperform(?:s|ed)?|reduc(?:e|es|ed|tion)|increase[sd]?|decrease[sd]?|degrad(?:e|es|ed|ation)|on par|comparable|(?:由|从)[^。！？!?]{0,40}(?:升至|升到|降至|降到|提升至|提高到)|相比|相较|优于|超过|反超|低于|高于|提升|提高|改善|改进|降低|下降|减少|减小|达到|增至|减至|领先|持平|相当|接近)',
         re.IGNORECASE | re.ASCII,
     )
     baseline_transition = re.compile(
@@ -1187,6 +1187,15 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             admitted_metric_text = measured_metric_text
         return metric_sentence, admitted_metric_text
 
+    def _has_numeric_bianwei_transition(sentence):
+        if re.search(r'(?:假设|假想|如果|预计|预期|未来|计划|并非|不是|没有|未测|未报告|引用|第三方|他人|先前研究|相关工作)', sentence):
+            return False
+        m = re.search(
+            r'(?:从|由)\s*([+-]?\d+(?:\.\d+)?)\s*(%|％|dB|ms|s)?\s*变为\s*([+-]?\d+(?:\.\d+)?)\s*(%|％|dB|ms|s)?(?![\dA-Za-z_]|(?:\s*(?:层|步|轮|维|核|卡|Hz|kHz|MHz|GHz|kbps|bps|GB|MB|KB|TB|参数|样本|条|段|人|名|个|种|类|次)))',
+            sentence,
+        )
+        return bool(m and (m.group(2) or '') == (m.group(4) or '') and float(m.group(1)) != float(m.group(3)))
+
     def _candidate_complete(sentence, defined_acronyms=(), preceding='', following=''):
         result_sentence = _H._strip_core_summary_non_result_numerals(sentence)
         metric_sentence, admitted_metric_text = _admitted_metric_surface(result_sentence)
@@ -1195,7 +1204,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             metric_sentence,
         )
         numbers = number.findall(_strip_defined_metric_acronym_numbers(numeric_result_sentence, defined_acronyms))
-        has_direction = _has_conditional_metric_delta_direction(result_sentence, metric) or comparison.search(result_sentence) or _has_bound_former_latter_comparison(result_sentence, metric) or _has_bound_disjoint_interval_comparison(result_sentence, metric) or (
+        has_direction = _has_conditional_metric_delta_direction(result_sentence, metric) or comparison.search(result_sentence) or _has_numeric_bianwei_transition(result_sentence) or _has_bound_former_latter_comparison(result_sentence, metric) or _has_bound_disjoint_interval_comparison(result_sentence, metric) or (
             len(numbers) >= 2 and baseline_transition.search(result_sentence)
         )
         narrow_measured_result = _has_recorded_dissonance_comparison(result_sentence) or _has_mean_room_simulation_comparison(result_sentence)

@@ -221,7 +221,7 @@ const CORE_SUMMARY_NUMBER_PATTERN = /(?<![A-Za-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:
 // 实验测量结果。
 const CORE_SUMMARY_METRIC_PATTERN = /(?:(?<![A-Za-z0-9_])(?:(?:cp|tcp)?WER|SWER|AER|CER|PER|DER|JER|F1|F[- ]?Scores?|BLEU|COMET|ROUGE|(?:[SCDNPQO]?MOS)(?:[- ]?[PT])?|CCC(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|PCC|ICC(?:\s*\(\s*\d+\s*,\s*[1k]\s*\))?|Cohen(?:'s|’s)?\s*(?:κ|kappa)|kappa|Spearman(?:'s|’s)?\s*(?:ρ|rho)|Pearson(?:'s|’s)?\s*r|FAD(?:CLAP|Vggish)|CQT1-PCC|LPAPS|CDPAM|PESQ|STOI|SI-SDR|CA-SDRi|SDRi|SNRi|SDR|SNR|EER|UAR|PPL|NLL|negative[ -]log[ -]likelihood|false[ -]acceptance[ -]rate|unsafe[ -]response[ -]rate|safety[ -]understanding[ -]rate|deepfake[ ]+FAR|TNR|TPR|LSD|ILD[ -]+error|Human[ ]+S|ILD[- ]W|ASR|mAP|gAP|AUROC|AUC|GMR|GMC|ECE|mIoU|IoU|J&F|MJ|MF|Jaccard|LangRank|Exact Match|Pearson|Spearman|Kendall|PSNR|SSIM|MSE|MAE|RMSE|FGD|BeatAlign|Diversity|R1@(?:0(?:\.\d+)?|1(?:\.0+)?)(?![.\d@])|R@\d+(?:\.\d+)?|SAR|DAR|PISR|RtA|NBS|OIC|PAR|Fair[ -]?Rate|BMSR|JSR|RSF|OH|n?TVD|SpkSim|LPS|SBS|UTMOS|PLCMOS|precision|recall|MSR|FVD|FID|Acc(?:[_ -]?(?:macro|num))?|CLAP(?:[_ -](?:MS|LAION))?|VISQOL|MCD|SPK[_ -]?SIM|Mel(?:[ -]Dist(?:ance)?)?|STFT(?:[ -]Dist(?:ance)?)?|DeSync|MotionQ|IB|accuracy|error rate|success rate|win rate|compression[ -](?:ratio|rate)|real[ -]time factor|scores?|latency|throughput|RTF|FPS|performance|metrics?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:ρ|rho)(?=\s*(?:相关|系数|为|是|=|达|从|由|升|降|高于|低于|[-+]?\d))|(?<![A-Za-z0-9_])κ(?=\s*(?:系数|一致性|值|为|是|=|达|从|由|升|降|高于|低于|[-+]?\d))|(?<![A-Za-z0-9_])E2E(?=[ ]*(?:比例|命中率|成功率))|(?:皮尔逊(?:积矩)?(?:相关系数|r)|斯皮尔曼(?:秩)?(?:相关系数|ρ|rho)|肯德尔(?:秩相关|和谐|协调|一致性)系数|科恩(?:κ|kappa|卡帕)(?:系数)?|组内相关系数)(?!\s*(?:的)?(?:模型|方法|基线|算法|网络))|一致性相关系数(?![ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|平均(?:主观)?意见分|等错误率|等误率|字错率|评估损失(?:终值)?(?=[^。；\n]{0,90}(?:[二两三四五六七八九十百1-9][0-9]*(?:\.\d+)?倍|(?:为|是|从)\s*\d+(?:\.\d+)?))|不安全回答率|安全理解率|伪造假接受率|耳间强度差(?:Wasserstein)?距离|平均绝对误差|端到端命中率|有用性偏好率|均方根误差|词(?:字)?错率|困惑度|负对数似然|攻击成功率|准确率|正确率|错误率|误差率|期望校准误差|召回率|精确率|总体分|总分|得分|分数|胜率|成功率|延迟|吞吐|实时率|对数谱失真|两耳声级差误差|正确拒绝率|真负率|真阳性率|检出率|(?:人类|人工)(?:语义)?评分|主观评分|客观评分|相似度|相似分数|性能|指标)/i;
 // These source-native names describe measured quantities, not similarly named models.
-const CORE_SUMMARY_ADDITIONAL_METRIC_NAME = /(?:DAP|DLP|AMLt|F-measure|F-Measure|Fmeasure|Fmeter|MV2H[45]|OMR-NED|R(?:²|\^2)(?:_[VA])?|MSS|决定系数(?:[ \t]*R(?:²|\^2)(?:_[VA])?)?|(?:目标字|字符|音节|音素|单词)时长(?:均值|平均值)|自然度平均意见分)/iu;
+const CORE_SUMMARY_ADDITIONAL_METRIC_NAME = /(?:DAP|DLP|AMLt|F-measure|F-Measure|Fmeasure|Fmeter|MV2H[45]|OMR-NED|R(?:²|\^2)(?:_[VA])?|MSS|FMD|Fr[eé]chet[ -]+Music[ -]+Distance|Fr[eé]chet\s*音乐距离|轨道直径比|决定系数(?:[ \t]*R(?:²|\^2)(?:_[VA])?)?|(?:目标字|字符|音节|音素|单词)时长(?:均值|平均值)|自然度平均意见分)/iu;
 const CORE_SUMMARY_ADDITIONAL_MODEL_SUFFIX = String.raw`(?:模型|方法|系统|基线(?![ \t]*[-+]?[0-9])|算法|网络|model\b|method\b|system\b|baseline\b|network\b)`;
 const CORE_SUMMARY_ADDITIONAL_METRIC_PATTERN = new RegExp(String.raw`(?<![A-Za-z0-9_])${CORE_SUMMARY_ADDITIONAL_METRIC_NAME.source}(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?${CORE_SUMMARY_ADDITIONAL_MODEL_SUFFIX})`, 'iu');
 // 会议论文常用领域内的中文指标名（例如 DAFx 的“抖动”和“包络相关”）。
@@ -230,7 +230,7 @@ const CORE_SUMMARY_CONFERENCE_METRIC_PATTERN = /包络相关(?:性)?|抖动|计�
 const CORE_SUMMARY_GENERIC_ENGLISH_METRIC_PATTERN = /(?<![A-Za-z0-9_])(?:scores?|performance|metrics?)(?![A-Za-z0-9_])/i;
 // Source-native vertex/gesture metrics; an alias naming a model is not a metric.
 const CORE_SUMMARY_VERTEX_GESTURE_METRIC_PATTERN = /(?<![A-Za-z0-9_])(?:LVE|MVE|Lip[ -]+Vertex[ -]+Error|Mean[ -]+Vertex[ -]+Error|Fr[eé]chet[ -]+Gesture[ -]+Distance|Beat[ -]+Consistency)(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作|这个|这一|那个|这种|一种|一个|该)[ \t]*)?(?:模型|方法|系统|基线|算法|网络|model\b|method\b|system\b|baseline\b|network\b))|(?:平均)?(?:唇顶点误差|全脸顶点误差)(?![ \t]*(?:的|这个|这一|那个|这种|一种|一个|该)?(?:模型|方法|系统|基线|算法|网络))/iu;
-const CORE_SUMMARY_COMPARISON_PATTERN = /(?:from\b[^。！？!?]{0,50}\bto\b|improv(?:e|es|ed|ement)|outperform(?:s|ed)?|reduc(?:e|es|ed|tion)|increase[sd]?|decrease[sd]?|degrad(?:e|es|ed|ation)|\bon par\b|comparable|从[^。！？!?]{0,40}(?:升至|升到|降至|降到|提升至|提高到)|相比|相较|优于|超过|反超|低于|高于|提升|提高|改善|改进|降低|下降|减少|达到|增至|减至|领先|持平|相当|接近)/i;
+const CORE_SUMMARY_COMPARISON_PATTERN = /(?:from\b[^。！？!?]{0,50}\bto\b|improv(?:e|es|ed|ement)|outperform(?:s|ed)?|reduc(?:e|es|ed|tion)|increase[sd]?|decrease[sd]?|degrad(?:e|es|ed|ation)|\bon par\b|comparable|从[^。！？!?]{0,40}(?:升至|升到|降至|降到|提升至|提高到)|相比|相较|优于|超过|反超|低于|高于|提升|提高|改善|改进|降低|下降|减少|减小|达到|增至|减至|领先|持平|相当|接近)/i;
 const CORE_SUMMARY_COMPARISON_OBJECT_PATTERN = /(?:\bbaseline\b|\bcontrol\b|\breference\b|\bcomparison\b|\b(?:our|ours|proposed|present|this)\s+(?:approach|method|model|system|technique)\b|基线|对照|相比|相较|原方法|已有方法|先前方法|本文方法|本方法|所提方法|完整模型|竞品)/i;
 // 这些量描述系统怎么运行、怎么配置。写成本段落时有用，但没有基线或对照，
 // 它们不算核心摘要结果句所需的实测结果证据。
@@ -1539,6 +1539,13 @@ function hasCoreSummaryComparisonDirection(sentence, numbers, sourceText = '') {
         (match, between) => /\d/.test(between) ? match : ' ');
     if (hasPrefixedCoreMetricComparison(sentence, sourceText) || hasConditionalMetricDeltaDirection(sentence) || hasBoundFormerLatterComparison(sentence) || hasBoundDisjointIntervalComparison(sentence) || CORE_SUMMARY_COMPARISON_PATTERN.test(directionSurface)
         || /(?:从|由)[^。！？!?]{0,40}(?:升至|升到|降至|降到|提升至|提高到)/.test(sentence)) return true;
+    if (!/(?:假设|假想|如果|预计|预期|未来|计划|并非|不是|没有|未测|未报告|引用|第三方|他人|先前研究|相关工作)/u.test(sentence)) {
+        const numericTransition = /(?:从|由)\s*([+-]?\d+(?:\.\d+)?)\s*(%|％|dB|ms|s)?\s*变为\s*([+-]?\d+(?:\.\d+)?)\s*(%|％|dB|ms|s)?(?![\dA-Za-z_]|(?:\s*(?:层|步|轮|维|核|卡|Hz|kHz|MHz|GHz|kbps|bps|GB|MB|KB|TB|参数|样本|条|段|人|名|个|种|类|次)))/u.exec(sentence);
+        if (numericTransition && (numericTransition[2] || '') === (numericTransition[4] || '')
+            && Number(numericTransition[1]) !== Number(numericTransition[3])) {
+            return true;
+        }
+    }
     // 比字比较的指标必须和高/低差值处在同一分句，且紧邻比较关系。
     // 指标在左侧时，右侧须以明确比较对象结尾，避免借别处的 UAR 给参数量差背书。
     const metricAtEnd = new RegExp(`(?:${CORE_SUMMARY_METRIC_PATTERN.source})\\s*$`, 'i');
@@ -1695,6 +1702,23 @@ function hasBoundCoderAgreement(sentence, sourceMeasures) {
         || keys.every(key => result[key].every(value => sourceMeasures[key].has(value))));
 }
 
+function hasSourceStatisticalHypothesisTestResult(sentence) {
+    const text = String(sentence || '').trim();
+    if (!text) return false;
+    if (/\b(?:hypothetical(?:ly)?|illustrative|assum(?:e|ed|ing)|suppose|if|planned|expected|predicted|future|would|could|should|retracted|withdrawn|fabricated|incorrect|false|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|according\s+to|reported\s+by|quoted|not\s+(?:observed|measured|reported|performed|evaluated))\b/i.test(text)
+        || /^\s*[“"‘']/u.test(text)) {
+        return false;
+    }
+    const hasNamedTest = /\b(?:Wilcoxon(?:\s+signed[- ]rank)?|Mann[–—-]Whitney(?:\s+U)?|(?:one|two)[- ]sided\s+binomial|binomial\s+test|chi[- ]squared|Cram[eé]r(?:['’]s)?\s*V|VCramer)\b|(?<![A-Za-z0-9_])χ2(?![A-Za-z0-9_])/iu.test(text);
+    if (!hasNamedTest) return false;
+    const hasPValueOrEffect = /(?<![A-Za-z0-9_])p\s*(?:=|<|≤)\s*(?:0?\.\d+|10\s*[−–-]\s*\d+|\d+(?:\.\d+)?\s*[×x]\s*10\s*[−–-]\s*\d+)/iu.test(text)
+        || /\b(?:Cram[eé]r(?:['’]s)?\s*V|VCramer)\s*(?:=|:)?\s*0?\.\d+/iu.test(text);
+    if (!hasPValueOrEffect) return false;
+    return /\d+(?:\.\d+)?\s*%/u.test(text)
+        || /\b\d+\s*\/\s*\d+\s*(?:trials?|ratings?|trajectories|cases?|pairs?|samples?|items?|correct|non-tied)\b/iu.test(text)
+        || /\b(?:median|mean|FMD)\b[^。！？!?\n]{0,48}[+−–-]?\d+(?:\.\d+)?/iu.test(text);
+}
+
 function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null) {
     if (!sourceText) return null;
     if (sourceHasMeasuredMetricTable(sourceText) || sourceCorpusCurationResult(sourceText)
@@ -1744,16 +1768,34 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             && /\b(?:compared\s+(?:with|to)|versus|vs\.?|over|than)\b/i.test(wrappedNextLine)) {
             return true;
         }
-        // Newline-split or space-merged PDF results tables ("Table 1. FAD results ... FAD↓ ... 3.572 ... 1.430")
+        // Newline-split or space-merged PDF results tables ("Table 1. FAD results ... FAD↓ ... 3.572 ... 1.430",
+        // "Table 1. C1 orbit-boundedness statistics. ... FMD units ...", "Table 3. ... listening-study ... 213/272 trials (78.3%), p < 10−20")
         // contain a real measured results table block even when sentence splitting breaks on "Table 1." or PDF newlines.
-        const tableCaptionProbe = [observedSentence, values[index + 1] || ''].join(' ');
-        if (/\b(?:Table|Tab\.)\s*\d+\b/i.test(observedSentence)
-            && /\b(?:results?|performance|comparison|evaluation|scores?|metrics?|FAD|WER|CER|MOS|PESQ|STOI|EER|ICC|kappa|Spearman|Pearson|BLEU|SI-SDR|mAP|accuracy|F1)\b/i.test(tableCaptionProbe)) {
-            const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
-            const hasMetricHeader = /\b(?:FAD|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|Accuracy)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
-            const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
-            if (hasMetricHeader && decimalMatches.length >= 4) return true;
+        const tableMatch = /\b(?:Table|Tab\.)\s*\d+\b/i.exec(observedSentence);
+        if (tableMatch) {
+            const tableLeadContext = observedSentence.slice(Math.max(0, tableMatch.index - 80), tableMatch.index);
+            const tableCaptionProbe = [
+                observedSentence.slice(tableMatch.index),
+                values[index + 1] || '',
+                values[index + 2] || ''
+            ].join(' ').slice(0, 480);
+            const tableDenied = /\b(?:hypothetical(?:ly)?|illustrative|planned|expected|predicted|future|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|(?:not|never)\s+(?:observed|measured|reported|evaluated))\b/i;
+            if (!tableDenied.test(`${tableLeadContext} ${tableCaptionProbe}`)
+                && /\b(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|FAD|FMD|WER|CER|MOS|PESQ|STOI|EER|ICC|kappa|Spearman|Pearson|BLEU|SI-SDR|mAP|accuracy|F1)\b/i.test(tableCaptionProbe)) {
+                const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
+                const hasMetricHeader = /\b(?:FAD|FMD|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|kappa|Spearman|Pearson|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|Accuracy)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
+                const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
+                const pValueMatches = tableBlock.match(/(?<![A-Za-z0-9_])p\s*(?:=|<|≤)\s*(?:0?\.\d+|10\s*[−–-]\s*\d+|\d+(?:\.\d+)?\s*[×x]\s*10\s*[−–-]\s*\d+)/giu) || [];
+                const hasPerceptualOrStatisticalTrials = /\b\d+\s*\/\s*\d+\s*(?:trials?|ratings?|correct|non-tied)?\s*\(\s*\d+(?:\.\d+)?%/iu.test(tableBlock)
+                    || (/\b(?:Cram[eé]r(?:['’]s)?\s*V|VCramer)\b/iu.test(tableBlock) && /\d+(?:\.\d+)?\s*%/u.test(tableBlock));
+                const isDatasetStatsOnlyCaption = /\b(?:dataset|corpus|data|sample|participant|demographic|annotation)\s+statistics\b/i.test(tableCaptionProbe);
+                if (decimalMatches.length >= 4 && !isDatasetStatsOnlyCaption
+                    && (hasMetricHeader || (pValueMatches.length >= 2 && hasPerceptualOrStatisticalTrials))) {
+                    return true;
+                }
+            }
         }
+        if (hasSourceStatisticalHypothesisTestResult(observedSentence)) return true;
         if (!hasCoreSummaryQuantitativeEvidence(resultSentence)) return false;
         return hasBenchmarkContext
             // Explicit own measured metric comparisons (e.g. "It attains the low-\nest error rates (CER 4.08%, WER 13.11% versus ...)")
