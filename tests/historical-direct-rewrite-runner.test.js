@@ -2862,3 +2862,328 @@ test('临时图片证据漂移时同 epoch 仍拒绝迁移像素叙述，授权�
     const epoch2Envelope = JSON.parse(fs.readFileSync(path.join(readerAttemptsDir, epoch2File), 'utf8'));
     assert.equal(epoch2Envelope.identity.historicalDirectRetryEpoch, 2);
 });
+
+test('completed-analysis-staging-failed 未授权新 epoch 保持 0-LLM 失败关闭，授权新 epoch 先试 0-LLM 重放再复用主分析仅重跑 Reader 并保留旧账', async t => {
+    const f = fixture(t);
+    const roots = files(f.root);
+    const item = f.plan.queue.find(entry => entry.paperId === 'arxiv:2601.00001');
+    const capture = directArxivCapture();
+    const repair = require('../scripts/lib/reader-repair.js');
+
+    // 第 1 步：生成一份已落盘的 analysis_complete，并故意让 Python 渲染期暂存失败（模拟旧版 ae54cf86 表头污染卡在 failed + analysis）
+    let initialAnalyses = 0;
+    let savedExecutionDir = null;
+    let priorAnalysisBytes = null;
+    let priorAnalysisReceipt = null;
+    let epoch4WindowPath = null;
+    let epoch4WindowBytes = null;
+    let epoch4CandidatePath = null;
+    let epoch4CandidateBytes = null;
+
+    const firstFailed = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 4, readerRetryReason: 'prior-epoch-4'
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('PublishDataValidationError: 第 3 张表的列名无法区分指标或混入数据，请复核同版原表。'); },
+        analyze: async ({ sourceDescriptor, sourceDetails, executionDirectory }) => {
+            initialAnalyses += 1;
+            savedExecutionDir = executionDirectory;
+            const scope = context.getDirectRewriteAnalysisContext();
+            epoch4CandidatePath = repair.saveFailedCandidate(path.join(executionDirectory, 'reader-attempts'), {
+                paperId: item.paperId.replace(/^arxiv:/, ''), sourceSha256: scope.sourceSha256,
+                promptSha256: '4'.repeat(64), repairPromptSha256: '5'.repeat(64), historicalDirectRetryEpoch: 4
+            }, {
+                status: 'failed', draft: null, rawDraft: '', issues: [{ path: null, message: 'prior epoch 4 candidate' }],
+                attempts: 3, fullAttempts: 1, noProgress: 0, failureSignature: 'e4',
+                validationFailureSignature: 've4', validationFailureStreak: 0, transportFailures: 1,
+                implementationRepairAllowanceProof: null, imageEvidence: []
+            });
+            epoch4CandidateBytes = fs.readFileSync(epoch4CandidatePath, 'utf8');
+            const record = sealedAnalysis(item, sourceDescriptor, sourceDetails);
+            record.analysisManifest.stages.imageSupplement = {
+                status: 'skipped', reason: 'api_reader_v3_official_figures_bound',
+                officialFigureCount: 0, officialFiguresSha256: sha('old-figures')
+            };
+            runner.writeAnalysisRecovery({ executionDirectory, item, sourceDescriptor,
+                record, updatedAt: '2026-12-15T02:15:04.321Z' });
+            return record;
+        }
+    });
+    assert.equal(firstFailed.status, 'partial');
+    assert.equal(firstFailed.results[0].status, 'failed');
+    assert.equal(initialAnalyses, 1);
+    const failedRegistry = JSON.parse(fs.readFileSync(firstFailed.registryFile, 'utf8'));
+    const failedEntry = failedRegistry.entries.find(entry => entry.paperId === item.paperId);
+    assert.equal(failedEntry.status, 'failed');
+    assert.equal(failedEntry.attempts, 1);
+    assert.ok(failedEntry.analysis);
+    priorAnalysisReceipt = structuredClone(failedEntry.analysis);
+    priorAnalysisBytes = fs.readFileSync(path.join(savedExecutionDir, 'analysis.json'));
+    epoch4WindowPath = runner.readerRetryWindowPath(savedExecutionDir, 4);
+    epoch4WindowBytes = fs.readFileSync(epoch4WindowPath, 'utf8');
+
+    // (a) 负例 1：未传 --reader-retry-epoch 时，必须保持 0-LLM 失败关闭，不进入分析或 Reader 重试
+    let unexpectedAnalyzeCalls = 0;
+    const auditsNoEpoch = [];
+    const noEpoch = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId]
+    }, {
+        maxRounds: 2,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('PublishDataValidationError: 第 3 张表的列名无法区分指标或混入数据，请复核同版原表。'); },
+        analyze: async () => { unexpectedAnalyzeCalls += 1; throw new Error('must not call analyze without epoch'); },
+        onCrashRecoveryAudit: audit => auditsNoEpoch.push(audit)
+    });
+    assert.equal(noEpoch.status, 'partial');
+    assert.equal(noEpoch.results[0].status, 'failed');
+    assert.equal(unexpectedAnalyzeCalls, 0, '未授权 epoch 时绝不能触发分析或 Reader 重试');
+    assert.equal(auditsNoEpoch[0].recoveryStatus, 'completed-analysis-staging-failed');
+    assert.equal(auditsNoEpoch[0].fallbackReaderRetryEpoch, undefined);
+
+    // (a2) 负例 2：重复传入已消费的旧 epoch 4 时，仍必须 0-LLM 失败关闭，杜绝同 epoch 死循环
+    const reusedEpoch4 = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 4, readerRetryReason: 'duplicate-epoch-4'
+    }, {
+        maxRounds: 2,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('PublishDataValidationError: 第 3 张表的列名无法区分指标或混入数据，请复核同版原表。'); },
+        analyze: async () => { unexpectedAnalyzeCalls += 1; throw new Error('must not reuse consumed epoch 4'); }
+    });
+    assert.equal(reusedEpoch4.status, 'partial');
+    assert.equal(reusedEpoch4.results[0].status, 'failed');
+    assert.equal(unexpectedAnalyzeCalls, 0, '已消费的旧 epoch 4 不得再次放行暂存失败回退');
+    assert.equal(fs.readFileSync(epoch4WindowPath, 'utf8'), epoch4WindowBytes, '旧 epoch 4 窗口文件必须逐字节不变');
+
+    // (c) 正例：显式授权全新 epoch 6，先 0-LLM 重放失败，再保留旧稿/旧窗口/旧计数并经 defaultAnalyze 复用主分析仅调用 refreshApiReaderArticleFromSource
+    let fullAnalyzeBatchCalls = 0;
+    let readerRefreshCalls = 0;
+    let renderCalls = 0;
+    const auditsEpoch6 = [];
+    const epoch6Result = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 6, readerRetryReason: 'staging-header-parity-retry-epoch-6'
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        onCrashRecoveryAudit: audit => auditsEpoch6.push(audit),
+        renderDirectPage: packet => {
+            renderCalls += 1;
+            if (renderCalls === 1) {
+                throw new Error('PublishDataValidationError: 第 3 张表的列名无法区分指标或混入数据，请复核同版原表。');
+            }
+            return renderDirectPage(packet);
+        },
+        engine: {
+            withPaperAnalysisLock: async (_paper, callback) => callback(),
+            analyzeBatch: async () => {
+                fullAnalyzeBatchCalls += 1;
+                throw new Error('must NOT re-run primary analysis via analyzeBatch');
+            }
+        },
+        refreshApiReaderArticleFromSource: async (paper, sourceDetails, refreshOptions) => {
+            readerRefreshCalls += 1;
+            assert.equal(refreshOptions.preserveScientificUpstream, true);
+            const scope = context.getDirectRewriteAnalysisContext();
+            assert.equal(scope.readerRetryEpoch, 6, 'Reader 刷新必须在显式授权的 epoch 6 上下文中执行');
+            assert.equal(typeof paper.analysis, 'string');
+            assert.equal(paper.analysisManifest.stages.primaryAnalysis.status, 'complete');
+            assert.equal(paper.analysisManifest.stages.scoringAudit.status, 'complete');
+            const refreshed = structuredClone(paper);
+            const authorName = refreshed.authors[0];
+            refreshed.apiReaderArticle = `${refreshed.apiReaderArticle}\n\n（epoch 6 仅刷新 Reader 后的补充说明）`;
+            refreshed.apiReaderArticleSha256 = sha(refreshed.apiReaderArticle);
+            refreshed.apiReaderAuthors.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.metadataSha256 = runner.stableHash(refreshed.authors);
+            refreshed.apiReaderAuthors.identity.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.sourceValue = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.metadataSha256 = refreshed.apiReaderAuthors.identity.metadataSha256;
+            refreshed.apiReaderAuthors.identitySha256 = runner.stableHash(refreshed.apiReaderAuthors.identity);
+            refreshed.analysisManifest.stages.apiReaderArticle.articleSha256 = refreshed.apiReaderArticleSha256;
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorsSha256 = runner.stableHash(refreshed.apiReaderAuthors);
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorIdentitySha256 = refreshed.apiReaderAuthors.identitySha256;
+            refreshed.analysisManifest.stages.apiReaderArticle.figuresSha256 = runner.stableHash(refreshed.apiReaderFigures);
+            return refreshed;
+        }
+    });
+    assert.equal(epoch6Result.status, 'complete', JSON.stringify(epoch6Result.results[0]));
+    assert.equal(epoch6Result.results[0].status, 'staged');
+    assert.equal(renderCalls, 2, '必须先尝试 1 次 0-LLM 暂存重放，失败后再在 Reader 刷新后暂存');
+    assert.equal(fullAnalyzeBatchCalls, 0, '不得重跑昂贵主分析 analyzeBatch');
+    assert.equal(readerRefreshCalls, 1, '应精确调用 1 次 Reader 刷新');
+    assert.equal(auditsEpoch6.length, 1);
+    assert.equal(auditsEpoch6[0].recoveryStatus, 'completed-analysis-staging-failed');
+    assert.equal(auditsEpoch6[0].fallbackReaderRetryEpoch, 6);
+
+    // 验证所有历史产物、计数、旧窗口和旧候选都原样保留，且新窗口记录了不可变的旧 analysis 归档
+    assert.equal(fs.readFileSync(epoch4WindowPath, 'utf8'), epoch4WindowBytes);
+    assert.equal(fs.readFileSync(epoch4CandidatePath, 'utf8'), epoch4CandidateBytes);
+    const epoch6WindowPath = runner.readerRetryWindowPath(savedExecutionDir, 6);
+    assert.ok(fs.existsSync(epoch6WindowPath));
+    const epoch6Window = JSON.parse(fs.readFileSync(epoch6WindowPath, 'utf8'));
+    assert.equal(epoch6Window.readerRetryEpoch, 6);
+    assert.equal(epoch6Window.reason, 'staging-header-parity-retry-epoch-6');
+    assert.equal(epoch6Window.priorRegistryStatus, 'failed');
+    assert.equal(epoch6Window.priorRegistryAttempts, 1);
+    assert.equal(epoch6Window.priorCandidates.length, 1);
+    assert.equal(epoch6Window.priorCompletedAnalysis.analysisFileSha256, priorAnalysisReceipt.analysisFileSha256);
+    assert.equal(epoch6Window.priorCompletedAnalysis.analysisRecordSha256, priorAnalysisReceipt.analysisRecordSha256);
+    const archivedPriorPath = runner.priorAnalysisArchivePath(savedExecutionDir, 6);
+    assert.ok(fs.existsSync(archivedPriorPath));
+    assert.equal(Buffer.compare(fs.readFileSync(archivedPriorPath), priorAnalysisBytes), 0,
+        '归档的旧 analysis.json 必须与失败前的原始字节完全一致');
+    const stagedRegistry = JSON.parse(fs.readFileSync(firstFailed.registryFile, 'utf8'));
+    const stagedEntry = stagedRegistry.entries.find(entry => entry.paperId === item.paperId);
+    assert.equal(stagedEntry.status, 'staged');
+    assert.equal(stagedEntry.attempts, 2, '历史尝试计数必须累加而不是清零');
+    const updatedAnalysis = JSON.parse(fs.readFileSync(path.join(savedExecutionDir, 'analysis.json'), 'utf8'));
+    assert.equal(updatedAnalysis.analysisManifest.stages.imageSupplement.officialFiguresSha256,
+        updatedAnalysis.analysisManifest.stages.apiReaderArticle.figuresSha256);
+});
+
+test('授权新 epoch 时若 0-LLM 暂存重放直接通过，保持 0-LLM 且不创建多余重试窗口', async t => {
+    const f = fixture(t);
+    const roots = files(f.root);
+    const item = f.plan.queue.find(entry => entry.paperId === 'arxiv:2601.00001');
+    const capture = directArxivCapture();
+    let savedExecutionDir = null;
+
+    const firstFailed = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId]
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('temporary Python display error'); },
+        analyze: async ({ sourceDescriptor, sourceDetails, executionDirectory }) => {
+            savedExecutionDir = executionDirectory;
+            return sealedAnalysis(item, sourceDescriptor, sourceDetails);
+        }
+    });
+    assert.equal(firstFailed.results[0].status, 'failed');
+
+    let analyzeCalls = 0;
+    const replayed = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 6, readerRetryReason: 'authorized-but-replay-passes'
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage,
+        analyze: async () => { analyzeCalls += 1; throw new Error('0-LLM replay succeeded; must not call analyze'); }
+    });
+    assert.equal(replayed.status, 'complete');
+    assert.equal(replayed.results[0].status, 'staged');
+    assert.equal(analyzeCalls, 0, '重放通过时必须保持 0-LLM');
+    assert.equal(fs.existsSync(runner.readerRetryWindowPath(savedExecutionDir, 6)), false,
+        '0-LLM 重放通过时不应创建未消费的重试窗口文件');
+});
+
+test('授权新 epoch 刷新 Reader 后若暂存仍失败，同 epoch 后续轮次立即失败关闭且不死循环；若刷新期发生瞬时故障则续跑仍复用主分析', async t => {
+    const f = fixture(t);
+    const roots = files(f.root);
+    const item = f.plan.queue.find(entry => entry.paperId === 'arxiv:2601.00001');
+    const capture = directArxivCapture();
+
+    // 初始写入 completed analysis 并让暂存失败
+    const initial = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId]
+    }, {
+        maxRounds: 1,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('persistent staging error'); },
+        analyze: async ({ sourceDescriptor, sourceDetails, executionDirectory }) => {
+            const record = sealedAnalysis(item, sourceDescriptor, sourceDetails);
+            runner.writeAnalysisRecovery({ executionDirectory, item, sourceDescriptor,
+                record, updatedAt: '2026-12-15T02:15:04.321Z' });
+            return record;
+        }
+    });
+    assert.equal(initial.results[0].status, 'failed');
+
+    // (d) 场景 1：epoch 6 刷新了 Reader 但新稿依然暂存失败，即使 maxRounds=3 也只允许执行 1 次刷新，不得死循环
+    let refreshCallsEpoch6 = 0;
+    const boundedFail = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 6, readerRetryReason: 'still-failing-staging'
+    }, {
+        maxRounds: 3,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: () => { throw new Error('still failing staging'); },
+        engine: {
+            withPaperAnalysisLock: async (_paper, callback) => callback(),
+            analyzeBatch: async () => { throw new Error('must not call analyzeBatch'); }
+        },
+        refreshApiReaderArticleFromSource: async paper => {
+            refreshCallsEpoch6 += 1;
+            const refreshed = structuredClone(paper);
+            const authorName = refreshed.authors[0];
+            refreshed.apiReaderArticle = `${refreshed.apiReaderArticle}\n\n（epoch 6 重写）`;
+            refreshed.apiReaderArticleSha256 = sha(refreshed.apiReaderArticle);
+            refreshed.apiReaderAuthors.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.metadataSha256 = runner.stableHash(refreshed.authors);
+            refreshed.apiReaderAuthors.identity.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.sourceValue = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.metadataSha256 = refreshed.apiReaderAuthors.identity.metadataSha256;
+            refreshed.apiReaderAuthors.identitySha256 = runner.stableHash(refreshed.apiReaderAuthors.identity);
+            refreshed.analysisManifest.stages.apiReaderArticle.articleSha256 = refreshed.apiReaderArticleSha256;
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorsSha256 = runner.stableHash(refreshed.apiReaderAuthors);
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorIdentitySha256 = refreshed.apiReaderAuthors.identitySha256;
+            return refreshed;
+        }
+    });
+    assert.equal(boundedFail.status, 'partial');
+    assert.equal(boundedFail.results[0].status, 'failed');
+    assert.equal(refreshCallsEpoch6, 1, '同一 epoch 产出的新稿若仍暂存失败，绝不能无限循环重试');
+
+    // (e) 场景 2：授权新 epoch 7 在 Reader 刷新第 1 次遇可重试网络错误转 analysis_partial，第 2 次续跑仍走 refreshApiReaderArticleFromSource 且成功暂存
+    let refreshCallsEpoch7 = 0;
+    let analyzeBatchCallsEpoch7 = 0;
+    let epoch7StagingCalls = 0;
+    const transientThenPass = await runner.runDirectRewrite({
+        apply: true, plan: f.plan, ...roots, queue: 'arxiv', arxivGeneration: 1,
+        paperIds: [item.paperId], readerRetryEpoch: 7, readerRetryReason: 'transient-then-success'
+    }, {
+        maxRounds: 2,
+        captureFreshArxivRewriteSource: capture,
+        renderDirectPage: packet => {
+            epoch7StagingCalls += 1;
+            if (epoch7StagingCalls === 1) throw new Error('old epoch 6 draft still fails staging');
+            return renderDirectPage(packet);
+        },
+        engine: {
+            withPaperAnalysisLock: async (_paper, callback) => callback(),
+            analyzeBatch: async () => { analyzeBatchCallsEpoch7 += 1; throw new Error('must not call analyzeBatch on analysis_partial resume'); }
+        },
+        refreshApiReaderArticleFromSource: async paper => {
+            refreshCallsEpoch7 += 1;
+            if (refreshCallsEpoch7 === 1) {
+                const err = new Error('transient socket hang up');
+                err.code = 'ECONNRESET';
+                throw err;
+            }
+            const refreshed = structuredClone(paper);
+            const authorName = refreshed.authors[0];
+            refreshed.apiReaderArticle = `${refreshed.apiReaderArticle}\n\n（epoch 7 恢复成功）`;
+            refreshed.apiReaderArticleSha256 = sha(refreshed.apiReaderArticle);
+            refreshed.apiReaderAuthors.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.metadataSha256 = runner.stableHash(refreshed.authors);
+            refreshed.apiReaderAuthors.identity.authors[0].name = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.sourceValue = authorName;
+            refreshed.apiReaderAuthors.identity.authors[0].nameBinding.metadataSha256 = refreshed.apiReaderAuthors.identity.metadataSha256;
+            refreshed.apiReaderAuthors.identitySha256 = runner.stableHash(refreshed.apiReaderAuthors.identity);
+            refreshed.analysisManifest.stages.apiReaderArticle.articleSha256 = refreshed.apiReaderArticleSha256;
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorsSha256 = runner.stableHash(refreshed.apiReaderAuthors);
+            refreshed.analysisManifest.stages.apiReaderArticle.readerAuthorIdentitySha256 = refreshed.apiReaderAuthors.identitySha256;
+            return refreshed;
+        }
+    });
+    assert.equal(transientThenPass.status, 'complete');
+    assert.equal(transientThenPass.results[0].status, 'staged');
+    assert.equal(refreshCallsEpoch7, 2);
+    assert.equal(analyzeBatchCallsEpoch7, 0, '瞬时失败转 analysis_partial 后再次续跑仍必须复用已完成主分析，不得调用 analyzeBatch');
+});

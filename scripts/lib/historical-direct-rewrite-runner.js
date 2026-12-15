@@ -269,12 +269,11 @@ function writeAtomicImpl(filename, value) {
     return sha256(bytes);
 }
 
-function writeExclusiveAtomic(filename, value) {
-    return persistenceOperation(() => writeExclusiveAtomicImpl(filename, value));
+function writeExclusiveAtomicBytes(filename, bytes) {
+    return persistenceOperation(() => writeExclusiveAtomicBytesImpl(filename, bytes));
 }
-function writeExclusiveAtomicImpl(filename, value) {
+function writeExclusiveAtomicBytesImpl(filename, bytes) {
     const directory = safeDirectory(path.dirname(filename), true, 'output directory');
-    const bytes = Buffer.from(`${JSON.stringify(canonical(value), null, 2)}\n`, 'utf8');
     const temporary = path.join(directory, `.${path.basename(filename)}.${crypto.randomUUID()}.tmp`);
     let fd;
     try {
@@ -289,6 +288,10 @@ function writeExclusiveAtomicImpl(filename, value) {
         try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     return sha256(bytes);
+}
+
+function writeExclusiveAtomic(filename, value) {
+    return writeExclusiveAtomicBytes(filename, Buffer.from(`${JSON.stringify(canonical(value), null, 2)}\n`, 'utf8'));
 }
 
 function checkedReaderRetryEpoch(value) {
@@ -327,6 +330,38 @@ function readerRetryWindowPath(executionDir, epoch) {
     if (normalizedEpoch === undefined) fail('readerRetryEpoch is required for retry window path');
     return path.join(path.resolve(executionDir), 'reader-retry-windows',
         `epoch-${String(normalizedEpoch).padStart(6, '0')}.json`);
+}
+
+function priorAnalysisArchivePath(executionDir, epoch) {
+    return readerRetryWindowPath(executionDir, epoch).replace(/\.json$/, '.prior-analysis.json');
+}
+
+function archivePriorAnalysisForRetryWindow({ executionDirectory: execDir, epoch, priorAnalysisReceipt, stagingFailureError }) {
+    if (!priorAnalysisReceipt || !SHA.test(String(priorAnalysisReceipt.analysisFileSha256 || ''))
+        || !SHA.test(String(priorAnalysisReceipt.analysisRecordSha256 || ''))) {
+        fail('completed analysis receipt is required to archive prior analysis before retry');
+    }
+    const sourceFile = path.join(path.resolve(execDir), 'analysis.json');
+    const loaded = readRegular(sourceFile);
+    if (loaded.sha256 !== priorAnalysisReceipt.analysisFileSha256) {
+        fail('prior analysis.json drifted before retry window archive');
+    }
+    const archiveFile = priorAnalysisArchivePath(execDir, epoch);
+    if (fs.existsSync(archiveFile)) {
+        const existing = readRegular(archiveFile);
+        if (existing.sha256 !== priorAnalysisReceipt.analysisFileSha256) {
+            fail('existing prior analysis archive SHA drifted');
+        }
+    } else {
+        writeExclusiveAtomicBytes(archiveFile, loaded.bytes);
+    }
+    return {
+        analysisFileSha256: priorAnalysisReceipt.analysisFileSha256,
+        analysisRecordSha256: priorAnalysisReceipt.analysisRecordSha256,
+        archivedFilename: path.basename(archiveFile),
+        archivedFileSha256: loaded.sha256,
+        stagingFailureError: safeErrorText(stagingFailureError, 1200)
+    };
 }
 
 function snapshotPriorReaderCandidates(readerAttemptsDir) {
@@ -392,7 +427,7 @@ function verifyReaderRetryWindowRecord(value, { plan, item, arxivGeneration, sou
 }
 
 function ensureReaderRetryWindowRegistered({ executionDirectory: execDir, readerAttemptsDir, plan, item,
-    arxivGeneration, sourceDescriptor, activeEntry, epoch, reason, now }) {
+    arxivGeneration, sourceDescriptor, activeEntry, epoch, reason, priorCompletedAnalysis = null, now }) {
     const normalizedEpoch = checkedReaderRetryEpoch(epoch);
     if (normalizedEpoch === undefined) return null;
     const normalizedReason = checkedReaderRetryReason(reason, normalizedEpoch);
@@ -422,6 +457,7 @@ function ensureReaderRetryWindowRegistered({ executionDirectory: execDir, reader
         priorRegistryStatus: activeEntry?.status || null,
         priorRegistryAttempts: Number.isSafeInteger(activeEntry?.attempts) ? activeEntry.attempts : 0,
         priorLatestError: typeof activeEntry?.latestError === 'string' ? activeEntry.latestError : null,
+        ...(priorCompletedAnalysis ? { priorCompletedAnalysis } : {}),
         priorCandidates
     };
     const record = { ...body, windowSha256: stableHash(body) };
@@ -1525,6 +1561,15 @@ async function renderConferencePdfPages({ pdfPath, directory, visualAudit = null
     });
 }
 
+function canRefreshCompletedReaderFromRecovery(paper, sourceDetails, dependencies = {}) {
+    if (dependencies.engine && !dependencies.refreshApiReaderArticleFromSource) return false;
+    return typeof paper?.analysis === 'string' && paper.analysis.trim().length > 0
+        && !paper.analysisCheckpoint
+        && paper.analysisManifest?.stages?.primaryAnalysis?.status === 'complete'
+        && paper.analysisManifest?.stages?.scoringAudit?.status === 'complete'
+        && require('./model-text-sanitization.js').canReuseModelTextInputs(paper, sourceDetails);
+}
+
 async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, executionDirectory, dependencies }) {
     const engine = dependencies.engine || require('../analysis-engine.js');
     const sourcePaper = item.route.kind === 'conference-local-pdf'
@@ -1537,14 +1582,44 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
     // 只有外层记录重新核对出同一份 paper/run/来源快照，才接受这次恢复。
     // 当前的直接重写身份覆盖所有保留字段；analysis/Reader 检查点仍然留给
     // deep-analyzer 按指纹复用阶段。
-    const paper = recovered ? { ...recovered.record, ...freshPaper } : freshPaper;
-    const refresh = dependencies.refreshApiReaderAuthorsFromSource
-        || require('../deep-analyzer.js').refreshApiReaderAuthorsFromSource;
-    refreshHistoricalDirectReaderAuthors(paper, sourceDetails, refresh);
+    const baseRecord = recovered?.record || dependencies.completedAnalysisForReaderRetry || null;
+    const paper = baseRecord ? { ...clone(baseRecord), ...freshPaper } : freshPaper;
+    const useCompletedReaderRefresh = canRefreshCompletedReaderFromRecovery(paper, sourceDetails, dependencies);
+    if (!useCompletedReaderRefresh) {
+        const refresh = dependencies.refreshApiReaderAuthorsFromSource
+            || require('../deep-analyzer.js').refreshApiReaderAuthorsFromSource;
+        refreshHistoricalDirectReaderAuthors(paper, sourceDetails, refresh);
+    }
     const readerAttemptsDir = path.join(executionDirectory, 'reader-attempts');
     let result = paper;
     const persistRecovery = record => writeAnalysisRecovery({ executionDirectory, item, sourceDescriptor,
         record, updatedAt: (dependencies.now || (() => new Date().toISOString()))() });
+    const commitSavedRecoveryWithDeferredCandidate = (lockedPaper, candidateResult, commitDeferred) => {
+        result = candidateResult;
+        const persisted = persistRecovery(result);
+        if (!commitDeferred) return;
+        const transactions = require('./reader-candidate-transactions');
+        const deferredOwner = transactions.hasDeferredReaderCandidate(candidateResult) ? candidateResult
+            : transactions.hasDeferredReaderCandidate(lockedPaper) ? lockedPaper : null;
+        if (!deferredOwner) return;
+        const saved = readAnalysisRecovery({ executionDirectory, item, sourceDescriptor });
+        if (saved.fileSha256 !== persisted.fileSha256
+            || saved.recoverySha256 !== persisted.recoverySha256
+            || saved.recordSha256 !== persisted.recordSha256
+            || saved.recordSha256 !== stableHash(result)) {
+            fail(`${item.paperId} saved Reader recovery differs from the completed analysis`);
+        }
+        // The recovery rename must survive before retiring its only
+        // accepted candidate. Keep this within the original paper lock.
+        persistenceOperation(() => {
+            const fd = fs.openSync(safeDirectory(executionDirectory),
+                fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+            try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        });
+        if (!require('../deep-analyzer').commitDeferredReaderCandidateIfSaved(deferredOwner, saved.record)) {
+            fail(`${item.paperId} completed Reader differs from its saved recovery`);
+        }
+    };
     // 全局分析引擎能容忍长时间的交互式争抢，但历史任务有明确时限，不该
     // 因为一把旧的规范论文锁收不回来，就占着队列槽位四个小时。这里直接
     // 失败退出，交给可持久化的 registry 和恢复状态去驱动重试。
@@ -1566,38 +1641,50 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
                 return prepareLegacyPaperLockReclaimAudit({ executionDirectory, item, sourceDescriptor, intent });
             };
         }
+        if (useCompletedReaderRefresh) {
+            const withPaperLock = typeof engine.withPaperAnalysisLock === 'function'
+                ? engine.withPaperAnalysisLock
+                : require('../analysis-engine.js').withPaperAnalysisLock;
+            const refreshReader = dependencies.refreshApiReaderArticleFromSource
+                || require('../deep-analyzer.js').refreshApiReaderArticleFromSource;
+            return withPaperLock(paper, async () => {
+                const refreshed = await refreshReader(paper, sourceDetails, {
+                    preserveScientificUpstream: true
+                });
+                const imageStage = refreshed?.analysisManifest?.stages?.imageSupplement;
+                const readerStage = refreshed?.analysisManifest?.stages?.apiReaderArticle;
+                if (imageStage && typeof imageStage === 'object'
+                    && ['api_reader_v2_official_figures_bound', 'api_reader_v3_official_figures_bound'].includes(imageStage.reason)
+                    && Array.isArray(refreshed.apiReaderFigures)
+                    && SHA.test(String(readerStage?.figuresSha256 || ''))) {
+                    imageStage.officialFigureCount = refreshed.apiReaderFigures.length;
+                    imageStage.officialFiguresSha256 = readerStage.figuresSha256;
+                }
+                delete refreshed.latestAnalysisAttemptError;
+                delete refreshed.latestAnalysisAttemptAt;
+                delete refreshed.latestAnalysisAttemptErrorCode;
+                delete refreshed.latestAnalysisAttemptRetryable;
+                if (Object.hasOwn(refreshed, 'error')) refreshed.error = null;
+                commitSavedRecoveryWithDeferredCandidate(paper, refreshed, true);
+            }, paperLockOptions);
+        }
         return engine.analyzeBatch([paper], {
             concurrency: 1, maxRetries: 0, saveInterval: 0,
             paperLockOptions,
             preparePaperLocked: () => ({ paper, skip: false }),
             onPaperCheckpointLocked: checkpoint => { persistRecovery(checkpoint); },
             onPaperResultLocked: async (_paper, event) => {
-                result = event.result || { ...paper, error: event.error || 'analysis failed' };
-                const persisted = persistRecovery(result);
-                if (event.success === true && require('./reader-candidate-transactions').hasDeferredReaderCandidate(_paper)) {
-                    const saved = readAnalysisRecovery({ executionDirectory, item, sourceDescriptor });
-                    if (saved.fileSha256 !== persisted.fileSha256
-                        || saved.recoverySha256 !== persisted.recoverySha256
-                        || saved.recordSha256 !== persisted.recordSha256
-                        || saved.recordSha256 !== stableHash(result)) {
-                        fail(`${item.paperId} saved Reader recovery differs from the completed analysis`);
-                    }
-                    // The recovery rename must survive before retiring its only
-                    // accepted candidate. Keep this within the original paper lock.
-                    persistenceOperation(() => {
-                        const fd = fs.openSync(safeDirectory(executionDirectory),
-                            fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-                        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-                    });
-                    if (!require('../deep-analyzer').commitDeferredReaderCandidateIfSaved(_paper, saved.record)) {
-                        fail(`${item.paperId} completed Reader differs from its saved recovery`);
-                    }
-                }
+                const candidateResult = event.result || { ...paper, error: event.error || 'analysis failed' };
+                commitSavedRecoveryWithDeferredCandidate(_paper, candidateResult, event.success === true);
             }
         });
     };
     const active = directContext.getDirectRewriteAnalysisContext();
     const { withLlmUsageContext } = require('./llm-usage.js');
+    const usageContext = {
+        workflow: 'history',
+        paperId: item.route.kind === 'arxiv-fresh-fetch' ? item.route.arxivId : item.paperId
+    };
     if (active) {
         // runDirectRewrite 持有外层作用域，好让会议 PDF 的页面像素一路
         // 用到 Reader 生成结束。以前在这里重新进入 AsyncLocalStorage，
@@ -1606,7 +1693,7 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
             || active.sourceSnapshotSha256 !== sourceDescriptor.sourceSnapshotSha256) {
             fail('default analysis was called under another direct source scope');
         }
-        await withLlmUsageContext({ workflow: 'history' }, runEngine);
+        await withLlmUsageContext(usageContext, runEngine);
     } else {
         const materializerDeps = item.route.kind === 'arxiv-fresh-fetch'
             ? { ...dependencies,
@@ -1618,7 +1705,7 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
             : [];
         const downloadPrimaryImage = item.route.kind === 'arxiv-fresh-fetch'
             ? (url => ephemeralArxivPrimaryImageDownloader(item.route.arxivId, url, dependencies)) : undefined;
-        await withLlmUsageContext({ workflow: 'history' }, () => directContext.withDirectRewriteAnalysisSource({ paperId: item.paperId, route: item.route.kind,
+        await withLlmUsageContext(usageContext, () => directContext.withDirectRewriteAnalysisSource({ paperId: item.paperId, route: item.route.kind,
             sourceDetails, sourceSnapshotSha256: sourceDescriptor.sourceSnapshotSha256, readerAttemptsDir,
             ...(dependencies.historicalDirectRetryEpoch !== undefined
                 ? { readerRetryEpoch: checkedReaderRetryEpoch(dependencies.historicalDirectRetryEpoch) } : {}),
@@ -2292,6 +2379,7 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
         const runOne = async item => {
             let active = getEntry(item.paperId);
             let executionDir = null; let descriptor = null; let attemptedAnalysis = null;
+            let stagingFailureFallback = null;
             let rendererRestaging = false; let previousRendererImplementationSha256 = null;
             if (active.status === 'staged'
                 && active.staging?.pageStaging?.rendererImplementationSha256
@@ -2381,13 +2469,19 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                     const systemic = preserveSystemicReplayFailure(item, error);
                     if (systemic) return systemic;
                     const detail = `${replayFromStatus} completed-analysis staging failed: ${safeErrorText(error, 1200)}`;
-                    applyTransition(item.paperId, 'failed', {
+                    const completedExecutionDir = executionDirectory(options.executionRoot, item, completed.sourceDescriptor);
+                    // 未显式授权新 epoch 或该 epoch 已登记过时，仍保持 0-LLM 失败关闭；
+                    // 仅在显式授权且尚未消费的新 epoch 下，先记录本次暂存失败证据，再复用既有主分析进入 Reader 恢复。
+                    const canFallbackToAuthorizedReaderRetry = readerRetryEpoch !== undefined
+                        && !fs.existsSync(readerRetryWindowPath(completedExecutionDir, readerRetryEpoch));
+                    active = applyTransition(item.paperId, 'failed', {
                         latestError: `[crash-recovery] ${detail}`
-                    }, clock(), { flush: typeof dependencies.onCrashRecoveryAudit === 'function' });
+                    }, clock(), { flush: typeof dependencies.onCrashRecoveryAudit === 'function' || canFallbackToAuthorizedReaderRetry });
                     const audit = { ...codec.recordHeader(codec.contract('historical-direct-crash-recovery'), 'historical-direct-crash-recovery'),
                         paperId: item.paperId, runId: item.runId, generation: arxivGeneration,
                         fromStatus: replayFromStatus, normalizedStatus: 'failed',
                         recoveryStatus: 'completed-analysis-staging-failed',
+                        ...(canFallbackToAuthorizedReaderRetry ? { fallbackReaderRetryEpoch: readerRetryEpoch } : {}),
                         sourceSnapshotSha256: completed.sourceDescriptor.sourceSnapshotSha256,
                         recoverySha256: active.analysis?.recovery?.recoverySha256 || null,
                         recoveredAt: clock(), detail };
@@ -2395,7 +2489,15 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                     if (typeof dependencies.onCrashRecoveryAudit === 'function') {
                         dependencies.onCrashRecoveryAudit(clone(audit));
                     }
-                    return { paperId: item.paperId, status: 'failed', error: detail };
+                    if (!canFallbackToAuthorizedReaderRetry) {
+                        return { paperId: item.paperId, status: 'failed', error: detail };
+                    }
+                    stagingFailureFallback = {
+                        epoch: readerRetryEpoch,
+                        priorAnalysisReceipt: clone(active.analysis),
+                        priorAnalysis: clone(completed.analysis),
+                        stagingFailureError: detail
+                    };
                 }
             }
             let interrupted;
@@ -2505,6 +2607,7 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                 const executionDependencies = { ...dependencies, freshArxivSourceRoot: options.freshArxivSourceRoot,
                     figureCache,
                     ...(readerRetryEpoch !== undefined ? { historicalDirectRetryEpoch: readerRetryEpoch } : {}),
+                    ...(stagingFailureFallback ? { completedAnalysisForReaderRetry: clone(stagingFailureFallback.priorAnalysis) } : {}),
                     ...(item.route.kind === 'arxiv-fresh-fetch' ? {
                         ...(Number.isSafeInteger(descriptor?.generation) ? { sourceGeneration: descriptor.generation } : {}),
                         ...(descriptor?.sourceManifestSha256 ? { sourceManifestSha256: descriptor.sourceManifestSha256 } : {})
@@ -2516,6 +2619,14 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                     persistentRoots: [options.registryRoot, options.executionRoot, options.stagingRoot] };
                 const readerAttemptsDir = path.join(executionDir, 'reader-attempts');
                 if (readerRetryEpoch !== undefined) {
+                    const priorCompletedAnalysis = stagingFailureFallback
+                        ? archivePriorAnalysisForRetryWindow({
+                            executionDirectory: executionDir,
+                            epoch: readerRetryEpoch,
+                            priorAnalysisReceipt: stagingFailureFallback.priorAnalysisReceipt,
+                            stagingFailureError: stagingFailureFallback.stagingFailureError
+                        })
+                        : null;
                     ensureReaderRetryWindowRegistered({
                         executionDirectory: executionDir,
                         readerAttemptsDir,
@@ -2526,6 +2637,7 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
                         activeEntry: active,
                         epoch: readerRetryEpoch,
                         reason: readerRetryReason,
+                        priorCompletedAnalysis,
                         now: clock()
                     });
                 }
@@ -2798,7 +2910,9 @@ module.exports = { REGISTRY_CONTRACT, REGISTRY_JOURNAL_CONTRACT, DEFAULT_REGISTR
     initialRegistry, normalizeRegistry, loadOrCreateRegistry, transition, registryCounts, directPaper, fallbackArxivDetails,
     extractSealedArxivAbstract, parseConferencePdfAuthors, publicationSourceFor, refreshHistoricalDirectReaderAuthors,
     checkedReaderRetryEpoch, checkedReaderRetryReason, resolveReaderRetryEpoch,
-    readerRetryWindowPath, snapshotPriorReaderCandidates, ensureReaderRetryWindowRegistered,
+    readerRetryWindowPath, priorAnalysisArchivePath, archivePriorAnalysisForRetryWindow,
+    snapshotPriorReaderCandidates, ensureReaderRetryWindowRegistered,
+    canRefreshCompletedReaderFromRecovery,
     analysisRecoveryPath, analysisRecoveryRecord, normalizeAnalysisRecovery, writeAnalysisRecovery,
     readAnalysisRecovery, normalizeLegacyPaperLockReclaimIntent, normalizeLegacyPaperLockReclaimCompletion,
     legacyPaperLockReclaimEventId,
