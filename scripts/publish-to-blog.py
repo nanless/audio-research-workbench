@@ -10980,6 +10980,19 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
     cli = SHARED_SCRIPTS_DIR / 'lib' / 'reader-resource-claims-replay-cli.js'
     authenticated_footnotes = any(isinstance(resource, dict) and 'authenticatedPdfFootnoteEvidence' in resource
                                   for resource in (paper.get('apiReaderResources') or {}).get('resources', []))
+    replay_plan = replay_paper.get('apiReaderPlan') if isinstance(replay_paper, dict) else None
+    replay_table_bindings = replay_plan.get('tableBindings') if isinstance(replay_plan, dict) else None
+    authenticated_pdf_tables = isinstance(replay_table_bindings, list) and any(
+        isinstance(binding, dict) and 'authenticatedPdfTableEvidence' in binding
+        for binding in replay_table_bindings
+    )
+    from publication_local_replay import publication_replay_result
+    same_render = publication_replay_result(replay_paper, source_text)
+    if same_render is not None:
+        if same_render.get('verified') is not True \
+                or (authenticated_pdf_tables and not isinstance(same_render.get('tableEvidence'), dict)):
+            raise PublishDataValidationError(f'{paper_id} 读者正文的资源可用性宣称未通过封存来源核验。')
+        return
     key = (_stable_json_sha256({'plan': paper.get('apiReaderPlan'), 'article': paper.get('apiReaderArticle'),
                               'resources': paper.get('apiReaderResources'), 'manifest': paper.get('analysisManifest'),
                               'provenance': paper.get('freshRewriteProvenance')}), paper.get('sourceSha256'),
@@ -10987,12 +11000,13 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
            _sha256_file(SHARED_SCRIPTS_DIR / 'lib' / 'reader-resource-binding.js'))
     bound_patch_completion = _has_source_bound_reader_patch_completion(paper)
     cache_lock = globals().get('_READER_RESOURCE_CLAIM_REPLAY_CACHE_LOCK')
-    if cache_lock is not None:
-        with cache_lock:
-            if not authenticated_footnotes and not bound_patch_completion and key in _READER_RESOURCE_CLAIM_REPLAY_CACHE:
-                return
-    elif not authenticated_footnotes and not bound_patch_completion and key in _READER_RESOURCE_CLAIM_REPLAY_CACHE:
-        return
+    if not authenticated_pdf_tables:
+        if cache_lock is not None:
+            with cache_lock:
+                if not authenticated_footnotes and not bound_patch_completion and key in _READER_RESOURCE_CLAIM_REPLAY_CACHE:
+                    return
+        elif not authenticated_footnotes and not bound_patch_completion and key in _READER_RESOURCE_CLAIM_REPLAY_CACHE:
+            return
     node = shutil.which('node')
     if not node:
         raise PublishDataValidationError('资源宣称规则重放需要 Node.js。')
@@ -11000,7 +11014,7 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
     if len(payload) > 128 * 1024 * 1024:
         raise PublishDataValidationError('资源宣称规则重放输入超过上限。')
     replay_env = {key: value for key, value in os.environ.items() if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
-    replay_timeout = 180 if authenticated_footnotes or bound_patch_completion else 30
+    replay_timeout = 180 if authenticated_footnotes or authenticated_pdf_tables or bound_patch_completion else 30
     replay_runner = globals().get('_run_node_replay_cli')
     if replay_runner is not None:
         result = replay_runner(
@@ -11017,16 +11031,25 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
                 timeout_seconds=replay_timeout,
                 max_output_bytes=1024 * 1024, pass_fds=(source_file.fileno(),))
     accepted_response = result.stdout.strip() == '{"verified":true}'
-    if authenticated_footnotes:
+    if authenticated_footnotes or authenticated_pdf_tables:
         try:
             response = json.loads(result.stdout)
-            accepted_response = isinstance(response, dict) and response.get('verified') is True
         except (ValueError, TypeError):
-            accepted_response = False
+            response = None
+        allowed_keys = {'verified', 'localSourceCorrection'}
+        if authenticated_pdf_tables:
+            allowed_keys.add('tableEvidence')
+        accepted_response = (
+            isinstance(response, dict)
+            and response.get('verified') is True
+            and set(response).issubset(allowed_keys)
+            and (not authenticated_pdf_tables or isinstance(response.get('tableEvidence'), dict))
+            and ('localSourceCorrection' not in response or isinstance(response.get('localSourceCorrection'), dict))
+        )
     if result.returncode != 0 or result.timed_out or result.output_truncated \
             or not accepted_response:
         raise PublishDataValidationError(f'{paper_id} 读者正文的资源可用性宣称未通过封存来源核验。')
-    if not authenticated_footnotes and not bound_patch_completion:
+    if not authenticated_pdf_tables and not authenticated_footnotes and not bound_patch_completion:
         if cache_lock is not None:
             with cache_lock:
                 _READER_RESOURCE_CLAIM_REPLAY_CACHE.add(key)
