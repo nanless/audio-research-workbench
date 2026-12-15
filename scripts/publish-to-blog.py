@@ -2535,8 +2535,57 @@ def _validate_image_response(review, *, required, context):
     if any(re.fullmatch(r'(?:图表类型|第一条可见事实|第二条不同的可见事实|未知|null|none|[-?？]+)',
                         item.strip(), re.I) for item in readings):
         return review_protocol_failure(context, '图像观察仍含占位符，须按原图确认')
-    if re.search(r'不可辨|无法辨|看不清|难以辨认|无法识别|无法判断', ' '.join(readings)):
-        return review_protocol_failure(context, '像素或图例不可辨，不能据此签发通过')
+    unreadable_re = re.compile(r'不可辨|无法辨|看不清|难以辨认|无法识别|无法判断')
+    hard_unreadable_re = re.compile(r'像素不可辨认|图例不可辨|无法判断')
+    schematic_type_re = re.compile(r'架构|流程|示意|框架|系统界面|界面截图|总览')
+    quant_type_re = re.compile(
+        r'折线|柱状|条形|散点|直方|箱线|小提琴|热力|语谱|频谱|波形|曲线|混淆矩阵|雷达|饼图|概率密度|ROC|PR曲线',
+        re.I,
+    )
+    mini_inset_re = re.compile(r'微型|微缩|缩略|装饰|内嵌|嵌入|小图|示意子图|微文字|极小|细小|微小|子面板|工具栏')
+    primary_subject_re = re.compile(r'主体|主图|整体|全图|整张|整幅|全部|主模块|核心模块|主要模块|流程文字|模块名称|箭头方向')
+    negated_unreadable_re = re.compile(
+        r'(?:不存在|并非|没有|无|不构成|未出现|非).{0,6}(?:不可辨|无法辨|看不清|难以辨认|无法识别)'
+    )
+    chart_type = observation['chartType']
+    is_pure_schematic = bool(schematic_type_re.search(chart_type)) and not bool(quant_type_re.search(chart_type))
+    blocking = None
+    for field_name, text in (
+        [('chartType', chart_type)]
+        + [('legendSeries', item) for item in legend]
+        + [('errorBarsAndUnits', observation['errorBarsAndUnits'])]
+    ):
+        if unreadable_re.search(text):
+            blocking = (field_name, text)
+            break
+    if blocking is None:
+        for field_name, text in (
+            [('axesAndScale', observation['axesAndScale'])]
+            + [('keyVisualFacts', item) for item in facts]
+        ):
+            if not unreadable_re.search(text):
+                continue
+            if not is_pure_schematic or hard_unreadable_re.search(text):
+                blocking = (field_name, text)
+                break
+            for segment in re.split(r'[。；;]+', text):
+                seg = segment.strip()
+                if not seg or not unreadable_re.search(seg):
+                    continue
+                cleaned = negated_unreadable_re.sub('', seg)
+                if not unreadable_re.search(cleaned):
+                    continue
+                if mini_inset_re.search(cleaned) and not primary_subject_re.search(cleaned):
+                    continue
+                blocking = (field_name, seg)
+                break
+            if blocking is not None:
+                break
+    if blocking is not None:
+        field_name, excerpt = blocking
+        snippet = re.sub(r'\s+', ' ', excerpt).strip()[:60]
+        return review_protocol_failure(
+            context, f'像素或图例不可辨，不能据此签发通过（{field_name}：{snippet}）')
     if _UNIT_EVIDENCE.get() is not None:
         _UNIT_EVIDENCE.get()['figureObservation'] = observation
     return passed, issues

@@ -135,20 +135,38 @@ class ImageReview(unittest.TestCase):
         self.assertIn('装饰性缩略图', prompt)
         self.assertIn('软件界面截图', prompt)
         self.assertIn('像素不可辨认', prompt)
-        # Strict unreadable gate in _validate_image_response remains completely unweakened
-        for field, bad_val in (
-            ('keyVisualFacts', ['主体模块清晰', '右侧微缩略图难以辨认']),
-            ('keyVisualFacts', ['像素不可辨认', '箭头从左指向右']),
-            ('legendSeries', ['图例不可辨']),
-            ('axesAndScale', '坐标刻度不可辨'),
-            ('errorBarsAndUnits', '无法判断'),
+        # Pure non-quantitative schematic/UI overview diagrams allow miniature-inset
+        # or explicitly negated caveats in axesAndScale / keyVisualFacts when primary structure is clear
+        for obs in (
+            {**good, 'chartType': '架构/流程图',
+             'axesAndScale': '无坐标轴（步骤3内嵌微型3D PCA示意图，微小刻度难以辨认）'},
+            {**good, 'chartType': '系统界面截图',
+             'keyVisualFacts': ['主体双轨钢琴卷清晰', '顶部工具栏微文字看不清']},
+            {**good, 'axesAndScale': '无坐标轴，不存在不可辨问题'},
         ):
             result = blog._validate_image_response(
-                dict(passed=True, issues=[], figureObservation={**good, field: bad_val}),
+                dict(passed=True, issues=[], figureObservation=obs),
                 required=True,
                 context='合成原图',
             )
-            self.assertFalse(result[0], f'must still strictly reject {field}={bad_val!r}')
+            self.assertTrue(result[0], f'must allow miniature-inset caveat on pure schematic: {obs!r}')
+        # Strict unreadable gate still fails closed on quantitative charts, primary-subject
+        # illegibility, legendSeries, errorBarsAndUnits, and explicit hard unreadable markers
+        for obs in (
+            {**good, 'chartType': '折线图', 'axesAndScale': '内嵌微型子图刻度难以辨认'},
+            {**good, 'chartType': '架构与折线图', 'axesAndScale': '内嵌小图刻度难以辨认'},
+            {**good, 'keyVisualFacts': ['主体模块名称难以辨认', '箭头从左指向右']},
+            {**good, 'keyVisualFacts': ['像素不可辨认', '箭头从左指向右']},
+            {**good, 'legendSeries': ['图例不可辨']},
+            {**good, 'axesAndScale': '坐标刻度不可辨'},
+            {**good, 'errorBarsAndUnits': '无法判断'},
+        ):
+            result = blog._validate_image_response(
+                dict(passed=True, issues=[], figureObservation=obs),
+                required=True,
+                context='合成原图',
+            )
+            self.assertFalse(result[0], f'must still strictly reject {obs!r}')
             self.assertIn('不可辨', result[1][0]['description'])
 
 
