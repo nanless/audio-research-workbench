@@ -169,6 +169,49 @@ describe('PC-P1-6 + NEW-P1-5: scoring-audit-contract precision & guardrails', ()
         assert.throws(() => parseExperiments('[A_RESULTS] 本文纳入Gemini3-Pro闭源最强系统生成预测，代码未提供。'), /其他维度的扣分事实/);
     });
 
+    it('accepts benchmark closed-vs-open cohort split and sampling critiques without masking genuine self-closed-source deductions', () => {
+        const evidenceIds = new Set([...ALLOWED, 'A_LIMITS']);
+        const parseDim = (dim, reason) => {
+            const payload = makePayload({ documentType: '数据集与基准' });
+            payload.dimensions[dim].reason = reason;
+            return scoring.parseScoringAuditResult(JSON.stringify(payload), evidenceIds).dimensions[dim].reason;
+        };
+
+        const allowedBenchmarkCohortReasons = [
+            ['experimentalSufficiency', '[A_RESULTS] 覆盖17模型三任务同任务同划分比较并保留JavisDiT0.2938高于JavisDiT++0.2844负结果及三嵌入稳健性与74人评，[A_LIMITS] 但闭源100对与开源337组划分不同不宜直接排名且是否共用抽样未说明，人评盲测与置信区间等协议细节当前证据不足待核'],
+            ['experimentalSufficiency', '[A_RESULTS] 同划分内保留JavisDiT 0.2938与JavisDiT++ 0.2844退化负结果及MOVA 0.3613、MMAudio 0.4003等多任务基线与三种嵌入稳健性及74人PVR-MOS相关分析，但闭源100对抽样与开源337组全量划分不同且共用性未说明致跨组对比需限定，人评抽样提示数有效回答数与盲测方差置信区间披露不全'],
+            ['technicalRigor', '[A_LIMITS] 但CPRS依赖通用音频嵌入方向代理物理变化未直接验证频率衰减等物理量，长尾样本悬殊，且闭源抽样与开源全量协议与抽样共用说明不足致外推假设受限'],
+            ['experimentalSufficiency', '[A_RESULTS] 在同任务同划分同指标下覆盖17模型三任务与三种嵌入稳健性及74人PVR-MOS相关分析并保留JavisDiT 0.2938高于JavisDiT++ 0.2844负结果，但[A_RESULTS] 闭源抽样100对与开源全量337组划分不同不宜直接等同，公平对照受限'],
+            ['technicalRigor', '[A_LIMITS] 物理接地缺少声学量真值校验，且闭源与开源划分不同限制了因果归因强度。'],
+            ['experimentalSufficiency', '[A_RESULTS] 覆盖17个模型与三任务，保留负结果，但闭源抽样与人评抽样范围有限。'],
+            ['experimentalSufficiency', '[A_LIMITS] 且闭源模型仅抽样 100 对提示评估，与开源模型的全量 337 组划分不同，跨组直接比较受限。'],
+            ['reproducibility', '[A_METHOD] 披露五阶段流程、配对设计原则与编码器检查点，但缺采集设备细节、闭源抽样随机种子与训练无关配置。'],
+            ['reproducibility', '[A_METHOD] 评测协议披露主要参数，但抽样是否跨闭源模型共用同一100对未说明。']
+        ];
+        for (const [dim, reason] of allowedBenchmarkCohortReasons) {
+            assert.equal(parseDim(dim, reason), reason, `Should allow benchmark cohort critique in ${dim}: ${reason}`);
+        }
+
+        const forbiddenSelfClosedReasons = [
+            ['experimentalSufficiency', '[A_LIMITS] 但闭源100对与开源337组划分不同，且本文闭源未提供代码。'],
+            ['experimentalSufficiency', '[A_LIMITS] 但闭源100对与开源337组划分不同，且本模型闭源难以验证。'],
+            ['experimentalSufficiency', '[A_LIMITS] 但闭源100对与开源337组划分不同，且数据集未提供。'],
+            ['technicalRigor', '[A_LIMITS] 本文闭源抽样数据未公开，限制外推结论。'],
+            ['technicalRigor', '[A_LIMITS] 本论文闭源与开源划分不同，导致结论可信度不足。'],
+            ['technicalRigor', '[A_LIMITS] 但闭源导致外界无法独立验证物理接地结论。'],
+            ['reproducibility', '[A_LIMITS] 且闭源限制了社区复现与二次验证。'],
+            ['reproducibility', '[A_METHOD] 披露流程，但本文采用闭源抽样评测且权重未提供。'],
+            ['reproducibility', '[A_SUMMARY] 整体结果落后，闭源36.6%的数据限制论文的独立复现。']
+        ];
+        for (const [dim, reason] of forbiddenSelfClosedReasons) {
+            assert.throws(
+                () => parseDim(dim, reason),
+                /其他维度的扣分事实/,
+                `Must still reject genuine open-source deduction in ${dim}: ${reason}`
+            );
+        }
+    });
+
     it('preserves truthful partial-release openSource reason while still overwriting false denial of verified available resources or below-partial score', () => {
         const srcText = 'Code is publicly available at https://github.com/AudioLab/OpenCode.';
         const idBody = {

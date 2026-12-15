@@ -7,7 +7,7 @@
 const crypto = require('node:crypto');
 
 const EXTRACTION_REPAIR_STAGES = new Set([
-    'openSourceScan', 'tagSelection', 'tableRepair', 'structureRepair',
+    'openSourceScan', 'tagSelection', 'tagSelectionRetry', 'tableRepair', 'structureRepair',
     'methodRepair', 'coreSummaryRepair', 'apiReaderConceptTerms'
 ]);
 const EXTRACTION_REPAIR_TEMPERATURE = 0.1;
@@ -30,6 +30,7 @@ const PAPER_STICKY_CACHE_STAGE_FAMILIES = Object.freeze({
     structureRepair: 'analysis',
     coreSummaryRepair: 'analysis',
     tagSelection: 'analysis',
+    tagSelectionRetry: 'analysis',
     openSourceScan: 'opensource',
     scoringAudit: 'scoring',
     scoreCalibration: 'scoring',

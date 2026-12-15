@@ -400,6 +400,7 @@ STAGE_REASONING_EFFORT_TIERS = {
     'dailyFilterAbstractOnly': 'low',
     'conference-filter': 'low',
     'historical-source-tag-classification-review': 'low',
+    'tagSelectionRetry': 'low',
     'publish.text': 'low',
     'publish.review_text': 'low',
     'publish.index_text': 'low',

@@ -102,6 +102,44 @@ test('当前选择只接受首选中文标签，拒绝层级重复', () => {
     });
     assert.equal(redundant.valid, false);
     assert.match(redundant.errors.join('\n'), /最具体|上级概念/);
+
+    // 显式上下级冲突诊断应准确指出冲突 ID、中文标签及主任务/主方法修复方向，同时保持原校验错误不变。
+    const forgeryConflict = runtime.describeTagHierarchyConflicts({
+        tags: ['#音频伪造检测', '#伪造片段定位', '#多模态学习', '#指令微调'],
+        primaryTaskTag: '#音频伪造检测',
+        primaryMethodTag: '#多模态学习'
+    });
+    assert.equal(forgeryConflict.conflicts.length, 1);
+    assert.deepEqual(forgeryConflict.conflicts[0], {
+        ancestorId: 'task.audio-forgery',
+        ancestorTag: '#音频伪造检测',
+        descendantId: 'task.forgery-localization',
+        descendantTag: '#伪造片段定位',
+        isPrimaryTaskAncestor: true,
+        isPrimaryMethodAncestor: false
+    });
+    assert.match(forgeryConflict.guidance, /task\.audio-forgery（#音频伪造检测）与下级概念 task\.forgery-localization（#伪造片段定位）冲突/);
+    assert.match(forgeryConflict.guidance, /将 primaryTaskId 改为 task\.forgery-localization/);
+    assert.doesNotMatch(forgeryConflict.guidance, /总数不足 3 个/);
+
+    // 三标签含父子冲突时应附带补足 3–5 个的提醒，方法祖先冲突应指向 primaryMethodId。
+    const threeTagMethodConflict = runtime.describeTagHierarchyConflicts({
+        tags: ['#语音识别', '#向量量化', '#神经编解码与离散单元'],
+        primaryTaskTag: '#语音识别',
+        primaryMethodTag: '#向量量化'
+    });
+    assert.equal(threeTagMethodConflict.conflicts.length, 1);
+    assert.equal(threeTagMethodConflict.conflicts[0].isPrimaryMethodAncestor, true);
+    assert.match(threeTagMethodConflict.guidance, /primaryMethodId 改为 method\.neural-codec/);
+    assert.match(threeTagMethodConflict.guidance, /总数不足 3 个/);
+
+    // 无上下级冲突的合法选择返回空冲突与空引导。
+    const cleanConflict = runtime.describeTagHierarchyConflicts({
+        tags: ['#伪造片段定位', '#多模态学习', '#指令微调'],
+        primaryTaskTag: '#伪造片段定位',
+        primaryMethodTag: '#多模态学习'
+    });
+    assert.deepEqual(cleanConflict, { conflicts: [], guidance: '' });
 });
 
 test('选择约定把 task facet 限制为一个主任务加两个补充任务', () => {

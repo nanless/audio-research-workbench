@@ -14095,7 +14095,10 @@ function parseTagRepairResult(raw) {
     };
     const validation = TAG_RULES.validateTagSelection(selection);
     if (!validation.valid) {
-        throw contractRejectedError(`标签修复结果未通过词表校验：${validation.errors.join('、')}`);
+        const hierarchyDetail = TAG_RULES.describeTagHierarchyConflicts(selection).guidance;
+        throw contractRejectedError(
+            `标签修复结果未通过词表校验：${validation.errors.join('、')}${hierarchyDetail ? `；${hierarchyDetail}` : ''}`
+        );
     }
     return { ...selection, validation };
 }
@@ -14200,7 +14203,16 @@ function normalizeRedundantTagAncestors(analysis) {
 
 async function repairTagSelection(paper, analysis, evidenceContext, issue, options = {}) {
     const callModelFn = options.callModelFn || callModel;
-    let feedback = issue;
+    const initialParsed = parseAnalysis(analysis);
+    const initialHierarchy = TAG_RULES.describeTagHierarchyConflicts({
+        tags: initialParsed?.tags,
+        primaryTaskTag: initialParsed?.primaryTaskTag,
+        primaryMethodTag: initialParsed?.primaryMethodTag
+    });
+    let feedback = (initialHierarchy.guidance
+        && !String(issue || '').includes(initialHierarchy.conflicts[0].ancestorId))
+        ? `${issue}；${initialHierarchy.guidance}`
+        : issue;
     for (let attempt = 1; attempt <= 2; attempt++) {
         const prompt = orderPaperStickyPromptPrefix(loadPrompt(currentTextStagePromptPath('tagSelection'), {
             title: paper.title || '',
@@ -14212,7 +14224,10 @@ async function repairTagSelection(paper, analysis, evidenceContext, issue, optio
         const raw = await callModelFn(
             [{ role: 'user', content: prompt }],
             TEXT_RECOVERY_STAGE_CONFIG.tagSelection.maxTokens,
-            { usageContext: { paperId: getPaperArxivId(paper), stage: 'tagSelection', contentAttempt: attempt } }
+            {
+                usageContext: { paperId: getPaperArxivId(paper), stage: 'tagSelection', contentAttempt: attempt },
+                ...(attempt > 1 ? { reasoningStage: 'tagSelectionRetry' } : {})
+            }
         );
         try {
             const repaired = applyTagSelection(analysis, parseTagRepairResult(raw), options);

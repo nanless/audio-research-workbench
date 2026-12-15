@@ -171,6 +171,53 @@ function createTagRules(options = {}) {
         };
     }
 
+    function describeTagHierarchyConflicts(selection = {}) {
+        const rawTags = Array.isArray(selection?.tags) ? selection.tags : [];
+        const resolved = rawTags.map(tag => resolveCurrentTag(tag)).filter(Boolean);
+        const byId = new Map(resolved.map(concept => [concept.id, concept]));
+        const uniqueConcepts = [...byId.values()];
+        const primaryTaskConcept = resolveCurrentTag(selection?.primaryTaskTag, 'task');
+        const primaryMethodConcept = resolveCurrentTag(selection?.primaryMethodTag, 'method');
+
+        const conflicts = [];
+        for (const descendant of uniqueConcepts) {
+            const ancestorIds = tagCatalogApi.ancestors(tagCatalog, descendant.id);
+            for (const ancestorId of ancestorIds) {
+                const ancestor = byId.get(ancestorId);
+                if (!ancestor) continue;
+                conflicts.push({
+                    ancestorId: ancestor.id,
+                    ancestorTag: preferredTag(ancestor),
+                    descendantId: descendant.id,
+                    descendantTag: preferredTag(descendant),
+                    isPrimaryTaskAncestor: Boolean(primaryTaskConcept && primaryTaskConcept.id === ancestor.id),
+                    isPrimaryMethodAncestor: Boolean(primaryMethodConcept && primaryMethodConcept.id === ancestor.id)
+                });
+            }
+        }
+        if (!conflicts.length) {
+            return { conflicts: [], guidance: '' };
+        }
+        const details = conflicts.map(item => {
+            const pair = `上级概念 ${item.ancestorId}（${item.ancestorTag}）与下级概念 ${item.descendantId}（${item.descendantTag}）冲突`;
+            if (item.isPrimaryTaskAncestor) {
+                return `${pair}，不能同时选入 conceptIds；如保留更具体的 ${item.descendantId}（${item.descendantTag}），须移除 ${item.ancestorId}（${item.ancestorTag}）并将 primaryTaskId 改为 ${item.descendantId}（父级展示路径由程序自动推导）；如仅保留上位任务，须移除 ${item.descendantId}（${item.descendantTag}）`;
+            }
+            if (item.isPrimaryMethodAncestor) {
+                return `${pair}，不能同时选入 conceptIds；如保留更具体的 ${item.descendantId}（${item.descendantTag}），须移除 ${item.ancestorId}（${item.ancestorTag}）并将 primaryMethodId 改为 ${item.descendantId}；如仅保留上位方法，须移除 ${item.descendantId}（${item.descendantTag}）`;
+            }
+            return `${pair}，不能同时选入 conceptIds；请只保留二者之一（如适用更具体概念则移除 ${item.ancestorId}（${item.ancestorTag}））`;
+        });
+        const prunedCount = tagCatalogApi.pruneAncestors(tagCatalog, uniqueConcepts.map(concept => concept.id)).length;
+        const countNote = prunedCount < 3
+            ? '；移除冲突概念后若总数不足 3 个，须从原文有据的其他维度补足至 3–5 个'
+            : '';
+        return {
+            conflicts,
+            guidance: `${details.join('；')}${countNote}。`
+        };
+    }
+
     return Object.freeze({
         tagCatalog: tagCatalog,
         registryVersion: tagCatalogApi.tagCatalogIdentity(tagCatalog),
@@ -185,7 +232,8 @@ function createTagRules(options = {}) {
         methodTags,
         resolveCurrentTag,
         resolveLegacyTag,
-        validateTagSelection
+        validateTagSelection,
+        describeTagHierarchyConflicts
     });
 }
 
