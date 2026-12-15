@@ -17,6 +17,7 @@ const analysisContract = require('../scripts/analysis-contract.js');
 const deepAnalyzer = require('../scripts/deep-analyzer.js');
 const deepArxivSourceFetch = require('../scripts/lib/deep-arxiv-source-fetch.js');
 const deepPrimarySections = require('../scripts/lib/deep-primary-sections.js');
+const deepImagePipeline = require('../scripts/lib/deep-image-pipeline.js');
 const paperPageStaging = require('../scripts/lib/paper-page-staging.js');
 const impact = require('../scripts/impact.js');
 const { collectWorkflowImplementationFiles } = require('../scripts/lib/workflow-implementation-files.js');
@@ -559,7 +560,7 @@ console.log(JSON.stringify({
     });
 });
 
-describe('R4-W3.4: deep-analyzer.js cohesive extraction (deep-arxiv-source-fetch & deep-primary-sections)', () => {
+describe('R4-W3.4: deep-analyzer.js cohesive extraction (sources, sections and images)', () => {
     it('preserves 100% re-export identity (===), zero circular dependency, and LOC reduction', () => {
         const fetchSharedExports = [
             'classifyArxivSourceFailure',
@@ -599,11 +600,18 @@ describe('R4-W3.4: deep-analyzer.js cohesive extraction (deep-arxiv-source-fetch
             );
         }
 
-        // Runtime module graph: neither extracted module may pull in deep-analyzer.js
+        for (const symbol of ['validateImageNarrativeContext', 'buildImageAnchorCatalog',
+            'formatImageAnchorCatalog', 'normalizeGenericImageOrder', 'applyImageInsertionPlan']) {
+            assert.equal(typeof deepAnalyzer[symbol], 'function');
+            assert.equal(deepAnalyzer[symbol], deepImagePipeline[symbol]);
+        }
+
+        // Runtime module graph: no extracted module may pull in deep-analyzer.js
         const deepResolved = require.resolve('../scripts/deep-analyzer.js');
         for (const rel of [
             'scripts/lib/deep-arxiv-source-fetch.js',
-            'scripts/lib/deep-primary-sections.js'
+            'scripts/lib/deep-primary-sections.js',
+            'scripts/lib/deep-image-pipeline.js'
         ]) {
             const abs = require.resolve(path.join(REPO_ROOT, rel));
             const visited = new Set();
@@ -617,17 +625,36 @@ describe('R4-W3.4: deep-analyzer.js cohesive extraction (deep-arxiv-source-fetch
             assert.equal(visited.has(deepResolved), false, `${rel} must not transitively require deep-analyzer.js`);
         }
 
-        // Implementation closure includes both extracted files
+        // Implementation closure includes all extracted files
         const closure = collectWorkflowImplementationFiles({
             root: REPO_ROOT,
             entryFiles: ['scripts/deep-analyzer.js']
         });
         assert.ok(closure.includes('scripts/lib/deep-arxiv-source-fetch.js'));
         assert.ok(closure.includes('scripts/lib/deep-primary-sections.js'));
+        assert.ok(closure.includes('scripts/lib/deep-image-pipeline.js'));
 
         // LOC reduced substantially from 15,900
         const deepLines = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'deep-analyzer.js'), 'utf8').split('\n').length;
         assert.ok(deepLines < 15100, `deep-analyzer.js expected < 15100 LOC after extraction, got ${deepLines}`);
+    });
+
+    it('主分析插图保持段落绑定，拒绝把无关结论接到原图之后', () => {
+        const analysis = '## 实验结果\n\n语音降噪效果改善。\n\n多通道效果较好。';
+        const images = [{ url: 'https://example.invalid/plot.png', caption: '结果图' }];
+        const plan = { section: '实验结果', image: 1, paragraphId: 's4p1', conclusionParagraphId: 's4p2',
+            lead: '下图用于核对语音降噪效果改善之后的频谱分布。',
+            explanation: '图中频谱显示多通道效果较好，但仅适用于本实验中的混响和听音条件。' };
+        const apply = insertion => deepAnalyzer.applyImageInsertionPlan(analysis,
+            deepAnalyzer.parseImageInsertionPlan(JSON.stringify({ insertions: [insertion] }), images), images);
+        const accepted = apply(plan);
+        assert.equal(accepted.insertionDiagnostics[0].inserted, true);
+        assert.deepEqual(accepted.selectedImageUrls, [images[0].url]);
+        assert.ok(accepted.analysis.includes(`${plan.lead}\n\n![结果图](${images[0].url})\n\n${plan.explanation}`));
+        const rejected = apply({ ...plan, explanation: '图中分支对应网络融合的完整计算过程，只反映本实验中的模型实际结构。' });
+        assert.equal(rejected.analysis, analysis);
+        assert.deepEqual(rejected.selectedImageUrls, []);
+        assert.equal(rejected.insertionDiagnostics[0].rejectionReason, 'explanation_not_bound_to_conclusion');
     });
 
     it('preserves pure behavior in deep-primary-sections.js and deep-arxiv-source-fetch.js offline', () => {

@@ -354,7 +354,7 @@
 | `lib/daily-version-evidence.js` | Node 内部共享支撑模块 |
 | `lib/daily-xml-file-stdin.js` | Private transport for the daily XML validators. A finite regular-file fd |
 | `lib/deep-arxiv-source-fetch.js` | arXiv 官方 HTML / PDF / 原文抓取、内容限流与响应清理辅助模块（非 Reader 解析路径）。 |
-| `lib/deep-image-pipeline.js` | 图片下载与缓存、候选筛选、清单 HTTPS 净化、官方原图物化、 |
+| `lib/deep-image-pipeline.js` | 处理论文原图下载、筛选、主分析插图定位与 Reader 图片预检。 |
 | `lib/deep-primary-sections.js` | 主分析 13 章节 Markdown 解析、结构归一化、方法详述检查、 |
 | `lib/deep-prompt-cache-and-cutoff.js` | Cohesive prompt-cache key routing, paper-sticky prefix ordering, |
 | `lib/digest-live-status.js` | 只读合成一屏的日更运行状态。 |

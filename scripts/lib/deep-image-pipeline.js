@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * 图片下载与缓存、候选筛选、清单 HTTPS 净化、官方原图物化、
- * Reader 多模态像素载荷预检与 provider 图片隔离辅助模块。
+ * 处理论文原图下载、筛选、主分析插图定位与 Reader 图片预检。
+ * 同时管理图片缓存、清单 HTTPS 净化、官方原图物化与服务端图片隔离。
  *
  * 从 scripts/deep-analyzer.js 内聚拆出，保持所有导出引用与判定行为完全一致。
  */
@@ -26,6 +26,7 @@ const {
 } = require('./deep-arxiv-source-fetch.js');
 const {
     escapeRegExp,
+    findSectionBounds,
     isPublicNetworkPolicyConfigError,
     requestPinnedPublicHttps,
     fetchPublicImageResponse
@@ -38,6 +39,7 @@ const {
     imageMaxBytes: IMAGE_MAX_BYTES,
     imageMaxBase64Chars: IMAGE_MAX_BASE64_CHARS,
     imageMaxCount: IMAGE_MAX_COUNT,
+    imageInsertionMax: IMAGE_INSERTION_MAX = 4,
     imageTotalBase64Chars: IMAGE_TOTAL_BASE64_CHARS = IMAGE_MAX_BASE64_CHARS * IMAGE_MAX_COUNT
 } = ANALYSIS_CONFIG;
 
@@ -1113,7 +1115,291 @@ function sanitizeLogField(value, maxChars = 180) {
     return clean.length > maxChars ? `${clean.slice(0, maxChars - 3)}...` : clean;
 }
 
+const ALLOWED_IMAGE_INSERTION_SECTIONS = new Set([
+    '核心摘要',
+    '方法概述和架构',
+    '核心创新点',
+    '实验结果',
+    '细节详述'
+]);
+
+function isAllowedImageInsertionSection(section) {
+    return ALLOWED_IMAGE_INSERTION_SECTIONS.has(section);
+}
+
+const GENERIC_IMAGE_NARRATIVE_PATTERNS = Object.freeze([
+    /论文的关键实验比较.*读图时需同时保留正文列出的数据集、指标方向和实验条件/,
+    /这项视觉证据只支持图注与正文对应设置下的比较，不能外推为未测试条件中的统一结论/,
+    /论文的系统结构或处理流程.*组件职责和数据流逐项对照/,
+    /图中的箭头和分支用于说明已披露的组件关系，不代表正文未声明的额外训练阶段/,
+    /论文的实现细节或数据示例.*核对实现条件与适用边界/,
+    /图示用于补足实现语境，不替代论文未报告的配置、消融或部署测量/
+]);
+
+const IMAGE_NARRATIVE_STOP_TERMS = new Set([
+    '下图', '图中', '论文', '方法', '结果', '实验', '模型', '系统', '数据', '说明', '展示',
+    '比较', '核对', '边界', '条件', '结论', '结构', '流程', '可见', '支持', '不能'
+]);
+
+function imageNarrativeTerms(text) {
+    const value = String(text || '').normalize('NFKC').toLowerCase();
+    const terms = new Set();
+    for (const match of value.matchAll(/[a-z][a-z0-9_.+-]{2,}|\d+(?:\.\d+)?%?/g)) {
+        if (!IMAGE_NARRATIVE_STOP_TERMS.has(match[0])) terms.add(match[0]);
+    }
+    for (const match of value.matchAll(/[\u4e00-\u9fff]{4,}/g)) {
+        const run = match[0];
+        for (let index = 0; index <= run.length - 4; index++) {
+            const term = run.slice(index, index + 4);
+            if (!IMAGE_NARRATIVE_STOP_TERMS.has(term)) terms.add(term);
+        }
+    }
+    return terms;
+}
+
+function imageNarrativeHasOverlap(source, narrative) {
+    const sourceTerms = imageNarrativeTerms(source);
+    const narrativeTerms = imageNarrativeTerms(narrative);
+    return [...sourceTerms].some(term => narrativeTerms.has(term));
+}
+
+function validateImageNarrativeContext(lead, explanation, context = {}) {
+    const normalizedLead = sanitizeImagePlanText(lead, 220);
+    const normalizedExplanation = sanitizeImagePlanText(explanation, 320);
+    if (!normalizedLead) return 'missing_lead';
+    if (!normalizedExplanation) return 'missing_explanation';
+    if (!/[\u4e00-\u9fff]/.test(normalizedLead)
+        || !/[\u4e00-\u9fff]/.test(normalizedExplanation)) return 'non_chinese_context';
+    if (normalizedLead.length < 18 || normalizedExplanation.length < 30) return 'context_too_short';
+    if (!/(?:下图|如下图)/.test(normalizedLead)
+        || !/(?:核对|观察|比较|追踪|辨认|判断|查看|阅读重点|验证)/.test(normalizedLead)) {
+        return 'lead_missing_reading_task';
+    }
+    if (GENERIC_IMAGE_NARRATIVE_PATTERNS.some(pattern => (
+        pattern.test(normalizedLead) || pattern.test(normalizedExplanation)
+    ))) return 'generic_boilerplate';
+    if (!/(?:图中|曲线|热图|色块|箭头|分支|波形|语谱图|频谱|样例|柱状|散点|轨迹|矩阵|流程)/.test(normalizedExplanation)) {
+        return 'explanation_missing_visible_evidence';
+    }
+    if (!/(?:仅|只|不能|不等于|不直接|未|边界|条件|范围|限于|仍需)/.test(normalizedExplanation)) {
+        return 'explanation_missing_conclusion_boundary';
+    }
+    if (context.anchorText && !imageNarrativeHasOverlap(context.anchorText, normalizedLead)) {
+        return 'lead_not_bound_to_anchor';
+    }
+    if (context.conclusionText
+        && !imageNarrativeHasOverlap(context.conclusionText, normalizedExplanation)) {
+        return 'explanation_not_bound_to_conclusion';
+    }
+    return null;
+}
+
+function sanitizeImagePlanText(text, maxChars = 260) {
+    return String(text || '')
+        .replace(/!\[(?:\\.|[^\]\\])*\]\([^)]+\)/g, '')
+        .replace(/<img\b[^>]*>/gi, '')
+        .replace(/^#{1,6}\s+/gm, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxChars)
+        .trim();
+}
+
+function buildImageAnchorCatalog(analysis) {
+    const entries = [];
+    [...ALLOWED_IMAGE_INSERTION_SECTIONS].forEach((section, sectionIndex) => {
+        const bounds = findSectionBounds(analysis, section);
+        if (!bounds) return;
+        const sectionText = analysis.slice(bounds.contentStart, bounds.end);
+        const paragraphs = sectionText.split(/\n\s*\n/).map(text => text.trim()).filter(text =>
+            text && !/^!\[/.test(text) && !/^#{1,6}\s/.test(text)
+        );
+        paragraphs.forEach((text, paragraphIndex) => entries.push({
+            id: `s${sectionIndex + 1}p${paragraphIndex + 1}`,
+            section,
+            text,
+            preview: sanitizeImagePlanText(text, 160)
+        }));
+    });
+    return entries;
+}
+
+function formatImageAnchorCatalog(analysis) {
+    const entries = buildImageAnchorCatalog(analysis);
+    if (entries.length === 0) return '无可用段落定位点';
+    return entries.map(entry => `${entry.id} | ${entry.section} | ${entry.preview}`).join('\n');
+}
+
+function buildImageInsertionBlock(plan, imageInfo) {
+    const parts = [];
+    if (plan.lead) parts.push(plan.lead);
+    const alt = sanitizeMarkdownImageAlt(
+        imageInfo.displayCaption || imageInfo.caption,
+        `图${plan.imageNumber}`
+    );
+    parts.push(`![${alt}](${imageInfo.url})`);
+    if (plan.explanation) parts.push(plan.explanation);
+    return parts.join('\n\n');
+}
+
+function paragraphEndAfter(text, offset) {
+    const paragraphEnd = text.indexOf('\n\n', offset);
+    return paragraphEnd >= 0 ? paragraphEnd : text.length;
+}
+
+function insertImageBlockIntoSection(analysis, plan, imageInfo) {
+    const bounds = findSectionBounds(analysis, plan.section);
+    const diagnostics = {
+        imageNumber: plan.imageNumber,
+        section: plan.section,
+        paragraphId: plan.paragraphId || '',
+        anchorProvided: Boolean(plan.anchor),
+        anchorMatched: false,
+        fallbackToSectionEnd: false,
+        inserted: false
+    };
+    if (!bounds) return { analysis, inserted: false, diagnostics: { ...diagnostics, rejectionReason: 'section_not_found' } };
+
+    const block = buildImageInsertionBlock(plan, imageInfo);
+    let sectionText = analysis.slice(bounds.contentStart, bounds.end);
+    if (!plan.anchor) {
+        return { analysis, inserted: false, diagnostics: { ...diagnostics, rejectionReason: 'anchor_required' } };
+    }
+    const anchorIndex = sectionText.indexOf(plan.anchor);
+    if (anchorIndex < 0) {
+        return { analysis, inserted: false, diagnostics: { ...diagnostics, rejectionReason: 'anchor_not_found' } };
+    }
+    diagnostics.anchorMatched = true;
+    const insertOffset = paragraphEndAfter(sectionText, anchorIndex + plan.anchor.length);
+
+    const beforeSection = analysis.slice(0, bounds.contentStart);
+    const afterSection = analysis.slice(bounds.end);
+    const beforeInsert = sectionText.slice(0, insertOffset).replace(/\s+$/, '');
+    const afterInsert = sectionText.slice(insertOffset).replace(/^\s+/, '\n\n');
+
+    return {
+        analysis: `${beforeSection}${beforeInsert}\n\n${block}\n\n${afterInsert}${afterSection}`.replace(/\n{4,}/g, '\n\n\n'),
+        inserted: true,
+        diagnostics: { ...diagnostics, inserted: true }
+    };
+}
+
+function normalizeGenericImageOrder(analysis, selectedImageUrls) {
+    let updated = analysis;
+    let genericAltIndex = 0;
+    updated = updated.replace(/!\[图\d+\]\(([^)]+)\)/g, (match, url) => {
+        if (!selectedImageUrls.includes(url)) return match;
+        genericAltIndex++;
+        return `![图${genericAltIndex}](${url})`;
+    });
+
+    const selectedSet = new Set(selectedImageUrls);
+    const orderedSelectedImageUrls = [];
+    for (const match of updated.matchAll(/!\[(?:\\.|[^\]\\])*\]\(([^)]+)\)/g)) {
+        const url = match[1];
+        if (selectedSet.has(url) && !orderedSelectedImageUrls.includes(url)) {
+            orderedSelectedImageUrls.push(url);
+        }
+    }
+    return { analysis: updated, selectedImageUrls: orderedSelectedImageUrls };
+}
+
+function applyImageInsertionPlan(analysis, plans, imageInfos, maxInsertions = IMAGE_INSERTION_MAX) {
+    let updated = analysis;
+    const anchorEntries = buildImageAnchorCatalog(analysis);
+    const anchorCatalog = new Map(anchorEntries.map((entry, index) => [entry.id, { ...entry, order: index }]));
+    const resolvedPlans = plans.map(plan => {
+        if (!plan.paragraphId) return plan;
+        const entry = anchorCatalog.get(plan.paragraphId);
+        if (!entry || entry.section !== plan.section) {
+            return { ...plan, anchorResolutionError: 'paragraph_id_not_found' };
+        }
+        if (plan.legacyNarrative === true) {
+            return { ...plan, anchor: entry.text };
+        }
+        if (!plan.conclusionParagraphId) {
+            return { ...plan, anchorResolutionError: 'conclusion_paragraph_id_required' };
+        }
+        const conclusionEntry = anchorCatalog.get(plan.conclusionParagraphId);
+        if (!conclusionEntry || conclusionEntry.section !== plan.section
+            || conclusionEntry.order < entry.order) {
+            return { ...plan, anchorResolutionError: 'conclusion_paragraph_id_not_found' };
+        }
+        const narrativeIssue = validateImageNarrativeContext(plan.lead, plan.explanation, {
+            anchorText: entry.text,
+            conclusionText: conclusionEntry.text
+        });
+        if (narrativeIssue) return { ...plan, anchorResolutionError: narrativeIssue };
+        return {
+            ...plan,
+            anchor: entry.text,
+            conclusion: conclusionEntry.text
+        };
+    });
+    const selectedImageUrls = [];
+    const insertionDiagnostics = [];
+    for (const plan of resolvedPlans) {
+        if (selectedImageUrls.length >= maxInsertions) {
+            insertionDiagnostics.push({
+                imageNumber: plan.imageNumber,
+                section: plan.section,
+                paragraphId: plan.paragraphId || '',
+                anchorProvided: Boolean(plan.anchor),
+                anchorMatched: false,
+                fallbackToSectionEnd: false,
+                inserted: false,
+                rejectionReason: 'insertion_limit'
+            });
+            continue;
+        }
+        const imageInfo = imageInfos[plan.imageNumber - 1];
+        if (!imageInfo) {
+            insertionDiagnostics.push({
+                imageNumber: plan.imageNumber,
+                section: plan.section,
+                paragraphId: plan.paragraphId || '',
+                anchorProvided: Boolean(plan.anchor),
+                anchorMatched: false,
+                fallbackToSectionEnd: false,
+                inserted: false,
+                rejectionReason: 'image_not_found'
+            });
+            continue;
+        }
+        if (plan.anchorResolutionError) {
+            insertionDiagnostics.push({
+                imageNumber: plan.imageNumber,
+                section: plan.section,
+                paragraphId: plan.paragraphId || '',
+                anchorProvided: false,
+                anchorMatched: false,
+                fallbackToSectionEnd: false,
+                inserted: false,
+                rejectionReason: plan.anchorResolutionError
+            });
+            continue;
+        }
+        const result = insertImageBlockIntoSection(updated, plan, imageInfo);
+        insertionDiagnostics.push(result.diagnostics);
+        if (!result.inserted) continue;
+        updated = result.analysis;
+        selectedImageUrls.push(imageInfo.url);
+    }
+
+    updated = removeUnapprovedMarkdownImages(updated, selectedImageUrls);
+    return { ...normalizeGenericImageOrder(updated, selectedImageUrls), insertionDiagnostics };
+}
+
 module.exports = {
+    IMAGE_INSERTION_MAX,
+    isAllowedImageInsertionSection,
+    validateImageNarrativeContext,
+    sanitizeImagePlanText,
+    buildImageAnchorCatalog,
+    formatImageAnchorCatalog,
+    buildImageInsertionBlock,
+    normalizeGenericImageOrder,
+    applyImageInsertionPlan,
     API_READER_FIGURE_MAX_BYTES,
     API_READER_MODEL_IMAGE_MAX_DIMENSION,
     API_READER_MODEL_IMAGE_MAX_PIXELS,
