@@ -9433,24 +9433,10 @@ function tryMigrateCoreSummaryV3LegacyCheckpoints(
 function supersedeOrdinalCompletionBeforeInvalidation(paper, manifest, recoveryStage) {
     if (recoveryStage !== 'apiReaderArticle') return false;
     const stage = manifest?.stages?.apiReaderArticle;
-    const proof = stage?.ordinalCompletionProof;
-    if (!proof?.path || !proof?.sha256) return false;
-    const previous = paper?.readerRevisionHistory;
-    if (previous?.contract === 'daily-reader-revision-history-v1'
-        && previous?.completionProof?.path === proof.path
-        && previous?.completionProof?.sha256 === proof.sha256) return true;
-    // 指纹失效会清掉 Reader 阶段，旧完成证明只对旧稿成立；登记重做历史后，
-    // 序号完成检查承认它已被接替，新一次 Reader 也不再被旧补丁链拦成“不能切全文”。
-    paper.readerRevisionHistory = {
-        contract: 'daily-reader-revision-history-v1',
-        reason: 'stage-invalidated',
-        completionProof: { path: proof.path, sha256: proof.sha256 },
-        previousArticleSha256: stage.articleSha256 || null,
-        previousPlanSha256: stage.planSha256 || null,
-        previousOrdinalPatchCompilations: structuredClone(stage.ordinalPatchCompilations || []),
-        recordedAt: getBeijingISOString()
-    };
-    return true;
+    if (!stage?.ordinalCompletionProof?.path || !stage?.ordinalCompletionProof?.sha256) return false;
+    // 与阶段重置共用同一重做历史：失败尝试已封印更新的完成文件但未挂到阶段时，
+    // 要把最新文件登记为被接替历史，不能只记录旧阶段指针，否则下一轮被判 latest completion not selected。
+    return require('./lib/reader-target-ordinal-patch').supersedeOrdinalCompletionBeforeReset(paper);
 }
 
 // Reader-only feedback may replace an ordinary completed Reader. Register the

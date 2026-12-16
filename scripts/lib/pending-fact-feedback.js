@@ -90,6 +90,12 @@ function register(paper, plan, feedback) {
         if (!completedIndices) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
         supersedes = previous.proof.feedbackSha256;
         console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
+    } else if (Object.hasOwn(paper, FIELD)
+        && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)) {
+        // 原义务已由既有阶段证明完成时，可登记新的独立反馈并保留原包与处置链；
+        // 未完成义务仍只能按上面的截断表格补全路径替换。
+        const previous = read(paper, plan);
+        supersedes = previous?.proof.feedbackSha256 || null;
     }
     // Stores the actual packet through its existing verified mechanism first.
     try {
