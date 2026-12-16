@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**579** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 340）。
+总计：**580** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 341）。
 
 ## 顶层 Node 入口与共享模块（109）
 
@@ -254,7 +254,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（340）
+## 内部支撑库（`scripts/lib/`）（341）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -414,6 +414,7 @@
 | `lib/historical-review-fact-evidence.js` | 将历史拒稿定位到已签稿既有行，只转交可从封存 PDF 唯一重放的数值原句。 |
 | `lib/historical-review-obligation.js` | 锁内登记未完成的事实核查，完成前阻断原分析、汇总和发布。 |
 | `lib/historical-review-recovery.js` | 这条入口只负责修订真实历史日更拒稿，不替代生成、审查或发布。 |
+| `lib/historical-review-residual.js` | 核对已采纳稿仍重复计算的无调用会话，限定原退稿、双签、四份来源和同一张表。 |
 | `lib/historical-review-usage.js` | 逐项核对本轮派发、收费记录与最终 Reader 采用的原始响应。 |
 | `lib/historical-source-identity-supplement.js` | Node 内部共享支撑模块 |
 | `lib/historical-source-tag-assignment.js` | 根据来源证据选择的标签独立于正式论文分析、评分和解读文章， |

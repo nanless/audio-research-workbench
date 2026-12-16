@@ -11,6 +11,7 @@ const planner = require('./historical-direct-rewrite-plan');
 const runner = require('./historical-direct-rewrite-runner');
 const fresh = require('./fresh-arxiv-rewrite-source');
 const evidence = require('./historical-review-fact-evidence');
+const residual = require('./historical-review-residual');
 const { strictJson } = require('./strict-json');
 const { stableHash } = runner;
 const hash = b => crypto.createHash('sha256').update(b).digest('hex');
@@ -181,7 +182,7 @@ function makeManifest(view, routing) {
     return { ...body, manifestSha256: stableHash(body) };
 }
 function guidance(target) {
-    const issues = target.issues.map(i => evidence.issueGuidance(target,i) || ({ severity: 'error', description: i.description,
+    const issues = target.residual ? [residual.guidance()] : target.issues.map(i => evidence.issueGuidance(target,i) || ({ severity: 'error', description: i.description,
         ...(i.fixInstruction ? { fix_instruction: i.fixInstruction } : {}) }));
     expect(issues.length && issues.every(i => i.description.length <= 1200 && (i.fix_instruction || '').length <= 800),
         '拒稿意见超出当前输入规格，不能静默截断');
@@ -196,6 +197,7 @@ function validateChild(parent, next, target) {
         && !next.error && !next.latestAnalysisAttemptError && !Object.hasOwn(next, 'analysisFactReviewObligation'),
     '子稿存在未结义务或来源漂移');
     if (target.action === 'reader') {
+        if (target.residual) residual.verifyCorrection(parent,next,target.residual);
         const stage = next.analysisManifest.stages.apiReaderArticle;
         expect(stage.reviewFeedbackSha256 === hash(guidance(target).feedback)
             && stage.revisionSeedArticleSha256 === parent.apiReaderArticleSha256
@@ -266,7 +268,7 @@ async function replayParent(view, files, target, generation) {
     for (const issue of target.issues) {
         const prior = path.resolve(parent.staging.directory,'pages',issue.path);
         expect(prior.startsWith(files.historicalDirectRewriteStagingDir+path.sep)
-            && io.readStableFile(prior,'已签父页面').fileSha256 === issue.pageSha256, '原拒稿不是父稿正式暂存页面');
+            && io.readStableFile(prior,'已签父页面').fileSha256 === (target.residual?.pageSha256 || issue.pageSha256), '原拒稿不是父稿正式暂存页面');
     }
     return { parent, item, original, completed };
 }
@@ -359,7 +361,7 @@ function statusBytes(value) {
 function changedPages(target, stage) {
     for (const issue of target.issues) {
         const page = io.readStableFile(path.join(stage.directory,'pages',issue.path),'新页面');
-        expect(page.fileSha256 !== issue.pageSha256, '新页仍与拒稿相同，不能采纳');
+        expect(page.fileSha256 !== issue.pageSha256 && page.fileSha256 !== target.residual?.pageSha256, '新页仍与拒稿相同，不能采纳');
     }
 }
 function bindRequest(view, routes) {
@@ -368,6 +370,7 @@ function bindRequest(view, routes) {
 }
 function assertSameBaseline(view, options, files) {
     const now = inspect(options, files);
+    view.checkResidual?.(now);
     expect(equal(now.header,view.header), '恢复过程中原始请求、拒稿或共享通过记录变化');
 }
 function startRegistry(file,work) {
@@ -530,6 +533,7 @@ async function execute(view, target, manifest, options, files, operation) {
             if (previous) writeExact(path.join(transaction,'prior-state.json'),io.readStableFile(marker,'原状态').bytes);
             const priorBudgetFileSha256=writeExact(path.join(transaction,'prior-budget.json'),bytes(priorBudget(original)));
             const obligation={priorBudgetFileSha256,dispatchId:crypto.randomUUID(),contract:'historical-direct-review-obligation-v1',status:'pending',
+                ...(target.residual ? {residualPriorSha256:target.residual.priorStateFileSha256} : {}),
                 generation:(previous?.value.generation||0)+1,paperId:item.paperId,runId:item.runId,
                 parentFileSha256:parentAnalysis.fileSha256,sourceSnapshotSha256:parent.source.sourceSnapshotSha256,
                 sourceRunIdentitySha256:parent.source.sourceRunIdentitySha256,
@@ -596,13 +600,52 @@ async function execute(view, target, manifest, options, files, operation) {
     }
     return commit();
 }
+async function recoverResidual(options,view,original,files) {
+    const {manifest:prior,file}=original;
+    const verifyPrior=now=>{
+        expect(file===options.manifestFile && equal(read(file).value,prior)
+            && equal(makeManifest(now,read(options.routingFile).value),prior),'原清单或分流变化');
+        return residual.derive(now,prior,files,parentIdentity);
+    };
+    const {manifest,target,parent,file:location}=verifyPrior(view);
+    const apply=options.mode==='residual-apply';
+    const checkResidual=now=>{
+        expect(equal(verifyPrior(now).manifest,manifest),'确认的遗留问题、签发稿或来源发生变化');
+        if (apply) expect(location===options.residualFile && equal(read(location).value,manifest),'未登记或遗留清单变化');
+    };
+    const selected={...view,entries:new Map(view.entries).set(target.paperId,parent),checkResidual};
+    const root=files.historicalDirectRewriteRegistryDir;
+    const activeFile=runner.registryPath(root,view.work,options.generation);
+    const check=()=>assertSameBaseline(selected,options,files);
+    if(!apply) {
+        expect(equal(activeEntry(activeFile,view.work,target.paperId).entry,parent),'当前登记表未指向已验证的父签');
+        const input=await replayParent(selected,files,target,options.generation);
+        await preflight(input,target,correctionDir(parent,manifest.manifestSha256),files);
+        check();
+        expect(equal(activeEntry(activeFile,view.work,target.paperId).entry,parent),'预核期间父签漂移');
+        const prepare=options.mode==='residual-prepare';
+        if(prepare) writeExact(location,bytes(manifest));
+        return {readOnly:!prepare,...(prepare?{file:location}:{}),paperId:target.paperId,
+            manifestSha256:manifest.manifestSha256,originalKey:target.issues[0].key,
+            evidence:target.residual,action:target.action};
+    }
+    const engine=require('../analysis-engine');
+    const stop=require('./analysis-stop-control');
+    return engine.withFileLock(runner.operationLockTarget(root,view.work,options.generation),
+        ()=>stop.withAnalysisStopControl(async()=>{
+            check();
+            return execute(selected,target,manifest,options,files,startRegistry(activeFile,view.work));
+        }),{recoveryPolicy:engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY});
+}
 async function recover(options) {
-    expect(['inspect','preview','prepare','apply','batch'].includes(options.mode),'未知操作');
+    const isResidual=['residual-preview','residual-prepare','residual-apply'].includes(options.mode);
+    expect(isResidual || ['inspect','preview','prepare','apply','batch'].includes(options.mode),'未知操作');
     const files = require('../config').FILES;
     const view = inspect(options,files);
     if (options.mode==='inspect') return { header:view.header, ...view.report };
     const routes = read(options.routingFile);
     const {manifest,file} = bindRequest(view,routes.value);
+    if (isResidual) return recoverResidual(options,view,{manifest,file},files);
     if (['preview','prepare'].includes(options.mode)) {
         for (const target of manifest.targets) {
             evidence.resolve(view,manifest,target,files);

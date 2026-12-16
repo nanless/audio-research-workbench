@@ -3,14 +3,17 @@
 // 检查、登记或修订历史页面审查退回的已签 arXiv 解读。
 const path = require('node:path');
 const { requireExternalRuntime } = require('./env-loader');
-const usage = 'history:review:recover -- inspect|preview|prepare|apply|batch --publication-id UUID --plan ABS --registry-file ABS --generation N [--routing ABS] [--manifest ABS --paper-id arxiv:... 或 --concurrency 1..8]';
+const usage = 'history:review:recover -- inspect|preview|prepare|apply|batch|residual-preview|residual-prepare|residual-apply --publication-id UUID --plan ABS --registry-file ABS --generation N [--routing ABS] [--manifest ABS --paper-id arxiv:... 或 --concurrency 1..8] [--residual-file ABS]';
 function parse(argv) {
     const [mode,...args]=argv;
     const keys = { '--publication-id':'publicationId','--plan':'planFile','--registry-file':'registryFile','--generation':'generation' };
     if (['preview','prepare','apply','batch'].includes(mode)) keys['--routing']='routingFile';
     if (mode==='batch') Object.assign(keys,{'--manifest':'manifestFile','--concurrency':'concurrency'});
+    const residual=['residual-preview','residual-prepare','residual-apply'].includes(mode);
+    if(residual) Object.assign(keys,{'--routing':'routingFile','--manifest':'manifestFile'});
+    if(mode==='residual-apply') keys['--residual-file']='residualFile';
     if (mode==='apply') Object.assign(keys,{'--manifest':'manifestFile','--paper-id':'paperId'});
-    if (!['inspect','preview','prepare','apply','batch'].includes(mode)||args.length!==2*Object.keys(keys).length) throw new Error(usage);
+    if ((!residual && !['inspect','preview','prepare','apply','batch'].includes(mode))||args.length!==2*Object.keys(keys).length) throw new Error(usage);
     const out={mode};
     for(let n=0;n<args.length;n+=2){
         const key=keys[args[n]];

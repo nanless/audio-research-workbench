@@ -38,7 +38,7 @@ function checkNoLostMarker(directory) {
         }
     }
 }
-function verifyAccepted(root,state) {
+function verifyAccepted(root,state,archive=null) {
     const directory=path.join(root,state.runId,state.sourceRunIdentitySha256);
     const transaction=path.join(directory,'review-corrections',state.manifestSha256);
     const read=name=>json(path.join(transaction,name));
@@ -60,8 +60,8 @@ function verifyAccepted(root,state) {
         && entry.analysis.analysisFileSha256===state.acceptedFileSha256
         && read('analysis-recovery.json').sha256===entry.analysis.recovery.fileSha256
         && next.sha256===state.acceptedFileSha256 && stableHash(next.value)===entry.analysis.analysisRecordSha256
-        && readRegular(path.join(directory,'analysis.json')).sha256===state.acceptedFileSha256
-        && readRegular(path.join(directory,'analysis-recovery.json')).sha256===entry.analysis.recovery.fileSha256
+        && readRegular(archive ? path.join(archive,'parent-analysis.json') : path.join(directory,'analysis.json')).sha256===state.acceptedFileSha256
+        && readRegular(archive ? path.join(archive,'parent-recovery.json') : path.join(directory,'analysis-recovery.json')).sha256===entry.analysis.recovery.fileSha256
         && dispatch.runId===state.dispatchId && dispatch.paperId===state.paperId
         && dispatch.createdAt===state.startedAt && dispatch.manifestSha256===state.manifestSha256
         && dispatch.parentEntrySha256===receipt.parentEntrySha256 && dispatch.targetSha256===state.fulfilledTargetSha256
@@ -94,6 +94,20 @@ function marker(root, runId) {
         || (value.status==='pending' && !sha.test(value.analysisFactReviewObligation))
         || (value.status==='accepted' && (!sha.test(value.acceptedEntrySha256) || !sha.test(value.receiptSha256)))
         || !sha.test(value.parentFileSha256) || !sha.test(value.sourceSnapshotSha256)) throw new Error('历史拒稿状态无效');
+    if (Object.hasOwn(value,'residualPriorSha256')) {
+        const dir=path.join(root,runId,value.sourceRunIdentitySha256,'review-corrections',value.manifestSha256);
+        const previous=json(path.join(dir,'prior-state.json'));
+        const {stateSha256:oldSha,...parent}=previous.value;
+        check(previous.sha256===value.residualPriorSha256 && oldSha===stableHash(parent)
+            && parent.status==='accepted' && parent.runId===runId && parent.paperId===value.paperId
+            && parent.generation===1 && value.generation===2
+            && parent.sourceRunIdentitySha256===value.sourceRunIdentitySha256
+            && parent.sourceSnapshotSha256===value.sourceSnapshotSha256
+            && parent.acceptedFileSha256===value.parentFileSha256
+            && parent.acceptedEntrySha256===stableHash(json(path.join(dir,'parent-entry.json')).value)
+            && parent.dispatchId!==value.dispatchId && parent.manifestSha256!==value.manifestSha256);
+        verifyAccepted(root,parent,dir);
+    }
     if (value.status==='accepted') {
         check(!value.latestFailure && !Object.hasOwn(value,'analysisFactReviewObligation')
             && sha.test(value.fulfilledTargetSha256));
