@@ -450,6 +450,10 @@ function assertState(value, expected = null) {
         // 和发布检查决定。implementationSha256 仍参与比较，实现变化须先按迁移流程核验。
         const valueAuthority = authorityWithoutTagCatalog(value.authority, format);
         const expectedAuthority = authorityWithoutTagCatalog(expected.authority);
+        // deepExecutionConfig 保存进程创建时的执行路由，模型下线等全局切换会更新
+        // 当前 .env 路由而既有状态继续保留原值；它不属于来源、筛选或论文集合。
+        delete valueAuthority.deepExecutionConfig;
+        delete expectedAuthority.deepExecutionConfig;
         if (stableHash(valueAuthority) !== stableHash(expectedAuthority)
             || stableHash(Object.keys(value.items).sort()) !== stableHash(expected.paperIds)) {
             throw new Error('会议进程记录的来源、筛选、配置或论文集合与当前输入不一致。');
