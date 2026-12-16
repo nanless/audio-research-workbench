@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**578** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 339）。
+总计：**579** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 340）。
 
 ## 顶层 Node 入口与共享模块（109）
 
@@ -254,7 +254,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（339）
+## 内部支撑库（`scripts/lib/`）（340）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -321,6 +321,7 @@
 | `lib/conference-retained-source-replay.js` | 已完成来源升级进程可能同时保留原抽取与升级抽取。按原分析实际绑定的 |
 | `lib/conference-review-reanalysis.js` | Explicit blog-review-failure-bound full paper re-analysis for conference processes. |
 | `lib/conference-run.js` | 保存会议论文的成员、处理分组与状态变化，并通过哈希核验记录。 |
+| `lib/conference-scoring-dns.js` | 仅为会议评分前已确认连接失败的原始模型地址核验两方 DNS 应答与固定公网地址。 |
 | `lib/conference-source-context.js` | 从当前进程核验过的会议计划及来源清单指定的本地文件，构建只包含来源资料的分析上下文。 |
 | `lib/conference-source-correction-format.js` | Node 内部共享支撑模块 |
 | `lib/conference-source-ledger.js` | 只在本机使用的会议论文来源 ledger，内容不可变。它有意与 arXiv 的 |

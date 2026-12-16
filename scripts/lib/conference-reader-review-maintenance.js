@@ -1981,13 +1981,48 @@ function scoringTransportTarget(loaded, original, first) {
         'resource drift beyond model transport or missing publication evidence');
     return {index,expected,listing:found[0]};
 }
+// Only an earlier, immutable, same-address connection failure of this
+// unissued child activates resolver agreement. There is no fallback from a
+// certificate, redirect, source or content failure.
+function priorScoringReset(loaded,first,url,expectedSha=null) {
+    const dir=path.join(loaded.directory,'scoring-resource-probes');
+    if(!expectedSha&&!fs.existsSync(dir))return null;
+    const stat=fs.lstatSync(dir);
+    check(stat.isDirectory()&&!stat.isSymbolicLink(),'unsafe scoring observation directory');
+    const names=fs.readdirSync(dir);
+    if(!expectedSha&&names.length===0)return null;
+    check(expectedSha?(/^[a-f0-9]{64}$/u.test(expectedSha)&&names.includes(expectedSha+'.json')):
+        names.length===1&&/^[a-f0-9]{64}\.json$/u.test(names[0]),'ambiguous earlier scoring observation');
+    const name=expectedSha?expectedSha+'.json':names[0];
+    const prior=read(path.join(dir,name)),v=prior.value;
+    check(name===stable(v)+'.json'&&prior.bytes.equals(Buffer.from(JSON.stringify(v,null,2)+'\n'))
+        &&Number.isFinite(Date.parse(v.probedAt))&&new Date(v.probedAt).toISOString()===v.probedAt
+        &&Date.parse(v.probedAt)>=Date.parse(first.at)&&Date.parse(v.probedAt)<=Date.now()
+        &&['ECONNRESET','PUBLIC_RESOURCE_DEADLINE_EXCEEDED'].includes(v.urlResult?.failureCode)
+        &&same(v,{probedAt:v.probedAt,urlResult:{originalUrl:url,finalUrl:url,redirects:[],status:null,
+            availability:'temporarily_unreachable',retryable:true,failureCode:v.urlResult.failureCode},listing:null}),
+        'earlier scoring probe must be an original same-address connection failure');
+    return {fileSha256:prior.sha256,observationSha256:stable(v),at:v.probedAt};
+}
 function recoveredScoringIdentity(loaded, original, first, observation) {
     const {index,expected,listing}=scoringTransportTarget(loaded,original,first);
+    const withDns=Object.hasOwn(observation,'resolver');
+    const names=fs.readdirSync(path.join(loaded.directory,'scoring-resource-probes'));
+    check(names.length===(withDns?2:1)&&names.includes(stable(observation)+'.json'),
+        'fresh model URL probe has missing or extra original scoring records');
+    if(withDns) {
+        const d=observation.resolver;
+        check(d&&same(Object.keys(d).sort(),['prior','proof'])&&d.prior&&typeof d.prior.observationSha256==='string'
+            &&d.prior.observationSha256.length===64&&same(d.prior,priorScoringReset(loaded,first,
+                expected.originalUrl,d.prior.observationSha256)),'original scoring reset changed');
+        require('./conference-scoring-dns').checkProof(d.proof,expected.originalUrl,
+            Date.parse(d.prior.at),Date.parse(observation.probedAt));
+    }
     check(same(observation.urlResult,expected)&&same(observation.listing,listing)
         &&typeof observation.probedAt==='string'&&Number.isFinite(Date.parse(observation.probedAt))
         &&new Date(observation.probedAt).toISOString()===observation.probedAt
         &&Date.parse(observation.probedAt)>=Date.parse(first.at)&&Date.parse(observation.probedAt)<=Date.now()
-        &&same(Object.keys(observation).sort(),['listing','probedAt','urlResult']),
+        &&same(Object.keys(observation).sort(),withDns?['listing','probedAt','resolver','urlResult']:['listing','probedAt','urlResult']),
         'fresh model URL and file probe results differ from the signed resource evidence');
     // Use the new network observation, never transfer the parent's HTTP status.
     const {identitySha256,...body}=structuredClone(original);
@@ -2039,10 +2074,17 @@ async function reprobeUnissuedScoringResource(loaded) {
     const progress=loaded.analysis.readerRevisionProgress,first=progress.failures[0];
     const {expected}=scoringTransportTarget(loaded,loaded.resourcePreflight,first);
     const probe=require('./public-resource-probe');
-    const urlResult=await probe.verifyApiReaderResourceUrl(expected.originalUrl);
-    const listing=same(urlResult,expected)
+    const prior=priorScoringReset(loaded,first,expected.originalUrl);
+    const dnsResult=prior?await require('./conference-scoring-dns')
+        .probeModel(expected.originalUrl,Date.parse(prior.at),failure=>{
+            const evidence={prior,failure};
+            exact(path.join(loaded.directory,'scoring-resource-dns-failures',stable(evidence)+'.json'),evidence);
+        }):null;
+    const urlResult=prior?dnsResult.urlResult:await probe.verifyApiReaderResourceUrl(expected.originalUrl);
+    const listing=prior?dnsResult.listing:same(urlResult,expected)
         ?await probe.probeHuggingFaceResourceMetadata(expected.originalUrl):null;
-    const observation={probedAt:new Date().toISOString(),urlResult,listing};
+    const observation={probedAt:new Date().toISOString(),urlResult,listing,
+        ...(prior?{resolver:{prior,proof:dnsResult.proof}}:{})};
     const bytes=read(path.join(loaded.directory,'analysis.json'));
     check(bytes.sha256===loaded.analysisFileSha256&&!stop.isAnalysisStopRequested(),
         'failed child changed or stop requested during scoring reprobe');

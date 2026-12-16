@@ -2169,7 +2169,7 @@ def gate_fingerprint():
                     'publish-to-blog.py',
                     'lib/conference-reader-publication-evidence.js',
                     'lib/conference-retained-source-replay.js',
-                    'lib/conference-reader-review-maintenance.js',
+                    'lib/conference-reader-review-maintenance.js', 'lib/conference-scoring-dns.js',
                     'lib/conference-reader-review-maintenance-evidence.js',
                     'protocol_codec.py', 'lib/protocol-codec.js', 'lib/strict-json.js',
                     'reader_record_format.py', 'lib/reader-record-format.js',

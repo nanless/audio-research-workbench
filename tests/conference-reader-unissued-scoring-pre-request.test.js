@@ -279,3 +279,38 @@ test('cold recheck rejects '+name+' time with recomputed observation hashes',asy
     f.c.exact(f.get('scoring-resource-probes/'+pin.observationSha256+'.json'),pin.observation);
     assert.throws(()=>f.cold(pin),/fresh model URL/);
 });
+
+function repeatedReset(t, failureCode='ECONNRESET') {
+    const f=transportFixture(t), prior={probedAt:'2026-10-20T00:00:00.000Z',urlResult:{
+        originalUrl:f.state.urlResult.originalUrl,finalUrl:f.state.urlResult.originalUrl,redirects:[],status:null,
+        availability:'temporarily_unreachable',retryable:true,failureCode},listing:null};
+    const file=f.get('scoring-resource-probes/'+stable(prior)+'.json');
+    f.c.exact(file,prior);
+    const next=f.c.require;
+    f.c.require=name=>name==='./conference-scoring-dns'?{
+        probeModel:async (url,earliest)=>{
+            assert.equal(url,prior.urlResult.originalUrl);assert.equal(earliest,Date.parse(prior.probedAt));
+            f.state.calls.push('resolver');return {proof:{evidence:true},urlResult:f.state.urlResult,listing:f.state.listing};
+        },
+        checkProof:proof=>assert(same(proof,{evidence:true}))
+    }:next(name);
+    return {...f,file};
+}
+test('cold model proof cannot drop previous failure or DNS receipt', async t=>{
+    const f=repeatedReset(t);assert(f.inspect());const {pin,identity}=await f.probe();
+    assert.deepEqual(f.state.calls,['resolver']);assert(same(f.cold(pin),identity));
+    const copy=structuredClone(pin);
+    delete copy.observation.resolver;copy.observationSha256=stable(copy.observation);
+    fs.unlinkSync(f.get('scoring-resource-probes/'+pin.observationSha256+'.json'));
+    f.c.exact(f.get('scoring-resource-probes/'+copy.observationSha256+'.json'),copy.observation);
+    assert.throws(()=>f.cold(copy),/extra original/);
+});
+test('prior physical bytes and confirmed order stay pinned',async t=>{
+    const f=repeatedReset(t,'PUBLIC_RESOURCE_DEADLINE_EXCEEDED');assert(f.inspect());const {pin}=await f.probe();
+    fs.appendFileSync(f.file,' ');
+    assert.throws(()=>f.cold(pin),/earlier scoring probe/);
+});
+test('certificate errors never activate DNS recovery',async t=>{
+    const f=repeatedReset(t,'ERR_TLS_CERT_ALTNAME_INVALID');assert(f.inspect());
+    await assert.rejects(f.probe(),/earlier scoring probe/);assert.deepEqual(f.state.calls,[]);
+});

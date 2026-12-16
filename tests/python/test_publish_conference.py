@@ -27,6 +27,19 @@ M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
 
 
+class ScoringDnsEvidence(unittest.TestCase):
+    def test_gate_pins_scoring_dns(self):
+        original = M.read_bytes
+        prior = M.gate_fingerprint()
+
+        def changed(file):
+            body = original(file)
+            return body + b' ' if Path(file).name == 'conference-scoring-dns.js' else body
+
+        with mock.patch.object(M, 'read_bytes', side_effect=changed):
+            self.assertNotEqual(M.gate_fingerprint(), prior)
+
+
 class FakeReviewer:
     def __init__(self):
         self.calls = self.image_calls = 0
