@@ -14,6 +14,7 @@ const {
     analyzeBatch,
     analyzePaperWithRetry,
     getInvalidAnalysisReason,
+    mergePapersById,
     readJsonFileStrict,
     updateJsonFileLocked,
     initializeJsonFileLocked,
@@ -2452,4 +2453,57 @@ describe('阶段记录保存失败必须停止批次', () => {
             assert.equal(fs.existsSync(filename), false);
         });
     }
+});
+
+describe('失败合并原子回滚', () => {
+    it('候选阶段与既有正文不一致时回滚阶段、检查点、快照和事实义务，仅保留失败信息', () => {
+        const existing = validAnalysisPaper('2604.00888', {
+            analysisFactReviewObligation: { feedbackSha256: 'old-obligation', coreAnalysisSha256: 'old-core' },
+            analysisStaleSnapshots: [{ marker: 'old-snapshot' }]
+        });
+        const candidate = {
+            ...existing,
+            analysis: null,
+            parsed: null,
+            error: '核心摘要阶段与旧正文不一致；当前来源绑定的事实反馈尚未完成，保留原成功正文与失败记录。',
+            analysisManifest: structuredClone(existing.analysisManifest),
+            analysisCheckpoint: 'new-candidate-body',
+            analysisStageCheckpoints: { taxonomySeal: 'new-candidate-body' },
+            analysisStaleSnapshots: [{ marker: 'new-snapshot' }],
+            analysisFactReviewObligation: { feedbackSha256: 'new-obligation', coreAnalysisSha256: 'new-core' }
+        };
+        candidate.analysisManifest.stages.coreSummaryRepair.factReview = { feedbackSha256: 'new-proof' };
+        candidate.analysisManifest.stages.coreSummaryRepair.summarySha256 = '0'.repeat(64);
+        const merged = mergePapersById([existing], [candidate], { preserveSuccessfulAnalysis: true })[0];
+        assert.equal(merged.analysis, existing.analysis);
+        assert.deepEqual(merged.analysisManifest, existing.analysisManifest);
+        assert.equal(merged.analysisCheckpoint, existing.analysisCheckpoint);
+        assert.deepEqual(merged.analysisStageCheckpoints, existing.analysisStageCheckpoints);
+        assert.deepEqual(merged.analysisStaleSnapshots, existing.analysisStaleSnapshots);
+        assert.deepEqual(merged.analysisFactReviewObligation, existing.analysisFactReviewObligation);
+        assert.equal(merged.latestAnalysisAttemptError, '核心摘要阶段与旧正文不一致；当前来源绑定的事实反馈尚未完成，保留原成功正文与失败记录。');
+        assert.equal(require('../scripts/analysis-contract.js').validateCoreSummaryStageBinding(merged), null);
+    });
+    it('候选阶段仍与既有正文自洽时保留失败前合法进度与错误', () => {
+        const existing = validAnalysisPaper('2604.00888', {
+            analysisStaleSnapshots: [{ marker: 'old-snapshot' }]
+        });
+        const candidate = {
+            ...existing,
+            analysis: null,
+            parsed: null,
+            error: 'Reader 仍未完成',
+            analysisManifest: structuredClone(existing.analysisManifest),
+            analysisCheckpoint: 'resume-checkpoint',
+            analysisStageCheckpoints: { ...existing.analysisStageCheckpoints, resume: 'kept' },
+            analysisStaleSnapshots: [{ marker: 'kept-snapshot' }]
+        };
+        const merged = mergePapersById([existing], [candidate], { preserveSuccessfulAnalysis: true })[0];
+        assert.equal(merged.analysis, existing.analysis);
+        assert.deepEqual(merged.analysisManifest, candidate.analysisManifest);
+        assert.equal(merged.analysisCheckpoint, 'resume-checkpoint');
+        assert.deepEqual(merged.analysisStageCheckpoints, candidate.analysisStageCheckpoints);
+        assert.deepEqual(merged.analysisStaleSnapshots, candidate.analysisStaleSnapshots);
+        assert.equal(merged.latestAnalysisAttemptError, 'Reader 仍未完成');
+    });
 });

@@ -8713,12 +8713,18 @@ function captureStaleAnalysisSnapshot(paper, manifest, invalidatedStage, replace
             capturedAt: getBeijingISOString()
         });
     }
-    const reviewedInput = activeReviewInputProof?.coreAnalysisSha256;
-    const originalReviewInput = reviewedInput && existing.find(item =>
-        crypto.createHash('sha256').update(item.payload.analysisCheckpoint).digest('hex') === reviewedInput);
-    paper.analysisStaleSnapshots = originalReviewInput
-        ? [originalReviewInput, ...existing.filter(item => item !== originalReviewInput).slice(-1)]
-        : existing.slice(-2);
+    const protectedInputs = new Set([
+        activeReviewInputProof?.coreAnalysisSha256,
+        paper.analysisFactReviewObligation?.coreAnalysisSha256,
+    ].filter(Boolean));
+    const sha256Checkpoint = item => crypto.createHash('sha256')
+        .update(item.payload.analysisCheckpoint).digest('hex');
+    const requiredSnapshots = existing.filter(item => protectedInputs.has(sha256Checkpoint(item)));
+    const optionalSnapshots = existing.filter(item => !requiredSnapshots.includes(item));
+    // 受保护输入（当前作用域反馈及尚未完成的事实反馈义务）的原文快照不得为
+    // 最近两次截断而丢弃；其余仍只保留最近两条。若两个受保护输入，最多留三条。
+    const keepOptional = Math.max(0, Math.max(2, requiredSnapshots.length + 1) - requiredSnapshots.length);
+    paper.analysisStaleSnapshots = [...requiredSnapshots, ...optionalSnapshots.slice(-keepOptional)];
     return paper.analysisStaleSnapshots.at(-1) || null;
 }
 
@@ -8968,6 +8974,12 @@ function retainFinalFactReviewInputs(paper, manifest) {
             if (proof.paperId !== id) throw new Error('事实纠错原输入不能属于其他论文。');
             inputHashes.add(proof.coreAnalysisSha256);
         }
+    }
+    const pendingProof = paper.analysisFactReviewObligation;
+    if (pendingProof !== undefined) {
+        review.validateProof(pendingProof);
+        if (pendingProof.paperId !== id) throw new Error('未完成事实义务的原输入不能属于其他论文。');
+        inputHashes.add(pendingProof.coreAnalysisSha256);
     }
     const retained = (paper.analysisStaleSnapshots || []).filter(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
