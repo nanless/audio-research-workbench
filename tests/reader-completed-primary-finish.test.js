@@ -160,6 +160,46 @@ function successfulRefreshSample(sample) {
     return updated;
 }
 
+test('核心摘要未改动时 not_needed 仅在原句确已消失且同反馈证明齐全时算完成', async (t) => {
+    const sample = await createReviewedReaderSample(t);
+    const detail = require('../scripts/analysis-contract').extractSection(String(sample.paper.analysis || ''), '核心摘要');
+    const absent = '当前核心摘要中不存在的受拒原句';
+    const present = detail.slice(0, 12);
+    const withFeedback = (rejectedCoreClaims) => ({
+        ...sample.feedback,
+        primaryFeedback: '', readerFeedback: '', rejectedPrimaryClaims: [], rejectedReaderClaims: [],
+        coreFeedback: '仅核对核心摘要是否已满足事实约束。', rejectedCoreClaims,
+        sourceQuotes: [...sample.feedback.sourceQuotes],
+    });
+    const positive = withFeedback([absent]);
+    const boundPositive = facts.validateFeedback(positive, sample.plan, sample.paper);
+    const positivePaper = structuredClone(sample.paper);
+    positivePaper.analysisManifest.stages.coreSummaryRepair = {
+        status: 'not_needed', factReview: boundPositive.proof,
+    };
+    const completed = require('../scripts/lib/completed-bound-fact-feedback');
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(positivePaper, positive, sample.plan), true,
+        '原句已消失且 not_needed 保存同反馈证明时应视为完成');
+    const missingProof = structuredClone(sample.paper);
+    missingProof.analysisManifest.stages.coreSummaryRepair = { status: 'not_needed' };
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(missingProof, positive, sample.plan), false,
+        'not_needed 缺少同反馈证明不得算完成');
+    const negative = withFeedback([present]);
+    const boundNegative = facts.validateFeedback(negative, sample.plan, sample.paper);
+    const negativePaper = structuredClone(sample.paper);
+    negativePaper.analysisManifest.stages.coreSummaryRepair = {
+        status: 'not_needed', factReview: boundNegative.proof,
+    };
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(negativePaper, negative, sample.plan), false,
+        '受拒原句仍在当前摘要时 not_needed 仍必须失败');
+    const failedStatus = structuredClone(sample.paper);
+    failedStatus.analysisManifest.stages.coreSummaryRepair = {
+        status: 'transient_failure', factReview: boundPositive.proof,
+    };
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(failedStatus, positive, sample.plan), false,
+        '失败状态不得因同反馈证明或 not_needed 规则被当成完成');
+});
+
 test('源锁定图注 alt 不误报旧句，模型正文或非官方图 URL 仍拒绝', async (t) => {
     const sample = await createReviewedReaderSample(t);
     const claim = 'Training dynamics of English WER (left) and Chinese WER (right)';

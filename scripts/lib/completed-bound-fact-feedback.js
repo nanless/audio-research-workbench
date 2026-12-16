@@ -28,7 +28,12 @@ function hasCompletedBoundFactFeedbackStages(paper, feedback, plan) {
             for (const [stageName, active, text] of required) {
                 if (!active) continue;
                 const stage = stages[stageName];
-                if (stage?.status !== 'complete') return false;
+                // 核心摘要反馈只要求当前摘要满足受拒原句约束；模型/引擎确认摘要已合规
+                // 而无需改动时，阶段按 not_needed 记录并仍保存同反馈 factReview 证明。
+                // 这种已满足状态属完成；仍须核对证明与 validateRepairedClaims（原句仍在则拒绝）。
+                const completed = stage?.status === 'complete'
+                    || (stageName === 'coreSummaryRepair' && stage?.status === 'not_needed');
+                if (!completed) return false;
                 const expected = factReview.fingerprintFields(stageName, stage);
                 if (!Object.keys(expected).length || Object.entries(expected).some(([field, value]) =>
                     !require('node:util').isDeepStrictEqual(stage[field], value))) return false;
