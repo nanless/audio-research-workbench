@@ -139,7 +139,7 @@ function fixture(t,count=1) {
     stub(directContext,'withDirectRewriteAnalysisSource',(_d,fn)=>fn());
     stub(directContext,'getDirectRewriteSource',()=>sourceDetails);
     stub(engine,'withPaperAnalysisLock',async(p,fn)=>{assert.ok(work.queue.some(q=>q.route.arxivId===p.arxivId));return fn();});
-    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null,badCandidateTrace:null,missingUsageStart:false};
+    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null,badCandidateTrace:null,missingUsageStart:false,badFigure:null,badStorage:false};
     const marker=()=>guard.marker(files.historicalDirectRewriteExecutionDir,runId)?.value;
     stub(runner,'defaultAnalyze',async({item,executionDirectory})=>{
         control.sent++;
@@ -181,6 +181,8 @@ function fixture(t,count=1) {
         return next;
     });
     stub(runner,'stageDirectExecution',({analysis})=>{
+        if(analysis.arxivId===control.badFigure) throw new Error('PDF 论文图处理失败：未能从封存 PDF 渲染论文图裁切像素');
+        if(control.badStorage) throw new Error('写入磁盘失败：模拟保存故障');
         const directory=path.join(files.historicalDirectRewriteStagingDir,'child',analysis.arxivId);
         save(path.join(directory,'pages',request.files.find(f=>f.paperId===analysis.directPaperId).path),'amended');
         return {...staging,directory,analysisArtifact:{analysisRecordSha256:stable(analysis),
@@ -326,6 +328,25 @@ test('单篇模型失败保留未结义务，继续其他论文',async t=>{
     assert.deepEqual(load(f.file).entries.map(e=>e.attempts),[4,5,5]);
     assert.equal(f.marker().status,'pending');
 });
+test('单篇论文图处理失败保留未结义务，继续其他论文',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.badFigure='2601.12345';
+    const report=await batch(2);
+    assert.equal(report.status,'blocked');
+    assert.equal(report.finished,3);
+    assert.equal(report.failed,1);
+    assert.equal(f.control.sent,3);
+    assert.equal(f.marker().status,'pending');
+});
+
+test('单篇暂存保存故障仍中止整轮',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.badStorage=true;
+    await assert.rejects(()=>batch(2), /写入磁盘失败/);
+});
+
 test('单篇 Reader 候选轨迹异常保留未结义务，继续其他论文',async t=>{
     const f=fixture(t,3);
     const {batch}=await f.prepare();

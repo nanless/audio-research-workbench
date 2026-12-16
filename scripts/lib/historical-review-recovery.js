@@ -213,6 +213,18 @@ function candidateTraceCheck(operation) {
         throw error;
     }
 }
+// 单篇论文图无法从封存 PDF 渲染裁切像素属于内容处理失败；公共保存、
+// 来源/费用核验等其它暂存错误不因此降级，仍按运行级故障停止。
+const FIGURE_PROCESSING_FAILURE = /^PDF 论文图处理失败：/;
+function figureProcessingCheck(operation) {
+    try { return operation(); }
+    catch (error) {
+        if (error && typeof error === 'object' && !error.scope && FIGURE_PROCESSING_FAILURE.test(String(error.message || ''))) {
+            error.scope = 'paper';
+        }
+        throw error;
+    }
+}
 function validateChild(parent, next, target) {
     expect(next?.directPaperId === parent.directPaperId && next?.arxivId === parent.arxivId
         && next.sourceSha256 === parent.sourceSha256 && equal(next.freshRewriteProvenance, parent.freshRewriteProvenance)
@@ -507,9 +519,9 @@ async function execute(view, target, manifest, options, files, operation) {
         const expectedEntry={...parent,analysis:expectedAnalysis,attempts:parent.attempts+1,updatedAt:entry.updatedAt,
             ...(parent.analysisRecovery ? {analysisRecovery:expectedAnalysis.recovery} : {}),staging:entry.staging};
         expect(equal(expectedEntry,entry) && equal(recovered.record,next.value), '子稿登记字段异常');
-        const newStage=runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
+        const newStage=figureProcessingCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
             sourceDescriptor:parent.source,analysis:next.value,...evidence,stagingRoot:files.historicalDirectRewriteStagingDir,
-            freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir});
+            freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir}));
         expect(equal(newStage,entry.staging) && newStage.analysisArtifact.analysisFileSha256===next.fileSha256,
             '安装前子稿签发或暂存不符');
         contentCheck(() => changedPages(target, newStage));
@@ -522,9 +534,9 @@ async function execute(view, target, manifest, options, files, operation) {
             generation:options.generation,executionRoot:root,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
             readFreshArxivSource:fresh.readFreshArxivRewriteSource});
         contentCheck(() => validateChild(reviewParent.value, verified.analysis,target));
-        const staged = runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
+        const staged = figureProcessingCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
             ...verified,stagingRoot:files.historicalDirectRewriteStagingDir,
-            freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir});
+            freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir}));
         expect(equal(staged,entry.staging),'子稿暂存结果不可重放');
         contentCheck(() => changedPages(target, staged));
         operation.install(parent,entry);
@@ -598,7 +610,7 @@ async function execute(view, target, manifest, options, files, operation) {
         const stageInput={plan:view.work,registry:before.registry,item,...originalInput.completed,analysis:next,
             stagingRoot:files.historicalDirectRewriteStagingDir,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
             publicationMetadataRoot:files.historicalArxivPublicationMetadataDir};
-        const staging=runner.stageDirectExecution(stageInput);
+        const staging=figureProcessingCheck(() => runner.stageDirectExecution(stageInput));
         contentCheck(() => changedPages(target,staging));
         const analysisFileSha256=writeExact(path.join(transaction,'analysis.json'),bytes(canonical(next)));
         const at=stamp();
