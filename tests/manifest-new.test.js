@@ -309,3 +309,64 @@ test('typed spec：保持原 1–8 节点、根与路径边界，实际补丁继
     assert.throws(() => preview([{ path: '/tableBindings/0/body', value: 'not a permitted text field' }]),
         /not allowed|节点|data.*argument|undefined/i);
 });
+
+test('显式候选必须是最新活动失败且与当前失败记录一致，多候选无参仍拒绝', async t => {
+    const f = await fixture(t, 1), paper = f.papers[0], identity = f.identities[0];
+    const first = f.candidateFiles[0];
+    fs.utimesSync(first, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+    const branch = repair.saveFailedCandidate(f.plan.readerAttemptsDir,
+        { ...identity, inputFingerprint: 'explicit candidate branch' }, f.payload);
+    const branchMtime = fs.statSync(branch).mtimeMs;
+    paper.latestAnalysisAttemptAt = new Date(branchMtime + 1000).toISOString();
+    paper.latestAnalysisAttemptError = 'synthetic failure';
+    f.write();
+    const firstSha = path.basename(first, '.json'), branchSha = path.basename(branch, '.json');
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256), /歧义|多个|ambiguous/i);
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, firstSha, paper), /最新失败/);
+    assert.strictEqual(manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, paper).absolutePath, branch);
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, 'f'.repeat(64), paper), /不属于|候选/);
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, 'not-a-sha', paper), /64\s*位/);
+    const lateRecord = { ...paper, latestAnalysisAttemptAt: new Date(branchMtime + 11 * 60 * 1000).toISOString() };
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, lateRecord), /时间|失败记录/);
+    // 人工修正失败会保留原候选并登记新的失败时间/错误；该候选仍是可修正基线。
+    const operatorRetained = { ...lateRecord, latestAnalysisAttemptError:
+        '人工修正未通过完整 Reader 解析，保留原稿并停止新的 Reader 请求：synthetic failure' };
+    assert.strictEqual(manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, operatorRetained).absolutePath, branch);
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, { ...paper, latestAnalysisAttemptError: 'different error' }),
+        /问题|失败错误/);
+    assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, { ...paper, latestAnalysisAttemptAt: '' }),
+        /失败记录/);
+    assert.throws(() => capturedMain(t, ['--spec', f.specFile, '--candidate-sha']), /PAPER_ID=SHA/);
+    assert.throws(() => capturedMain(t, ['--spec', f.specFile, '--candidate-sha', `${paper.arxivId}=bad`]), /64\s*位/);
+    assert.throws(() => capturedMain(t, ['--spec', f.specFile, '--candidate-sha', `2610.99999=${branchSha}`]), /不在本次 SPEC/);
+});
+
+test('显式候选 CLI 准备不绕过完整失败集，绑定后只使用指定最新候选', async t => {
+    const f = await fixture(t, 2), paper = f.papers[0], identity = f.identities[0];
+    const first = f.candidateFiles[0];
+    fs.utimesSync(first, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+    const branch = repair.saveFailedCandidate(f.plan.readerAttemptsDir,
+        { ...identity, inputFingerprint: 'explicit CLI branch' }, f.payload);
+    paper.latestAnalysisAttemptAt = new Date(fs.statSync(branch).mtimeMs + 1000).toISOString();
+    paper.latestAnalysisAttemptError = 'synthetic failure';
+    f.write();
+    const branchSha = path.basename(branch, '.json');
+    const oneSpec = path.join(f.root, 'one-spec.json');
+    fs.writeFileSync(oneSpec, JSON.stringify([f.specs[0]]));
+    assert.throws(() => capturedMain(t, ['--spec', oneSpec, '--candidate-sha',
+        `${paper.arxivId}=${branchSha}`, '--write']), /完整失败集/);
+    fs.writeFileSync(oneSpec, JSON.stringify(f.specs));
+    const dry = JSON.parse(capturedMain(t, ['--spec', oneSpec, '--candidate-sha',
+        `${paper.arxivId}=${branchSha}`, '--json']).lines.join('\n'));
+    assert.strictEqual(dry.records[0].baselineCandidate, branch);
+    assert.strictEqual(dry.records[0].baselineDraftSha256, repair.hashDraft(f.payload.draft));
+});

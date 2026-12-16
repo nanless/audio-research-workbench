@@ -2134,3 +2134,24 @@ test('D06 已签序号证明确定缺失时保留单篇失败，原窗口不重�
     assert.equal(result.result.latestAnalysisAttemptRetryable, false);
     assert.notEqual(result.result.latestAnalysisAttemptErrorScope, 'run');
 });
+
+test('显式旧反馈证明无法从全阶段归档重建时仍按原证明重放，不报缺少原纠错', async t => {
+    const sample = await createReviewedReaderSample(t);
+    const paper = structuredClone(sample.paper);
+    const feedback = sample.feedback;
+    const bound = facts.validateFeedback(feedback, sample.plan, paper);
+    paper.fullStageReanalysis = { runId: 'old-stage-archive', currentFeedbackProof: {
+        ...bound.proof, feedbackSha256: 'b'.repeat(64)
+    } };
+    let recoverable = null;
+    try { recoverable = saved.readSavedFeedback(paper, sample.plan); } catch (_) { recoverable = null; }
+    assert.equal(recoverable, null);
+    let calls = 0;
+    await daily.withDailyFreshAnalysisContext(sample.plan, () => engine.withPaperAnalysisLock(paper, () =>
+        saved.analyzeWithRecoveredFeedback(paper, sample.plan, () => {
+            calls++;
+            assert.equal(facts.current().proof.feedbackSha256, bound.proof.feedbackSha256);
+            return paper;
+        }, feedback)));
+    assert.equal(calls, 1);
+});

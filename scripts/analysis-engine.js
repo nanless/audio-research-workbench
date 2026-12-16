@@ -2740,6 +2740,34 @@ async function mergeAndSaveResults(newResults, filePath, extraData = {}) {
 }
 
 // 按论文 ID 合并列表。默认使用新记录；需要保留成功正文时，另按完整性检查处理。
+// 失败候选的阶段证明/检查点只有仍与既有成功正文自洽时才能保留；否则回滚到
+// 既有正文对应的完整记录集合，避免出现“analysis 是旧稿、manifest/证明是新稿”的混合态。
+function analysisManifestCoherentWithBody(existing, candidate) {
+    if (!candidate?.analysisManifest) return true;
+    try {
+        const contract = require('./analysis-contract');
+        const utils = require('./utils');
+        const stages = candidate.analysisManifest.stages || {};
+        const view = { ...existing, analysisManifest: candidate.analysisManifest,
+            ...(candidate.analysisStageCheckpoints ? { analysisStageCheckpoints: candidate.analysisStageCheckpoints } : {}) };
+        if (stages.coreSummaryRepair && contract.validateCoreSummaryStageBinding(view)) return false;
+        if (Object.keys(stages).some(name => name === 'tagSelection' || name === 'taxonomySeal')
+            && contract.validateTagStageProof(view, { parsed: utils.parseAnalysis(existing.analysis) })) return false;
+        const analysisSha256 = crypto.createHash('sha256').update(String(existing.analysis || '')).digest('hex');
+        if (stages.scoringAudit?.status === 'complete' && stages.scoringAudit.outputAnalysisSha256
+            && stages.scoringAudit.outputAnalysisSha256 !== analysisSha256) return false;
+        const reader = stages.apiReaderArticle;
+        if (reader && reader.articleSha256) {
+            const existingReaderSha256 = existing.apiReaderArticleSha256
+                || (typeof existing.apiReaderArticle === 'string' && existing.apiReaderArticle
+                    ? crypto.createHash('sha256').update(existing.apiReaderArticle).digest('hex') : '');
+            if (existingReaderSha256 && reader.articleSha256 !== existingReaderSha256) return false;
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
 function mergePapersById(existingPapers, newPapers, options = {}) {
     if (!Array.isArray(existingPapers) || !Array.isArray(newPapers)) {
         throw new Error('待合并的两份论文列表都必须是数组，无法合并当前输入。');
@@ -2760,22 +2788,28 @@ function mergePapersById(existingPapers, newPapers, options = {}) {
             if (options.preserveSuccessfulAnalysis
                 && hasValidAnalysisBody(existing)
                 && !isCompleteAnalysisContent(p)) {
+                const factFeedbackIncompleteFailure = /当前来源绑定的事实反馈尚未完成|缺少之前的纠错说明/.test(
+                    String(p.latestAnalysisAttemptError || p.error || ''));
+                const preserveAttemptProgress = !factFeedbackIncompleteFailure
+                    || analysisManifestCoherentWithBody(existing, p);
                 const merged = {
                     ...existing,
-                    ...(p.analysisManifest ? { analysisManifest: p.analysisManifest } : {}),
-                    ...(typeof p.analysisCheckpoint === 'string' ? { analysisCheckpoint: p.analysisCheckpoint } : {}),
-                    ...(p.analysisStageCheckpoints ? { analysisStageCheckpoints: p.analysisStageCheckpoints } : {}),
-                    ...(p.analysisStaleSnapshots ? { analysisStaleSnapshots: p.analysisStaleSnapshots } : {}),
-                    ...(p.analysisFactReviewObligation ? { analysisFactReviewObligation: p.analysisFactReviewObligation } : {}),
-                    ...(p.fullStageReanalysis ? { fullStageReanalysis: p.fullStageReanalysis,
-                        fullStageReanalysisHistory: p.fullStageReanalysisHistory } : {}),
-                    ...(p.analysisRecoveryImageManifest || p.imageManifest
-                        ? { analysisRecoveryImageManifest: p.analysisRecoveryImageManifest || p.imageManifest }
-                        : {}),
-                    ...(p.manualIngestionCheckpoint
-                        ? { manualIngestionCheckpoint: p.manualIngestionCheckpoint }
-                        : {}),
-                    ...require('./lib/merge-failed-reader-bundle').mergeFailedReaderBundle(existing, p),
+                    ...(preserveAttemptProgress ? {
+                        ...(p.analysisManifest ? { analysisManifest: p.analysisManifest } : {}),
+                        ...(typeof p.analysisCheckpoint === 'string' ? { analysisCheckpoint: p.analysisCheckpoint } : {}),
+                        ...(p.analysisStageCheckpoints ? { analysisStageCheckpoints: p.analysisStageCheckpoints } : {}),
+                        ...(p.analysisStaleSnapshots ? { analysisStaleSnapshots: p.analysisStaleSnapshots } : {}),
+                        ...(p.analysisFactReviewObligation ? { analysisFactReviewObligation: p.analysisFactReviewObligation } : {}),
+                        ...(p.fullStageReanalysis ? { fullStageReanalysis: p.fullStageReanalysis,
+                            fullStageReanalysisHistory: p.fullStageReanalysisHistory } : {}),
+                        ...(p.analysisRecoveryImageManifest || p.imageManifest
+                            ? { analysisRecoveryImageManifest: p.analysisRecoveryImageManifest || p.imageManifest }
+                            : {}),
+                        ...(p.manualIngestionCheckpoint
+                            ? { manualIngestionCheckpoint: p.manualIngestionCheckpoint }
+                            : {}),
+                        ...require('./lib/merge-failed-reader-bundle').mergeFailedReaderBundle(existing, p),
+                    } : {}),
                     latestAnalysisAttemptError: p.error || '分析未完成',
                     latestAnalysisAttemptAt: getBeijingISOString(),
                     latestAnalysisAttemptErrorCode: p.latestAnalysisAttemptErrorCode ?? p.errorCode ?? null,

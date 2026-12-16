@@ -8713,12 +8713,18 @@ function captureStaleAnalysisSnapshot(paper, manifest, invalidatedStage, replace
             capturedAt: getBeijingISOString()
         });
     }
-    const reviewedInput = activeReviewInputProof?.coreAnalysisSha256;
-    const originalReviewInput = reviewedInput && existing.find(item =>
-        crypto.createHash('sha256').update(item.payload.analysisCheckpoint).digest('hex') === reviewedInput);
-    paper.analysisStaleSnapshots = originalReviewInput
-        ? [originalReviewInput, ...existing.filter(item => item !== originalReviewInput).slice(-1)]
-        : existing.slice(-2);
+    const protectedInputs = new Set([
+        activeReviewInputProof?.coreAnalysisSha256,
+        paper.analysisFactReviewObligation?.coreAnalysisSha256,
+    ].filter(Boolean));
+    const sha256Checkpoint = item => crypto.createHash('sha256')
+        .update(item.payload.analysisCheckpoint).digest('hex');
+    const requiredSnapshots = existing.filter(item => protectedInputs.has(sha256Checkpoint(item)));
+    const optionalSnapshots = existing.filter(item => !requiredSnapshots.includes(item));
+    // 受保护输入（当前作用域反馈及尚未完成的事实反馈义务）的原文快照不得为
+    // 最近两次截断而丢弃；其余仍只保留最近两条。若两个受保护输入，最多留三条。
+    const keepOptional = Math.max(0, Math.max(2, requiredSnapshots.length + 1) - requiredSnapshots.length);
+    paper.analysisStaleSnapshots = [...requiredSnapshots, ...optionalSnapshots.slice(-keepOptional)];
     return paper.analysisStaleSnapshots.at(-1) || null;
 }
 
@@ -8968,6 +8974,12 @@ function retainFinalFactReviewInputs(paper, manifest) {
             if (proof.paperId !== id) throw new Error('事实纠错原输入不能属于其他论文。');
             inputHashes.add(proof.coreAnalysisSha256);
         }
+    }
+    const pendingProof = paper.analysisFactReviewObligation;
+    if (pendingProof !== undefined) {
+        review.validateProof(pendingProof);
+        if (pendingProof.paperId !== id) throw new Error('未完成事实义务的原输入不能属于其他论文。');
+        inputHashes.add(pendingProof.coreAnalysisSha256);
     }
     const retained = (paper.analysisStaleSnapshots || []).filter(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
@@ -9421,24 +9433,10 @@ function tryMigrateCoreSummaryV3LegacyCheckpoints(
 function supersedeOrdinalCompletionBeforeInvalidation(paper, manifest, recoveryStage) {
     if (recoveryStage !== 'apiReaderArticle') return false;
     const stage = manifest?.stages?.apiReaderArticle;
-    const proof = stage?.ordinalCompletionProof;
-    if (!proof?.path || !proof?.sha256) return false;
-    const previous = paper?.readerRevisionHistory;
-    if (previous?.contract === 'daily-reader-revision-history-v1'
-        && previous?.completionProof?.path === proof.path
-        && previous?.completionProof?.sha256 === proof.sha256) return true;
-    // 指纹失效会清掉 Reader 阶段，旧完成证明只对旧稿成立；登记重做历史后，
-    // 序号完成检查承认它已被接替，新一次 Reader 也不再被旧补丁链拦成“不能切全文”。
-    paper.readerRevisionHistory = {
-        contract: 'daily-reader-revision-history-v1',
-        reason: 'stage-invalidated',
-        completionProof: { path: proof.path, sha256: proof.sha256 },
-        previousArticleSha256: stage.articleSha256 || null,
-        previousPlanSha256: stage.planSha256 || null,
-        previousOrdinalPatchCompilations: structuredClone(stage.ordinalPatchCompilations || []),
-        recordedAt: getBeijingISOString()
-    };
-    return true;
+    if (!stage?.ordinalCompletionProof?.path || !stage?.ordinalCompletionProof?.sha256) return false;
+    // 与阶段重置共用同一重做历史：失败尝试已封印更新的完成文件但未挂到阶段时，
+    // 要把最新文件登记为被接替历史，不能只记录旧阶段指针，否则下一轮被判 latest completion not selected。
+    return require('./lib/reader-target-ordinal-patch').supersedeOrdinalCompletionBeforeReset(paper);
 }
 
 // Reader-only feedback may replace an ordinary completed Reader. Register the

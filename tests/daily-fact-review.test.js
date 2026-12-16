@@ -108,6 +108,41 @@ test('成功清理保留纠错所依据的真实原输入，普通旧快照仍�
     assert.throws(() => review.validateFeedback(f.feedback, f.plan, unrelated), /绑定已过期/);
 });
 
+test('未完成事实义务的输入快照不会被后续捕获与最终清理淘汰', async t => {
+    const f = await fixture(t);
+    const bound = review.validateFeedback(f.feedback, f.plan, f.paper);
+    const secondFeedback = {
+        ...f.feedback,
+        coreAnalysisSha256: review.sha(baseline),
+        coreSummarySha256: review.sha(deep.extractSectionByTitle(baseline, '核心摘要'))
+    };
+    const secondPaper = { ...f.paper, analysis: baseline, analysisCheckpoint: baseline };
+    const secondBound = review.validateFeedback(secondFeedback, f.plan, secondPaper);
+    review.withFactReview(bound, () => deep.captureStaleAnalysisSnapshot(
+        f.paper, f.paper.analysisManifest, 'coreSummaryRepair', bound.proof.feedbackSha256));
+    assert.deepEqual(f.paper.analysisStaleSnapshots.map(item => item.payload.analysisCheckpoint), [original]);
+    // 当前作用域已切到第二个反馈，但旧未完成义务仍需要其原输入快照。
+    f.paper.analysisFactReviewObligation = bound.proof;
+    f.paper.analysis = baseline;
+    f.paper.analysisCheckpoint = baseline;
+    review.withFactReview(secondBound, () => deep.captureStaleAnalysisSnapshot(
+        f.paper, f.paper.analysisManifest, 'coreSummaryRepair', secondBound.proof.feedbackSha256));
+    const inputs = f.paper.analysisStaleSnapshots.map(item => item.payload.analysisCheckpoint);
+    assert.equal(inputs.length, 2);
+    assert.ok(inputs.includes(original));
+    assert.ok(inputs.includes(baseline));
+    // 最终清理同样保留未完成义务的原输入；移除义务后只留当前阶段证明所需快照。
+    f.paper.analysisManifest.stages.coreSummaryRepair.factReview = secondBound.proof;
+    deep.retainFinalFactReviewInputs(f.paper, f.paper.analysisManifest);
+    assert.deepEqual(f.paper.analysisStaleSnapshots.map(item => item.payload.analysisCheckpoint), [original, baseline]);
+    delete f.paper.analysisFactReviewObligation;
+    deep.retainFinalFactReviewInputs(f.paper, f.paper.analysisManifest);
+    assert.deepEqual(f.paper.analysisStaleSnapshots.map(item => item.payload.analysisCheckpoint), [baseline]);
+    // 伪造或别的论文的义务证明仍直接拒绝，不能借保留快照放宽校验。
+    f.paper.analysisFactReviewObligation = { ...bound.proof, paperId: '2610.90032' };
+    assert.throws(() => deep.retainFinalFactReviewInputs(f.paper, f.paper.analysisManifest), /其他论文/);
+});
+
 test('成功清理不补造丢失或被改坏的原输入，也不接受其他论文的证明', async t => {
     const f = await fixture(t);
     const bound = review.validateFeedback(f.feedback, f.plan, f.paper);
