@@ -92,6 +92,12 @@ def verify_bundle_version(base, candidate_id, runtime, manifest, pdf):
 
 
 if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
     from runtime_guard import require_external_runtime
     require_external_runtime(__file__)
-    print(json.dumps(pdf_evidence(sys.stdin.buffer.read()), ensure_ascii=False))
+    parser = argparse.ArgumentParser(description="读取 PDF 首页与 XMP 的版号声明")
+    parser.add_argument("--pdf", type=Path, help="已封存 PDF 的绝对路径（不传则从 stdin 读取）")
+    options = parser.parse_args()
+    binary = options.pdf.read_bytes() if options.pdf is not None else sys.stdin.buffer.read()
+    print(json.dumps(pdf_evidence(binary), ensure_ascii=False))

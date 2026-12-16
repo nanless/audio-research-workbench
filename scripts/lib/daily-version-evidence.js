@@ -2,6 +2,8 @@
 
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 const codec = require('./protocol-codec');
@@ -37,11 +39,23 @@ function inspectPdf(bytes) {
     const hash = createHash('sha256').update(bytes).digest('hex');
     if (!parsed.has(hash)) {
         const scripts = path.resolve(__dirname, '..');
-        const data = execFileSync('bash', [path.join(scripts, 'python-runtime.sh'), '-B',
-            path.join(scripts, 'daily_version_evidence.py')], {
-            input: bytes, timeout: 60000, maxBuffer: 1024 * 1024,
-            env: { PATH: process.env.PATH, PYTHONNOUSERSITE: '1' }
-        });
+        // 不把 PDF 经 stdin 管道灌入同步子进程：并发重放下 spawnSync 的 input
+        // 管道偶发 EOF 不到达，子进程读 stdin 永远阻塞到 60 秒超时。改为 0600
+        // 私有临时文件 + --pdf 显式路径，字节与解析结果不变。
+        const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pd-version-evidence-'));
+        fs.chmodSync(tmpDir, 0o700);
+        let data;
+        try {
+            const pdfPath = path.join(tmpDir, 'source.pdf');
+            fs.writeFileSync(pdfPath, bytes, { mode: 0o600 });
+            data = execFileSync('bash', [path.join(scripts, 'python-runtime.sh'), '-B',
+                path.join(scripts, 'daily_version_evidence.py'), '--pdf', pdfPath], {
+                stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024,
+                env: { PATH: process.env.PATH, PYTHONNOUSERSITE: '1' }
+            });
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
         const evidence = strictJson(data, 'PDF 版号证据');
         if (parsed.size >= 256) parsed.delete(parsed.keys().next().value);
         parsed.set(hash, evidence);
