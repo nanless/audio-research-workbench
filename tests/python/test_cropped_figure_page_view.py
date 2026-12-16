@@ -567,6 +567,33 @@ class CroppedFigurePageViewTests(unittest.TestCase):
                 self.derive(target={**self.target, 'cropObservation': observation})
 
 
+class ReviewObservationTargetTests(unittest.TestCase):
+    def test_negated_observation_is_not_a_crop_target(self):
+        self.assertEqual(page_view_manifest_builder.NEGATED_CROP_PHRASES,
+                         ('无裁切残缺', '非边缘裁切', '不构成裁切残缺', '不判为裁切残缺',
+                          '未见裁切残缺', '不视为裁切残缺', '裁切残缺不成立'))
+        description = '局部正文与像素矛盾；图像上下边缘完整无裁切残缺，故非边缘裁切导致缺行。'
+        self.assertTrue(any(marker in description for marker in page_view_manifest_builder.CROP_ISSUES))
+        self.assertTrue(any(phrase in description
+                            for phrase in page_view_manifest_builder.NEGATED_CROP_PHRASES))
+
+    def test_english_phrase_in_observation_binds_unique_figure_caption(self):
+        figures = [
+            {'ordinal': 1, 'label': 'Figure 1', 'caption': 'Fig. 1. SpeechForcing overview.'},
+            {'ordinal': 3, 'label': 'Figure 3',
+             'caption': 'Fig. 3. Online streaming generation and physical deployment.'},
+        ]
+        description = '图片底部边缘裁切残缺：主图Sim/Real序列与Online Streaming时间线箭头完整，下方图注被切断。'
+        matched = page_view_manifest_builder.caption_phrase_matches(description, figures)
+        self.assertEqual([figure['ordinal'] for figure in matched], [3])
+        ambiguous = [{'ordinal': 1, 'label': 'Figure 1', 'caption': 'Online streaming A.'},
+                     {'ordinal': 2, 'label': 'Figure 2', 'caption': 'Online streaming B.'}]
+        # 多个图名都命中时返回多个候选，调用方据此按歧义拒绝，不猜唯一。
+        self.assertEqual(len(page_view_manifest_builder.caption_phrase_matches(description, ambiguous)), 2)
+        self.assertEqual(page_view_manifest_builder.caption_phrase_matches(
+            '图片顶部裁切残缺，主体完整。', figures), [])
+
+
 class PrintedFigureNumberTest(unittest.TestCase):
     def test_colon_omitted_pdf_caption_keeps_same_printed_number(self):
         self.assertEqual(page_view_manifest_builder.figure_number({

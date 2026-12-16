@@ -28,6 +28,10 @@ ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
 CROP_ISSUES = ('裁切残缺', '裁切残留', '拦腰切断', '边缘切断', '边缘残缺')
+# 审查同时会明确写出“无裁切残缺/非边缘裁切”等否定观察；这些不是待替换的
+# 裁切目标，不能因为同句出现关键词就把页面/论文误登记为整页替换。
+NEGATED_CROP_PHRASES = ('无裁切残缺', '非边缘裁切', '不构成裁切残缺', '不判为裁切残缺',
+                        '未见裁切残缺', '不视为裁切残缺', '裁切残缺不成立')
 ISSUE_URL = re.compile(r'（(https://[^）\s]+)）')
 PAGE_PAPER_ID = re.compile(r'(\d{4})[-.](\d{4,5})')
 ISSUE_ASSET = re.compile(
@@ -62,6 +66,29 @@ def figure_number(figure):
          f"图 {figure.get('ordinal')} 缺少一致的印刷图号")
     head = re.match(r'^(?:[A-Za-z]\.?)?[1-9][0-9]*', match.group(1)).group(0)
     return int(head) if head.isdigit() else head.upper()
+
+
+def caption_phrase_matches(description, figures):
+    """Return figures uniquely named by a multi-word Latin phrase in the observation.
+
+    Some multimodal reviews describe the defect only by visible figure text (e.g.
+    ``Online Streaming``) without a ``图片 K`` or ``Figure N`` anchor. A lowercase
+    phrase of at least two words and 8 characters that occurs in exactly one
+    figure's caption/label binds that figure; if several figures match, every
+    phrase's matches are unioned and ambiguity still fails closed.
+    """
+    phrases = re.findall(
+        r'[A-Za-z][A-Za-z0-9/&.+\-]*(?:\s+[A-Za-z][A-Za-z0-9/&.+\-]*)+', description)
+    matched = set()
+    for phrase in phrases:
+        token = phrase.strip()
+        if len(token) < 8:
+            continue
+        for figure in figures:
+            text = (str(figure.get('caption') or '') + ' ' + str(figure.get('label') or '')).lower()
+            if token.lower() in text:
+                matched.add(figure.get('ordinal'))
+    return [figure for figure in figures if figure.get('ordinal') in matched]
 
 
 EXPLICIT_SPEC_CONTRACT = 'daily-publication-explicit-figure-pages-v1'
@@ -147,7 +174,8 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         description = issue.get('description') if isinstance(issue, dict) else None
         if not isinstance(issue, dict) or issue.get('severity') != 'error' \
                 or not isinstance(description, str) \
-                or not any(marker in description for marker in CROP_ISSUES):
+                or not any(marker in description for marker in CROP_ISSUES) \
+                or any(phrase in description for phrase in NEGATED_CROP_PHRASES):
             continue
         match = ISSUE_URL.search(description)
         if match:
@@ -189,14 +217,19 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
             if len(figures) == 1:
                 target = figures[0]
             else:
-                # 无图号时只接受“页面内唯一的印刷 PDF 裁切图”：这类图片的像素里
-                # 才带印刷图注（失败描述说的正是像素底部图注被切断），其余候选
-                # （SVG/HTML 图）不含印刷图注，不猜。
-                crop_figures = [figure for figure in figures if figure.get('pdfCropContract')]
-                need(len(crop_figures) == 1,
-                     f'{paper_id} 裁切失败缺少图号且候选不唯一: '
-                     f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
-                target = crop_figures[0]
+                named = caption_phrase_matches(description, figures)
+                if len(named) == 1:
+                    target = named[0]
+                else:
+                    # 无图号/无独有题名时只接受“页面内唯一的印刷 PDF 裁切图”：
+                    # 这类图片的像素里才带印刷图注（失败描述说的正是像素底部图注
+                    # 被切断），其余候选（SVG/HTML 图）不含印刷图注，不猜。
+                    crop_figures = [figure for figure in figures
+                                    if figure.get('pdfCropContract')]
+                    need(len(crop_figures) == 1,
+                         f'{paper_id} 裁切失败缺少图号且候选不唯一: '
+                         f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
+                    target = crop_figures[0]
         observations.setdefault(target['url'], description)
     # 已发布的整页目标必须保留在清单里，否则重新生成会把它们退回裁切图。
     for item in previous or []:
