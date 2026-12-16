@@ -135,6 +135,33 @@ class CroppedFigurePageViewTests(unittest.TestCase):
         self.assertEqual(truncated['readerCaptionSha256'], sha(shortened.encode()))
         self.assertTrue(truncated['captionPrefixOfSealed'])
 
+    def test_colon_omitted_pdf_caption_keeps_printed_number_and_label(self):
+        # 封存 PDF 图注允许开头图号后省略冒号（如 2612.20587 图 1 的
+        # “Figure 1 Beginning ...”）；图号、label 与正文仍须一致。
+        caption = 'Figure 2 Worked example showing the complete eight-layer pipeline.'
+        figure = {**self.figure, 'label': 'Figure 2', 'caption': caption}
+        target = {**self.target, 'caption': caption, 'captionSha256': sha(caption.encode())}
+        pdf_bytes = pdf([caption])
+        sources = {**self.sources, 'source.pdf': sha(pdf_bytes)}
+        _pixels, proof = self.derive(figure=figure, target={**target, 'sourceFiles': sources},
+                                     sealed_caption=caption, pdf_bytes=pdf_bytes,
+                                     source_files=sources)
+        self.assertEqual(proof['page'], 1)
+        self.assertEqual(proof['figureNumber'], 2)
+        for bad_figure in (
+            {**figure, 'label': 'Figure 3'},
+            {**figure, 'caption': 'Figure 2'},
+            {**figure, 'caption': 'Figure 3: Different number in caption.'},
+        ):
+            bad_pdf = pdf([bad_figure['caption']]) if bad_figure['caption'] != 'Figure 2' else pdf(['Figure 2'])
+            bad_sources = {**self.sources, 'source.pdf': sha(bad_pdf)}
+            with self.subTest(label=bad_figure['label'], caption=bad_figure['caption']), \
+                    self.assertRaises(ValueError):
+                self.derive(figure=bad_figure,
+                            target={**target, 'sourceFiles': bad_sources},
+                            sealed_caption=caption,
+                            pdf_bytes=bad_pdf, source_files=bad_sources)
+
     def test_appendix_letter_number_and_vector_source_are_supported(self):
         caption = 'Figure A.1: Appendix pipeline diagram.'
         # 矢量原图记录的是清理后的矢量序列化 SHA，允许与当前原始响应字节不同；
@@ -285,6 +312,28 @@ class CroppedFigurePageViewTests(unittest.TestCase):
                          figure['assetSha256'])
         self.assertEqual(proof['proofSha256'],
                          stable({k: v for k, v in proof.items() if k != 'proofSha256'}))
+        # 补充材料从同一印刷图号重新编号（同号不同图注）：完整图注唯一命中裁切页
+        # 时接受；重复完整图注仍拒绝，避免用图号歧义页替代原裁切来源页。
+        supplement_pdf = pdf([CAPTION, 'Figure 2. Supplementary material with a different caption.'])
+        supplement_sources = {**self.sources, 'source.pdf': sha(supplement_pdf)}
+        supplement_resource = {**resource, 'pdfSha256': sha(supplement_pdf)}
+        _pixels, supplement_proof = derive_pdf_crop_page_asset(
+            paper_id='2610.90001', figure=figure, sealed_caption=CAPTION,
+            target={**target, 'sourceFiles': supplement_sources}, old_pixels=crop,
+            pdf_bytes=supplement_pdf, source_files=supplement_sources,
+            page_view_manifest=self.manifest, crop_resource=supplement_resource,
+        )
+        self.assertEqual(supplement_proof['page'], 1)
+        duplicate_pdf = pdf([CAPTION, CAPTION])
+        duplicate_sources = {**self.sources, 'source.pdf': sha(duplicate_pdf)}
+        with self.assertRaisesRegex(ValueError, 'not_unique'):
+            derive_pdf_crop_page_asset(
+                paper_id='2610.90001', figure=figure, sealed_caption=CAPTION,
+                target={**target, 'sourceFiles': duplicate_sources}, old_pixels=crop,
+                pdf_bytes=duplicate_pdf, source_files=duplicate_sources,
+                page_view_manifest=self.manifest,
+                crop_resource={**resource, 'pdfSha256': sha(duplicate_pdf)},
+            )
         # 反例：缺裁切身份、换页、非 pdf_crop 资源都必须拒绝。
         for bad_figure, bad_target, bad_resource, expected in [
             (figure, {**target, 'pdfCropContract': 'other'}, resource,
