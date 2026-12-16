@@ -114,6 +114,20 @@ test('全局模型路由切换后，既有会议的实现迁移仍通过来源/�
     await assert.rejects(run, error => error === sentinel);
 });
 
+test('assertState 与当前上下文比较时忽略执行路由，来源字段与实现变化仍被拒绝', async t => {
+    const { f, state } = await completedProcess(t);
+    const paperIds = f.members.map(item => item.paperId).sort();
+    const newConfig = executionIdentity({ env: { PAPER_ANALYZER_MODEL: 'muse-ember-1.1' } });
+    assert.doesNotThrow(() => processApi.assertState(state, {
+        authority: { ...f.authority, deepExecutionConfig: newConfig }, paperIds }));
+    assert.throws(() => processApi.assertState(state, {
+        authority: { ...f.authority, deepExecutionConfig: newConfig, catalogSha256: H('changed-catalog') },
+        paperIds }), /会议进程记录的来源、筛选、配置或论文集合与当前输入不一致/);
+    assert.throws(() => processApi.assertState(state, {
+        authority: { ...f.authority, deepExecutionConfig: newConfig, implementationSha256: H('other-implementation') },
+        paperIds }), /会议进程记录的来源、筛选、配置或论文集合与当前输入不一致/);
+});
+
 test('来源、筛选或其它 authority 字段真正变化时，实现迁移仍被拒绝', async t => {
     const { f, processId } = await completedProcess(t);
     const newImplementation = H('implementation-next');
