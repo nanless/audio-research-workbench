@@ -178,6 +178,39 @@ function safeTarget(root, relative, label) {
     if (!target.startsWith(`${root}${path.sep}`)) fail(`${label} 的路径越出了当前页面生成目录。`);
     return target;
 }
+// 只在原签题名是官方题名原字节紧跟 LaTeXML 的 Thanks: 脚注时裁去附注。
+// 原始论文对象、作者、Reader 和分析签名不参与改写。源文或元数据漂移会阻断。
+function publicationTitle(item, analysis, publication, sourceText, publicationMetadataRoot) {
+    const raw = analysis?.title;
+    if (item?.route?.kind !== 'arxiv-fresh-fetch' || typeof raw !== 'string' || !raw.includes('Thanks:')) return raw;
+    const proof = publication?.metadataSidecar;
+    if (!proof || proof.paperId !== item.paperId || item.paperId !== 'arxiv:' + item.route.arxivId
+        || !Number.isSafeInteger(proof.generation) || proof.generation < 1
+        || typeof sourceText !== 'string' || proof.sourceTextSha256 !== sha256(Buffer.from(sourceText, 'utf8'))) {
+        fail('待核历史标题与封存论文、正文或来源代次不一致。');
+    }
+    const metadata = require('./historical-arxiv-publication-metadata.js');
+    const root = safeDirectory(publicationMetadataRoot, '官方出版元数据目录');
+    const dir = safeDirectory(metadata.sidecarDirectory(root, item.route.arxivId, proof.generation), '官方出版元数据代次');
+    const manifestFile = readFile(path.join(dir, metadata.MANIFEST_NAME), 1048576, '官方出版元数据清单');
+    const recordFile = readFile(path.join(dir, metadata.METADATA_NAME), 1048576, '官方出版元数据记录');
+    const manifest = parseJson(manifestFile.bytes, '官方出版元数据清单');
+    const record = parseJson(recordFile.bytes, '官方出版元数据记录');
+    if (manifestFile.fileSha256 !== proof.manifestSha256 || recordFile.fileSha256 !== manifest.metadata?.responseSha256
+        || stableHash(record) !== proof.metadataRecordSha256 || manifest.metadata.recordSha256 !== proof.metadataRecordSha256
+        || manifest.paperId !== item.paperId || manifest.generation !== proof.generation
+        || record.arxivId !== item.route.arxivId || typeof record.title !== 'string' || !record.title.trim()) {
+        fail('待核历史标题的官方元数据与封存的来源证明不一致。');
+    }
+    const title = record.title;
+    if (raw === title || !raw.startsWith(title) || !/^ ?Thanks:\s+\S/u.test(raw.slice(title.length))) return raw;
+    const opening = sourceText.slice(0, 8192).replace(/\s+/gu, ' ').trim();
+    const offset = opening.indexOf(raw);
+    if (offset < 0 || offset > 512 || opening.lastIndexOf(raw) !== offset
+        || (offset > 0 && opening[offset - 1] !== ' ')) return raw;
+    return title;
+}
+
 function directPaper(item, analysis) {
     const paper = clone(analysis);
     paper.directPaperId = item.paperId;
@@ -1101,6 +1134,7 @@ function stageDirectPages({ item, sourceDescriptor, publicationSource, artifact,
     const projection = pageProjection(item); const source = sourceProof(item, sourceDescriptor, artifact);
     const publication = publicationSourceProof(item, sourceDescriptor, publicationSource);
     const analysisProof = readerProof(item, analysis, artifact, { assertCompleteAnalysis: dependencies.assertCompleteAnalysis });
+    const display = { ...analysis, title: publicationTitle(item, analysis, publication, sourceText, dependencies.publicationMetadataRoot) };
     const render = dependencies.renderDirectPage || renderer.defaultRender; const assets = new Map(); const pages = [];
     const rawPageByKey = new Map(item.pages.map(raw => [raw.pageKey, raw]));
     const sourceDisclosure = sourceDisclosureProof(item, sourceDescriptor);
@@ -1110,7 +1144,7 @@ function stageDirectPages({ item, sourceDescriptor, publicationSource, artifact,
         const { scope, aggregateUrl } = resolveRenderScopeAndAggregateUrl(rawPage, item, dependencies);
         const result = normalizeRendererResult(render({
             directStaging: true,
-            paper: directPaper(item, analysis),
+            paper: directPaper(item, display),
             publicationSource: publication,
             ...(publication ? { expectedSourceId: sourceDescriptor.sourceId } : {}),
             sourceText,
@@ -1134,7 +1168,7 @@ function stageDirectPages({ item, sourceDescriptor, publicationSource, artifact,
             item,
             sourceDescriptor,
             publicationSource: publication,
-            analysis,
+            analysis: display,
             assets: result.assets,
             markdown
         });
@@ -1186,6 +1220,7 @@ async function stageDirectPagesAsync({ item, sourceDescriptor, publicationSource
     const projection = pageProjection(item); const source = sourceProof(item, sourceDescriptor, artifact);
     const publication = publicationSourceProof(item, sourceDescriptor, publicationSource);
     const analysisProof = readerProof(item, analysis, artifact, { assertCompleteAnalysis: dependencies.assertCompleteAnalysis });
+    const display = { ...analysis, title: publicationTitle(item, analysis, publication, sourceText, dependencies.publicationMetadataRoot) };
     const activePool = workerPool || dependencies.renderWorkerPool || null;
     const renderAsync = dependencies.renderDirectPageAsync
         || (activePool ? (packet => activePool.render(packet))
@@ -1207,7 +1242,7 @@ async function stageDirectPagesAsync({ item, sourceDescriptor, publicationSource
             const { scope, aggregateUrl } = resolveRenderScopeAndAggregateUrl(rawPage, item, dependencies);
             const rawResult = await renderFn({
                 directStaging: true,
-                paper: directPaper(item, analysis),
+                paper: directPaper(item, display),
                 publicationSource: publication,
                 ...(publication ? { expectedSourceId: sourceDescriptor.sourceId } : {}),
                 sourceText,
@@ -1234,7 +1269,7 @@ async function stageDirectPagesAsync({ item, sourceDescriptor, publicationSource
                 item,
                 sourceDescriptor,
                 publicationSource: publication,
-                analysis,
+                analysis: display,
                 assets: result.assets,
                 markdown
             });
@@ -1274,7 +1309,7 @@ async function stageDirectPagesAsync({ item, sourceDescriptor, publicationSource
 
 module.exports = { CONTRACT, VERSION, PUBLICATION_SOURCE_CONTRACT, PUBLICATION_METADATA_V2_CONTRACT,
     HistoricalDirectPageStagingError,
-    stableHash, stagingDirectories, pageProjection, directPaper, publicationSourceProof,
+    stableHash, stagingDirectories, pageProjection, directPaper, publicationSourceProof, publicationTitle,
     sourceProof, readerProof, priorPreprintDisclosureProof, priorPreprintPageDisclosure,
     arxivHistoricalVersionDisclosureProof, arxivHistoricalVersionPageDisclosure,
     sourceDisclosureProof, pageDisclosureFor, injectTopDisclosure, hasExactTopDisclosure,

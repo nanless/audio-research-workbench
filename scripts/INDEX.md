@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**568** 个运行时文件（顶层 Node 107 · 顶层 Python 127 · `lib/` 内部库 334）。
+总计：**578** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 339）。
 
-## 顶层 Node 入口与共享模块（107）
+## 顶层 Node 入口与共享模块（109）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -73,6 +73,8 @@
 | `historical-icml-alternate-pdf-source.js` | Node 流程入口或共享模块 |
 | `historical-openreview-pdf-source.js` | Node 流程入口或共享模块 |
 | `historical-outdated-audit.js` | 只读扫描博客仓库 content/posts/ 下的历史文章 frontmatter， |
+| `historical-review-recover.js` | 检查、登记或修订历史页面审查退回的已签 arXiv 解读。 |
+| `historical-review-reuse.js` | 跨批次只复制核实过的单篇审查原件，保留原始协议和费用归属。发布仍走正式审查入口。 |
 | `historical-source-identity-supplement.js` | Node 流程入口或共享模块 |
 | `historical-source-tag-assignment.js` | Node 流程入口或共享模块 |
 | `historical-tag-checkpoint-export.js` | Node 流程入口或共享模块 |
@@ -117,7 +119,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（127）
+## 顶层 Python 入口与共享模块（130）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -166,7 +168,10 @@
 | `git_file_bytes.py` | Read exact file/Git bytes without executing them or granting workflow authority. |
 | `git_publication_primitives.py` | Shared Git publication primitives for Daily / Conference / History Python workflows. |
 | `github_pages_deployment.py` | Fixed, anonymous Pages metadata observations, never publication authority. |
+| `historical_geometry_view.py` | 历史单篇图审拒稿的出版展示。只处理调用方重放的同篇来源，不写暂存或凭证。 |
 | `historical_page_scan.py` | 只读盘点历史 Hugo 页面，并保存扫描结果与配对凭证。 |
+| `historical_review_attempts.py` | 从本批生成包重放每个原始审查单元；不写检查点，不调模型。 |
+| `historical_review_reuse.py` | 只读核对原批通过页及其每个文字与图片单元。缺失证据的页面留待独立审查。 |
 | `historical-direct-review.py` | 检查单批历史页面的正文及图片，保留进度以便失败后继续。 |
 | `historical-page-render.py` | 根据历史论文记录及其来源证明生成单篇论文页面。 |
 | `history-inventory.py` | 生成历史页面清单及对应凭证的命令行入口；页面来源只读。 |
@@ -249,7 +254,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（334）
+## 内部支撑库（`scripts/lib/`）（339）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -400,10 +405,15 @@
 | `lib/historical-direct-rewrite-plan.js` | 按用户批准的规则，为保留的本地输入生成来源处理计划及登记记录。 |
 | `lib/historical-direct-rewrite-runner.js` | 历史直接重写方案里负责执行的那一半。规划阶段有意只走到来源指针为止； |
 | `lib/historical-direct-tag-supplement.js` | Node 内部共享支撑模块 |
+| `lib/historical-geometry-view.js` | 在原历史拒稿和正式暂存签发之后派生出版资产。绝不改动暂存目录或原图。 |
 | `lib/historical-icml-alternate-pdf-source.js` | 当规范 OpenReview 接口不可用时，从一份经代码审查的小白名单里取回 ICML |
 | `lib/historical-icml-poster-authority.js` | 把保留下来的 ICML miniconf 快照当作身份桥梁来核验： |
 | `lib/historical-local-crawl-authority.js` | 只读重放旧本地爬虫凭据及原身份快照。新任务不再通过这里扫描或签发凭据。 |
 | `lib/historical-openreview-pdf-source.js` | 把一份通过认证的 ICML OpenReview PDF 保存成本地会议来源清单使用的 |
+| `lib/historical-review-fact-evidence.js` | 将历史拒稿定位到已签稿既有行，只转交可从封存 PDF 唯一重放的数值原句。 |
+| `lib/historical-review-obligation.js` | 锁内登记未完成的事实核查，完成前阻断原分析、汇总和发布。 |
+| `lib/historical-review-recovery.js` | 这条入口只负责修订真实历史日更拒稿，不替代生成、审查或发布。 |
+| `lib/historical-review-usage.js` | 逐项核对本轮派发、收费记录与最终 Reader 采用的原始响应。 |
 | `lib/historical-source-identity-supplement.js` | Node 内部共享支撑模块 |
 | `lib/historical-source-tag-assignment.js` | 根据来源证据选择的标签独立于正式论文分析、评分和解读文章， |
 | `lib/historical-tag-checkpoint-export.js` | Node 内部共享支撑模块 |

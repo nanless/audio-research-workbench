@@ -11,8 +11,8 @@ const { supplementFlags, parseSupplement } = require('./lib/historical-direct-ag
 const USAGE = [
     '双计划日更仅适用于 plan/generate，须同时提供 --paper-ids 和 ' + supplementFlags.join(' '),
     'visual-disposition --apply --plan-file ABS --mode excluded|waived --scope full-history-publication|selected-sample-publication --reason TEXT --output ABS.json',
-    'plan --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--blog-repo ABS]',
-    'generate --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--blog-repo ABS]',
+    'plan --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--geometry-manifest ABS --geometry-registry ABS] [--blog-repo ABS]',
+    'generate --dry-run|--apply --publication-id UUID --plan-file ABS --registry-file ABS --projection-file ABS (--visual-disposition ABS | --waive-visuals) [--paper-ids ID,ID,...] [--geometry-manifest ABS --geometry-registry ABS] [--blog-repo ABS]',
     'review|activate|publish --dry-run|--apply --publication-id UUID [--message TEXT] [--blog-repo ABS]',
     'status --publication-id UUID [--live-remote true] [--blog-repo ABS]'
 ].join(' | ');
@@ -65,12 +65,16 @@ function parseArgs(argv) {
         || !['--dry-run', '--apply'].includes(mode)) throw new Error(`命令写法不对，用法：${USAGE}`);
     const stageNeedsAuthority = ['plan', 'generate'].includes(action);
     const values = parsePairs(rest, stageNeedsAuthority
-        ? ['--publication-id', '--plan-file', '--registry-file', '--projection-file', '--visual-disposition', '--paper-ids', '--blog-repo', ...supplementFlags]
+        ? ['--publication-id', '--plan-file', '--registry-file', '--projection-file', '--visual-disposition', '--paper-ids', '--blog-repo', '--geometry-manifest', '--geometry-registry', ...supplementFlags]
         : ['--publication-id', '--message', '--blog-repo'],
         stageNeedsAuthority ? ['--waive-visuals'] : []);
     if (!api.UUID_RE.test(values['--publication-id'] || '')) throw new Error(`命令写法不对，用法：${USAGE}`);
     const supplement = parseSupplement(values);
     if (supplement && !values['--paper-ids']) throw new Error('双计划发布必须显式指定完整日成员');
+    if ((values['--geometry-manifest'] || values['--geometry-registry'])
+        && (supplement || !absolute(values['--geometry-manifest']) || !absolute(values['--geometry-registry']))) {
+        throw new Error('历史图片修复需同时传入已登记恢复清单和原始登记表快照绝对路径，仅限单计划');
+    }
     const waiveVisuals = values['--waive-visuals'] === true;
     if (stageNeedsAuthority) {
         if (['--plan-file', '--registry-file', '--projection-file'].some(flag => !absolute(values[flag]))) {
@@ -86,6 +90,8 @@ function parseArgs(argv) {
     if (values['--blog-repo'] !== undefined && !absolute(values['--blog-repo'])) throw new Error(`命令写法不对，用法：${USAGE}`);
     return { action, apply: mode === '--apply', publicationId: values['--publication-id'], planFile: values['--plan-file'],
         registryFile: values['--registry-file'], projectionFile: values['--projection-file'],
+        ...(values['--geometry-manifest'] ? { geometryManifest: values['--geometry-manifest'],
+            geometryRegistry: values['--geometry-registry'] } : {}),
         visualDispositionFile: values['--visual-disposition'],
         ...(waiveVisuals ? { waiveVisuals: true } : {}),
         ...(supplement ? { supplement } : {}), paperIds: parsePaperIds(values['--paper-ids']),
@@ -102,6 +108,8 @@ function roots(Config) {
 }
 function buildPublicationInputOptions(options, Config) {
     return { planFile: options.planFile, registryFile: options.registryFile, projectionFile: options.projectionFile,
+        ...(options.geometryManifest ? { geometryManifest: options.geometryManifest,
+            geometryRegistry: options.geometryRegistry } : {}),
         visualDispositionFile: options.visualDispositionFile || null,
         ...(options.waiveVisuals ? { waiveVisuals: true } : {}),
         selectedPaperIds: options.paperIds || [],

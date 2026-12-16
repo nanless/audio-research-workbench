@@ -823,6 +823,8 @@ function readStagedMember({ plan, registryEntry, item, stagingRoot, executionRoo
     freshArxivSourceRoot = null, publicationMetadataRoot = null, readPublicationMetadata = null,
     currentRendererImplementationSha256, pdfLayoutCache = null }, replayBinding) {
     const entry = exactRegistryEntry(registryEntry, item);
+    require('./historical-review-obligation').requireCurrent(executionRoot, item.runId, item.paperId,
+        entry.analysis?.analysisFileSha256);
     if (entry.status !== 'staged') fail(`${item.paperId} is not staged; aggregate requires complete cohort staging`);
     if (!validSha(currentRendererImplementationSha256)
         || entry.staging?.pageStaging?.rendererImplementationSha256 !== currentRendererImplementationSha256) {
@@ -879,10 +881,15 @@ function readStagedMember({ plan, registryEntry, item, stagingRoot, executionRoo
     if (stableHash(directPages.receipt(pageManifest)) !== stableHash(entry.staging.pageStaging)) {
         fail(`${item.paperId} direct page staging receipt drifted from execution registry`);
     }
+    const sourceText = runnerApi.replayHistoricalReaderPdfSourceForStaging({ plan, item,
+        sourceDescriptor: source, executionRoot, freshArxivSourceRoot, pdfLayoutCache }).sourceDetails.text;
+    const title = directPages.publicationTitle(item, canonical.analysis, publicationSource, sourceText, publicationMetadataRoot);
+    if (title !== canonical.analysis.title) {
+        if (pageManifest.pages.some(page => page.paper?.title !== title)) fail(`${item.paperId} published title differs from staging`);
+        canonical.title = title;
+    }
     return { item, source, artifact, stageFileSha256: loaded.fileSha256, stagingBindingSha256: stage.stagingBindingSha256,
-        pageStaging: pageManifest, canonical,
-        sourceText: runnerApi.replayHistoricalReaderPdfSourceForStaging({ plan, item,
-            sourceDescriptor: source, executionRoot, freshArxivSourceRoot, pdfLayoutCache }).sourceDetails.text };
+        pageStaging: pageManifest, canonical, sourceText };
 }
 // 两份计划只在同一天的汇总和发布阶段相遇，各自的注册表和执行身份始终独立。
 const supplementFiles = {

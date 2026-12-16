@@ -119,6 +119,20 @@ npm run history:publication -- status --publication-id UUID
 
 旧发布计划和完整生成包已经引用的日汇总应保留原路径。纯 arXiv 计划换用新登记表后，程序会重读旧发布计划、生成清单、包内文件和原汇总，核对日期、成员、来源与每份文件的摘要。只有全部一致，才会把旧代汇总从当前候选中排除。旧代只能用于追溯。当前汇总仍须按本轮原件独立重建并逐字核对，同一日期候选的摘要不一致时停止。状态查询也不把旧代或未补齐的日期计入完成数。
 
+### 用原论文 PDF 完整页修复裁切残缺
+
+原批次全部审查结束后，先用 `history:review:recover` 核对失败全集。只把能定位到原始图片的裁切错误登记为 `geometry`。在新批次的 `history:publication` 命令中，给 `plan` 和 `generate` 同时追加下面两个参数。两步均先预览，再执行。
+
+```bash
+--geometry-manifest "$MANIFEST" --geometry-registry "$ORIGINAL_REGISTRY"
+```
+
+`MANIFEST` 指向 `history:review:recover -- prepare` 保存的完整恢复清单，`ORIGINAL_REGISTRY` 指向原批次审查时的登记表快照。两者都用绝对路径。常规的 `--registry-file` 仍指向这次发布使用的登记表。
+
+仅支持单计划历史 arXiv 论文。只处理该论文唯一的阻断问题为图片裁切的情形。临时故障先走原审查重试。另有正文或其它问题时，清单中保留待处理项，先修订并复核新稿。发布器核对原稿、封存 PDF、原始失败记录和新旧暂存证明。模型拒稿还须匹配图审位置与真实请求开始和终态。原裁切图须能从同一 PDF 重现，并验证边缘缺陷或裁切线确实穿过印刷图注。内联 SVG 须能重现布局或依赖故障。证据不足时停止派生。
+
+生成结果会给完整原页标注 PDF 页码和印刷图号，保留原 Reader、受审稿与原图。变更页仍须通过正常 Hugo、文本与图片审查。执行 `review` 与 `publish` 时，发布器按新计划重新核验来源和派生结果，无须再传这两个参数。
+
 ## 审查内容和续跑
 
 页面正文、图片、模型路由及展示规则复用日更的 `publish-to-blog.py`、`publish_common.py` 及拆出的 `publish_llm_client.py`、`blog_core_summary_verifier.py`；不可变文件读写、Git 基线和远端读取统一由 `publication-file-primitives.js` 执行。历史适配保留冻结 URL、论文与页面集合、来源及计划 SHA，因而使用与日更不同的外层凭证，不能把这份凭证冒充日更批次。
@@ -146,6 +160,59 @@ npm run history:publication -- status --publication-id UUID
 核查新稿时，可在分块检查点和页面结果的 `reviewEvidence` 中查找输入、结果摘要和请求事件。重试可能有多个事件。旧通过记录没有这些明细时保留原状，不能据当前批次协议推断当时重审过。新文本块的输入摘要包括标题、分块位置和随块提供的上下文。图片审查通过时还须记录可读性和图中事实。若证据不足，回到生成或来源核验阶段处理。
 
 当前审查协议仍计入批次的审查指纹（`review fingerprint`），用于生成新凭证及推送前校验。通过页面缓存不代替当前批次凭证，来源、基线和远端检查也不能省略。
+
+### 已暂存的 arXiv 单篇如何处理审查退稿
+
+只有整批页面审查运行结束后，才能登记需要重写的原始错误。仅限当前工作区内按原计划暂存、尚未签发发布凭证的 arXiv 批次。先保留审查时使用的登记表快照。下面的 `PLAN` 是原重写计划，`REGISTRY` 是该快照，路径均须为绝对路径。把 `GEN` 设为本批封存来源的代次。
+
+```bash
+args=(--publication-id "$ID" --plan "$PLAN" --registry-file "$REGISTRY" --generation "$GEN")
+npm run --silent history:review:recover -- inspect "${args[@]}"
+npm run history:review:recover -- preview "${args[@]}" --routing "$ROUTING"
+npm run history:review:recover -- prepare "${args[@]}" --routing "$ROUTING"
+npm run history:review:recover -- apply "${args[@]}" --routing "$ROUTING" --manifest "$MANIFEST" --paper-id "$PAPER_ID"
+```
+
+1. `inspect` 只读核对原计划、来源、页面和审查单元。若 `missing` 大于零，先按原审查流程补齐 `missingUnits`。已通过的整页会复用，图片预检退稿无需另补模型响应。
+2. `ROUTING` 指向 JSON 文件，只有 `header` 与 `routes` 两个字段。原样保留检查返回的 `header`。对每条错误保留 `key` 并指定 `action`，组成 `routes` 数组中的一项。已核对原稿和 PDF 的数值问题可另带 `evidence` 定位字段。正文解读修订用 `reader`，须重算主分析和评分时用 `upstream`。暂时故障用 `retry-review`，汇总用 `aggregate`，呈现和图片边界问题分别用 `presentation`、`geometry`。后四类会保留在清单，须沿对应流程处理，不能视为通过。
+3. `preview` 只读重放全部拒稿和已登记的引文，返回预期清单摘要，不派发请求。核对无误后，`prepare` 保存完整清单。把返回的文件路径赋给 `MANIFEST`。逐篇填入带 `arxiv:` 前缀的 `PAPER_ID`，再执行会调用模型的 `apply`。它先在锁内保存父稿、计数和待核事实，再检查真实响应、费用和新稿签发资格。若中断，使用同一清单和论文编号恢复。已派发却缺终态时会阻断，需先核实原账和候选记录。
+4. 处理清单里全部正文和上游修订时，可用下列命令替代逐篇调用。并发数为 1 到 8。程序在同一把计划锁下处理各论文，逐篇更新登记表。单篇模型失败时保留其未结记录并继续其他论文。若出现鉴权、保存或核验故障，则停发新请求。用原清单恢复会核验已经采纳的稿件，缺少派发终态时不会重复购买。
+
+   ```bash
+   npm run history:review:recover -- batch "${args[@]}" --routing "$ROUTING" --manifest "$MANIFEST" --concurrency 3
+   ```
+
+5. 成功只代表单篇重新暂存。仍须按更新后的登记表重新生成汇总、规划发布、审查和验收。
+
+#### 作者报告值与显示精度不一致时如何附上证据
+
+仅向 `reader` 或 `upstream` 指定的原始错误附加 `evidence`。此字段只允许 `issueSha256`（原始错误完整对象摘要）、`targetSha256`（不含引文的原目标，包含其全部错误、旧签、原来源及次数）和 `fragments`。两个摘要按历史执行器的 `stableHash` 重算。单篇支持 1 至 8 个片段。每个片段只接受以下字段。
+
+| 字段 | 核验方法 |
+| --- | --- |
+| `page`、`start`、`end` | 原 PDF 从 1 起算的页码，以及当前项目引文提取器在该页原始文本中的 Unicode 码点区间，从 0 起算，左闭右开 |
+| `rawSha256` | 12 至 220 个码点的原始片段字节摘要，包含原换行 |
+| `node` | 已签稿的 `field`、从 1 起算的 `line` 和单行不带换行符的 `lineSha256`。Reader 只能定位到 `apiReaderArticle`，上游还可定位到 `analysis` |
+
+程序只从原四文件重新读取 PDF，并要求片段在原页准确位置唯一匹配。每段数值都必须与原稿对应行、被退回页面和原审意见有共同值。一个问题至少有两个不同的共同值，仅普通整数时至少有三个。引文只支持受限数值行和计量用语。核验通过才会用原句与固定核对要求替代这一项审查建议，要求保留作者原报和复算口径。其他原始问题、完整退稿记录及费用保留。不能提交手填解释、修正后的数值、外部链接或任意新指令。不能精确复现的引文会阻断准备和派发，不可把它标为已证实。
+
+### 新批如何沿用已通过单篇的原始审查记录
+
+旧批的全部审查单元都已结算、完整拒稿清单已经登记后，按正常入口生成新批。若原审查协议未变，直接运行正式审查，按共享缓存规则复用。若仅审查实现摘要改变，模型、路由、提示、分块、预算和格式均与原协议一致，可在新批第一次正式审查前核对原件。
+
+下例的 `NEW_ID` 和 `NEW_SHA` 是新批的发布 ID 与生成清单中的 `generationSha256`。`MANIFEST` 是原批 `history:review:recover -- prepare` 保存的完整清单，`PLAN` 和 `REGISTRY` 仍指原计划和审查时的登记表快照。三条文件路径均用绝对路径。
+
+```bash
+reuse_args=(--publication-id "$NEW_ID" --generation-sha256 "$NEW_SHA"
+  --manifest-file "$MANIFEST" --plan-file "$PLAN" --registry-file "$REGISTRY")
+npm run history:review:reuse -- --dry-run "${reuse_args[@]}"
+npm run history:review:reuse -- --apply "${reuse_args[@]}"
+npm run history:publication -- review --apply --publication-id "$NEW_ID"
+```
+
+工具先核对两批范围和来源，逐篇比对正文、题名、图注上下文及附件，再重放原始文字分块和图像决定，核实对应请求的开始与终态。只有从未拒稿且证据完整的同一篇文章才可复制。汇总、改稿、图片变化及缺少原件的页面留给正式审查。原记录损坏、批次未结算或目标已开始审查时停止，不覆盖任何旧结果。
+
+写入时持有博客锁，先调用正式入口执行新包的静态检查和 Hugo 构建。通过后原样复制符合条件的整页检查点，同时保存 `semantic-review-checkpoints/.review-reuse` 清单和目录外的 `review-reuse.json` 见证。原协议、原费用事件与共享缓存均保持不变。重启时仅接受完全相同的清单和原始字节。正式审查和发布前重新核对原件与清单，旧凭证、目标批次或当前实现有变化时停止。返回的 `verifiedPages` 只表示已核实的单篇数，仍须取得当前批次的审查凭证，再完成发布及网页验收。
 
 ## 写入、推送和中断恢复
 

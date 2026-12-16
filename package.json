@@ -83,6 +83,8 @@
     "history:plan": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-rewrite-plan.js",
     "history:sources": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-rewrite-scheduler.js",
     "history:metadata": "node scripts/workspace-role.js exec history -- node scripts/historical-arxiv-publication-metadata.js",
+    "history:review:recover": "node scripts/workspace-role.js exec history -- node scripts/historical-review-recover.js",
+    "history:review:reuse": "node scripts/workspace-role.js exec history -- node scripts/historical-review-reuse.js",
     "history:run": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-rewrite-run.js",
     "history:aggregate": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-aggregate.js",
     "history:publication": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-publication.js",

@@ -309,3 +309,50 @@ test('历史数学呈现仅转换有明确边界的嵌套括号、单位和行�
         '[示例](https://example.com/1\\/2)', '~~~\n\\(†\\)\n~~~', '\x60\\(†\\)\x60'
     ]) assert.equal(api.presentHistoricalMarkdown(untouched), untouched);
 });
+
+test('历史题名只移除官方 Atom 题名之后的完整 Thanks 脚注，签名原稿保持不变', t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'bound-title-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const id = '2611.12345', paperId = 'arxiv:' + id;
+    const item = { paperId, route: { kind: 'arxiv-fresh-fetch', arxivId: id } };
+    const dir = path.join(root, id, 'generation-000001');
+    fs.mkdirSync(dir, { recursive: true });
+    const title = 'Thanks: A Study of Acknowledgments';
+    const metadata = { arxivId: id, title };
+    const bytes = JSON.stringify(metadata);
+    const recordSha256 = api.stableHash(metadata);
+    const manifest = JSON.stringify({ generation: 1, paperId,
+        metadata: { recordSha256, responseSha256: sha(bytes) } });
+    fs.writeFileSync(path.join(dir, 'metadata.json'), bytes);
+    fs.writeFileSync(path.join(dir, 'metadata-manifest.json'), manifest);
+    const proof = { paperId, generation: 1, metadataRecordSha256: recordSha256,
+        manifestSha256: sha(manifest) };
+    const run = (raw, source = raw, overrides = {}) => {
+        const original = Object.freeze({ title: raw });
+        const result = api.publicationTitle(item, original, {
+            metadataSidecar: { ...proof, sourceTextSha256: sha(source), ...overrides }
+        }, source, root);
+        assert.equal(original.title, raw);
+        return result;
+    };
+    const annotated = title + 'Thanks: Funding note';
+    assert.equal(run(annotated), title);
+    assert.equal(run(title + ' Thanks: Author note'), title);
+    assert.equal(run(annotated, annotated.replace('Study of', 'Study\nof')), title);
+    for (const raw of [title, title + 'Thanks:', title + 'Thanks:   ', title + ' Thanks to all',
+        title + ' Additional wordsThanks: A', 'Other TitleThanks: A']) {
+        assert.equal(run(raw), raw);
+    }
+    assert.equal(run(annotated, 'A' + annotated), annotated);
+    assert.equal(run(annotated, annotated + '\n' + annotated), annotated);
+    assert.equal(run(annotated, 'Notes '.repeat(100) + annotated), annotated);
+    assert.equal(run(annotated, 'No title'), annotated);
+    assert.throws(() => run(annotated, annotated, { paperId: 'arxiv:2611.12346' }), /来源代次/);
+    assert.throws(() => run(annotated, annotated, { sourceTextSha256: sha('other') }), /来源代次/);
+    assert.throws(() => run(annotated, annotated, { manifestSha256: sha('other') }), /来源证明/);
+    assert.throws(() => run(annotated, annotated, { metadataRecordSha256: sha('other') }), /来源证明/);
+    fs.appendFileSync(path.join(dir, 'metadata.json'), ' ');
+    assert.throws(() => run(annotated), /来源证明/);
+    assert.equal(api.publicationTitle({ route: { kind: 'conference-local-pdf' } },
+        { title: annotated }, null, null, null), annotated);
+});

@@ -1250,12 +1250,19 @@ function recordsAgainstBaseline({ authority, blogRepo, head, gitBlob, dependenci
             operation: baselineSha256 === null ? 'create' : baselineSha256 === artifact.sha256 ? 'unchanged' : 'replace' });
     }
     const source = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
-    verifyReplacedAttachments({ records, gitBlob, blogRepo, head, readSource: r => source(r, authority.roots) });
+    const sourceForPlan = record => authority.geometryBytes?.get(record.path) || source(record, authority.roots);
+    verifyReplacedAttachments({ records, gitBlob, blogRepo, head, readSource: sourceForPlan });
     return records;
+}
+function publicationAuthority(options, publicationId, dependencies) {
+    const raw = (dependencies.loadAuthority || loadDirectAuthority)(options);
+    if (!options?.geometryManifest && !options?.geometryRegistry) return raw;
+    return require('./historical-geometry-view').attach(raw, options, publicationId,
+        (item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
 }
 function buildPlan({ publicationId, authorityOptions, blogRepo, remoteName = 'origin', createdAt = new Date().toISOString() } = {}, dependencies = {}) {
     if (!UUID_RE.test(String(publicationId || '')) || !iso(createdAt)) fail('发布 ID 或创建时间无效');
-    const authority = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
+    const authority = publicationAuthority(authorityOptions, publicationId, dependencies);
     if (!authority?.proof || !Array.isArray(authority.artifacts) || !authority.artifacts.length) fail('直接发布所需的来源证明或文件集合不完整');
     const opening = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '开始规划时的博客状态');
     const gitBlob = createBaselineBlobReader(
@@ -1529,8 +1536,10 @@ function replan({ outputRoot, publicationId, newPublicationId = null, blogRepo,
         }
     }
     const source = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
+    const projected = oldPlan.authorityProof?.geometryView
+        ? require('./historical-geometry-view').rebuild(oldPlan).bytes : null;
     verifyReplacedAttachments({ records: oldPlan.files, gitBlob, blogRepo, head: newHead,
-        readSource: r => source(r, oldPlan.roots) });
+        readSource: r => projected?.get(r.path) || source(r, oldPlan.roots) });
     for (const retained of oldPlan.retainedPages) {
         const blob = gitBlob(retained.path);
         const currentBaseSha = blob === null ? null : sha256(blob);
@@ -1645,7 +1654,7 @@ function replan({ outputRoot, publicationId, newPublicationId = null, blogRepo,
     };
 }
 function assertAuthorityCurrent(loadedPlan, authorityOptions, blogRepo, dependencies = {}) {
-    const current = (dependencies.loadAuthority || loadDirectAuthority)(authorityOptions);
+    const current = publicationAuthority(authorityOptions, loadedPlan.plan.publicationId, dependencies);
     const plan = loadedPlan.plan;
     if (stableHash(current.proof) !== stableHash(plan.authorityProof)) fail('各生成来源的证明与已保存的发布计划不同');
     const head = plan.blogBaseline.head;
@@ -1749,7 +1758,8 @@ function deriveGenerationReviewMetadata(record, bytes = null, reviewContext = nu
 function generate({ outputRoot, publicationId, authorityOptions, blogRepo, remoteName = 'origin', apply = false } = {}, dependencies = {}) {
     const loaded = loadPlan({ outputRoot, publicationId }); const authority = assertAuthorityCurrent(loaded, authorityOptions, blogRepo, dependencies);
     const state = validateBlogState((dependencies.blogState || defaultBlogState)(blogRepo, remoteName), '开始生成时的博客状态');
-    const sourceBytesReader = dependencies.sourceBytes || ((item, roots) => readRegular(artifactSourcePath(item, roots)).bytes);
+    const sourceBytesReader = (item, roots) => authority.geometryBytes?.get(item.path)
+        || (dependencies.sourceBytes || ((file, locations) => readRegular(artifactSourcePath(file, locations)).bytes))(item, roots);
     validatePublishedTagCatalogs(blogRepo, authority.artifacts,
         artifact => sourceBytesReader(artifact, authority.roots), dependencies);
     if (stableHash(state) !== loaded.plan.blogBaselineSha256) fail('博客状态与发布计划的基线不同');
@@ -1811,6 +1821,11 @@ function loadGeneration(loadedPlan, { forPublication = false } = {}) {
     const body = clone(value); delete body.generationSha256;
     const expectedFiles = loadedPlan.plan.files.map(({ path: filePath, operation, baselineSha256, sha256: fileSha }) =>
         ({ path: filePath, operation, baselineSha256, sha256: fileSha }));
+    if (forPublication && (loadedPlan.plan.authorityProof?.geometryView
+        || loadedPlan.plan.files.some(f => f.source?.kind === 'historical-pdf-publication-view' || f.source?.geometryTargetSha256))) {
+        require('./historical-geometry-view').recheck(loadedPlan.plan, name =>
+            readRegular(inside(root, path.posix.join('bundle', name), '历史原页复核')).bytes);
+    }
     const allowedManifestFileKeys = new Set(['path', 'operation', 'baselineSha256', 'sha256',
         'paperId', 'sourceFigureNote', 'paper', 'publicationFigureContexts']);
     const actualCoreFiles = Array.isArray(value.files)
@@ -1846,6 +1861,22 @@ function loadGeneration(loadedPlan, { forPublication = false } = {}) {
 }
 
 function checkCorrectionState(generation) {
+    require('../historical-review-reuse').verifyInstalled(generation, require('../config'));
+    const root = require('../config').FILES.historicalDirectRewriteExecutionDir;
+    const loaded = loadPlan({outputRoot:path.dirname(path.dirname(generation.root)),publicationId:generation.manifest.publicationId});
+    const guard = require('./historical-review-obligation');
+    for(const stage of loaded.plan.authorityProof.stages || []) {
+        const state=guard.marker(root,stage.runId)?.value;
+        if (!state) continue;
+        guard.requireCurrent(root,stage.runId,stage.paperId,state.acceptedFileSha256);
+        const artifact=loaded.plan.files.find(f=>f.source?.kind==='direct-page-staging'
+            && f.producers?.some(p=>p.runId===stage.runId&&p.paperId===stage.paperId));
+        if (!artifact) fail('历史拒稿父页面缺失');
+        const record=strictJsonFile(inside(loaded.plan.roots.stagingRoot,
+            path.posix.join(artifact.source.directory,'staging-input.json'),'历史拒稿来源'),'历史拒稿输入');
+        if (record.value.stagingBindingSha256!==stage.stagingBindingSha256
+            || record.value.analysisArtifact.analysisFileSha256!==state.acceptedFileSha256) fail('历史拒稿来源已失效');
+    }
     corrections.checkSourceRejections({
         directory: path.resolve(require('../config').FILES.conferencePublicationDir, 'page-review-failures'),
         files: generation.manifest.files, stableHash,
@@ -3386,6 +3417,7 @@ function status({ outputRoot, publicationId, liveRemote = true, blogRepo = null,
 }
 
 module.exports = {
+    verifiesReviewReuse: true,
     archivedDailyAggregates, PLAN_CONTRACT, GENERATION_CONTRACT, REVIEW_CONTRACT, ACTIVATION_INTENT_CONTRACT, ACTIVATION_CONTRACT,
     COMMIT_CONTRACT, PUBLICATION_CONTRACT, VISUAL_DISPOSITION_CONTRACT, STATUS_CONTRACT,
     CACHE_PROOFS_CONTRACT, BASELINE_REBASE_CONTRACT,

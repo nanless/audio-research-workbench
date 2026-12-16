@@ -2117,7 +2117,7 @@ function stageDirectExecution({ plan, registry, item, sourceDescriptor, sourceDe
         artifact, analysis, sourceText: sourceDetails?.text || null, directory,
         stagingInputSha256, stagingBindingSha256: body.stagingBindingSha256,
         expectedRendererImplementationSha256: rendererImplementationSha256,
-        dependencies: { ...dependencies, io: guardedIO,
+        dependencies: { ...dependencies, publicationMetadataRoot, io: guardedIO,
             writeExact: (filename, bytes) => persistenceOperation(() =>
                 (dependencies.writeExact || require('./paper-page-staging.js').writeExact)(filename, bytes)),
             createDirectory: operation => persistenceOperation(operation),
@@ -2218,6 +2218,10 @@ function replayDirectPageStaging({ plan, item, active, stagingRoot, executionRoo
                 || replayed.sourceSnapshotSha256 !== active.source.sourceSnapshotSha256
                 || replayed.sourceTextSha256 !== active.source.textSha256) {
                 fail(`${item.paperId} staged metadata sidecar drifted`);
+            }
+            const title = directPages.publicationTitle(item, analysis, manifest.publicationSource, sourceDetails?.text, publicationMetadataRoot);
+            if (title !== analysis.title && manifest.pages.some(page => page.paper?.title !== title)) {
+                fail(`${item.paperId} staged title no longer matches the sealed metadata`);
             }
         }
         return manifest;
@@ -2381,6 +2385,8 @@ async function runDirectRewriteLocked({ options, plan, registryFile, pauseFile,
         const analyze = dependencies.analyze || defaultAnalyze;
         const runOne = async item => {
             let active = getEntry(item.paperId);
+            require('./historical-review-obligation').requireCurrent(options.executionRoot, item.runId, item.paperId,
+                active.analysis?.analysisFileSha256);
             let executionDir = null; let descriptor = null; let attemptedAnalysis = null;
             let stagingFailureFallback = null;
             let rendererRestaging = false; let previousRendererImplementationSha256 = null;
