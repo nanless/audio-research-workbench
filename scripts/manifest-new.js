@@ -72,7 +72,8 @@ function currentReaderParserImplementationSha256(workflow = 'daily') {
     return require('./lib/reader-implementation-fingerprint').currentReaderParserImplementationSha256({ workflow });
 }
 
-function findCandidate(attemptsDir, paperId, planRunId = null, sourceSha256 = null) {
+function findCandidate(attemptsDir, paperId, planRunId = null, sourceSha256 = null,
+    explicitCandidateSha = null, failureRecord = null) {
     if (!/^[a-f0-9]{64}$/.test(sourceSha256 || '')) throw new Error('候选检查需要当前封存来源 sourceSha256');
     const candidates = fs.readdirSync(attemptsDir)
         .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
@@ -98,6 +99,35 @@ function findCandidate(attemptsDir, paperId, planRunId = null, sourceSha256 = nu
     }
     if (matches.length === 0 && nullDraftMatched) {
         throw new Error(`${paperId} 候选没有可准备修正的草稿 draft`);
+    }
+    if (explicitCandidateSha !== null && explicitCandidateSha !== undefined) {
+        if (typeof explicitCandidateSha !== 'string' || !/^[a-f0-9]{64}$/.test(explicitCandidateSha))
+            throw new Error('显式候选 --candidate-sha 须为 64 位小写十六进制候选标识');
+        if (!failureRecord || !String(failureRecord.latestAnalysisAttemptError || '').trim()
+            || !Number.isFinite(Date.parse(String(failureRecord.latestAnalysisAttemptAt || ''))))
+            throw new Error(`${paperId} 显式候选绑定缺少当前失败记录时间或错误`);
+        const selected = matches.find(item => path.basename(item.absolutePath, '.json') === explicitCandidateSha);
+        if (!selected) throw new Error(`${paperId} 显式候选不属于该篇当前来源运行候选：${explicitCandidateSha}`);
+        const payload = selected.envelope?.payload;
+        if (payload?.status !== 'failed' || !payload?.draft)
+            throw new Error(`${paperId} 显式候选不是带草稿的活动失败记录`);
+        const failureAt = Date.parse(String(failureRecord.latestAnalysisAttemptAt));
+        const latestError = String(failureRecord.latestAnalysisAttemptError || '');
+        const issues = Array.isArray(payload.issues) ? payload.issues : [];
+        const issueMatchesError = issues.some(issue => {
+            const message = String(issue?.message || '').trim();
+            return message && (latestError.includes(message) || message.includes(latestError));
+        });
+        if (!issueMatchesError)
+            throw new Error(`${paperId} 显式候选问题与该篇当前失败错误不一致`);
+        const statMtime = item => fs.statSync(item.absolutePath).mtimeMs;
+        const selectedMtime = statMtime(selected);
+        const newestMtime = Math.max(...matches.map(statMtime));
+        if (selectedMtime !== newestMtime || matches.filter(item => statMtime(item) === newestMtime).length !== 1)
+            throw new Error(`${paperId} 显式候选不是该篇最新失败候选`);
+        if (selectedMtime > failureAt + 2000 || failureAt - selectedMtime > 10 * 60 * 1000)
+            throw new Error(`${paperId} 显式候选时间与该篇当前失败记录不一致`);
+        return selected;
     }
     if (matches.length > 1) {
         const currentParserSha = currentReaderParserImplementationSha256();
@@ -142,7 +172,7 @@ function buildSpecPreview({ paper, draft, spec, found, sourceDescriptor }) {
 }
 
 function main(argv = process.argv.slice(2)) {
-    const options = { specFiles: [], feedbackFiles: [], write: false, json: false };
+    const options = { specFiles: [], feedbackFiles: [], candidateShas: new Map(), write: false, json: false };
     for (let index = 0; index < argv.length; index += 1) {
         const value = argv[index];
         if (value === '--spec' || value === '--fact-feedback-file') {
@@ -150,6 +180,14 @@ function main(argv = process.argv.slice(2)) {
             if (typeof filename !== 'string' || !filename.trim() || filename.startsWith('--'))
                 throw new Error(`${value} 需要非空文件路径参数`);
             options[value === '--spec' ? 'specFiles' : 'feedbackFiles'].push(path.resolve(filename));
+        } else if (value === '--candidate-sha') {
+            const binding = argv[++index];
+            if (typeof binding !== 'string' || binding.startsWith('--'))
+                throw new Error('--candidate-sha 需要 PAPER_ID=SHA 参数');
+            const match = /^(\d{4}\.\d{4,5})=([a-f0-9]{64})$/.exec(binding);
+            if (!match) throw new Error('--candidate-sha 须为 PAPER_ID=64位小写十六进制候选标识');
+            if (options.candidateShas.has(match[1])) throw new Error(`同一论文不能重复指定候选：${match[1]}`);
+            options.candidateShas.set(match[1], match[2]);
         }
         else if (value === '--write') options.write = true;
         else if (value === '--dry-run') options.write = false;
@@ -158,8 +196,9 @@ function main(argv = process.argv.slice(2)) {
         else throw new Error(`未知参数：${value}`);
     }
     if (options.help || !options.specFiles.length) {
-        console.log('用法: node scripts/manifest-new.js --spec SPEC.json [--spec SPEC2.json ...] [--fact-feedback-file FILE ...] [--dry-run|--write] [--json]');
+        console.log('用法: node scripts/manifest-new.js --spec SPEC.json [--spec SPEC2.json ...] [--fact-feedback-file FILE ...] [--candidate-sha PAPER_ID=SHA ...] [--dry-run|--write] [--json]');
         console.log('SPEC 可以是单个 {paperId,replacements}、其数组，或 {papers:[...]}；dry-run/write 均须覆盖当前完整失败集，仅准备材料，正式采用仍核来源、材料与正常Reader资格。');
+        console.log('多候选歧义时必须用 --candidate-sha PAPER_ID=SHA 显式绑定该篇最新失败候选；不按 mtime 自动挑选。');
         return options.help ? 0 : 2;
     }
     const specs = options.specFiles.flatMap(file => {
@@ -168,6 +207,10 @@ function main(argv = process.argv.slice(2)) {
     });
     if (!specs.length) throw new Error('SPEC 须至少包含一篇当前失败论文');
     specs.forEach(validateSpec);
+    const specPaperIds = new Set(specs.map(spec => spec.paperId));
+    for (const paperId of options.candidateShas.keys()) {
+        if (!specPaperIds.has(paperId)) throw new Error(`显式候选论文不在本次 SPEC 中：${paperId}`);
+    }
     const data = readJsonFileStrict(Config.FILES.deepAnalysisResult);
     const papers = Array.isArray(data) ? data : (data.papers || []);
     const plan = daily.requireDailyFreshSourceRecoveryPlan(data, { papers, label: 'manifest-new' });
@@ -179,7 +222,8 @@ function main(argv = process.argv.slice(2)) {
         const paper = papers.find(item => utils.normalizedId({ arxivId: item.arxivId || item.paper_id || item.paperId }) === utils.normalizedId({ arxivId: spec.paperId }));
         if (!paper) throw new Error(`当前批次找不到论文：${spec.paperId}`);
         const details = daily.readDailyFreshSource(plan, paper);
-        const found = findCandidate(plan.readerAttemptsDir, spec.paperId, plan.runId, details.freshSourceDescriptor.sourceSha256);
+        const found = findCandidate(plan.readerAttemptsDir, spec.paperId, plan.runId,
+            details.freshSourceDescriptor.sourceSha256, options.candidateShas.get(spec.paperId) || null, paper);
         if (!found) throw new Error(`找不到 ${spec.paperId} 的活动失败候选；未核当前身份或付费来源`);
         const preview = buildSpecPreview({ paper, draft: found.envelope.payload.draft, spec, found, sourceDescriptor: details.freshSourceDescriptor });
         preview.record.runId = plan.runId;

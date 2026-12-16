@@ -286,7 +286,7 @@ npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.
 
 清单必须覆盖当前完整失败集合，不能拆分清单、隐藏失败项或包含已成功论文。名额按原封存入选集篇数 `N` 计算为 `min(15, max(10, floor(N / 10)))`：`N<110` 时固定 10 篇，`N≥110` 才随批次增大，绝不超过 15 篇。用户明确授权的批次可用 `PD_DAILY_CORRECTION_LIMIT`（1–15）把名额抬高，该变量只允许抬高、不能降低默认值，超出范围直接报错。
 
-`npm run manifest:new` 可准备新清单。新清单和成员分别使用 `daily-reader-operator-correction-batch` 与 `reader-human-source-edit`，各自带结构指纹。程序核对历史清单和成员时仍读取其实际原字节和 SHA。只有通过正常修正和冷核的结果才具有相应的 Reader 资格。
+`npm run manifest:new` 可准备新清单。新清单和成员分别使用 `daily-reader-operator-correction-batch` 与 `reader-human-source-edit`，各自带结构指纹。程序核对历史清单和成员时仍读取其实际原字节和 SHA。只有通过正常修正和冷核的结果才具有相应的 Reader 资格。存在多个同篇活动失败候选时，必须用可重复的 `--candidate-sha PAPER_ID=SHA` 显式绑定该篇最新失败候选；程序仍核候选身份、来源、当前失败时间/错误和完整失败集，不按时间自动挑选。
 
 超过 10 篇时，程序重读原封存运行清单，并要求传入论文集合与其完整、唯一地对应；`N` 不能取失败子集、命令行选择集或扩充列表。例如原批次 146 篇最多允许 14 篇收尾，109 篇仍最多 10 篇。
 
