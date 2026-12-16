@@ -167,7 +167,7 @@ npm run history:publication -- status --publication-id UUID
 
 ```bash
 args=(--publication-id "$ID" --plan "$PLAN" --registry-file "$REGISTRY" --generation "$GEN")
-npm run --silent history:review:recover -- inspect "${args[@]}"
+npm run history:review:recover --silent -- inspect "${args[@]}"
 npm run history:review:recover -- preview "${args[@]}" --routing "$ROUTING"
 npm run history:review:recover -- prepare "${args[@]}" --routing "$ROUTING"
 npm run history:review:recover -- apply "${args[@]}" --routing "$ROUTING" --manifest "$MANIFEST" --paper-id "$PAPER_ID"
