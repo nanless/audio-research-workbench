@@ -521,7 +521,13 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
             if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('原纠错说明恢复须持有当前论文锁');
             // 只保存与真实旧阶段证明完全相同的原包，不把它当作新增Reader授权。
             facts.withFactReview(bound, () => undefined);
-            explicitFeedback = null;
+            // 只有能用保存档案完整重建同一证明时才改走 saved 路径；历史全阶段记录或
+            // 多份旧证明导致无法重建时，保留这份已核对为旧阶段证明原包的显式反馈继续运行。
+            let recoverable = null;
+            try { recoverable = readSavedFeedback(paper, plan); } catch (_) { recoverable = null; }
+            if (recoverable && daily.stableHash(recoverable.feedback) === daily.stableHash(bound.feedback)) {
+                explicitFeedback = null;
+            }
         }
     }
     const original = explicitFeedback ? null : readSavedFeedback(paper, plan);
