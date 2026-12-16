@@ -469,7 +469,7 @@ function loadReaderRecoveryRevisionInternal(directory, identity, options, assert
         const strip = value => Object.fromEntries(Object.entries(value).filter(([key])=>!allowed.includes(key)));
         const changedFields = allowed.filter(field=>!isDeepStrictEqual(old.identity[field],identity[field]));
         if (!isDeepStrictEqual(strip(old.identity),strip(identity)) || !changedFields.length
-            || old.identity.model?.model !== 'muse-spark-1.3-contributor'
+            || !['muse-spark-1.3-contributor', 'muse-ember-1.1'].includes(old.identity.model?.model)
             || request.basename.slice(0,64) !== hashDraft(old.identity)
             || !old.payload.draft || typeof old.payload.rawDraft !== 'string') {
             throw new Error('已归档读者稿的原身份或完整草稿无效');

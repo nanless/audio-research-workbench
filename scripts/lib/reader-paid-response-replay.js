@@ -138,7 +138,7 @@ function replayPaidReaderResponse(directory, old, identity, options) {
         || (payload.transportFailures || 0) !== 0 || payload.explicitReaderRetryRound
         || payload.implementationRepairAllowanceProof || payload.readerRecoveryRevisions?.length
         || !require('./reader-content-mode').is(oldIdentity, 'signed-revision')
-        || oldIdentity.model?.model !== 'muse-spark-1.3-contributor') fail('原候选身份、次数或恢复范围不符');
+        || !['muse-spark-1.3-contributor', 'muse-ember-1.1'].includes(oldIdentity.model?.model)) fail('原候选身份、次数或恢复范围不符');
     const implementationFields = ['parserImplementationSha256', 'editorialImplementationSha256',
         'mechanicalContractSha256', 'repairImplementationSha256', 'sourceDiagnosticsImplementationSha256',
         'draftOrderImplementationSha256', 'tableCompilerSha256'];

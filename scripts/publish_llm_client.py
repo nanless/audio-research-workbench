@@ -114,7 +114,7 @@ def detect_publish_api_type(endpoint, model):
     # deepseek-v4.1-flash 与 muse-spark 一样按 Responses 调用。
     if 'deepseek.com' in ep:
         return 'openai'
-    if (ep.endswith('/responses') or m.startswith('muse-spark-')
+    if (ep.endswith('/responses') or m.startswith('muse-')
             or m.startswith('deepseek-v4.1-flash')):
         return 'openai_responses'
     is_token_plan = 'token-plan' in ep or 'coding' in ep
@@ -354,16 +354,18 @@ def parse_publish_response_text(api_type, data):
 
 
 def _publish_llm_requires_proxy(endpoint, model):
-    return str(model or '').lower().startswith('muse-spark-')
+    return str(model or '').lower().startswith('muse-')
 
 
 _PUBLISH_OPENCODE_SESSION_ID = None
 
 
 # 推理强度档位随模型不同（网关 /v1/models 的 capabilities.reasoning.effort 是权威名单）：
-# muse-spark 系列是 minimal/low/medium/high/xhigh，deepseek-v4.1-flash 是 low/high/max。
-# 网关对不认识的档位不报错而是静默降级，所以按模型各自的白名单规范化，写错的值不发送。
+# muse-ember 系列是 minimal/low/medium/high/xhigh/max，muse-spark 系列到 xhigh，
+# deepseek-v4.1-flash 是 low/high/max。网关对不认识的档位不报错而是静默降级，
+# 所以按模型各自的白名单规范化，写错的值不发送。
 REASONING_EFFORTS_BY_MODEL = {
+    'muse-ember': ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
     'muse-spark': ('minimal', 'low', 'medium', 'high', 'xhigh'),
     'deepseek': ('low', 'high', 'max'),
 }

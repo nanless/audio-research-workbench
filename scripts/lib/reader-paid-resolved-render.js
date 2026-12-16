@@ -69,8 +69,8 @@ function validatePaidResolvedInput(paper, source, checked, expectedPaperSha) {
         || stage.sourceBindingsSourceTextSha256 !== identity.sourceSha256
         || stage.structuredArtifactsSha256 !== source.structuredArtifacts?.payloadSha256) fail('论文及封存来源绑定不一致');
     const model = identity.model;
-    if (model?.model !== 'muse-spark-1.3-contributor' || model.protocol !== 'openai_responses'
-        || model.endpoint !== 'https://opencode.ai/zen/go/v1') fail('不是本入口支持的原 Muse 1.3 Responses 请求');
+    if (!['muse-spark-1.3-contributor', 'muse-ember-1.1'].includes(model?.model) || model.protocol !== 'openai_responses'
+        || model.endpoint !== 'https://opencode.ai/zen/go/v1') fail('不是本入口支持的 Muse Responses 请求');
     if (identity.promptSha256 !== 'b4f0b864fd338cc3a58a2e061ec952947a6faa4a09971167d6daa7add9ebbd9f'
         || identity.repairPromptSha256 !== 'd3fa5851973b36e0944a9abf13f719aa34b1782f784ee086e6e637deea8979c2'
         || stage.promptTextContract !== 'analysis-prompt-text-v7'
@@ -304,7 +304,7 @@ function validateCurrentSignedPaidResolvedInput(paper, source, checked, options)
     if (!seed || Object.entries(seed.metadata).some(([key, value]) => !isDeepStrictEqual(stage[key], value)))
         fail('当前原阶段不能重放原完整签名父稿 seed');
     const model = identity.model;
-    if (model?.model !== 'muse-spark-1.3-contributor' || model.protocol !== 'openai_responses'
+    if (!['muse-spark-1.3-contributor', 'muse-ember-1.1'].includes(model?.model) || model.protocol !== 'openai_responses'
         || model.endpoint !== 'https://opencode.ai/zen/go/v1') fail('不是当前入口支持的原模型路线');
     for (const [key, value] of Object.entries({ model: model.model, protocol: model.protocol,
         temperature: model.temperature, maxTokens: model.maxTokens, maxResponseBytes: model.maxResponseBytes,

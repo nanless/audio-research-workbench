@@ -261,7 +261,7 @@ const ISOLATED_TEST_PRESERVED_KEYS = Object.freeze([
 const ISOLATED_TEST_FALLBACK_PLACEHOLDERS = Object.freeze({
     PAPER_ANALYZER_ENDPOINT: 'https://example.invalid/v1',
     PAPER_ANALYZER_API_KEY: 'test-placeholder-not-a-secret',
-    PAPER_ANALYZER_MODEL: 'muse-spark-1.3-contributor'
+    PAPER_ANALYZER_MODEL: 'muse-ember-1.1'
 });
 
 function parseEnvFile(envFile) {
