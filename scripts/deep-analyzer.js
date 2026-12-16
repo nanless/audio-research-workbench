@@ -8757,8 +8757,12 @@ function restoreCompletedCoreInput(paper, plan, feedback, expected) {
     if (crypto.createHash('sha256').update(bytes).digest('hex') !== expected.originalFileSha256) fail();
     const original = JSON.parse(bytes);
     const message = '事实反馈绑定检查未通过：独立核心纠错范围不能调用主分析或其他主文重写模型';
+    // 原失败后再跑一次核心恢复入口会先把最新错误改成「核心纠错须保留已完成主分析」，
+    // 但 primaryAnalysis.error 仍保留最初的损伤原因。恢复只认最初的现场（primary 错误）
+    // 与上述两类后续尝试文案，不接受其他失败或正常完成记录。
+    const followupMessage = '事实反馈绑定检查未通过：核心纠错须保留已完成主分析';
     if (paper.latestAnalysisAttemptErrorCode !== 'DAILY_FACT_REVIEW_INTEGRITY'
-        || paper.latestAnalysisAttemptError !== message
+        || ![message, followupMessage].includes(paper.latestAnalysisAttemptError)
         || paper.analysisManifest?.stages?.primaryAnalysis?.status !== 'transient_failure'
         || paper.analysisManifest.stages.primaryAnalysis.error !== message
         || !daily.isPaperBoundToPlan(original, plan) || !daily.isPaperBoundToPlan(paper, plan)) fail();
@@ -14286,10 +14290,25 @@ async function repairCoreSummarySection(
             existingSummary: candidateSummary,
             textForAnalysis: evidenceContext
         };
+        const factReviewScope = require('./lib/daily-fact-review').current(getPaperArxivId(paper));
+        const rejectedCoreClaims = factReviewScope ? [...new Set([
+            ...(factReviewScope.coreOnly
+                ? (factReviewScope.coreBound?.feedback?.rejectedCoreClaims || [])
+                : (factReviewScope.feedback?.rejectedCoreClaims || [])),
+            ...(factReviewScope.coreOnly
+                ? [...(factReviewScope.feedback?.rejectedPrimaryClaims || []),
+                    ...(factReviewScope.feedback?.rejectedCoreClaims || [])]
+                : []),
+        ])].filter(claim => typeof claim === 'string' && claim.trim()) : [];
+        const rejectedCoreClaimInstruction = rejectedCoreClaims.length
+            ? `\n\n【受拒原句】下列原句已由当前来源绑定的事实反馈判为不得保留的陈述；输出中不得逐字出现这些原句，必须改写或删除（数字可保留，但句式与措辞必须改变）：\n`
+                + rejectedCoreClaims.map((claim, index) => `${index + 1}. ${claim}`).join('\n')
+            : '';
         const prompt = (!originalCorePromptBinding && !useExecutiveSummary
             ? loadRegisteredPrompt(coreRepairPromptPath, promptVars,
                 { originalFileSha256: LEGACY_CORE_SUMMARY_REPAIR_PROMPT_SHA256 })
             : loadPrompt(coreRepairPromptPath, promptVars)) + selfCheckChecklist
+            + rejectedCoreClaimInstruction
             + require('./lib/conference-analysis-context.js')
                 .formatReviewReanalysisPromptWarning(paper, { includeStructuredTables: true });
         const diagnosticApi = require('./lib/reader-request-diagnostics');
