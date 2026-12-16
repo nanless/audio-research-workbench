@@ -139,7 +139,7 @@ function fixture(t,count=1) {
     stub(directContext,'withDirectRewriteAnalysisSource',(_d,fn)=>fn());
     stub(directContext,'getDirectRewriteSource',()=>sourceDetails);
     stub(engine,'withPaperAnalysisLock',async(p,fn)=>{assert.ok(work.queue.some(q=>q.route.arxivId===p.arxivId));return fn();});
-    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null,badCandidateTrace:null,missingUsageStart:false,badFigure:null,badStorage:false};
+    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null,badCandidateTrace:null,missingUsageStart:false,badFigure:null,badStorage:false,badPageRender:null,badReady:null};
     const marker=()=>guard.marker(files.historicalDirectRewriteExecutionDir,runId)?.value;
     stub(runner,'defaultAnalyze',async({item,executionDirectory})=>{
         control.sent++;
@@ -182,6 +182,8 @@ function fixture(t,count=1) {
     });
     stub(runner,'stageDirectExecution',({analysis})=>{
         if(analysis.arxivId===control.badFigure) throw new Error('PDF 论文图处理失败：未能从封存 PDF 渲染论文图裁切像素');
+        if(analysis.arxivId===control.badPageRender) throw new Error('Command failed: bash scripts/python-runtime.sh scripts/historical-page-render.py --input-file /tmp/packet.json\n固定本地出版重放未完整完成；退出码、超时及输出摘要已保留。');
+        if(analysis.arxivId===control.badReady) throw new Error(`${analysis.directPaperId||'arxiv:'+analysis.arxivId} API Reader/provenance is incomplete; refusing staging`);
         if(control.badStorage) throw new Error('写入磁盘失败：模拟保存故障');
         const directory=path.join(files.historicalDirectRewriteStagingDir,'child',analysis.arxivId);
         save(path.join(directory,'pages',request.files.find(f=>f.paperId===analysis.directPaperId).path),'amended');
@@ -328,6 +330,30 @@ test('单篇模型失败保留未结义务，继续其他论文',async t=>{
     assert.deepEqual(load(f.file).entries.map(e=>e.attempts),[4,5,5]);
     assert.equal(f.marker().status,'pending');
 });
+test('单篇页面渲染命令失败保留未结义务，继续其他论文',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.badPageRender='2601.12345';
+    const report=await batch(2);
+    assert.equal(report.status,'blocked');
+    assert.equal(report.finished,3);
+    assert.equal(report.failed,1);
+    assert.equal(f.control.sent,3);
+    assert.equal(f.marker().status,'pending');
+});
+
+test('单篇分析完整性校验拒绝保留未结义务，继续其他论文',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.badReady='2601.12345';
+    const report=await batch(2);
+    assert.equal(report.status,'blocked');
+    assert.equal(report.finished,3);
+    assert.equal(report.failed,1);
+    assert.equal(f.control.sent,3);
+    assert.equal(f.marker().status,'pending');
+});
+
 test('单篇论文图处理失败保留未结义务，继续其他论文',async t=>{
     const f=fixture(t,3);
     const {batch}=await f.prepare();

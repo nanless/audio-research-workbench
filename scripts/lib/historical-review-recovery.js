@@ -213,13 +213,19 @@ function candidateTraceCheck(operation) {
         throw error;
     }
 }
-// 单篇论文图无法从封存 PDF 渲染裁切像素属于内容处理失败；公共保存、
-// 来源/费用核验等其它暂存错误不因此降级，仍按运行级故障停止。
-const FIGURE_PROCESSING_FAILURE = /^PDF 论文图处理失败：/;
-function figureProcessingCheck(operation) {
+// 单篇论文暂存时的内容/资产失败（PDF 图处理、本地页面渲染命令失败或
+// 单篇分析完整性校验拒绝）属于论文级失败，保留该篇 pending/latestFailure
+// 并继续其余；公共保存/IO、来源/费用/鉴权核验等其它错误仍按运行级停止。
+const PAPER_STAGING_FAILURE = [
+    /^PDF 论文图处理失败：/,
+    /^Command failed:[\s\S]*historical-page-render\.py[\s\S]*固定本地出版重放未完整完成/,
+    /^arxiv:\d{4}\.\d{4,5} (?:analysis is not bound to the direct execution identity|analysis is incomplete or failed; refusing staging|API Reader\/provenance is incomplete; refusing staging|analysis provenance is not sealed to this direct source|Unicode 复用检查的原文与封存来源不符|旧模型输入缺少 Unicode 清洗证明，须核验来源并重新分析后再暂存|作者来源未由封存全文重放核验，请刷新作者或 Reader 后再暂存)$/
+];
+function stagingContentCheck(operation) {
     try { return operation(); }
     catch (error) {
-        if (error && typeof error === 'object' && !error.scope && FIGURE_PROCESSING_FAILURE.test(String(error.message || ''))) {
+        if (error && typeof error === 'object' && !error.scope
+            && PAPER_STAGING_FAILURE.some(pattern => pattern.test(String(error.message || '')))) {
             error.scope = 'paper';
         }
         throw error;
@@ -519,7 +525,7 @@ async function execute(view, target, manifest, options, files, operation) {
         const expectedEntry={...parent,analysis:expectedAnalysis,attempts:parent.attempts+1,updatedAt:entry.updatedAt,
             ...(parent.analysisRecovery ? {analysisRecovery:expectedAnalysis.recovery} : {}),staging:entry.staging};
         expect(equal(expectedEntry,entry) && equal(recovered.record,next.value), '子稿登记字段异常');
-        const newStage=figureProcessingCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
+        const newStage=stagingContentCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
             sourceDescriptor:parent.source,analysis:next.value,...evidence,stagingRoot:files.historicalDirectRewriteStagingDir,
             freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir}));
         expect(equal(newStage,entry.staging) && newStage.analysisArtifact.analysisFileSha256===next.fileSha256,
@@ -530,11 +536,11 @@ async function execute(view, target, manifest, options, files, operation) {
         replaceCAS(runFile,parent.analysis.analysisFileSha256,next.bytes);
         replaceCAS(recoveryFile,parent.analysis.recovery.fileSha256,recovery.bytes);
         // 仍持有两把锁及未结标记。任一步失败都不得对外报告成功或开始新请求。
-        const verified = await runner.replayCompletedAnalysisForStaging({plan:view.work,item,active:entry,
+        const verified = await stagingContentCheck(() => runner.replayCompletedAnalysisForStaging({plan:view.work,item,active:entry,
             generation:options.generation,executionRoot:root,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
-            readFreshArxivSource:fresh.readFreshArxivRewriteSource});
+            readFreshArxivSource:fresh.readFreshArxivRewriteSource}));
         contentCheck(() => validateChild(reviewParent.value, verified.analysis,target));
-        const staged = figureProcessingCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
+        const staged = stagingContentCheck(() => runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
             ...verified,stagingRoot:files.historicalDirectRewriteStagingDir,
             freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir}));
         expect(equal(staged,entry.staging),'子稿暂存结果不可重放');
@@ -610,7 +616,7 @@ async function execute(view, target, manifest, options, files, operation) {
         const stageInput={plan:view.work,registry:before.registry,item,...originalInput.completed,analysis:next,
             stagingRoot:files.historicalDirectRewriteStagingDir,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
             publicationMetadataRoot:files.historicalArxivPublicationMetadataDir};
-        const staging=figureProcessingCheck(() => runner.stageDirectExecution(stageInput));
+        const staging=stagingContentCheck(() => runner.stageDirectExecution(stageInput));
         contentCheck(() => changedPages(target,staging));
         const analysisFileSha256=writeExact(path.join(transaction,'analysis.json'),bytes(canonical(next)));
         const at=stamp();
