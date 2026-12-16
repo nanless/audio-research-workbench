@@ -538,7 +538,7 @@ function detectApiType(endpoint, model) {
 
     // OpenCode Go 上这两个模型的 Responses 面可用（推理强度与图片都按 Responses 形态工作），
     // 发布链与分析链统一走 Responses。其余 DeepSeek 型号仍按上面的 Chat Completions。
-    if (ep.endsWith('/responses') || m.startsWith('muse-spark-')
+    if (ep.endsWith('/responses') || m.startsWith('muse-')
         || m.startsWith('deepseek-v4.1-flash')) {
         return 'openai_responses';
     }
@@ -566,8 +566,8 @@ function resolveRequestProtocol(endpoint, model, options = {}) {
     if (!['openai', 'openai_responses', 'anthropic'].includes(protocol)) {
         throw new Error('显式 LLM 协议无效');
     }
-    if (String(model || '').toLowerCase().startsWith('muse-spark-') && protocol !== 'openai_responses') {
-        throw new Error('Muse Spark 必须使用 Responses 协议');
+    if (String(model || '').toLowerCase().startsWith('muse-') && protocol !== 'openai_responses') {
+        throw new Error('Muse 模型必须使用 Responses 协议');
     }
     return protocol;
 }
@@ -716,9 +716,11 @@ function normalizeOpenAIContent(content) {
 }
 
 // 推理强度档位随模型不同（网关 /v1/models 的 capabilities.reasoning.effort 就是权威名单）：
-// muse-spark 系列是 minimal/low/medium/high/xhigh，deepseek-v4.1-flash 是 low/high/max。
-// 网关对不认识的档位不报错而是静默降级，所以按模型各自的白名单规范化，写错的值不发送。
+// muse-ember 系列是 minimal/low/medium/high/xhigh/max，muse-spark 系列到 xhigh，
+// deepseek-v4.1-flash 是 low/high/max。网关对不认识的档位不报错而是静默降级，
+// 所以按模型各自的白名单规范化，写错的值不发送。
 const REASONING_EFFORTS_BY_MODEL = Object.freeze({
+    'muse-ember': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
     'muse-spark': ['minimal', 'low', 'medium', 'high', 'xhigh'],
     'deepseek': ['low', 'high', 'max']
 });
@@ -1381,7 +1383,7 @@ function withRequestDeadline(requestFactory, timeoutMs) {
 
 function requiresLlmProxy(endpoint, model) {
     const m = String(model || '').toLowerCase();
-    return m.startsWith('muse-spark-');
+    return m.startsWith('muse-');
 }
 
 let openCodeSessionId = null;
@@ -1413,7 +1415,7 @@ async function requestLlmOnce(apiUrl, endpoint, model, bodyObj, headers, options
         const proxyUrl = detectHttpConnectProxyUrl();
         if (!proxyUrl) {
             throw new Error(
-                'OpenCode Go muse-spark-* 必须在项目 .env '
+                'OpenCode Go Muse 模型必须在项目 .env '
                 + '配置 HTTPS_PROXY 或 HTTP_PROXY（HTTP CONNECT），禁止静默直连'
             );
         }

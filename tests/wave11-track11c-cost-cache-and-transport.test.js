@@ -258,6 +258,15 @@ describe('Wave 11 Track 11C: tiered reasoning.effort, prompt_cache_key & stage t
             assert.equal(resolveStageReasoningEffort('xhigh', 'muse-spark-1.3-contributor', 'primaryAnalysis'), 'xhigh');
             assert.equal(resolveStageReasoningEffort('xhigh', 'muse-spark-1.3-contributor', 'apiReaderArticle'), 'xhigh');
 
+            // muse-ember-1.1 网关白名单为 minimal…xhigh + max；主分析与解读长文保持配置上限
+            assert.equal(resolveStageReasoningEffort('xhigh', 'muse-ember-1.1', 'openSourceScan'), 'minimal');
+            assert.equal(resolveStageReasoningEffort('xhigh', 'muse-ember-1.1', 'dailyFilter'), 'low');
+            assert.equal(resolveStageReasoningEffort('xhigh', 'muse-ember-1.1', 'tableRepair'), 'medium');
+            assert.equal(resolveStageReasoningEffort('xhigh', 'muse-ember-1.1', 'scoringAudit'), 'high');
+            assert.equal(resolveStageReasoningEffort('xhigh', 'muse-ember-1.1', 'primaryAnalysis'), 'xhigh');
+            assert.equal(resolveStageReasoningEffort('max', 'muse-ember-1.1', 'primaryAnalysis'), 'max');
+            assert.equal(resolveStageReasoningEffort('max', 'muse-ember-1.1', 'openSourceScan'), 'minimal');
+
             // Never upgrades above configured ceiling
             assert.equal(resolveStageReasoningEffort('low', 'muse-spark-1.3-contributor', 'primaryAnalysis'), 'low');
             assert.equal(resolveStageReasoningEffort('low', 'muse-spark-1.3-contributor', 'tableRepair'), 'low');

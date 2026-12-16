@@ -573,8 +573,8 @@ async function callModelForFilter(messages, maxTokens = 1000, maxRetries = FILTE
 
     const proxyUrl = detectProxyUrl();
     if (proxyUrl) {
-        const route = runtimeConfig.model.toLowerCase().startsWith('muse-spark-')
-            ? 'Muse Spark Contributor 将强制经此代理请求'
+        const route = runtimeConfig.model.toLowerCase().startsWith('muse-')
+            ? 'Muse 模型将强制经此代理请求'
             : '当前 LLM 将绕过代理直连';
         console.log(`[filter] 检测到代理: ${redactProxyUrl(proxyUrl)}，${route}`);
     }
@@ -617,7 +617,7 @@ async function callModelForFilter(messages, maxTokens = 1000, maxRetries = FILTE
                 bodyObj,
                 requestHeaders,
                 {
-                    timeoutMs: runtimeConfig.model.toLowerCase().startsWith('muse-spark-')
+                    timeoutMs: runtimeConfig.model.toLowerCase().startsWith('muse-')
                         ? Math.max(FILTER_CFG.timeoutMs, 120000)
                         : FILTER_CFG.timeoutMs,
                     apiKeys: runtimeApiKeys,

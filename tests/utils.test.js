@@ -603,6 +603,11 @@ describe('detectApiType', () => {
             detectApiType(endpoint, 'muse-spark-1.2-contributor'),
             'openai_responses'
         );
+        // 2026-12-16 起网关下线 muse-spark-1.3-contributor，muse-ember 同样走 Responses。
+        assert.strictEqual(
+            detectApiType(endpoint, 'muse-ember-1.1'),
+            'openai_responses'
+        );
         assert.strictEqual(
             detectApiType(`${endpoint}/responses`, 'future-model'),
             'openai_responses'
@@ -1005,6 +1010,10 @@ describe('LLM 代理策略', () => {
                 'https://loopback.invalid/v1',
                 'muse-spark-1.2-contributor'
             ),
+            true
+        );
+        assert.strictEqual(
+            requiresLlmProxy('https://opencode.ai/zen/go/v1', 'muse-ember-1.1'),
             true
         );
         assert.strictEqual(

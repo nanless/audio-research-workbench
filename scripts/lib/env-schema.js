@@ -2,9 +2,12 @@
 // .env 的集中 schema：供 config:check 与 doctor 共用，避免两边各写一套必填/范围判断。
 // 只描述配置，不读取文件、不写文件、不打印密钥值。
 
-// 允许的论文模型：muse-spark 与 deepseek-v4.1-flash 都按 OpenAI Responses 调用，
-// 推理强度档位不同（前者 minimal…xhigh，后者 low/high/max）。新增模型时在这里登记。
+// 允许的论文模型：Muse 与 deepseek-v4.1-flash 都按 OpenAI Responses 调用，
+// 推理强度档位不同（muse-spark 为 minimal…xhigh，muse-ember 另支持 max，后者 low/high/max）。
+// 2026-12-16 网关下线 muse-spark-1.3-contributor（HTTP 410）；muse-ember-1.1 为当前主模型，
+// 旧型号保留登记以便历史记录的冷重放与既有凭证核验。新增模型时在这里登记。
 const SUPPORTED_MODELS = Object.freeze([
+    'muse-ember-1.1',
     'muse-spark-1.3-contributor',
     'deepseek-v4.1-flash'
 ]);
