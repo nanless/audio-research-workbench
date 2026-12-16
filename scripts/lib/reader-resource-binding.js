@@ -2371,6 +2371,9 @@ function paperSourceResourceQuote(sourceText, sourceToken) {
 }
 
 function resourceClassificationIsCurrent(resource, sourceText) {
+    if (resource && Object.hasOwn(resource, 'dailyPdfColumnRelease')) {
+        return require('./daily-column-release').checkResource(resource, sourceText);
+    }
     if (resource && Object.hasOwn(resource, 'authenticatedPdfFootnoteEvidence')) {
         return require('./reader-authenticated-pdf-footnote-evidence').assertEvidence(resource, sourceText);
     }
@@ -2526,6 +2529,9 @@ function normalizedSourceUrlBinding(sourceToken, originalUrl) {
 }
 
 function paperSourceQuoteBindsOriginalUrlBinding(resource) {
+    if (resource && Object.hasOwn(resource, 'dailyPdfColumnRelease')) {
+        return require('./daily-column-release').checkResource(resource);
+    }
     if (resource && Object.hasOwn(resource, 'authenticatedPdfFootnoteEvidence')) {
         return require('./reader-authenticated-pdf-footnote-evidence').assertEvidence(resource);
     }
@@ -2544,6 +2550,9 @@ function paperSourceQuoteBindsOriginalUrlBinding(resource) {
 }
 
 function paperSourceQuoteBindsOriginalUrl(resource, sourceText) {
+    if (resource && Object.hasOwn(resource, 'dailyPdfColumnRelease')) {
+        return require('./daily-column-release').checkResource(resource, sourceText);
+    }
     if (resource && Object.hasOwn(resource, 'authenticatedPdfFootnoteEvidence')) {
         return require('./reader-authenticated-pdf-footnote-evidence').assertEvidence(resource);
     }

@@ -3,9 +3,9 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**580** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 341）。
+总计：**585** 个运行时文件（顶层 Node 111 · 顶层 Python 131 · `lib/` 内部库 343）。
 
-## 顶层 Node 入口与共享模块（109）
+## 顶层 Node 入口与共享模块（111）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -74,6 +74,7 @@
 | `historical-openreview-pdf-source.js` | Node 流程入口或共享模块 |
 | `historical-outdated-audit.js` | 只读扫描博客仓库 content/posts/ 下的历史文章 frontmatter， |
 | `historical-review-recover.js` | 检查、登记或修订历史页面审查退回的已签 arXiv 解读。 |
+| `historical-review-renew.js` | 对已派发但没有任何已验证结果的历史拒稿恢复义务，显式归档旧派发证据后 |
 | `historical-review-reuse.js` | 跨批次只复制核实过的单篇审查原件，保留原始协议和费用归属。发布仍走正式审查入口。 |
 | `historical-source-identity-supplement.js` | Node 流程入口或共享模块 |
 | `historical-source-tag-assignment.js` | Node 流程入口或共享模块 |
@@ -99,6 +100,7 @@
 | `reanalyze-selected.js` | Node 流程入口或共享模块 |
 | `reanalyze.js` | Node 流程入口或共享模块 |
 | `recover-conference-process-locks.js` | Node 流程入口或共享模块 |
+| `recover-paper-analysis-locks.js` | 只回收本机已退出进程留下的规范论文分析锁（.analysis-runs/<id>.lock）。 |
 | `recover.js` | 只读恢复决策：读当前失败集，按错误码给出唯一建议入口与可复制命令。 |
 | `refresh-api-reader.js` | Node 流程入口或共享模块 |
 | `review-overrides-cli.js` | 只读核对审查误报记录：校验 schema、匹配失败页 SHA 与逐字 claim，报告可降级数量；不修改审查结果。 |
@@ -119,7 +121,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（130）
+## 顶层 Python 入口与共享模块（131）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -219,6 +221,7 @@
 | `reader_authenticated_pdf_footnote_evidence.py` | Literal author-release footnotes from authenticated PDF bytes; no URL fetching. |
 | `reader_authenticated_pdf_hierarchical_table.py` | Complete, uniquely located PDF header hierarchies; no HTML/DOM authority. |
 | `reader_cropped_figure_page_asset.py` | Publication-only whole-page asset for an official Figure raster cut at its edge. |
+| `reader_daily_pdf_column_release.py` | Verify an explicit two-line author release split by the opposite PDF column. |
 | `reader_damaged_raster_pdf_asset.py` | Explicit single-target publication recovery of a structurally truncated PNG. |
 | `reader_display_rules.py` | Pure display checks. No source receipt or editorial decision is issued here. |
 | `reader_figure_correspondence.py` | Resolve figure labels against captions in an already authenticated PDF. |
@@ -254,7 +257,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（341）
+## 内部支撑库（`scripts/lib/`）（343）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -339,6 +342,7 @@
 | `lib/daily-arxiv-announcement-source.js` | RSS is an independent announcement freshness witness, not a replacement for |
 | `lib/daily-arxiv-oai-source.js` | Opt-in recovery only. An OAI datestamp is a metadata modification day, never |
 | `lib/daily-arxiv-prefix-source.js` | Daily-only recovery for a rate-limited date query. Both routes consume the |
+| `lib/daily-column-release.js` | A PDF may establish authorship across an interleaved column. The URL, original |
 | `lib/daily-fact-dispositions.js` | 只保留摘要与位置。此记录不授予来源、模型、发布或免审资格。 |
 | `lib/daily-fact-review.js` | 只读外部事实反馈；正文始终由正常模型阶段生成，反馈不放入论文临时字段。 |
 | `lib/daily-fetch-boundary.js` | Node 内部共享支撑模块 |
@@ -414,6 +418,7 @@
 | `lib/historical-review-fact-evidence.js` | 将历史拒稿定位到已签稿既有行，只转交可从封存 PDF 唯一重放的数值原句。 |
 | `lib/historical-review-obligation.js` | 锁内登记未完成的事实核查，完成前阻断原分析、汇总和发布。 |
 | `lib/historical-review-recovery.js` | 这条入口只负责修订真实历史日更拒稿，不替代生成、审查或发布。 |
+| `lib/historical-review-renewal.js` | 为“已派发但无可验证结果”的历史拒稿恢复义务开立新的付费派发轮。 |
 | `lib/historical-review-residual.js` | 核对已采纳稿仍重复计算的无调用会话，限定原退稿、双签、四份来源和同一张表。 |
 | `lib/historical-review-usage.js` | 逐项核对本轮派发、收费记录与最终 Reader 采用的原始响应。 |
 | `lib/historical-source-identity-supplement.js` | Node 内部共享支撑模块 |

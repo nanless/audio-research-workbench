@@ -63,8 +63,13 @@ async function executeResourceClaimsReplay(raw, argCount = 3) {
         .filter(binding => binding.authenticatedPdfTableEvidence !== undefined);
     const footnoteResources = (input.paper.apiReaderResources?.resources || [])
         .filter(resource => resource && Object.hasOwn(resource, 'authenticatedPdfFootnoteEvidence'));
+    const columnRelease = (input.paper.apiReaderResources?.resources || [])
+        .some(resource => resource && Object.hasOwn(resource, 'dailyPdfColumnRelease'));
+    if (columnRelease && (footnoteResources.length || authenticated.length || local.isSourceCorrectionRecord(canonicalPaper))) {
+        throw new Error('Daily column release cannot replace conference or historical source identities');
+    }
     if (pdfOnly && !authenticated.length) throw new Error('Authenticated PDF table replay requires an actual saved table proof');
-    if (pdfResourcesOnly && !footnoteResources.length && !local.isSourceCorrectionRecord(canonicalPaper)) throw new Error('Authenticated PDF resource replay requires an actual saved footnote proof');
+    if (pdfResourcesOnly && !columnRelease && !footnoteResources.length && !local.isSourceCorrectionRecord(canonicalPaper)) throw new Error('Authenticated PDF resource replay requires an actual saved footnote proof');
     const identities = [...authenticated.map(binding => binding.authenticatedPdfTableEvidence?.sourceIdentity),
         ...footnoteResources.map(resource => resource.authenticatedPdfFootnoteEvidence?.sourceIdentity)];
     let authenticatedHandle = local.isSourceCorrectionRecord(canonicalPaper)
@@ -77,7 +82,9 @@ async function executeResourceClaimsReplay(raw, argCount = 3) {
             : require('./conference-reader-publication-evidence').replayCanonicalReaderPdfSource(input.paper, identity);
     }
     if (pdfOnly && !authenticatedHandle) throw new Error('Authenticated PDF table replay requires saved source-bound evidence');
-    const sourceText = pdfOnly || pdfResourcesOnly
+    const sourceText = pdfResourcesOnly && columnRelease
+        ? require('./daily-column-release').savedSourceText(input.paper)
+        : pdfOnly || pdfResourcesOnly
         ? require('./conference-source-context').readerPdfSourceForContext(authenticatedHandle).sourceText : input.sourceText;
     if (crypto.createHash('sha256').update(sourceText).digest('hex') !== input.paper.sourceSha256) throw new Error('Authenticated PDF source text SHA differs');
     const deep = require('../deep-analyzer');

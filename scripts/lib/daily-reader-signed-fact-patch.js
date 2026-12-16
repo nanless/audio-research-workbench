@@ -64,21 +64,57 @@ function boundFigureFocusRanges(original, record, feedback, source) {
     }
     return result;
 }
+// Allow the same checkpoint name correction in the original keyHyperparams
+// leaf and a displayed sentence. The patch still binds the entire specs object.
+function checkpointMirror(original, record, feedback, source) {
+    const ranges = record.rangeCorrections;
+    const spec = ranges.find(range => range?.path === '/implementationSpecs');
+    if (!spec) return null;
+    const body = ranges.find(range => /^\/sections\/(?:0|[1-9]\d*)\/body$/.test(range?.path));
+    const edit = spec.edits?.[0], paired = body?.edits?.[0];
+    const old = original.implementationSpecs?.keyHyperparams;
+    const article = record.parentPaper?.apiReaderArticle;
+    const sentence = body && nodeAt(original, body.path);
+    const unique = (node, match) => typeof node === 'string' && node.split(match).length === 2;
+    const match = /^(Exp[0-9]{1,4}[a-z]?) 除 ([0-9]{1,6}) 初始化$/.exec(edit?.from);
+    if (!match || ranges.length !== 2 || record.patch.replacements.length !== 2
+        || (record.tableCorrections || []).length || !body || body.edits.length !== 1 || spec.edits.length !== 1
+        || !paired || edit.claimIndex !== 0 || paired.claimIndex !== 0 || paired.from !== edit.from
+        || paired.to !== edit.to || Object.hasOwn(edit, 'rawClaim') || Object.hasOwn(paired, 'rawClaim')
+        || !isDeepStrictEqual(feedback.rejectedReaderClaims, [edit.from])
+        || !unique(sentence, edit.from) || !unique(article, edit.from) || !unique(old, edit.from)
+        || !isDeepStrictEqual(original.implementationSpecs, record.parentPaper?.apiReaderPlan?.implementationSpecs)
+        || spec.oldSha256 !== repair.hashDraft(original.implementationSpecs))
+        fail('检查点名须绑定同一父稿正文和参数中的唯一原词及同一替换');
+    const label = match[1] + ' / ' + match[2];
+    const recipe = feedback.sourceQuotes?.find(quote => typeof quote === 'string'
+        && /^The default Exp[0-9]{1,4}[a-z]? recipe initializes both from our Exp[0-9]{1,4}[a-z]? \/ [0-9]{1,6} checkpoint\.$/.test(quote)
+        && quote.endsWith(' from our ' + label + ' checkpoint.') && source?.text?.includes(quote))?.split(' ')[2];
+    if (!recipe || edit.to !== label + ' 检查点初始化' || !source?.freshSourceDescriptor
+        || ![sentence, article].every(node => node.includes(recipe + ' 配方自 ' + edit.from))
+        || !old.includes(recipe + ' 自 ' + edit.from)
+        || !isDeepStrictEqual(source.freshSourceDescriptor, record.sourceDescriptor)
+        || !isDeepStrictEqual(feedback.sourceFiles, record.sourceFiles)
+        || require('./daily-fact-review').sha(source.text) !== record.sourceFiles?.['source.txt'])
+        fail('检查点名必须由同源封存引文逐字证实');
+    return spec;
+}
 function applyBoundedFactPatch(original, record, feedback, source, tableProjectionHandle) {
     if (!format.isFact(record) || !require('./saved-fact-feedback').readerOnlyFeedback(feedback)) fail('须使用事实修正格式和仅限解读长文的事实反馈');
     const replacements = record.patch?.replacements, ranges = record.rangeCorrections;
     if (!Array.isArray(replacements) || replacements.length < 1 || replacements.length > 8
         || !Array.isArray(ranges) || !ranges.length || ranges.length > 8
         || !Array.isArray(record.tableCorrections || [])) fail('须为1–8个既有节点的显式范围补丁');
+    const mirror = checkpointMirror(original, record, feedback, source);
     const focusRanges = boundFigureFocusRanges(original, record, feedback, source);
     const allowed = [], expected = new Map(), allEdits = [];
     for (const range of ranges) {
         if (!exact(range, ['path', 'oldSha256', 'edits'])
             || (!/^\/(?:sections\/(?:0|[1-9]\d*)\/body|conceptBridges\/(?:0|[1-9]\d*)\/explanation)$/.test(range.path)
-                && !focusRanges.has(range.path))
+                && !focusRanges.has(range.path) && range !== mirror)
             || expected.has(range.path) || !Array.isArray(range.edits) || !range.edits.length || range.edits.length > 20) fail('文本路径或范围声明不合法');
-        const old = nodeAt(original, range.path);
-        if (typeof old !== 'string' || range.oldSha256 !== repair.hashDraft(old)) fail('原节点SHA不一致');
+        const old = range === mirror ? original.implementationSpecs.keyHyperparams : nodeAt(original, range.path);
+        if (typeof old !== 'string' || (range !== mirror && range.oldSha256 !== repair.hashDraft(old))) fail('原节点SHA不一致');
         let cursor = 0, value = '';
         for (const edit of range.edits) {
             if (!exact(edit, ['claimIndex', 'claimStart', 'start', 'end', 'from', 'to', ...(Object.hasOwn(edit, 'rawClaim') ? ['rawClaim'] : [])])
@@ -113,7 +149,7 @@ function applyBoundedFactPatch(original, record, feedback, source, tableProjecti
             allEdits.push({ ...edit, path: range.path });
         }
         value += old.slice(cursor);
-        expected.set(range.path, value); allowed.push(range.path);
+        expected.set(range.path, range === mirror ? { ...original.implementationSpecs, keyHyperparams: value } : value); allowed.push(range.path);
     }
     if (allEdits.length > 32) fail('总替换范围超过有界上限');
     for (const proof of record.tableCorrections || []) {

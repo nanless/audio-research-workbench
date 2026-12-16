@@ -20,7 +20,8 @@ const extractors = new Map([
         [path.join(root, 'scripts/protocol_codec.py'), path.join(root, 'config/protocols/reader-retry.json')]],
     [path.join(root, 'scripts/reader_authenticated_pdf_hierarchical_table.py'),
         [path.join(root, 'scripts/reader_sealed_pdf_quote_evidence.py')]],
-    [path.join(root, 'scripts/reader_authenticated_pdf_footnote_evidence.py'), []]
+    [path.join(root, 'scripts/reader_authenticated_pdf_footnote_evidence.py'), []],
+    [path.join(root, 'scripts/reader_daily_pdf_column_release.py'), []]
 ]);
 function protocolCatalogFiles() {
     const catalog = path.join(root, 'config/protocols');
