@@ -579,7 +579,7 @@ async function execute(view, target, manifest, options, files, operation) {
         }
         // 已派发而无可验证结果的请求保持未知，禁止因进程重启另发一轮。
         const sourceDescriptor=parent.source;
-        const loadedRecovery=runner.readAnalysisRecovery({executionDirectory:transaction,item,sourceDescriptor});
+        const loadedRecovery=contentCheck(() => runner.readAnalysisRecovery({executionDirectory:transaction,item,sourceDescriptor}));
         const next=loadedRecovery.record;
         contentCheck(() => validateChild(originalInput.completed.analysis,next,target));
         const usageProof=checkedUsage(currentMarker.value,next);
