@@ -184,6 +184,33 @@ test('核心摘要未改动时 not_needed 仅在原句确已消失且同反馈�
     missingProof.analysisManifest.stages.coreSummaryRepair = { status: 'not_needed' };
     assert.equal(completed.hasCompletedBoundFactFeedbackStages(missingProof, positive, sample.plan), false,
         'not_needed 缺少同反馈证明不得算完成');
+    const feedbackDir = daily.factFeedbackDirectory(sample.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true, mode: 0o700 });
+    const saveFeedback = feedback => {
+        fs.writeFileSync(path.join(feedbackDir, facts.proofFor(feedback).feedbackSha256 + '.json'),
+            JSON.stringify(feedback), { mode: 0o600 });
+    };
+    const combined = withFeedback([absent]);
+    combined.coreFeedback = positive.coreFeedback + ' 另请保持原意。';
+    combined.sourceQuotes = [...positive.sourceQuotes];
+    saveFeedback(combined);
+    const boundCombined = facts.validateFeedback(combined, sample.plan, sample.paper);
+    const combinedPaper = structuredClone(sample.paper);
+    combinedPaper.analysisManifest.stages.coreSummaryRepair = {
+        status: 'not_needed', factReview: boundCombined.proof,
+    };
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(combinedPaper, positive, sample.plan), true,
+        '阶段证明来自覆盖旧约束的合并反馈时应视为旧反馈完成');
+    const weaker = withFeedback(['另一句未覆盖旧约束的原句']);
+    weaker.coreFeedback = positive.coreFeedback + ' 另一种附加要求。';
+    saveFeedback(weaker);
+    const boundWeaker = facts.validateFeedback(weaker, sample.plan, sample.paper);
+    const weakerPaper = structuredClone(sample.paper);
+    weakerPaper.analysisManifest.stages.coreSummaryRepair = {
+        status: 'not_needed', factReview: boundWeaker.proof,
+    };
+    assert.equal(completed.hasCompletedBoundFactFeedbackStages(weakerPaper, positive, sample.plan), false,
+        '新反馈未包含旧受拒原句时不得替代旧反馈完成');
     const negative = withFeedback([present]);
     const boundNegative = facts.validateFeedback(negative, sample.plan, sample.paper);
     const negativePaper = structuredClone(sample.paper);
