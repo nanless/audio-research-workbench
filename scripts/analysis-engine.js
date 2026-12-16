@@ -1784,12 +1784,14 @@ function isSuccessfulAnalysisRecordWithContentReason(paper, contentReason) {
         if (!original) return false;
         // 已有恢复器核验原fullStage档案、原父包及Reader/core子包；这里只读其实际约束。
         const packets = [original.feedback, original.readerFeedback, original.coreFeedback].filter(Boolean);
+        const readerClaimText = require('./lib/reader-source-locked-figures')
+            .stripSourceLockedFigureAlts(paper, paper.apiReaderArticle);
         return packets.every(feedback => [
             [feedback.rejectedPrimaryClaims, paper.analysis],
             [feedback.rejectedCoreClaims, require('./analysis-contract').extractSection(paper.analysis, '核心摘要')],
             [feedback.rejectedTagClaims, paper.analysis],
             [feedback.rejectedScoringClaims, paper.analysis + '\n' + JSON.stringify(stages.scoringAudit?.audit || {})],
-            [feedback.rejectedReaderClaims, paper.apiReaderArticle]
+            [feedback.rejectedReaderClaims, readerClaimText]
         ].every(([claims, text]) => !(claims || []).some(claim => String(text || '').includes(claim))));
     } catch (_) { return false; }
 }

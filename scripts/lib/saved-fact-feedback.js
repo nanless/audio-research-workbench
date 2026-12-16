@@ -497,7 +497,9 @@ async function replayOperatorCompletedCoreCheckpoint(paper, plan, original, opti
                 || !equal(result.apiReaderResources, resourceIdentity)
                 || !equal(result.apiReaderFailedBundleHistory, paper.apiReaderFailedBundleHistory)
                 || !String(result.apiReaderArticle || '').trim()
-                || readerBound.feedback.rejectedReaderClaims.some(claim => result.apiReaderArticle.includes(claim)))
+                || readerBound.feedback.rejectedReaderClaims.some(claim =>
+                    require('./reader-source-locked-figures')
+                        .stripSourceLockedFigureAlts(paper, result.apiReaderArticle).includes(claim)))
                 throw new Error('人工修正未保留已核验核心正文、原资源或旧Reader事实约束');
             return result;
         })));
