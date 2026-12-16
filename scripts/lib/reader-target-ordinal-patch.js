@@ -199,6 +199,17 @@ function applyRoundTargetBudget(repairContext, options = {}) {
     repairContext.targetGuidance = roundTargetGuidance(repairContext.targetGuidance, plan);
     return plan;
 }
+// 旧保存计划早于 structuredSourcePayload 字段；冷重放由 injectApiReaderFigures
+// 按需补出封存载荷时，与 JS savedPlanPayloadMatches 同规则忽略这一新增字段，
+// 但字段已存在却不一致、或其余计划内容有任何差异仍按原规则拒绝。
+function comparableReplayedPlan(savedPlan, replayedPlan) {
+    if (savedPlan && replayedPlan && !Object.hasOwn(savedPlan, 'structuredSourcePayload')
+        && Object.hasOwn(replayedPlan, 'structuredSourcePayload')) {
+        const { structuredSourcePayload: _payload, ...rest } = replayedPlan;
+        return rest;
+    }
+    return replayedPlan;
+}
 function sourceScope(paper, identity, directory) {
     const fresh = require('./fresh-analysis-context'), engine = require('../analysis-engine');
     const context = fresh.getFreshAnalysisContext();
@@ -855,7 +866,8 @@ function matchesArchivedOrdinaryCompletion(paper, attempts, actualRun, runFile) 
                 const final = deep.replayApiReaderFinalDisplay(parsed,source,paper.apiReaderFigures,paper.arxivId);
                 return final.article === paper.apiReaderArticle && sha(final.article) === stage.articleSha256
                     && stage.articleSha256 === paper.apiReaderArticleSha256
-                    && isDeepStrictEqual(final.plan,paper.apiReaderPlan) && stableSha(final.plan) === stage.planSha256
+                    && (() => { const comparable = comparableReplayedPlan(paper.apiReaderPlan, final.plan);
+                        return isDeepStrictEqual(comparable, paper.apiReaderPlan) && stableSha(comparable) === stage.planSha256; })()
                     && stage.planSha256 === paper.apiReaderPlanSha256
                     && isDeepStrictEqual(final.figures,paper.apiReaderFigures) && stableSha(final.figures) === stage.figuresSha256;
             })));
@@ -1082,7 +1094,7 @@ function replayNormalCompletion(paper,{source,last,saved}){
     // 语义一致（2026-12-10 前此处无 textOnly，12696 封印稿冷核被误拒）。
     const final=deep.replayApiReaderFinalDisplay(parsed,source,paper.apiReaderFigures,paper.arxivId,
         { textOnly: deep.isReaderTextOnlyPaper(paper) });
-    if(final.article!==paper.apiReaderArticle||!isDeepStrictEqual(final.plan,paper.apiReaderPlan))fail('cold compiler/parser/final display differs','run');
+    if(final.article!==paper.apiReaderArticle||!isDeepStrictEqual(comparableReplayedPlan(paper.apiReaderPlan,final.plan),paper.apiReaderPlan))fail('cold compiler/parser/final display differs','run');
     return true;
 }
 
