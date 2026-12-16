@@ -21,6 +21,7 @@ function preflightPublication(identity, sourceText, probes, paperId) {
     if (!sourceText || !identity ||
         identity.sourceTextSha256 !== createHash('sha256').update(sourceText).digest('hex'))
         return review('没有对应的同版论文原文和资源身份');
+    require('./daily-column-release').checkSet(identity, probes);
     const rows = identity.resources.map(resource => {
         const fact = publicationFacts(resource, probes, {
             sourceText, sourceSha256: identity.sourceTextSha256, paperId: paperId || 'source:' + identity.sourceTextSha256

@@ -82,6 +82,8 @@ const PARSER_CORE_FILES = Object.freeze([
     'lib/reader-source-table-column-units.js',
     'lib/reader-authenticated-pdf-table-evidence.js',
     'lib/reader-authenticated-pdf-footnote-evidence.js',
+    'lib/daily-column-release.js',
+    'reader_daily_pdf_column_release.py',
     'lib/reader-pdf-extraction-scope.js',
     'lib/pdf-layout.js',
     'pdf-layout-extract.py',

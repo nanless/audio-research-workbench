@@ -3,7 +3,7 @@
 本文件由 `node scripts/generate-scripts-index.js` 根据 `scripts/` 目录自动生成，列出全部受版本控制的 `.js` 与 `.py` 运行时文件。
 架构分工与常用入口见 [脚本指南](README.md)（[English](README.en.md)）；旧记录兼容与独立人工审查位于 `manual/scripts/`。
 
-总计：**579** 个运行时文件（顶层 Node 109 · 顶层 Python 130 · `lib/` 内部库 340）。
+总计：**581** 个运行时文件（顶层 Node 109 · 顶层 Python 131 · `lib/` 内部库 341）。
 
 ## 顶层 Node 入口与共享模块（109）
 
@@ -119,7 +119,7 @@
 | `waive-post-publish-visuals.js` | 按用户持续要求，登记本次发布不生成图片。 |
 | `workspace-role.js` | Node 流程入口或共享模块 |
 
-## 顶层 Python 入口与共享模块（130）
+## 顶层 Python 入口与共享模块（131）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -219,6 +219,7 @@
 | `reader_authenticated_pdf_footnote_evidence.py` | Literal author-release footnotes from authenticated PDF bytes; no URL fetching. |
 | `reader_authenticated_pdf_hierarchical_table.py` | Complete, uniquely located PDF header hierarchies; no HTML/DOM authority. |
 | `reader_cropped_figure_page_asset.py` | Publication-only whole-page asset for an official Figure raster cut at its edge. |
+| `reader_daily_pdf_column_release.py` | Verify an explicit two-line author release split by the opposite PDF column. |
 | `reader_damaged_raster_pdf_asset.py` | Explicit single-target publication recovery of a structurally truncated PNG. |
 | `reader_display_rules.py` | Pure display checks. No source receipt or editorial decision is issued here. |
 | `reader_figure_correspondence.py` | Resolve figure labels against captions in an already authenticated PDF. |
@@ -254,7 +255,7 @@
 | `utils.py` | Audio Research Workbench 公共工具模块 (Python) |
 | `verify_conference_restores.py` | Read-only comparison of isolated restored files with a local archive inventory and official receipts. |
 
-## 内部支撑库（`scripts/lib/`）（340）
+## 内部支撑库（`scripts/lib/`）（341）
 
 | 文件 | 职责摘要 |
 |---|---|
@@ -339,6 +340,7 @@
 | `lib/daily-arxiv-announcement-source.js` | RSS is an independent announcement freshness witness, not a replacement for |
 | `lib/daily-arxiv-oai-source.js` | Opt-in recovery only. An OAI datestamp is a metadata modification day, never |
 | `lib/daily-arxiv-prefix-source.js` | Daily-only recovery for a rate-limited date query. Both routes consume the |
+| `lib/daily-column-release.js` | A PDF may establish authorship across an interleaved column. The URL, original |
 | `lib/daily-fact-dispositions.js` | 只保留摘要与位置。此记录不授予来源、模型、发布或免审资格。 |
 | `lib/daily-fact-review.js` | 只读外部事实反馈；正文始终由正常模型阶段生成，反馈不放入论文临时字段。 |
 | `lib/daily-fetch-boundary.js` | Node 内部共享支撑模块 |

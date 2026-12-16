@@ -76,6 +76,7 @@ const CONFERENCE_READER_RESOURCE_CLAIM_SPECS = Object.freeze({
 });
 
 function replayVerifiedReaderResourceIdentity(identity, sourceText, options = {}) {
+    if (Array.isArray(identity?.resources)) require('./daily-column-release').checkShape(identity);
     const { identitySha256, ...identityBody } = identity || {};
     const sourceTextSha256 = crypto.createHash('sha256').update(String(sourceText || '')).digest('hex');
     if (!readerIdentityFormat.hasIdentity(identity, 'resources')
@@ -140,6 +141,8 @@ function readerResourcePublicationResources(paper, sourceText) {
         throw new Error('当前资源展示必须绑定原论文封存全文。');
     }
     const legacy = binding.legacyConferenceResourceIdentity(paper);
+    require('./daily-column-release').checkSet(paper.apiReaderResources,
+        paper.analysisManifest?.stages?.demoLinkScan?.artifactProbes, paper);
     const verified = replayVerifiedReaderResourceIdentity(paper.apiReaderResources, sourceText,
         { legacySourceBinding: legacy });
     // This is an unsigned, temporary view after original identity authentication.

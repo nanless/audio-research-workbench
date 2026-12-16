@@ -3288,6 +3288,48 @@ def _validated_https_identity_url(value, label, *, hooks: Mapping | None = None)
         return value
 
 
+def _validate_daily_column_release(paper, resources, demo_stage):
+    # Check the declared parent and file evidence here. Publication separately
+    # reopens all four daily files and re-extracts the two-column PDF via Node.
+    marked = [r for r in resources if isinstance(r, dict) and 'dailyPdfColumnRelease' in r]
+    if not marked:
+        return
+    proof = marked[0]['dailyPdfColumnRelease']
+    parent = paper.get('freshRewriteProvenance')
+    source_keys = ('sourceGeneration', 'sourceManifestSha256', 'sourceSha256',
+                   'structuredArtifactsSha256', 'sourceSnapshotSha256', 'runId')
+    if not isinstance(proof, dict) or not isinstance(parent, dict) \
+            or proof.get('kind') != 'daily-pdf-two-column-release-v1' \
+            or not isinstance(proof.get('descriptor'), dict) \
+            or proof.get('paperId') != re.sub(r'v[0-9]+$', '', str(paper.get('arxivId') or '')) \
+            or proof['descriptor'].get('paperId') != proof['paperId'] \
+            or proof.get('runId') != parent.get('runId') \
+            or parent != paper['analysisManifest'].get('freshRewriteProvenance') \
+            or parent.get('sourceSha256') != paper.get('sourceSha256') \
+            or any(k not in parent or proof['descriptor'].get(k) != parent[k] for k in source_keys) \
+            or any(not re.fullmatch(r'[a-f0-9]{64}', str(proof.get(k) or ''))
+                   for k in ('pdfSha256', 'extractorSha256', 'probeSha256')):
+        raise _H.PublishDataValidationError('双栏资源声明与日更封存来源不一致。')
+    url = proof.get('url')
+    probes = demo_stage.get('artifactProbes') if isinstance(demo_stage, dict) else None
+    matching = [item for item in probes if isinstance(item, dict)
+                and url in (item.get('url'), item.get('originalUrl'), item.get('canonicalUrl'))] \
+        if isinstance(probes, list) else []
+    if not isinstance(url, str) or len(matching) != 1 \
+            or _H._stable_json_sha256(matching[0]) != proof['probeSha256'] \
+            or matching[0].get('url') != url or matching[0].get('canonicalUrl') != url \
+            or not all(matching[0].get(k) is True for k in ('ok', 'hasCodeFiles', 'hasWeightFiles')) \
+            or proof.get('types') != ['code', 'model'] \
+            or [r.get('type') for r in marked] != ['code', 'model'] \
+            or any(r['dailyPdfColumnRelease'] != proof or 'authenticatedPdfFootnoteEvidence' in r
+                   or r.get('origin') != 'paper_source' or r.get('originalUrl') != url
+                   or r.get('finalUrl') != url or r.get('availability') != 'available'
+                   or r.get('status') != 200 or r.get('redirects') != []
+                   or r.get('sourceQuote') != proof.get('sourceQuote')
+                   or r.get('sourceQuoteSha256') != proof.get('sourceQuoteSha256') for r in marked):
+        raise _H.PublishDataValidationError('双栏声明的代码与模型须共同绑定同址原文和对应文件证据。')
+
+
 def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = None):
     with _hooks_scope(hooks):
         manifest = paper.get('analysisManifest') if isinstance(paper, dict) else None
@@ -3320,6 +3362,7 @@ def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = Non
         if not isinstance(resources, list) or len(resources) > 12 \
                 or reader_stage.get('resourceCount') != len(resources):
             raise _H.PublishDataValidationError('读者文章的资源记录必须是最多 12 条的列表，且条数须与阶段记录一致。')
+        _validate_daily_column_release(paper, resources, demo_stage)
         discovered_links = demo_stage.get('discoveredLinks') if isinstance(demo_stage, dict) else []
         allowed_types = {'code', 'model', 'dataset', 'demo', 'reproduction', 'third_party'}
         available_types = set()
@@ -3329,7 +3372,7 @@ def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = Non
                 'originalUrl', 'finalUrl', 'redirects', 'status', 'availability',
             }
             allowed = required | {'retryable', 'failureCode', 'documentationEvidence',
-                                   'authenticatedPdfFootnoteEvidence', 'sourceUrlBindingContract',
+                                   'authenticatedPdfFootnoteEvidence', 'dailyPdfColumnRelease', 'sourceUrlBindingContract',
                                    'sourceUrlToken', 'sourceUrlTokenSha256'}
             if not isinstance(resource, dict) or not required.issubset(resource) \
                     or not set(resource).issubset(allowed):
@@ -3461,7 +3504,8 @@ def _validate_api_reader_resource_identity(paper, *, hooks: Mapping | None = Non
                         f'资源记录 resources[{index}] 的 README 文档证据地址不是该仓库 main/master 分支的指定地址。'
                     )
 
-        if any('authenticatedPdfFootnoteEvidence' in resource for resource in resources):
+        if any('authenticatedPdfFootnoteEvidence' in resource or 'dailyPdfColumnRelease' in resource
+               for resource in resources):
             _H._validate_authenticated_pdf_resource_identity_replay(paper)
         parsed_analysis = parse_analysis(paper.get('analysis', '')) or {}
         for field, resource_type in (
@@ -3495,7 +3539,9 @@ def _validate_authenticated_pdf_resource_identity_replay(paper, *, hooks: Mappin
     """Never promote an explicit PDF resource proof from JSON alone."""
     with _hooks_scope(hooks):
         from publication_local_replay import publication_replay_result, checked_replay_response
-        same_render = publication_replay_result(paper)
+        daily_release = any(isinstance(r, dict) and 'dailyPdfColumnRelease' in r
+                            for r in (paper.get('apiReaderResources') or {}).get('resources', []))
+        same_render = None if daily_release else publication_replay_result(paper)
         if same_render is not None:
             return same_render
         node = shutil.which('node')

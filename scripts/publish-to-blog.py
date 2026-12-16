@@ -11029,6 +11029,8 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
     cli = SHARED_SCRIPTS_DIR / 'lib' / 'reader-resource-claims-replay-cli.js'
     authenticated_footnotes = any(isinstance(resource, dict) and 'authenticatedPdfFootnoteEvidence' in resource
                                   for resource in (paper.get('apiReaderResources') or {}).get('resources', []))
+    daily_column_release = any(isinstance(r, dict) and 'dailyPdfColumnRelease' in r
+                               for r in (replay_paper.get('apiReaderResources') or {}).get('resources', []))
     replay_plan = replay_paper.get('apiReaderPlan') if isinstance(replay_paper, dict) else None
     replay_table_bindings = replay_plan.get('tableBindings') if isinstance(replay_plan, dict) else None
     authenticated_pdf_tables = isinstance(replay_table_bindings, list) and any(
@@ -11036,7 +11038,7 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
         for binding in replay_table_bindings
     )
     from publication_local_replay import publication_replay_result
-    same_render = publication_replay_result(replay_paper, source_text)
+    same_render = None if daily_column_release else publication_replay_result(replay_paper, source_text)
     if same_render is not None:
         if same_render.get('verified') is not True \
                 or (authenticated_pdf_tables and not isinstance(same_render.get('tableEvidence'), dict)):
@@ -11047,7 +11049,7 @@ def _validate_reader_resource_claim_source_replay(paper, source_details, paper_i
                               'provenance': paper.get('freshRewriteProvenance')}), paper.get('sourceSha256'),
            _sha256_file(cli), _sha256_file(SHARED_SCRIPTS_DIR / 'deep-analyzer.js'),
            _sha256_file(SHARED_SCRIPTS_DIR / 'lib' / 'reader-resource-binding.js'))
-    bound_patch_completion = _has_source_bound_reader_patch_completion(paper)
+    bound_patch_completion = _has_source_bound_reader_patch_completion(paper) or daily_column_release
     cache_lock = globals().get('_READER_RESOURCE_CLAIM_REPLAY_CACHE_LOCK')
     if not authenticated_pdf_tables:
         if cache_lock is not None:

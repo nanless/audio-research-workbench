@@ -4979,7 +4979,7 @@ async function buildApiReaderResourceIdentity(analysis, sourceText, demoStage = 
     const identity = {
         ...readerIdentityFormat.header('resources'),
         sourceTextSha256: crypto.createHash('sha256').update(String(sourceText || '')).digest('hex'),
-        resources
+        resources: require('./daily-column-release').authorize(resources, options.paper, sourceText, demoStage?.artifactProbes)
     };
     return { ...identity, identitySha256: stableFingerprint(identity) };
 }
