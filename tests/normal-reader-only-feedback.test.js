@@ -157,6 +157,18 @@ test('无主文父包的核心纠错正常保存后跨作用域重放、完成�
         assert.deepEqual(restored.analysisFactReviewObligation, damaged.analysisFactReviewObligation);
         assert.equal(restored.latestAnalysisAttemptError, scopeError);
         assert.deepEqual(restored.coreInputRecoveryHistory[0].failedManifest, damaged.analysisManifest);
+        const followupMessage = '事实反馈绑定检查未通过：核心纠错须保留已完成主分析';
+        const followup = structuredClone(damaged);
+        followup.latestAnalysisAttemptError = followupMessage;
+        const restoredFollowup = deep.restoreCompletedCoreInput(followup, sample.plan, feedback,
+            { ...recovery, paperSha256: deep.stableFingerprint(followup) });
+        assert.deepEqual(restoredFollowup.analysisManifest, original.analysisManifest);
+        assert.equal(restoredFollowup.latestAnalysisAttemptError, followupMessage);
+        const wrongPrimary = structuredClone(followup);
+        wrongPrimary.analysisManifest.stages.primaryAnalysis.error = followupMessage;
+        assert.throws(() => deep.restoreCompletedCoreInput(wrongPrimary, sample.plan, feedback,
+            { ...recovery, paperSha256: deep.stableFingerprint(wrongPrimary) }), /核心原输入恢复/,
+        'primaryAnalysis.error 仍必须是原始损伤文案');
     }));
     const payload = { batchDate: sample.plan.batchDate, batchId: sample.plan.batchId,
         dailyFreshSourceRun: daily.dailyFreshSourceReference(sample.plan), papers: [damaged] };
@@ -193,6 +205,9 @@ test('无主文父包的核心纠错正常保存后跨作用域重放、完成�
             assert.deepEqual(pending.analysisFactReviewObligation, facts.proofFor(feedback));
             assert.equal(engine.isSuccessfulAnalysisRecord(pending), false,
                 '新核心反馈在模型请求前已阻断旧成功');
+            const prompt = JSON.stringify(_body);
+            assert.ok(prompt.includes('【受拒原句】'), '核心摘要修复提示必须显式列出受拒原句');
+            assert.ok(prompt.includes(rejected), '提示应包含本反馈的 rejectedCoreClaims 原句');
             if (interruptCore) {
                 return { statusCode: 401, body: { error: { message: '合成测试的核心请求认证中断' } } };
             }
