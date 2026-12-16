@@ -110,3 +110,36 @@ for(const [condition,code] of [
     assert.equal(failures[0].responses.length,condition==='non-public system answer'?0:4);
     if(code)assert.equal(failures[0].responses[3].code,code);
 });
+test('system DNS may recover and agree with both validated resolvers', async t => {
+    const fixture=active(start), targets=[];
+    for(const i of [0,2])edit(fixture,i,x=>x.Answer=x.Answer.filter(r=>r.data===B));
+    t.mock.method(dns,'lookup',async host=>{
+        assert.equal(host,'huggingface.co');
+        return [{address:B,family:4}];
+    });
+    t.mock.method(probe,'requestPinnedPublicHttps',async (target,options,dependencies)=>{
+        const answer=fixture.responses.find(r=>r.url===target);
+        if(answer)return {status:200,arrayBuffer:async()=>Buffer.from(answer.raw)};
+        const checked=await dependencies.validateUrlImpl(target,{proxyEnabled:true});
+        assert.equal(checked.validatedAddress,B);
+        targets.push(target);
+        return {status:200,availability:'available'};
+    });
+    t.mock.method(probe,'verifyApiReaderResourceUrl',(target,opts)=>opts.requestImpl(target,{}));
+    t.mock.method(probe,'probeHuggingFaceResourceMetadata',(target,opts)=>opts.requestImpl(api,{}));
+    const {proof}=await service.probeModel(url,earliest);
+    assert.deepEqual(targets,[url,api]);
+    assert.deepEqual(proof.system,[proof.pin]);
+    inspect(proof);
+    for(const mutate of [
+        x=>x.system.push('127.0.0.1'),
+        x=>edit(x,0,y=>y.Answer[0].data=A),
+        x=>edit(x,2,y=>y.Answer[0].TTL=0),
+        x=>x.requests[0].status=301,
+        x=>x.requests[1].address=A,
+    ]) {
+        const altered=structuredClone(proof);
+        mutate(altered);
+        assert.throws(()=>inspect(altered));
+    }
+});

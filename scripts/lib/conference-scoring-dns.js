@@ -94,8 +94,9 @@ function checkProof(proof, url, earliest, finish) {
     const endpoints = modelEndpoints(url);
     keys(proof, ['responses','system','pin','requests']);
     const { addresses, ready, expires } = inspectAnswers(proof.responses, earliest);
-    const system = publicSet(proof.system);
-    need(proof.pin === addresses[0] && !system.includes(proof.pin));
+    // System DNS may now agree with both resolvers after the earlier reset.
+    publicSet(proof.system);
+    need(proof.pin === addresses[0]);
     need(Array.isArray(proof.requests) && proof.requests.length === endpoints.length);
     let last = ready;
     for (const [i,row] of proof.requests.entries()) {
@@ -141,7 +142,6 @@ async function collectModel(url, earliest, session) {
     const responses = session.responses;
     const { addresses, ready, expires } = inspectAnswers(responses, earliest);
     const pin = addresses[0];
-    need(!system.includes(pin));
     session.pin = pin;
     const requests = session.requests;
     const proof = { responses, system, pin, requests };
