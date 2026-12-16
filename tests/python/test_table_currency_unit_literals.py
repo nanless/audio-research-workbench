@@ -185,5 +185,19 @@ block = [['\[', '\]']]
             self.assertEqual(validate_hugo_rendered_html_gate(root / 'public', [artifact]), [])
 
 
+    def test_per_unit_currency_suffix_is_escaped_and_gated(self):
+        table = '| Method | Cost ($/sample) |\n| --- | --- |\n| A | 0.017 |'
+        fixed = sanitize_markdown_for_publish(table)
+        self.assertEqual(fixed, table.replace('Cost ($/sample)', r'Cost (\$/sample)'))
+        self.assertEqual(fixed.replace(r'\$', '$'), table)
+        self.assertEqual(math_and_emphasis_issues(fixed, 'PerSample'), [])
+        self.assertTrue(math_and_emphasis_issues(table, 'PerSample'))
+        self.assertTrue(is_publish_currency_unit_literal('Cost ($/sample)'))
+        self.assertTrue(is_publish_currency_unit_literal('Cost (US$/sample)'))
+        self.assertFalse(is_publish_currency_unit_literal('Cost ($/sample/x)'))
+        self.assertFalse(is_publish_currency_unit_literal('($/sample)'))
+        self.assertEqual(decode_publish_currency_unit_display(r'Cost (\$/sample)'), 'Cost ($/sample)')
+
+
 if __name__ == '__main__':
     unittest.main()
