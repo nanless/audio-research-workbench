@@ -75,6 +75,21 @@ function withoutImplementation(authority, format = 'tag-catalog') {
     return value;
 }
 
+// 实现迁移只核对来源、筛选与其余配置是否仍是原进程那一套。deepExecutionConfig
+// 记录的是进程创建时的模型路由与执行预算；模型下线等全局切换会更新 .env 的当前
+// 路由，但历史进程仍保留原 state.authority.deepExecutionConfig（authorityForExistingState
+// 也按此保留）。因此它不属于“来源/筛选变化”，比较时排除；新请求仍按当前配置执行。
+function withoutExecutionRoute(authority, format = 'tag-catalog') {
+    const value = withoutImplementation(authority, format);
+    delete value.deepExecutionConfig;
+    return value;
+}
+
+function sameAuthorityExceptImplementationAndRoute(stateAuthority, contextAuthority, format) {
+    return processApi.stableHash(withoutExecutionRoute(stateAuthority, format))
+        === processApi.stableHash(withoutExecutionRoute(contextAuthority));
+}
+
 function archiveStaleCompletionReceipt(directory, state) {
     if (state.status === 'complete' || state.completionReceiptSha256) return null;
     const filename = path.join(directory, 'completion-receipt.json');
@@ -324,8 +339,8 @@ function migrateAndRun(options, runtime = {}) {
             || Object.values(state.items).some(item => item.status !== 'complete' && !grant.paperIds.includes(item.paperId)))) {
             throw new Error('追加许可只允许原完整失败集合，不能用于清单外未完成论文');
         }
-        if (processApi.stableHash(withoutImplementation(state.authority, processApi.processFormat(state)))
-            !== processApi.stableHash(withoutImplementation(context.authority))) {
+        if (!sameAuthorityExceptImplementationAndRoute(state.authority, context.authority,
+            processApi.processFormat(state))) {
             throw new Error('来源、筛选或其余配置与原进程不一致，不能迁移实现。');
         }
         if (processApi.stableHash(Object.keys(state.items).sort())
@@ -508,8 +523,8 @@ function migrateAndRun(options, runtime = {}) {
             if (state.authority.implementationSha256 !== currentImplementation || lifecycleNeedsRefresh) {
                 state = deps.engine.updateJsonFileLocked(stateFile, current => {
                     const checked = processApi.assertState(current);
-                    if (processApi.stableHash(withoutImplementation(checked.authority, processApi.processFormat(checked)))
-                        !== processApi.stableHash(withoutImplementation(context.authority))) {
+                    if (!sameAuthorityExceptImplementationAndRoute(checked.authority, context.authority,
+                        processApi.processFormat(checked))) {
                         throw new Error('实现迁移期间检查点的授权信息被改过');
                     }
                     if (checked.stateSha256 !== beforeStateSha256) {
@@ -712,4 +727,5 @@ if (require.main === module) {
     main().catch(error => { console.error(`[migrate-conference-process] ${error.message}`); process.exitCode = 1; });
 }
 
-module.exports = { USAGE, parseArgs, withoutImplementation, migrateAndRun, main };
+module.exports = { USAGE, parseArgs, withoutImplementation, withoutExecutionRoute,
+    sameAuthorityExceptImplementationAndRoute, migrateAndRun, main };
