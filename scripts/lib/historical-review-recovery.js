@@ -201,6 +201,18 @@ function guidance(target) {
     if (target.action === 'reader') expect(feedback.length <= 4000, '已签 Reader 反馈超长，不能截断');
     return { issues, feedback };
 }
+// 仅这四类“本次候选稿的 Reader 采纳轨迹”校验属于单篇草稿内容失败；费用账本
+// 归属、时间、重复记录、请求/终态完整性等仍保持运行级失败，必须停发新请求。
+const CANDIDATE_TRACE_FAILURE = /^历史修订派发与费用不符：(?:Reader 采纳不唯一|Reader 采纳轨迹与子稿字节不符|Reader 响应、处置或轨迹数量不符|Reader 轨迹未对应本次真实响应)$/;
+function candidateTraceCheck(operation) {
+    try { return operation(); }
+    catch (error) {
+        if (error && typeof error === 'object' && !error.scope && CANDIDATE_TRACE_FAILURE.test(String(error.message || ''))) {
+            error.scope = 'paper';
+        }
+        throw error;
+    }
+}
 function validateChild(parent, next, target) {
     expect(next?.directPaperId === parent.directPaperId && next?.arxivId === parent.arxivId
         && next.sourceSha256 === parent.sourceSha256 && equal(next.freshRewriteProvenance, parent.freshRewriteProvenance)
@@ -418,7 +430,7 @@ async function execute(view, target, manifest, options, files, operation) {
     const checkedUsage = (state,analysis) => {
         const dispatch = read(invoke).value;
         expect(equal(dispatch,dispatchRecord(state)), '派发记录有误');
-        return usage.receipt(files.llmUsageDir,dispatch,analysis);
+        return candidateTraceCheck(() => usage.receipt(files.llmUsageDir,dispatch,analysis));
     };
     const lock = fn => engine.withPaperAnalysisLock({ arxivId:item.route.arxivId }, fn, { timeoutMs:300000 });
     const current = () => operation.current(item.paperId);

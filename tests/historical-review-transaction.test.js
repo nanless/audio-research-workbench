@@ -139,7 +139,7 @@ function fixture(t,count=1) {
     stub(directContext,'withDirectRewriteAnalysisSource',(_d,fn)=>fn());
     stub(directContext,'getDirectRewriteSource',()=>sourceDetails);
     stub(engine,'withPaperAnalysisLock',async(p,fn)=>{assert.ok(work.queue.some(q=>q.route.arxivId===p.arxivId));return fn();});
-    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null};
+    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null,badCandidateTrace:null,missingUsageStart:false};
     const marker=()=>guard.marker(files.historicalDirectRewriteExecutionDir,runId)?.value;
     stub(runner,'defaultAnalyze',async({item,executionDirectory})=>{
         control.sent++;
@@ -160,7 +160,7 @@ function fixture(t,count=1) {
         function write(row) { saveJSON(path.join(files.llmUsageDir,crypto.randomUUID()+'.json'),row); }
         function paid(stage){
             const base={...common,stage,eventId:crypto.randomUUID(),inputSha256:sha(stage)};
-            write({...base,kind:'request_started',outcome:'result_unknown'});
+            if (!(control.missingUsageStart && stage==='primaryAnalysis')) write({...base,kind:'request_started',outcome:'result_unknown'});
             const response={...base,kind:'request',outcome:'completed',outputTextSha256:sha('response'+stage)};
             write(response);
             return response;
@@ -172,6 +172,7 @@ function fixture(t,count=1) {
             requestEventId:response.eventId,outputTextSha256:response.outputTextSha256});
         const trace={articleSha256:sha('article'),planSha256:sha('plan'),events:[{kind:'response',disposition:'accepted',
             stage:response.stage,eventId:response.eventId,outputTextSha256:response.outputTextSha256}]};
+        if (arxivId===control.badCandidateTrace) trace.events[0].disposition='rejected';
         const next={...parent,analysis:'amended',apiReaderArticleSha256:trace.articleSha256,apiReaderPlanSha256:trace.planSha256,
             analysisManifest:{stages:{primaryAnalysis:{updatedAt:at},scoringAudit:{updatedAt:at},apiReaderArticle:{candidateTrace:trace}}}};
         if (arxivId===control.unchangedAnalysis) next.analysis=parent.analysis;
@@ -325,6 +326,25 @@ test('单篇模型失败保留未结义务，继续其他论文',async t=>{
     assert.deepEqual(load(f.file).entries.map(e=>e.attempts),[4,5,5]);
     assert.equal(f.marker().status,'pending');
 });
+test('单篇 Reader 候选轨迹异常保留未结义务，继续其他论文',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.badCandidateTrace='2601.12345';
+    const report=await batch(2);
+    assert.equal(report.status,'blocked');
+    assert.equal(report.finished,3);
+    assert.equal(report.failed,1);
+    assert.equal(f.control.sent,3);
+    assert.equal(f.marker().status,'pending');
+});
+
+test('单篇费用账本缺请求开始仍停止整轮',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.missingUsageStart=true;
+    await assert.rejects(()=>batch(2), /历史修订派发与费用不符|请求、终态或采纳不完整/);
+});
+
 test('单篇内容校验失败保留未结义务，继续其他论文',async t=>{
     const f=fixture(t,3);
     const {batch}=await f.prepare();
