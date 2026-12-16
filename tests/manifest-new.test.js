@@ -334,6 +334,11 @@ test('显式候选必须是最新活动失败且与当前失败记录一致，�
     const lateRecord = { ...paper, latestAnalysisAttemptAt: new Date(branchMtime + 11 * 60 * 1000).toISOString() };
     assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
         f.plan.runId, identity.sourceSha256, branchSha, lateRecord), /时间|失败记录/);
+    // 人工修正失败会保留原候选并登记新的失败时间/错误；该候选仍是可修正基线。
+    const operatorRetained = { ...lateRecord, latestAnalysisAttemptError:
+        '人工修正未通过完整 Reader 解析，保留原稿并停止新的 Reader 请求：synthetic failure' };
+    assert.strictEqual(manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
+        f.plan.runId, identity.sourceSha256, branchSha, operatorRetained).absolutePath, branch);
     assert.throws(() => manifest.findCandidate(f.plan.readerAttemptsDir, paper.arxivId,
         f.plan.runId, identity.sourceSha256, branchSha, { ...paper, latestAnalysisAttemptError: 'different error' }),
         /问题|失败错误/);

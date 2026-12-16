@@ -125,7 +125,9 @@ function findCandidate(attemptsDir, paperId, planRunId = null, sourceSha256 = nu
         const newestMtime = Math.max(...matches.map(statMtime));
         if (selectedMtime !== newestMtime || matches.filter(item => statMtime(item) === newestMtime).length !== 1)
             throw new Error(`${paperId} 显式候选不是该篇最新失败候选`);
-        if (selectedMtime > failureAt + 2000 || failureAt - selectedMtime > 10 * 60 * 1000)
+        const retainedAfterOperatorReject = /^人工修正未通过完整 Reader 解析/.test(latestError);
+        if (selectedMtime > failureAt + 2000
+            || (!retainedAfterOperatorReject && failureAt - selectedMtime > 10 * 60 * 1000))
             throw new Error(`${paperId} 显式候选时间与该篇当前失败记录不一致`);
         return selected;
     }
