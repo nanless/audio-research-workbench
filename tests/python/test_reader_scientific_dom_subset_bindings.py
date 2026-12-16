@@ -291,5 +291,28 @@ const repair = require('./scripts/lib/reader-repair.js');
                     publisher._validate_api_reader_source_bindings(bad_sci_val)
 
 
+    def test_missing_saved_structured_payload_falls_back_to_verified_sealed_runtime(self):
+        with tempfile.TemporaryDirectory(prefix='scientific-subset-dom-legacy-') as tmp:
+            root = Path(tmp).resolve()
+            paper = self._create_historical_scientific_subset_fixture(root)
+            legacy = copy.deepcopy(paper)
+            legacy['apiReaderPlan'].pop('structuredSourcePayload')
+            _reseal_bindings(legacy)
+            with mock.patch.object(publisher, 'DAILY_FRESH_SOURCE_RUNS_DIR', root / 'daily-fresh-source-runs'), \
+                 mock.patch.object(publisher, '_validate_current_model_text_reuse_for_publish', lambda *a, **k: None):
+                # 旧计划缺 structuredSourcePayload：按 JS savedPlanPayloadMatches 同规则，
+                # 从已核验封存 runtime 的结构化产物重算并继续严格逐格校验。
+                verifier._verify_reader_scientific_dom_bindings(legacy, hooks=vars(publisher))
+                publisher._validate_api_reader_source_bindings(legacy)
+
+                # 负例：计划声明了 payload 但字节与封存结构化来源不符时仍必须拒绝。
+                tampered = copy.deepcopy(paper)
+                tampered['apiReaderPlan']['structuredSourcePayload'] = \
+                    tampered['apiReaderPlan']['structuredSourcePayload'] + ' '
+                _reseal_bindings(tampered)
+                with self.assertRaisesRegex(publisher.PublishDataValidationError, '真实封存结构化来源不一致'):
+                    verifier._verify_reader_scientific_dom_bindings(tampered, hooks=vars(publisher))
+
+
 if __name__ == '__main__':
     unittest.main()
