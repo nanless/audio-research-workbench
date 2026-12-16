@@ -521,6 +521,14 @@ function readerRejectedClaims(paperId) {
         || (value?.readerOnly ? value.readerBound.feedback : value?.feedback)?.rejectedReaderClaims || [];
     return require('./reader-fact-table-claim-location').effectiveClaims(claims);
 }
+function factReviewPaper(value) {
+    if (!value) return null;
+    for (const bound of [value.readerBound, value.coreBound, value.primaryBound, value.scoringBound, value]) {
+        const context = bound && validatedContexts.get(bound);
+        if (context && context.paper) return context.paper;
+    }
+    return null;
+}
 function validateRepairedClaims(stage, text, paperId) {
     const value = current(paperId);
     if (!value) return;
@@ -532,7 +540,13 @@ function validateRepairedClaims(stage, text, paperId) {
     const inheritedCoreClaims = value.coreOnly && stage === 'coreSummaryRepair' ? [...(value.feedback.rejectedPrimaryClaims || []), ...(value.feedback.rejectedCoreClaims || [])] : [];
     const scoringClaims = stage === 'scoringAudit' ? value.feedback.rejectedScoringClaims || [] : [];
     const checkedClaims = locationCorrected ? require('./reader-fact-table-claim-location').effectiveClaims(claims) : claims;
-    if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => String(text).includes(claim))) fail('模型输出仍包含已证实错误的原句');
+    // Reader 图片的 alt 由程序按源 PDF 图注锁定生成（见 publish-to-blog 规则），
+    // 模型无法改写；仅当文章中的图片 alt 与该图当时的原图注、原 URL 完全一致时，
+    // 才把这段源锁定 alt 视为非模型输出。正文、标题、表格等模型可控内容仍逐字检查。
+    const checkedText = stage === 'apiReaderArticle'
+        ? require('./reader-source-locked-figures').stripSourceLockedFigureAlts(factReviewPaper(value), String(text))
+        : String(text);
+    if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => checkedText.includes(claim))) fail('模型输出仍包含已证实错误的原句');
 }
 module.exports = { CONTRACT, READER_SCOPE_MODEL_REJECTED, READER_PRIMARY_REQUIRED, sha, readFeedback, validateShape, validateFeedback, validateProof, proofFor,
     withReadOnlySavedFactReview, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };

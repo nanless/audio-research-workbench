@@ -14597,6 +14597,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
 
 module.exports = {
     restoreCompletedCoreInput,
+    readerFigureAlt,
     isReaderTextOnlyPaper,
     validateStructuredFigurePlacement,
     findUnassembledApiReaderFigureMarker,

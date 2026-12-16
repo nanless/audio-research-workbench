@@ -160,6 +160,33 @@ function successfulRefreshSample(sample) {
     return updated;
 }
 
+test('源锁定图注 alt 不误报旧句，模型正文或非官方图 URL 仍拒绝', async (t) => {
+    const sample = await createReviewedReaderSample(t);
+    const claim = 'Training dynamics of English WER (left) and Chinese WER (right)';
+    const figure = {
+        ordinal: 4, label: 'Figure 4',
+        caption: 'Fig. 4. Training dynamics of English WER (left) and Chinese WER (right) under the DiTAR-style Flow Matching setting.',
+        url: 'https://arxiv.org/pdf/2612.21896.pdf#pd-pdf-figure-4-363cd7b4cfbfaf45',
+        sourceLocationUrl: 'https://arxiv.org/pdf/2612.21896.pdf#pd-pdf-figure-4-363cd7b4cfbfaf45'
+    };
+    sample.paper.apiReaderFigures = [figure];
+    const feedback = { ...sample.feedback, rejectedReaderClaims: [claim] };
+    const bound = facts.validateFeedback(feedback, sample.plan, sample.paper);
+    const alt = deep.readerFigureAlt(figure);
+    assert.ok(alt.includes(claim), '测试夹具 alt 必须包含受拒原句');
+    const altOnly = `正文与图注一致。\n\n![${alt}](${figure.url})\n`;
+    const bodyRepeat = `正文再次引用 ${claim}。\n\n![${alt}](${figure.url})\n`;
+    const wrongImageUrl = `正文与图注一致。\n\n![${alt}](https://example.invalid/not-source.png)\n`;
+    facts.withFactReview(bound, () => {
+        assert.doesNotThrow(() => facts.validateRepairedClaims('apiReaderArticle', altOnly, sample.id),
+            '程序按源 PDF 图注锁定的官方图 alt 不应被当作模型正文');
+        assert.throws(() => facts.validateRepairedClaims('apiReaderArticle', bodyRepeat, sample.id),
+            /模型输出仍包含已证实错误的原句/, '模型可控正文仍含旧句必须拒绝');
+        assert.throws(() => facts.validateRepairedClaims('apiReaderArticle', wrongImageUrl, sample.id),
+            /模型输出仍包含已证实错误的原句/, '非官方/非源锁定图 URL 的 alt 不得豁免');
+    });
+});
+
 test('同反馈主文已完成且全内容有效时，公共收尾归档原失败并保主文和付费阶段', async (t) => {
     const sample = await createReviewedReaderSample(t);
     const updated = successfulRefreshSample(sample);
