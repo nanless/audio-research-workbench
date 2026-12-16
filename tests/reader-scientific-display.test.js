@@ -55,3 +55,39 @@ test('清理显示后仍逐格绑定原始文本与 DOM SHA，篡改系数或指
         assert.throws(() => deep.bindApiReaderSourceEvidence(table(altered), declared, [], options), /原始 cell 不一致/);
     }
 });
+
+test('无图或纯文本早退也保存科学计数表格所需的封存结构化来源', () => {
+    const sourceText = 'The ablation reports a learning rate of 6e-4 under identical settings.';
+    const body = { version: 1, sourceKind: 'html', flattenedTextSha256: sha(sourceText),
+        formulas: [], figures: [], tables: [{ ordinal: 1, recoveryStatus: 'complete', sourceDomSha256: sha('table') }] };
+    const artifacts = { ...body, payloadSha256: deep.stableFingerprint(body) };
+    const article = '### 实验对比\n\n| Method | LR |\n| --- | --- |\n| Ours | 6×10⁻⁴ |\n\n正文说明。';
+    const readerResult = {
+        plan: {
+            sections: [{ kind: 'result', heading: '实验对比' }],
+            tableBindings: [{ tableIndex: 1, sourceType: 'artifact_table',
+                cellBindings: [{ renderedText: '6×10⁻⁴', sourceText: '6e-4' }] }],
+            figurePlacements: []
+        },
+        article
+    };
+    // 0 图早退：结构化物里没有图，但表格的科学计数绑定仍须保存封存来源。
+    const noFigures = deep.injectApiReaderFigures(readerResult, artifacts, '2612.00001');
+    assert.equal(noFigures.plan.structuredSourcePayload, deep.readerStructuredSourcePayload(artifacts));
+    assert.deepEqual(noFigures.figures, []);
+    // textOnly 早退也走同一保存规则。
+    const textOnly = deep.injectApiReaderFigures(readerResult, artifacts, '2612.00001', { textOnly: true });
+    assert.equal(textOnly.plan.structuredSourcePayload, deep.readerStructuredSourcePayload(artifacts));
+    assert.deepEqual(textOnly.figures, []);
+    // 对照：没有科学计数显示的普通表格不强行补写字段。
+    const plain = deep.injectApiReaderFigures({
+        ...readerResult,
+        article: '### 实验对比\n\n| Method | LR |\n| --- | --- |\n| Ours | 0.0006 |\n\n正文说明。',
+        plan: {
+            ...readerResult.plan,
+            tableBindings: [{ tableIndex: 1, sourceType: 'artifact_table',
+                cellBindings: [{ renderedText: '0.0006', sourceText: '6e-4' }] }]
+        }
+    }, artifacts, '2612.00001');
+    assert.equal(Object.hasOwn(plain.plan, 'structuredSourcePayload'), false);
+});

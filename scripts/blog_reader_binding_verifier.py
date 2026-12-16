@@ -1983,10 +1983,21 @@ def _verify_reader_scientific_dom_bindings(paper, *, hooks: Mapping | None = Non
         _, runtime = _H._daily_fresh_read_canonical_json(source_dir / 'source-runtime.json',
             '科学计数结构化来源', 64 * 1024 * 1024)
         source = paper['analysisManifest']['sourceAcquisition']
-        artifacts = _H._reader_source_payload_artifacts(paper['apiReaderPlan'].get('structuredSourcePayload'),
-            source['structuredArtifactsSha256'], paper['sourceSha256'])
-        if artifacts != {key: value for key, value in runtime['structuredArtifacts'].items() if key != 'payloadSha256'}:
-            raise _H.PublishDataValidationError('科学计数显示与真实封存结构化来源不一致。')
+        plan = paper['apiReaderPlan']
+        runtime_artifacts = {key: value for key, value in runtime['structuredArtifacts'].items()
+                             if key != 'payloadSha256'}
+        if 'structuredSourcePayload' in plan:
+            artifacts = _H._reader_source_payload_artifacts(plan.get('structuredSourcePayload'),
+                source['structuredArtifactsSha256'], paper['sourceSha256'])
+            if artifacts != runtime_artifacts:
+                raise _H.PublishDataValidationError('科学计数显示与真实封存结构化来源不一致。')
+        else:
+            # 旧保存计划早于 structuredSourcePayload 字段；与 JS savedPlanPayloadMatches
+            # 一致，缺字段时从已核验封存来源重算，但仍须核对封存结构化载荷身份与正文 SHA。
+            if (runtime['structuredArtifacts'].get('payloadSha256') != source['structuredArtifactsSha256']
+                    or runtime['structuredArtifacts'].get('flattenedTextSha256') != paper['sourceSha256']):
+                raise _H.PublishDataValidationError('科学计数显示与真实封存结构化来源不一致。')
+            artifacts = runtime_artifacts
         for binding in marked:
             tables = [table for table in artifacts['tables'] if table.get('ordinal') == binding.get('sourceTableOrdinal')]
             if len(tables) != 1 or binding.get('sourceType') != 'artifact_table' or binding.get('sourceQuotes') != []:

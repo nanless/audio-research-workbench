@@ -1678,16 +1678,25 @@ function injectApiReaderFigures(readerResult, structuredArtifacts, arxivId = '',
     const placements = Array.isArray(readerResult.plan?.figurePlacements)
         ? readerResult.plan.figurePlacements
         : [];
+    // 科学计数表格的显示绑定需要保存封存结构化 payload；0 图或无图的早退
+    // 分支也必须挂上，否则保存计划缺少该字段，发布端只能拒绝整批。旧计划
+    // 没有该字段时发布端仍从已核验封存来源重算，不靠此补写放宽检查。
+    const withStructuredSourcePayload = result => (
+        readerPlanNeedsStructuredSourcePayload(result.plan, result.article)
+            ? { ...result, plan: { ...result.plan,
+                structuredSourcePayload: readerStructuredSourcePayload(structuredArtifacts) } }
+            : result
+    );
     if (options.textOnly === true && placements.length === 0) {
         // 纯文本回退仅在 figurePlacements 为空时生效：允许 0 图通过，同时仍禁止正文残留未装配图标记。
         // 若模型已生成非空 figurePlacements，则正常执行原图注入与校验，避免误拒合法配图（如 2612.01745）。
         assertApiReaderFiguresAssembled(readerResult.article);
-        return { ...readerResult, figures: [] };
+        return withStructuredSourcePayload({ ...readerResult, figures: [] });
     }
     const figures = getApiReaderFigureInventory(structuredArtifacts, arxivId, { limit: Infinity });
     if (figures.length === 0) {
         assertApiReaderFiguresAssembled(readerResult.article);
-        return { ...readerResult, figures: [] };
+        return withStructuredSourcePayload({ ...readerResult, figures: [] });
     }
     let article = readerResult.article;
     const sections = readerResult.plan.sections || [];
