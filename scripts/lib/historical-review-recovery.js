@@ -17,6 +17,16 @@ const { stableHash } = runner;
 const hash = b => crypto.createHash('sha256').update(b).digest('hex');
 const fail = message => { throw new Error('历史拒稿恢复被拒绝：' + message); };
 const expect = (ok, message) => { if (!ok) fail(message); };
+// 单篇内容校验（新稿未绑定反馈、未产生新稿、拒稿页仍未变化等）属于可保留的
+// 论文级失败；批量入口应记录该篇 latestFailure 并继续其余论文。其余 CAS、
+// 保存、费用与来源完整性检查不加此作用域，仍按运行级故障停止派发。
+function contentCheck(operation) {
+    try { return operation(); }
+    catch (error) {
+        if (error && typeof error === 'object' && !error.scope) error.scope = 'paper';
+        throw error;
+    }
+}
 function read(file) {
     const got = io.readStableFile(file, '原文件');
     return { ...got, value: strictJson(got.bytes, file) };
@@ -472,7 +482,7 @@ async function execute(view, target, manifest, options, files, operation) {
         const source = fresh.readFreshArxivRewriteSource({rootDir:files.freshArxivFetchedSourcesDir,
             arxivId:item.route.arxivId,generation:options.generation});
         expect(source.sourceManifestSha256===parent.source.sourceManifestSha256, '安装前来源已变化');
-        validateChild(reviewParent.value,next.value,target);
+        contentCheck(() => validateChild(reviewParent.value,next.value,target));
         const active = current();
         expect(equal(active.entry,parent) || equal(active.entry,entry), '活动登记表与原始父稿不符');
         const evidence=runner.replayHistoricalReaderPdfSourceForStaging({plan:view.work,item,
@@ -490,7 +500,7 @@ async function execute(view, target, manifest, options, files, operation) {
             freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir});
         expect(equal(newStage,entry.staging) && newStage.analysisArtifact.analysisFileSha256===next.fileSha256,
             '安装前子稿签发或暂存不符');
-        changedPages(target, newStage);
+        contentCheck(() => changedPages(target, newStage));
         assertCAS(runFile,parent.analysis.analysisFileSha256,next.fileSha256);
         assertCAS(recoveryFile,parent.analysis.recovery.fileSha256,recovery.fileSha256);
         replaceCAS(runFile,parent.analysis.analysisFileSha256,next.bytes);
@@ -499,12 +509,12 @@ async function execute(view, target, manifest, options, files, operation) {
         const verified = await runner.replayCompletedAnalysisForStaging({plan:view.work,item,active:entry,
             generation:options.generation,executionRoot:root,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
             readFreshArxivSource:fresh.readFreshArxivRewriteSource});
-        validateChild(reviewParent.value, verified.analysis,target);
+        contentCheck(() => validateChild(reviewParent.value, verified.analysis,target));
         const staged = runner.stageDirectExecution({plan:view.work,registry:active.registry,item,
             ...verified,stagingRoot:files.historicalDirectRewriteStagingDir,
             freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,publicationMetadataRoot:files.historicalArxivPublicationMetadataDir});
         expect(equal(staged,entry.staging),'子稿暂存结果不可重放');
-        changedPages(target, staged);
+        contentCheck(() => changedPages(target, staged));
         operation.install(parent,entry);
         const {analysisFactReviewObligation,latestFailure,...identity}=currentMarker.value;
         replaceCAS(marker,currentMarker.sha,statusBytes({...identity,status:'accepted',acceptedAt:stamp(),fulfilledTargetSha256:analysisFactReviewObligation,
@@ -571,13 +581,13 @@ async function execute(view, target, manifest, options, files, operation) {
         const sourceDescriptor=parent.source;
         const loadedRecovery=runner.readAnalysisRecovery({executionDirectory:transaction,item,sourceDescriptor});
         const next=loadedRecovery.record;
-        validateChild(originalInput.completed.analysis,next,target);
+        contentCheck(() => validateChild(originalInput.completed.analysis,next,target));
         const usageProof=checkedUsage(currentMarker.value,next);
         const stageInput={plan:view.work,registry:before.registry,item,...originalInput.completed,analysis:next,
             stagingRoot:files.historicalDirectRewriteStagingDir,freshArxivSourceRoot:files.freshArxivFetchedSourcesDir,
             publicationMetadataRoot:files.historicalArxivPublicationMetadataDir};
         const staging=runner.stageDirectExecution(stageInput);
-        changedPages(target,staging);
+        contentCheck(() => changedPages(target,staging));
         const analysisFileSha256=writeExact(path.join(transaction,'analysis.json'),bytes(canonical(next)));
         const at=stamp();
         const analysis={directory:original,analysisFileSha256,analysisRecordSha256:stableHash(next),

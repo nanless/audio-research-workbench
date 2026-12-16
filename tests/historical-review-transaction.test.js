@@ -139,7 +139,7 @@ function fixture(t,count=1) {
     stub(directContext,'withDirectRewriteAnalysisSource',(_d,fn)=>fn());
     stub(directContext,'getDirectRewriteSource',()=>sourceDetails);
     stub(engine,'withPaperAnalysisLock',async(p,fn)=>{assert.ok(work.queue.some(q=>q.route.arxivId===p.arxivId));return fn();});
-    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0};
+    const control={sent:0,stopAfterSave:false,omitResponse:false,peak:0,active:0,unchangedAnalysis:null};
     const marker=()=>guard.marker(files.historicalDirectRewriteExecutionDir,runId)?.value;
     stub(runner,'defaultAnalyze',async({item,executionDirectory})=>{
         control.sent++;
@@ -174,6 +174,7 @@ function fixture(t,count=1) {
             stage:response.stage,eventId:response.eventId,outputTextSha256:response.outputTextSha256}]};
         const next={...parent,analysis:'amended',apiReaderArticleSha256:trace.articleSha256,apiReaderPlanSha256:trace.planSha256,
             analysisManifest:{stages:{primaryAnalysis:{updatedAt:at},scoringAudit:{updatedAt:at},apiReaderArticle:{candidateTrace:trace}}}};
+        if (arxivId===control.unchangedAnalysis) next.analysis=parent.analysis;
         runner.writeAnalysisRecovery({executionDirectory,item,sourceDescriptor:source,record:next,updatedAt:at});
         if(control.stopAfterSave) throw new Error('interrupted after save');
         return next;
@@ -321,6 +322,18 @@ test('单篇模型失败保留未结义务，继续其他论文',async t=>{
     assert.equal(report.status,'blocked');
     assert.equal(report.finished,3);
     assert.equal(report.failed,1);
+    assert.deepEqual(load(f.file).entries.map(e=>e.attempts),[4,5,5]);
+    assert.equal(f.marker().status,'pending');
+});
+test('单篇内容校验失败保留未结义务，继续其他论文',async t=>{
+    const f=fixture(t,3);
+    const {batch}=await f.prepare();
+    f.control.unchangedAnalysis='2601.12345';
+    const report=await batch(2);
+    assert.equal(report.status,'blocked');
+    assert.equal(report.finished,3);
+    assert.equal(report.failed,1);
+    assert.equal(f.control.sent,3);
     assert.deepEqual(load(f.file).entries.map(e=>e.attempts),[4,5,5]);
     assert.equal(f.marker().status,'pending');
 });
