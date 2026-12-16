@@ -172,7 +172,10 @@ def _figure_identity(figure, target):
     need(isinstance(raw_caption, str), 'cropped_figure_reader_caption_missing')
     caption = norm(raw_caption)
     need(bool(caption), 'cropped_figure_reader_caption_missing')
-    numbered = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*\S', caption, re.I)
+    # 封存 PDF 图注允许开头图号后省略原冒号（如 ``Figure 1 Beginning ...``），
+    # 只改变分隔符；图号、label 与正文起点的同一图号仍须匹配。
+    numbered = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')(?:\s*[:.]\s*|\s+)\S',
+                        caption, re.I)
     label = re.fullmatch(r'(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]?',
                          norm(figure.get('label', '')), re.I)
     need(numbered is not None and label is not None
@@ -235,8 +238,14 @@ def _hat_bold_glyph_variants(canonical):
     return [variant] if variant != canonical else []
 
 
-def _page_matches(document, label, sealed_caption):
-    """Require one page whose complete caption and printed number agree."""
+def _page_matches(document, label, sealed_caption, expected_page=None):
+    """Require one page whose complete caption and printed number agree.
+
+    ``expected_page`` 仅由已认证 PDF 裁切图派生路径传入（裁切资源的封存页号）：
+    论文补充材料可能从 Figure 1 重新编号，完整图注唯一命中的页若正是该裁切页
+    且该页图号一致，其他页同号不同图注不构成歧义；重复完整图注、错页或前缀
+    回退仍按严格唯一性拒绝。
+    """
     displayed, projection = _caption_display_projection(sealed_caption)
     # HTML 常用 "Fig. 1."（点号）而印刷 PDF 用 "Figure 1:"（冒号）；两种分隔都是
     # 同一印刷图号的排版差异，统一成冒号形式再比骨架，图注正文仍须逐字一致。
@@ -318,7 +327,10 @@ def _page_matches(document, label, sealed_caption):
                             or any(value in sorted_combined for value in citation_skeletons):
                         raw_caption = '\n'.join(collected)
                         break
-    if len(caption_pages) == 1 and label_pages == caption_pages:
+    same_caption_page = (expected_page is not None and len(caption_pages) == 1
+                         and caption_pages[0] == expected_page
+                         and expected_page in label_pages)
+    if len(caption_pages) == 1 and (label_pages == caption_pages or same_caption_page):
         return caption_pages[0], raw_caption, {'displayedCaption': displayed,
                                                 'projection': projection,
                                                 'wholeBlock': whole_block,
@@ -364,16 +376,16 @@ def _page_matches(document, label, sealed_caption):
 
 
 _FIGURE_CAPTION_HEAD = re.compile(
-    r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*\S', re.I)
+    r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')(?:\s*[:.]\s*|\s+)\S', re.I)
 
 
 def _caption_body_text(sealed_caption):
     displayed, projection = _caption_display_projection(sealed_caption)
     # HTML 常用 "Fig. 1."（点号）而印刷 PDF 用 "Figure 1:"（冒号）；两种分隔都是
     # 同一印刷图号的排版差异，统一成冒号形式再取正文，图注正文仍须逐字一致。
-    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
+    canonical = re.sub(r'^Fig\.\s*(' + _FIGURE_ID_PATTERN + r')(?:\s*[:.]\s*|\s+)',
                        r'Figure \1: ', displayed, flags=re.I)
-    match = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')\s*[:.]\s*',
+    match = re.match(r'^(?:Figure|Fig\.?)\s+(' + _FIGURE_ID_PATTERN + r')(?:\s*[:.]\s*|\s+)',
                      canonical, re.I)
     need(match is not None, 'explicit_page_caption_label_missing')
     body = canonical[match.end():].strip()
@@ -916,7 +928,7 @@ def _apply_page_asset_binding_rewrite(proof, target, figure):
 
 
 def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, pdf_bytes,
-                      source_files, page_view_manifest):
+                      source_files, page_view_manifest, expected_page=None):
     """Return the complete sealed PDF page bound to one explicit cropped target."""
     implementation_files = [Path(__file__), Path(__file__).with_name('reader_pdf_page_asset.py')]
     implementation_before = {str(file): sha(file.read_bytes()) for file in implementation_files}
@@ -967,7 +979,8 @@ def derive_page_asset(*, paper_id, figure, sealed_caption, target, old_pixels, p
     with fitz.open(stream=pdf_bytes, filetype='pdf') as document:
         need(not document.needs_pass and 1 <= len(document) <= 2048,
              'cropped_figure_pdf_not_supported')
-        index, raw_caption, caption_view = _page_matches(document, label, sealed)
+        index, raw_caption, caption_view = _page_matches(
+            document, label, sealed, expected_page)
         page = document[index - 1]
         media = list(page.mediabox)
         need(page.rotation == 0 and list(page.cropbox) == media and list(page.rect) == media
@@ -1088,6 +1101,7 @@ def derive_pdf_crop_page_asset(*, paper_id, figure, sealed_caption, target, old_
         paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
         target=target, old_pixels=old_pixels, pdf_bytes=pdf_bytes,
         source_files=source_files, page_view_manifest=page_view_manifest,
+        expected_page=page,
     )
     need(proof.get('page') == page, 'pdf_crop_page_differs_from_crop_source')
     proof = dict(proof)
