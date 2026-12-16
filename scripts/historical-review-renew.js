@@ -60,11 +60,21 @@ async function main(argv) {
     const transaction = path.join(files.historicalDirectRewriteExecutionDir, runId,
         target.parent.source.sourceRunIdentitySha256, 'review-corrections', manifestSha256);
     const dispatchFile = path.join(transaction, 'dispatch.json');
-    for (const name of ['ready.json', 'analysis.json', 'analysis-recovery.json']) {
+    const recoveryFile = path.join(transaction, 'analysis-recovery.json');
+    for (const name of ['ready.json', 'analysis.json']) {
         if (fs.lstatSync(path.join(transaction, name), { throwIfNoEntry: false })) {
             throw new Error(`已存在 ${name}，该篇有可恢复或已采纳结果，请直接使用原 apply 入口`);
         }
     }
+    const partialRecovery = (() => {
+        if (!fs.lstatSync(recoveryFile, { throwIfNoEntry: false })) return null;
+        const bytes = readRegular(recoveryFile).bytes;
+        const record = strictJson(bytes, recoveryFile);
+        if (record?.record?.apiReaderArticle || record?.record?.analysis) {
+            throw new Error('已存在含完成稿件的 analysis-recovery.json，请直接使用原 apply 入口');
+        }
+        return { path: recoveryFile, bytes };
+    })();
     if (fs.lstatSync(path.join(transaction, 'reader-attempts'), { throwIfNoEntry: false })) {
         throw new Error('已存在 reader-attempts，不能作为无结果派发另开新轮');
     }
@@ -112,7 +122,7 @@ async function main(argv) {
         if (evidence.blocked.length) {
             throw new Error('原派发存在已完成或已采纳响应，不能另开新轮：' + JSON.stringify(evidence.blocked));
         }
-        return { view, marker, oldDispatchId, obligationBytes, dispatchBytes, archiveDispatch, stateB, evidence };
+        return { view, marker, oldDispatchId, obligationBytes, dispatchBytes, archiveDispatch, stateB, evidence, partialRecovery };
     };
 
     const initial = await prepare();
@@ -141,6 +151,10 @@ async function main(argv) {
         if (!stateB) {
             writeExact(archiveDispatch, dispatchBytes);
             fs.unlinkSync(dispatchFile);
+        }
+        if (state.partialRecovery) {
+            writeExact(path.join(transaction, `abandoned-analysis-recovery-${oldDispatchId}.json`), state.partialRecovery.bytes);
+            fs.unlinkSync(state.partialRecovery.path);
         }
         const newValue = { ...marker.value, dispatchId: crypto.randomUUID(), startedAt: new Date().toISOString() };
         const newBytes = bytes({ ...newValue, stateSha256: runner.stableHash(newValue) });
