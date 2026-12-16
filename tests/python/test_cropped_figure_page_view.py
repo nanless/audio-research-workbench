@@ -518,6 +518,22 @@ class CroppedFigurePageViewTests(unittest.TestCase):
                 self.derive(target={**self.target, 'cropObservation': observation})
 
 
+class PrintedFigureNumberTest(unittest.TestCase):
+    def test_colon_omitted_pdf_caption_keeps_same_printed_number(self):
+        self.assertEqual(page_view_manifest_builder.figure_number({
+            'ordinal': 1, 'label': 'Figure 1',
+            'caption': 'Figure 1 Beginning of an interleaved leadsheet.'}), 1)
+        self.assertEqual(page_view_manifest_builder.figure_number({
+            'ordinal': 2, 'label': 'Figure 2:', 'caption': 'Fig. 2. Worked example.'}), 2)
+        for figure in (
+            {'ordinal': 1, 'label': 'Figure 1', 'caption': 'Figure 2: Other number.'},
+            {'ordinal': 1, 'label': 'Figure 1', 'caption': 'Figure 1'},
+            {'ordinal': 1, 'label': 'Figure 2', 'caption': 'Figure 1: Mismatched label.'},
+        ):
+            with self.subTest(figure=figure), self.assertRaises(ValueError):
+                page_view_manifest_builder.figure_number(figure)
+
+
 class ManifestBuilderTests(unittest.TestCase):
     DATE = '2026-11-30'
     RUN = '3cddbc12-19ba-427e-8418-9721390ab5b8'
@@ -640,6 +656,26 @@ class ManifestBuilderTests(unittest.TestCase):
         value = page_view_manifest_builder.build(self.DATE, root=self.root)
         target = value['targets'][0]
         self.assertEqual((target['paperId'], target['figureOrdinal']), (paper_id, 1))
+        # 审查在调用 LLM 前被预检阻断时，裁切观察只写在失败记录的顶层 issues；
+        # 目标仍须从同一批 issues 解析，不能因 files[].issues 为空而漏掉整页回退。
+        self.write_inputs(
+            generation={'publishedPapers': [paper]},
+            failure={'files': [], 'issues': [{
+                'severity': 'error',
+                'description': (f'图片 1（/audio-research-portal/images/papers/{paper_id}/'
+                                f'figure-1-{crop_sha[:16]}.png）疑似裁切残缺：'
+                                '底部边缘切穿图内元素或图注(bot2_dark=0.095)。')}]})
+        top_level = page_view_manifest_builder.build(self.DATE, root=self.root)
+        self.assertEqual((top_level['targets'][0]['paperId'], top_level['targets'][0]['figureOrdinal']),
+                         (paper_id, 1))
+        self.assertEqual(top_level['targets'][0]['cropObservation'], target['cropObservation'])
+        self.write_inputs(
+            generation={'publishedPapers': [paper]},
+            failure={'files': [{'issues': [{
+                'severity': 'error',
+                'description': (f'图片 1（/audio-research-portal/images/papers/{paper_id}/'
+                                f'figure-1-{crop_sha[:16]}.png）疑似裁切残缺：'
+                                '底部边缘切穿图内元素或图注(bot2_dark=0.095)。')}]}]})
         self.assertEqual(target['pdfCropContract'], 'reader-pdf-figure-crop-v1')
         self.assertEqual(target['pdfCropSourceSha256'], crop_sha)
         self.assertIn('/audio-research-portal/images/papers/', target['cropObservation'])
