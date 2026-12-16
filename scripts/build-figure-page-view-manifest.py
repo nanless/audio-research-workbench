@@ -52,7 +52,10 @@ def normalized_id(value):
 
 def figure_number(figure):
     caption = re.sub(r'\s+', ' ', str(figure.get('caption') or '')).strip()
-    match = re.match(r'^(?:Figure|Fig\.?)\s+(' + FIGURE_ID + r')\s*[:.]\s*\S', caption, re.I)
+    # 封存 PDF 图注允许开头图号后省略原冒号（如 ``Figure 1 Beginning ...``），
+    # 只改变分隔符；图号、正文起点与 label 的同一图号仍须匹配。
+    match = re.match(r'^(?:Figure|Fig\.?)\s+(' + FIGURE_ID + r')(?:\s*[:.]\s*|\s+)\S',
+                     caption, re.I)
     label = re.fullmatch(r'(?:Figure|Fig\.?)\s+(' + FIGURE_ID + r')\s*[:.]?',
                          re.sub(r'\s+', ' ', str(figure.get('label') or '')).strip(), re.I)
     need(match is not None and label is not None and match.group(1).upper() == label.group(1).upper(),
@@ -132,29 +135,38 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
     observations = {}
     crop_assets = {}
     page_issues = []
+    # 逐文件失败记录与审查预检的批次 issues 都携带裁切观察；预检在调用 LLM
+    # 前阻断时只写顶层 issues（files[].issues 为空），不能因此漏掉整页回退目标。
+    issue_entries = []
     for record in failures.get('files') or []:
         for issue in record.get('issues') or []:
-            description = issue.get('description') if isinstance(issue, dict) else None
-            if issue.get('severity') != 'error' or not isinstance(description, str) \
-                    or not any(marker in description for marker in CROP_ISSUES):
-                continue
-            match = ISSUE_URL.search(description)
-            if match:
-                observations.setdefault(match.group(1), description)
-                continue
-            asset = ISSUE_ASSET.search(description)
-            if asset:
-                crop_assets.setdefault(
-                    (asset.group(1), int(asset.group(2)), asset.group(3)), description)
-                continue
-            # 描述里没有 URL/资产路径时，只能按页面文件本身定位论文；图号从
-            # “图片 K”“Figure N”里取，取不到且该页只有一张图时才接受，否则拒绝。
-            page_match = PAGE_PAPER_ID.search(str(record.get('path') or ''))
-            if page_match is None:
-                # 资产记录本身没有论文编号时无法映射到 Reader 图，跳过；
-                # 真正的页面级裁切会在 content/posts 记录上命中。
-                continue
-            page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description))
+            issue_entries.append((issue, record.get('path')))
+    for issue in failures.get('issues') or []:
+        issue_entries.append((issue, None))
+    for issue, record_path in issue_entries:
+        description = issue.get('description') if isinstance(issue, dict) else None
+        if not isinstance(issue, dict) or issue.get('severity') != 'error' \
+                or not isinstance(description, str) \
+                or not any(marker in description for marker in CROP_ISSUES):
+            continue
+        match = ISSUE_URL.search(description)
+        if match:
+            observations.setdefault(match.group(1), description)
+            continue
+        asset = ISSUE_ASSET.search(description)
+        if asset:
+            crop_assets.setdefault(
+                (asset.group(1), int(asset.group(2)), asset.group(3)), description)
+            continue
+        # 描述里没有 URL/资产路径时，只能按页面文件本身定位论文；图号从
+        # “图片 K”“Figure N”里取，取不到且该页只有一张图时才接受，否则拒绝。
+        page_match = PAGE_PAPER_ID.search(
+            str(record_path or '') + ' ' + description)
+        if page_match is None:
+            # 资产记录本身没有论文编号时无法映射到 Reader 图，跳过；
+            # 真正的页面级裁切会在 content/posts 记录上命中。
+            continue
+        page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description))
     for paper_id, description in page_issues:
         paper = by_id.get(paper_id)
         need(paper is not None, f'裁切失败页面不在当日论文中: {paper_id}')
