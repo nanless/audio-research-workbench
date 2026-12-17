@@ -49,11 +49,13 @@ function readerTableCellDisplay(table, row, column) {
 // 若在旧管线里不影响判定，保持原字节，避免改变既有付费草稿的证据与错误顺序。
 function projectReaderCellForValidation(value) {
     const raw = String(value ?? '');
-    if (!raw.includes('\\') && !raw.includes('[0pt][0pt]')) return raw;
+    if (!raw.includes('\\') && !raw.includes('[0pt][0pt]')
+        && !/\d+(?:\.\d+)?pt\]\d+(?:-\d+)?\s/.test(raw)) return raw;
     const projected = require('./reader-source-display').projectReaderCellTexDisplay(raw);
     if (projected === raw) return raw;
     const flagged = Boolean(findReaderTablePasteDuplication(raw))
-        || /\\[A-Za-z]+/.test(projectReaderMathSymbols(raw));
+        || /\\[A-Za-z]+/.test(projectReaderMathSymbols(raw))
+        || /^[^\S\r\n]*\d+(?:\.\d+)?pt\]\d+(?:-\d+)?[ \t]+/.test(raw);
     return flagged ? projected : raw;
 }
 

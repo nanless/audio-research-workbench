@@ -251,6 +251,9 @@ const LEADING_EMPTY_LINK_CELL_PREFIX_RE = /^[^\S\r\n]*\[\]\[\][ \t]+(?=[^\s\u200
 // `[0pt][0pt] Duration` → `Duration`、`[0pt][0pt] Dysarthria` → `Dysarthria`。
 // 仅剥离整格行首单个 `[0pt][0pt]` + 横向空白且后接非空可见正文（排除连续叠加、非零尺寸、格中出现、剥离后为空或非不动点）。
 const LEADING_ZERO_PT_SPACER_CELL_PREFIX_RE = /^[^\S\r\n]*\[0pt\]\[0pt\][ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])(?!\[0pt\]\[0pt\])/;
+// LaTeXML 对 \cline/\cmidrule 的线宽与列范围可选参数处理异常时，会把 `1.2pt]1-9 ` 漏到单元格行首：
+// `1.2pt]1-9 24L (LB)` → `24L (LB)`。仅剥离整格行首「小数pt]+列范围+空白」后接可见正文的前缀。
+const LEADING_LATEXML_CLINE_RANGE_CELL_PREFIX_RE = /^[^\S\r\n]*\d+(?:\.\d+)?pt\]\d+(?:-\d+)?[ \t]+(?=[^\s\u200b\u200c\u200d\u2060\ufeff])/;
 // LaTeXML 未加载 booktabs/revtex/sn-jnl 宏包时会把 \toprule / \midrule / \bottomrule / \botrule / \colrule 原样漏到表格单元格行首：
 // \topruleCodebook → Codebook、\midrule1 → 1、独立 \bottomrule / \botrule → ''。
 // 仅剥离整格行首单个水平线宏（排除格中、连续叠加、\top/\mid/\bot 数学符号及带 _^{} 参数形式）。
@@ -298,6 +301,9 @@ function stripLeadingEmptyReferenceLinkCellPrefix(value) {
 
 function stripLeadingZeroPtSpacerCellPrefix(value) {
     return String(value ?? '').replace(LEADING_ZERO_PT_SPACER_CELL_PREFIX_RE, '');
+}
+function stripLeadingLatexmlClineRangeCellPrefix(value) {
+    return String(value ?? '').replace(LEADING_LATEXML_CLINE_RANGE_CELL_PREFIX_RE, '');
 }
 
 function stripLeadingBooktabsRuleCellPrefix(value) {
@@ -433,6 +439,18 @@ function projectReaderCellTexDisplay(value, options = {}) {
             return projected;
         }
         return output;
+    }
+    // LaTeXML \cline/\cmidrule 线宽与列范围残留：1.2pt]1-9 24L (LB) → 24L (LB)。
+    const strippedClineRange = stripLeadingLatexmlClineRangeCellPrefix(output);
+    if (strippedClineRange !== output) {
+        const projected = projectReaderCellTexDisplayBody(strippedClineRange, options);
+        if (/[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(projected)
+            && projectReaderCellTexDisplay(projected, options) === projected) {
+            return projected;
+        }
+        const fallback = projectReaderCellTexDisplayBody(output, options);
+        const fallbackCleaned = fallback.replace(/\s*\(\s*\)/g, '');
+        return /[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(fallbackCleaned) ? fallbackCleaned : fallback;
     }
     // LaTeXML 行首零尺寸垂直占位符残留：[0pt][0pt] Duration → Duration。
     // 仅剥离整格开头后跟横向空白与非空可见正文的单个 [0pt][0pt] 前缀；若剥离后不剩可见字符或非不动点则回退保留原文本。

@@ -25,3 +25,20 @@ test('公共投影是确定性的纯显示操作，二次投影不再改变已�
     for (const value of values) assert.equal(normalize(normalize(value)), normalize(value));
     assert.deepEqual(values, before);
 });
+
+test('LaTeXML cline/cmidrule 线宽列范围残留只从整格行首剥离且保持不动点', () => {
+    const { projectReaderCellTexDisplay: project } = require('../scripts/lib/reader-source-display');
+    const { projectReaderCellForValidation } = require('../scripts/lib/reader-tables');
+    for (const [input, expected] of [
+        ['1.2pt]1-9 24L (LB)', '24L (LB)'],
+        ['1.2pt]1-6 75%', '75%'],
+        ['1.2pt]1-6 100%', '100%'],
+        ['  0.8pt]1-4 24L', '24L'],
+        ['24L (LB)', '24L (LB)'],
+        ['行首 1.2pt]1-9 24L', '行首 1.2pt]1-9 24L']
+    ]) {
+        assert.equal(project(input), expected, input);
+        assert.equal(project(project(input)), project(input), input);
+    }
+    assert.equal(projectReaderCellForValidation('1.2pt]1-9 24L (LB)'), '24L (LB)');
+});
