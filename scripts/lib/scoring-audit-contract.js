@@ -124,7 +124,9 @@ function findForbiddenDeductionClauses(reason, patterns, options = {}) {
             pattern.lastIndex = 0;
             let checked = clause;
             if (pattern === OPEN_SOURCE_DEFICIT) {
-                checked = clause.replace(/((?:领先|优于|超过|对比|比较|相比)(?:当前|现有|主流|其他|部分|已有|最强|多种|多个|所有|的|了|于){0,3})闭源((?:(?:与|和|及)开源)?(?:基线|竞品))/gu,
+                checked = clause
+                    .replace(/((?:开放|开源)[^，,。；;\n]{0,20}?(?:与|和|及))闭源/gu, '$1对照')
+                    .replace(/((?:领先|优于|超过|对比|比较|相比)(?:当前|现有|主流|其他|部分|已有|最强|多种|多个|所有|的|了|于){0,3})闭源((?:(?:与|和|及)开源)?(?:基线|竞品))/gu,
                     '$1对照$2')
                     .replace(/([，,]与依赖\s*[A-Z][A-Za-z0-9 .+-]{0,79}等)闭源(教师的做法形成差异化组合)(?=[，,]|$)/gu,
                         '$1对照$2')
@@ -180,6 +182,14 @@ function findForbiddenDeductionClauses(reason, patterns, options = {}) {
                             if (/^[a-z]/u.test(tail)) return full;
                             return `${lead}对照${tail}`;
                         });
+                if (dimensionKey === 'reproducibility') {
+                    // 可复现性维度说明闭源/开放模型的解码参数、版本或配置未披露时，
+                    // 缺陷是复现披露不足，不是作者自身开源产物缺失，避免误判为开源扣分。
+                    checked = checked.replace(
+                        /闭源(?=(?:模型|系统|API)?(?:的)?(?:解码|推理|采样|训练)?(?:参数|配置|版本))/gu,
+                        '对照'
+                    );
+                }
             } else if (pattern === REPRODUCIBILITY_DEFICIT && dimensionKey === 'engineering') {
                 // 工程/实践价值维度允许指出缺失“推理/实测/实时/流式/部署”硬件配置，
                 // 但训练硬件配置、超参数与复现步骤仍严格归可复现性维度，不得跨维扣分。
