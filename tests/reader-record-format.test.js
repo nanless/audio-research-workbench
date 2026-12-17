@@ -182,3 +182,20 @@ test('unchanged completed source scans retain original bytes during Reader-only 
     const mixed = { ...fresh, resourceEvidenceContract: contract };
     assert.equal(identities.openSourceBinding(mixed, current), false);
 });
+
+test('确定性正文规范化后刷新 Reader 长度证据，避免绑定校验使用旧长度', () => {
+    const value = sample();
+    const parsed = deep.parseApiReaderArticleResult(JSON.stringify(modern(value.draft)), value.options);
+    const contract = require('../scripts/lib/reader-contract');
+    const before = contract.validateNewReaderLength(parsed.article, parsed.plan.sections.length);
+    const stage = { lengthEvidence: before };
+    deep.refreshReaderLengthEvidenceAfterRepair(stage, parsed.plan,
+        parsed.article + '\n\n本次实验投入约 $5 million。');
+    const measured = contract.validateNewReaderLength(parsed.article + '\n\n本次实验投入约 $5 million。',
+        parsed.plan.sections.length);
+    assert.deepEqual(stage.lengthEvidence, measured);
+    assert.ok(stage.lengthEvidence.total > before.total);
+    const legacyStage = {};
+    assert.deepEqual(deep.refreshReaderLengthEvidenceAfterRepair(legacyStage,
+        { version: 3, contract: 'beginner-researcher-v3' }, parsed.article), {});
+});

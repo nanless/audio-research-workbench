@@ -3091,6 +3091,15 @@ function repairShortApiReaderFigureLeadBindings(article, plan, figures = []) {
     };
 }
 
+function refreshReaderLengthEvidenceAfterRepair(stage, plan, article) {
+    if (!stage || typeof stage !== 'object') return stage;
+    const format = require('./lib/reader-record-format');
+    if (format.planLengthPolicy(plan) === null) return stage;
+    stage.lengthEvidence = require('./lib/reader-contract').validateNewReaderLength(
+        article, plan.sections.length);
+    return stage;
+}
+
 function repairApiReaderArticleAndPlanBindings(paper, analysisManifest) {
     const renewed = require('./lib/reader-pdf-cell-evidence').replaySavedProofMetadata(paper, analysisManifest);
     return require('./lib/reader-dom-span-projection').withSavedPaper(paper, () =>
@@ -3275,6 +3284,7 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
     paper.apiReaderArticleSha256 = articleSha;
     stage.planSha256 = newSha;
     stage.articleSha256 = articleSha;
+    refreshReaderLengthEvidenceAfterRepair(stage, repairedPlan, article);
     stage.qualityMetrics = qualityMetrics;
     if (Object.hasOwn(stage, 'readerProtocols')) {
         readerProtocol.pipeline(stage);
@@ -14832,6 +14842,7 @@ module.exports = {
     normalizeApiReaderFigureMarkdown,
     normalizeReaderFigureMetricUnits,
     repairApiReaderArticleAndPlanBindings,
+    refreshReaderLengthEvidenceAfterRepair,
     collapseRepeatedReaderBridgeHeadings,
     normalizeReaderBridgeTerm,
     findReaderBridgeParagraph,
