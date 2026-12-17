@@ -51,7 +51,7 @@ def merge_split_parenthetical_tokens(words):
     while i < len(words):
         w = words[i]
         if w[4].startswith('(') and not w[4].endswith(')'):
-            j, parts = i + 1, [w]
+            j, parts, merged_token = i + 1, [w], False
             while j < len(words) and j - i <= 3:
                 parts.append(words[j])
                 joined = ''.join(p[4] for p in parts)
@@ -59,11 +59,12 @@ def merge_split_parenthetical_tokens(words):
                     merged.append([min(p[0] for p in parts), min(p[1] for p in parts),
                                    max(p[2] for p in parts), max(p[3] for p in parts), joined])
                     i = j + 1
+                    merged_token = True
                     break
                 if words[j][4].endswith(')'):
                     break
                 j += 1
-            else:
+            if not merged_token:
                 merged.append(w)
                 i += 1
             continue
