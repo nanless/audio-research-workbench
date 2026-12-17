@@ -222,3 +222,84 @@ test('Reader 定向修订允许仅更新写作计划且保留文章时通过子�
         analysisManifest: { stages: { ...parent.analysisManifest.stages, apiReaderArticle: { ...stageBase } } } }, target),
     /Reader 未绑定原反馈与签发父稿/);
 });
+
+test('失败义务重路由严格校验条件、保留旧账并以 CAS 写新义务', t => {
+    const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'history-reroute-')));
+    t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+    fs.mkdirSync(path.join(root,runId),{recursive:true});
+    const oldManifest=hash('old-manifest'), newManifest=hash('new-manifest');
+    const oldDispatchId=crypto.randomUUID(), newDispatchId=crypto.randomUUID();
+    const startedAt='2026-12-01T00:00:00.000Z';
+    const oldObligation=hash('old-target');
+    const parent={paperId,runId,attempts:1,source:{sourceRunIdentitySha256:hash('scope'),sourceSnapshotSha256:hash('source-snap')},
+        analysis:{directory:path.join(root,'canonical'),analysisFileSha256:hash('parent-file')}};
+    const item={paperId,runId};
+    const oldTx=path.join(parent.analysis.directory,'review-corrections',oldManifest);
+    fs.mkdirSync(oldTx,{recursive:true});
+    const dispatch={runId:oldDispatchId,createdAt:startedAt,manifestSha256:oldManifest,paperId,
+        action:'reader',parentEntrySha256:hash('old-parent-entry'),targetSha256:oldObligation};
+    const dispatchBytes=Buffer.from(JSON.stringify(dispatch));
+    fs.writeFileSync(path.join(oldTx,'dispatch.json'),dispatchBytes);
+    const markerFile=guard.filename(root,runId);
+    const pendingValue={contract:'historical-direct-review-obligation-v1',status:'pending',paperId,runId,
+        generation:1,manifestSha256:oldManifest,dispatchId:oldDispatchId,startedAt,
+        parentFileSha256:parent.analysis.analysisFileSha256,sourceRunIdentitySha256:parent.source.sourceRunIdentitySha256,
+        sourceSnapshotSha256:parent.source.sourceSnapshotSha256,priorBudgetFileSha256:hash('budget'),
+        analysisFactReviewObligation:oldObligation,latestFailure:{time:startedAt,error:'Reader 失败'}};
+    const markerBytes=Buffer.from(JSON.stringify({...pendingValue,stateSha256:stableHash(pendingValue)}));
+    fs.writeFileSync(markerFile,markerBytes);
+    const previous={value:JSON.parse(markerBytes),sha:hash(markerBytes)};
+    const upstream={...api.assign(report,routing).targets[0],action:'upstream'};
+    const make=()=>({previous:structuredClone(previous),target:structuredClone(upstream),manifest:{manifestSha256:newManifest},
+        parent:structuredClone(parent),item:structuredClone(item),oldDispatch:structuredClone(dispatch)});
+    const c=make();
+    const reroute=api.failedRerouteCheck(c.previous,c.target,c.manifest,c.parent,c.item,root);
+    assert.equal(reroute.oldTransaction,oldTx);
+    assert.throws(()=>api.failedRerouteCheck(c.previous,{...c.target,action:'reader'},c.manifest,c.parent,c.item,root));
+    assert.equal(api.failedRerouteCheck(c.previous,c.target,{manifestSha256:oldManifest},c.parent,c.item,root),null);
+    const invalidBase=()=>{const x=make();return [x.previous,x.target,x.manifest,x.parent,x.item,root];};
+    for(const mutate of [
+        ([p]) => { p.value.paperId='arxiv:2612.99999'; },
+        ([p]) => { p.value.runId='12345678-1234-4123-8123-000000000000'; },
+        ([p]) => { p.value.parentFileSha256=hash('other'); },
+        ([p]) => { p.value.sourceRunIdentitySha256=hash('other'); },
+        ([p]) => { p.value.sourceSnapshotSha256=hash('other'); },
+        ([p]) => { delete p.value.latestFailure; },
+        ([p]) => { p.value.latestFailure={time:startedAt}; },
+        ([p]) => { fs.writeFileSync(path.join(oldTx,'ready.json'),'{}'); }
+    ]) {
+        const args=invalidBase(); mutate(args);
+        assert.throws(()=>api.failedRerouteCheck(args[0],args[1],args[2],args[3],args[4],args[5]));
+        fs.rmSync(path.join(oldTx,'ready.json'),{force:true});
+    }
+    const same=make(); same.oldDispatch.action='upstream';
+    fs.writeFileSync(path.join(oldTx,'dispatch.json'),Buffer.from(JSON.stringify(same.oldDispatch)));
+    assert.throws(()=>api.failedRerouteCheck(same.previous,same.target,same.manifest,same.parent,same.item,root));
+    fs.writeFileSync(path.join(oldTx,'dispatch.json'),dispatchBytes);
+    const newTx=path.join(parent.analysis.directory,'review-corrections',newManifest);
+    fs.mkdirSync(newTx,{recursive:true});
+    const record=api.archiveFailedReroute({marker:markerFile,previous:c.previous,reroute,transaction:newTx,
+        target:c.target,manifest:c.manifest,parent:c.parent,item:c.item});
+    assert.equal(record.oldManifestSha256,oldManifest);
+    assert.equal(record.newManifestSha256,newManifest);
+    assert.equal(record.oldAction,'reader');
+    assert.equal(record.newAction,'upstream');
+    assert.equal(record.oldMarkerSha256,previous.sha);
+    assert.deepEqual(fs.readFileSync(path.join(oldTx,'abandoned-marker-'+oldDispatchId+'.json')),markerBytes);
+    assert.deepEqual(fs.readFileSync(path.join(newTx,'reroute.json')),Buffer.from(JSON.stringify(record,null,2)+'\n'));
+    assert.deepEqual(fs.readFileSync(path.join(oldTx,'dispatch.json')),dispatchBytes);
+    assert.doesNotThrow(()=>api.archiveFailedReroute({marker:markerFile,previous:c.previous,reroute,transaction:newTx,
+        target:c.target,manifest:c.manifest,parent:c.parent,item:c.item}));
+    const changed={...c.target,action:'reader'};
+    assert.throws(()=>api.archiveFailedReroute({marker:markerFile,previous:c.previous,reroute,transaction:newTx,
+        target:changed,manifest:c.manifest,parent:c.parent,item:c.item}));
+    const nextValue={...pendingValue,manifestSha256:newManifest,dispatchId:newDispatchId,generation:2};
+    const nextBytes=Buffer.from(JSON.stringify({...nextValue,stateSha256:stableHash(nextValue)}));
+    api.replaceCAS(markerFile,previous.sha,nextBytes);
+    assert.equal(guard.marker(root,runId).value.manifestSha256,newManifest);
+    assert.doesNotThrow(()=>api.replaceCAS(markerFile,previous.sha,nextBytes));
+    const conflictingValue={...nextValue,latestFailure:{time:startedAt,error:'different'}};
+    const conflictingBytes=Buffer.from(JSON.stringify({...conflictingValue,stateSha256:stableHash(conflictingValue)}));
+    assert.throws(()=>api.replaceCAS(markerFile,previous.sha,conflictingBytes));
+    assert.equal(fs.readFileSync(path.join(oldTx,'dispatch.json')).equals(dispatchBytes),true);
+});

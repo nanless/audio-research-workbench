@@ -434,6 +434,59 @@ function startRegistry(file,work) {
     }
     return { current, install };
 }
+function failedRerouteCheck(previous, target, manifest, parent, item, root) {
+    if (!previous || previous.value.status !== 'pending'
+        || previous.value.manifestSha256 === manifest.manifestSha256) return null;
+    const prior = previous.value;
+    expect(prior.paperId === item.paperId && prior.runId === item.runId
+        && prior.parentFileSha256 === parent.analysis.analysisFileSha256
+        && prior.sourceRunIdentitySha256 === parent.source.sourceRunIdentitySha256
+        && prior.sourceSnapshotSha256 === parent.source.sourceSnapshotSha256,
+    '旧义务与当前论文、运行、父稿或来源快照不匹配，不能重路由');
+    expect(prior.latestFailure && typeof prior.latestFailure === 'object'
+        && typeof prior.latestFailure.error === 'string' && prior.latestFailure.error.trim(),
+    '旧义务没有失败记录，不能重路由');
+    const oldTransaction = correctionDir(parent, prior.manifestSha256);
+    expect(fs.existsSync(path.join(oldTransaction, 'dispatch.json')), '旧义务缺少派发记录，不能重路由');
+    expect(!fs.existsSync(path.join(oldTransaction, 'ready.json')), '旧义务已有待采纳稿件，不能重路由');
+    const oldDispatch = read(path.join(oldTransaction, 'dispatch.json')).value;
+    expect(oldDispatch && oldDispatch.manifestSha256 === prior.manifestSha256
+        && oldDispatch.paperId === item.paperId && oldDispatch.runId === prior.dispatchId
+        && oldDispatch.createdAt === prior.startedAt
+        && oldDispatch.targetSha256 === prior.analysisFactReviewObligation
+        && ['reader', 'upstream'].includes(oldDispatch.action)
+        && oldDispatch.action !== target.action,
+    '旧义务与当前目标动作相同或派发不符，不能重路由');
+    return { oldTransaction, oldDispatch };
+}
+function archiveFailedReroute({ marker, previous, reroute, transaction, target, manifest, parent, item }) {
+    const saved = read(marker);
+    expect(saved.fileSha256 === previous.sha && equal(saved.value, previous.value), '旧义务标记在重路由前变化');
+    const archive = path.join(reroute.oldTransaction, 'abandoned-marker-' + previous.value.dispatchId + '.json');
+    writeExact(archive, saved.bytes);
+    const record = {
+        contract: 'historical-review-obligation-reroute-v1',
+        oldManifestSha256: previous.value.manifestSha256,
+        newManifestSha256: manifest.manifestSha256,
+        oldAction: reroute.oldDispatch.action,
+        newAction: target.action,
+        paperId: item.paperId,
+        runId: item.runId,
+        parentFileSha256: parent.analysis.analysisFileSha256,
+        parentEntrySha256: stableHash(parent),
+        sourceRunIdentitySha256: parent.source.sourceRunIdentitySha256,
+        sourceSnapshotSha256: parent.source.sourceSnapshotSha256,
+        oldMarkerSha256: previous.sha,
+        oldDispatchId: previous.value.dispatchId,
+        oldObligationSha256: previous.value.analysisFactReviewObligation,
+        oldFailure: previous.value.latestFailure,
+        archiveFile: archive,
+        reason: '旧 Reader 义务已失败且未产生可采纳稿件；目标动作变更为 upstream 重分析并重新评分'
+    };
+    writeExact(path.join(transaction, 'reroute.json'), bytes(record));
+    return record;
+}
+
 async function execute(view, target, manifest, options, files, operation) {
     const engine = require('../analysis-engine');
     const parent = view.entries.get(target.paperId), item = view.work.queue.find(x=>x.paperId===target.paperId);
@@ -457,6 +510,7 @@ async function execute(view, target, manifest, options, files, operation) {
     const pause = () => expect(!runner.pauseFileRequested(duties,view.work,options.generation), '原计划已暂停');
     const before = current();
     const previous = guard.marker(root,item.runId);
+    const reroute = failedRerouteCheck(previous, target, manifest, parent, item, root);
     if (previous?.value.status === 'accepted' && previous.value.manifestSha256 === manifest.manifestSha256) {
         guard.requireCurrent(root,item.runId,item.paperId,before.entry.analysis.analysisFileSha256);
         expect(before.entry.status === 'staged' && stableHash(before.entry)===previous.value.acceptedEntrySha256,
@@ -480,11 +534,10 @@ async function execute(view, target, manifest, options, files, operation) {
         changedPages(target,before.entry.staging);
         return { status:'already-adopted', paperId:item.paperId };
     }
-    const pending = previous?.value.status === 'pending';
+    const pending = previous?.value.status === 'pending' && previous.value.manifestSha256 === manifest.manifestSha256;
     if (pending) {
-        expect(previous.value.manifestSha256 === manifest.manifestSha256 &&
-            previous.value.analysisFactReviewObligation === stableHash(target), '存在其他尚未结清的历史拒稿');
-    } else guard.requireCurrent(root,item.runId,item.paperId,parent.analysis.analysisFileSha256);
+        expect(previous.value.analysisFactReviewObligation === stableHash(target), '存在其他尚未结清的历史拒稿');
+    } else if (!reroute) guard.requireCurrent(root,item.runId,item.paperId,parent.analysis.analysisFileSha256);
     const commit = async () => lock(async () => {
         const currentMarker = guard.marker(root,item.runId);
         expect(currentMarker?.value.status==='pending' && currentMarker.value.analysisFactReviewObligation===stableHash(target)
@@ -579,6 +632,7 @@ async function execute(view, target, manifest, options, files, operation) {
                 parentFileSha256:parentAnalysis.fileSha256,sourceSnapshotSha256:parent.source.sourceSnapshotSha256,
                 sourceRunIdentitySha256:parent.source.sourceRunIdentitySha256,
                 manifestSha256:manifest.manifestSha256,analysisFactReviewObligation:stableHash(target),startedAt:stamp()};
+            if (reroute) archiveFailedReroute({ marker, previous, reroute, transaction, target, manifest, parent, item });
             replaceCAS(marker,previous?.sha||null,statusBytes(obligation));
         });
     }
@@ -737,4 +791,4 @@ async function recover(options) {
         return {status,selected:selected.length,finished:values.length,failed,values};
     }),{recoveryPolicy:engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY});
 }
-module.exports = {inspect,preflight,replayParent,parentIdentity,coverage,assign,makeManifest,guidance,validateChild,assertCAS,replaceCAS,recover};
+module.exports = {inspect,preflight,replayParent,parentIdentity,coverage,assign,makeManifest,guidance,validateChild,assertCAS,replaceCAS,recover,failedRerouteCheck,archiveFailedReroute};
