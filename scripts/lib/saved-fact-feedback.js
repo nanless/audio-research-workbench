@@ -53,8 +53,12 @@ function readSavedStageReaderFeedback(paper, plan, proofs) {
     if (paper.fullStageReanalysis) return null;
     const stages = paper.analysisManifest?.stages || {};
     const parentStage = stages.primaryAnalysis?.factReview ? 'primaryAnalysis'
-        : stages.coreSummaryRepair?.factReview ? 'coreSummaryRepair' : 'tagSelection';
-    const parentProof = stages[parentStage]?.factReview;
+        : stages.coreSummaryRepair?.factReview ? 'coreSummaryRepair'
+            : stages.tagSelection?.factReview ? 'tagSelection'
+                : stages.scoringAudit?.scoringFactReview ? 'scoringAudit' : null;
+    if (!parentStage) return null;
+    const parentProof = parentStage === 'scoringAudit'
+        ? stages.scoringAudit?.scoringFactReview : stages[parentStage]?.factReview;
     const readerProof = stages.apiReaderArticle?.factReview;
     if (!parentProof || !readerProof || parentProof.feedbackSha256 === readerProof.feedbackSha256) return null;
     for (const [stage, value] of Object.entries(stages)) {
@@ -85,6 +89,13 @@ function readSavedStageReaderFeedback(paper, plan, proofs) {
             || value?.scoringFactReview)
         || stages.tagSelection.status !== 'complete'
         || parent.rejectedTagClaims.some(claim => String(paper.analysis || '').includes(claim))
+        || !completedReaderUpstream(paper, plan))) return null;
+    if (parentStage === 'scoringAudit' && (!String(parent.scoringFeedback || '').trim()
+        || ['primaryFeedback', 'coreFeedback', 'readerFeedback', 'tagFeedback']
+            .some(key => String(parent[key] || '').trim())
+        || ['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedReaderClaims', 'rejectedTagClaims']
+            .some(key => (parent[key] || []).length)
+        || stages.scoringAudit?.status !== 'complete'
         || !completedReaderUpstream(paper, plan))) return null;
     return { feedback: parentBound.feedback, paper, readerFeedback: reader, savedParentStage: parentStage };
 }

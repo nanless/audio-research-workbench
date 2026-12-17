@@ -51,6 +51,22 @@ test('第二次标签修复通过原检查时正常返回，其他正文不变',
     assert.equal(deep.maskClassificationFields(result), deep.maskClassificationFields(original));
 });
 
+test('标签节标题与标签之间有空行时局部修复仍通过且标签节外正文不变', async () => {
+    const blankAfterHeading = original.replace('## 标签\n', '## 标签\n\n');
+    const normalizedProjection = text => deep.maskClassificationFields(text)
+        .replace(/\n(?:[ \t]*\n)+__TAXONOMY_SECTION__/gu, '\n__TAXONOMY_SECTION__');
+    assert.notEqual(deep.maskClassificationFields(blankAfterHeading), deep.maskClassificationFields(original));
+    const result = await deep.repairTagSelection(paper, blankAfterHeading, evidence, '修正标签', {
+        callModelFn: async () => validSelection
+    });
+    assert.equal(deep.parseAnalysis(result).tagValidation.valid, true);
+    assert.equal(normalizedProjection(result), normalizedProjection(blankAfterHeading));
+    assert.notEqual(
+        normalizedProjection(result.replace('这份测试正文省略了作者与机构信息。', '标签节外正文被改动。')),
+        normalizedProjection(blankAfterHeading)
+    );
+});
+
 test('主任务与下级任务冲突时，修复提示明确列出冲突对并在第二次尝试升档至 low 推理', async () => {
     const utils = require('../scripts/utils');
     const cachePolicy = require('../scripts/lib/deep-prompt-cache-and-cutoff');
