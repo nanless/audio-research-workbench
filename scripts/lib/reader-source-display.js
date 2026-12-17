@@ -483,6 +483,7 @@ function projectReaderCellTexDisplay(value, options = {}) {
 
 function normalizeReaderSourceDisplayArtifacts(value) {
     let output = normalizeExplicitReaderSymbolProjection(value);
+    output = output.replace(LEADING_LATEXML_CLINE_RANGE_CELL_PREFIX_RE, '');
     // 只投影完整表格格值：分子、分母的可见副本与显式 {,} 注解须逐字一致。
     // 可选百分比尾注原样保留；裸分数重复、续式和其他 TeX 不据此恢复。
     output = output.replace(/(^|[|\n])([ \t]*)(\d{1,3}(?:,\d{3})*|\d+)\/(\d{1,3}(?:,\d{3})*|\d+)(\d{1,3}(?:\{,\}\d{3})*|\d+)\/(\d{1,3}(?:\{,\}\d{3})*|\d+)(?=[ \t]*(?:\(\d+(?:\.\d+)?%\)[ \t]*)?(?:[|]|$))/g,

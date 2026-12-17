@@ -42,3 +42,10 @@ test('LaTeXML cline/cmidrule 线宽列范围残留只从整格行首剥离且保
     }
     assert.equal(projectReaderCellForValidation('1.2pt]1-9 24L (LB)'), '24L (LB)');
 });
+
+test('来源显示规范化清理 LaTeXML 线宽列范围残留前缀', () => {
+    const { normalizeReaderSourceDisplayArtifacts: normalizeDisplay } = require('../scripts/lib/reader-source-display');
+    assert.equal(normalizeDisplay('1.2pt]1-9 24L (LB)'), '24L (LB)');
+    assert.equal(normalizeDisplay('1.2pt]1-6 100%'), '100%');
+    assert.equal(normalizeDisplay('24L (LB)'), '24L (LB)');
+});
