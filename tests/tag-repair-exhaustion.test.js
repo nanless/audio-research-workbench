@@ -51,19 +51,17 @@ test('第二次标签修复通过原检查时正常返回，其他正文不变',
     assert.equal(deep.maskClassificationFields(result), deep.maskClassificationFields(original));
 });
 
-test('标签节标题与标签之间有空行时局部修复仍通过且标签节外正文不变', async () => {
+test('标签节标题与标签之间有空行时局部修复保留节外格式并保持受保护投影一致', async () => {
     const blankAfterHeading = original.replace('## 标签\n', '## 标签\n\n');
-    const normalizedProjection = text => deep.maskClassificationFields(text)
-        .replace(/\n(?:[ \t]*\n)+__TAXONOMY_SECTION__/gu, '\n__TAXONOMY_SECTION__');
     assert.notEqual(deep.maskClassificationFields(blankAfterHeading), deep.maskClassificationFields(original));
     const result = await deep.repairTagSelection(paper, blankAfterHeading, evidence, '修正标签', {
         callModelFn: async () => validSelection
     });
     assert.equal(deep.parseAnalysis(result).tagValidation.valid, true);
-    assert.equal(normalizedProjection(result), normalizedProjection(blankAfterHeading));
+    assert.equal(deep.maskClassificationFields(result), deep.maskClassificationFields(blankAfterHeading));
     assert.notEqual(
-        normalizedProjection(result.replace('这份测试正文省略了作者与机构信息。', '标签节外正文被改动。')),
-        normalizedProjection(blankAfterHeading)
+        deep.maskClassificationFields(result.replace('这份测试正文省略了作者与机构信息。', '标签节外正文被改动。')),
+        deep.maskClassificationFields(blankAfterHeading)
     );
 });
 

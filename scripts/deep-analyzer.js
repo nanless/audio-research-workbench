@@ -13919,9 +13919,7 @@ function applyTagSelection(analysis, selection, options = {}) {
     updated = replaceMachinePrimaryTagFields(
         updated, selection.primaryTaskTag, selection.primaryMethodTag
     );
-    const protectedProjection = text => maskClassificationFields(text)
-        .replace(/\n(?:[ \t]*\n)+__TAXONOMY_SECTION__/gu, '\n__TAXONOMY_SECTION__');
-    if (protectedProjection(updated) !== protectedProjection(original)) {
+    if (maskClassificationFields(updated) !== maskClassificationFields(original)) {
         throw contractRejectedError('标签局部修复改动了标签节和机器摘要主任务、主方法字段以外的内容。');
     }
     const parsed = parseAnalysis(updated);

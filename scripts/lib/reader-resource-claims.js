@@ -1777,6 +1777,11 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         const verifiedCodeTypeAbsence = type === 'code' && /(?:已验证(?:可达)?资源|验证资源|资源身份)[^。！？!?；;，,]{0,24}(?:该|本文|本论文|本研究|本工作)?代码(?:类型)?[^。！？!?；;，,]{0,16}(?:没有|无|未见|不存在)[^。！？!?；;，,]{0,24}(?:可用|公开|开源|开放)(?:记录|证据|链接)?/i.test(value);
         const laterVerifiedCodePositive = /(?:但|然而|不过|事实上)[^。！？!?；;，,]{0,48}(?:本文|本论文|本研究|本工作|作者团队|项目团队)?[^。！？!?；;，,]{0,20}代码(?![^。！？!?；;，,]{0,24}(?:没有|无|未见|不存在))[^。！？!?；;，,]{0,24}(?:已|现已|当前)?(?:开源|公开|开放|可用)/i.test(value);
         if (verifiedCodeTypeAbsence && !laterVerifiedCodePositive) return false;
+        // 评测/基线模型按开放权重与闭源分组是第三方模型分类，
+        // 不是本文作者发布自身产物的声明；仅豁免带评测集合语境且不涉第一方的分句。
+        const isEvaluatedModelClassification = () => type === 'model'
+            && /(?:被评测|所评测|参与评测|评测|对比|比较|候选|基线)(?:的)?[^。！？!?；;]{0,40}模型[^。！？!?；;]{0,40}(?:其中|归为|分为|划为|列为|标为|分类为|归类为|称为|判定为|认定为|视为|为(?:四个|两个|三个|几个|开放|开源|公开|闭源|商用|专有|权重))/u.test(value)
+            && !/(?:本文|本论文|本研究|本工作|本项目|我们|作者团队)/u.test(value);
         let match;
         while ((match = matcher.exec(value)) !== null) {
             let exactOccurrence = null;
@@ -1905,6 +1910,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 return true;
             }
             if (isMathematicalOrScalarWeightMention()
+                || isEvaluatedModelClassification()
                 || isBoundedResourceMeaningNonClaim(value, type, match.index, match.index + match[0].length, { qualificationResource })
                 || isThirdPartyTypeAttribution(segment, type, mentions, localMatchIndex, localMatchEnd)
                 || isDataSourceRepositoryAttribution(segment, type)
