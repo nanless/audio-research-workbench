@@ -31,19 +31,31 @@ function prove(events,dispatch,analysis) {
         && trace.articleSha256===analysis.apiReaderArticleSha256 && Array.isArray(trace.events),
         'Reader 采纳轨迹与子稿字节不符');
     const accepted=trace.events.filter(e=>e.kind==='response' && e.disposition==='accepted');
-    check(accepted.length===1, 'Reader 采纳不唯一');
+    // 末次模型响应被内容检查拒绝后，可经确定性规范化直接通过整篇校验；
+    // 此时候选来自规范化，轨迹没有 accepted 响应但仍有唯一最终正文。
+    const normalizedAfterRejection=trace.events.some(e=>e.kind==='normalization')
+        && trace.events.some(e=>e.kind==='response' && e.disposition==='rejected');
+    check(accepted.length===1 || (accepted.length===0 && normalizedAfterRejection), 'Reader 采纳不唯一');
     const readerStages=['apiReaderArticle','apiReaderRepair'];
     const completed=[...requests.values()].filter(e=>readerStages.includes(e.stage) && e.outcome==='completed');
     const recorded=trace.events.filter(e=>e.kind==='response');
     const decisions=events.filter(e=>e.kind==='disposition' && readerStages.includes(e.stage));
-    check(completed.length===recorded.length && completed.length===decisions.length
-        && new Set(recorded.map(e=>e.eventId)).size===recorded.length, 'Reader 响应、处置或轨迹数量不符');
+    check(completed.length===decisions.length && new Set(recorded.map(e=>e.eventId)).size===recorded.length
+        && recorded.every(r=>completed.some(c=>c.eventId===r.eventId)), 'Reader 响应、处置或轨迹数量不符');
     for(const r of recorded) {
         const response=requests.get(r.eventId);
         const decision=decisions.find(e=>e.requestEventId===r.eventId);
         check(response?.outcome==='completed' && decision && Date.parse(decision.at)>=Date.parse(response.at)
             && readerStages.includes(r.stage) && decision.disposition===r.disposition && response.outputTextSha256===r.outputTextSha256
             && response.stage===r.stage && adoption(r.eventId)===r.disposition, 'Reader 轨迹未对应本次真实响应');
+    }
+    // 同一次派发内 Reader 阶段可因评分/资源指纹变化被整体失效并重建；
+    // 重建前已结算的响应仍有真实处置与采纳记录，但不再属于最终候选轨迹。
+    for(const response of completed) {
+        const decision=decisions.find(e=>e.requestEventId===response.eventId);
+        check(decision && Date.parse(decision.at)>=Date.parse(response.at)
+            && decision.disposition===adoption(response.eventId)
+            && decision.outputTextSha256===response.outputTextSha256, 'Reader 轨迹未对应本次真实响应');
     }
     const stages=new Set([...requests.values()].filter(e=>e.outcome==='completed').map(e=>e.stage));
     if(dispatch.action==='upstream') {

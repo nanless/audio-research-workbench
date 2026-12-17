@@ -169,6 +169,23 @@ test('原收费账必须有成对终态、真实采纳和匹配签发的 Reader 
     const wrong=structuredClone(analysis);
     wrong.analysisManifest.stages.apiReaderArticle.candidateTrace.events[0].eventId=crypto.randomUUID();
     assert.throws(()=>prove(events,dispatch,wrong));
+    const [repairStart,repairEnd]=pair('apiReaderArticle');
+    const rejectedDisp={...common,stage:repairStart.stage,kind:'disposition',eventId:crypto.randomUUID(),
+        requestEventId:repairEnd.eventId,disposition:'rejected',outputTextSha256:repairEnd.outputTextSha256};
+    const rejectedTrace={kind:'response',outputTextSha256:repairEnd.outputTextSha256,
+        disposition:'rejected',stage:repairEnd.stage,eventId:repairEnd.eventId};
+    const normalized=structuredClone(analysis);
+    normalized.analysisManifest.stages.apiReaderArticle.candidateTrace.events=[
+        rejectedTrace,{kind:'normalization',beforeDraftSha256:hash('before'),afterDraftSha256:hash('after')}];
+    assert.equal(prove([repairStart,repairEnd,rejectedDisp],dispatch,normalized).starts,1);
+    const unresolved=structuredClone(normalized);
+    unresolved.analysisManifest.stages.apiReaderArticle.candidateTrace.events=[rejectedTrace];
+    assert.throws(()=>prove([repairStart,repairEnd,rejectedDisp],dispatch,unresolved));
+    const [priorStart,priorEnd]=pair('apiReaderArticle');
+    const priorDisp={...common,stage:priorStart.stage,kind:'disposition',eventId:crypto.randomUUID(),
+        requestEventId:priorEnd.eventId,disposition:'accepted',outputTextSha256:priorEnd.outputTextSha256};
+    assert.equal(prove([priorStart,priorEnd,priorDisp,repairStart,repairEnd,rejectedDisp],dispatch,normalized).starts,2);
+    assert.throws(()=>prove([priorStart,priorEnd,repairStart,repairEnd,rejectedDisp],dispatch,normalized));
 });
 test('批量恢复须指定完整清单与整数并发，禁止额外限定未登记 ID',()=>{
     const args=['batch','--publication-id',runId,'--generation','1','--registry-file','/snapshot','--plan','/plan',
