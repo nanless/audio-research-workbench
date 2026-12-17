@@ -464,6 +464,7 @@ function createHarness(t) {
                 };
             }
             if (id === './protocol-codec') return codec;
+            if (id === './python-stable-json.js') return require('../scripts/lib/python-stable-json.js');
             if (id === './repo-rename-path.js' || id === './repo-rename-path') return require('../scripts/lib/repo-rename-path.js');
             if (id === './conference-reader-pdf-identity') return pdfIdentity;
             if (id === './analysis-stop-control') return { withModelRequestsForbidden: fn => fn() };

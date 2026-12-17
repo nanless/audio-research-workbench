@@ -1354,7 +1354,7 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     check(baseline.sha256===baselineSha256,'baseline state changed during load');
     const generation=read(path.join(p.root,'generation.json'));
     const review=read(path.join(p.root,'review-batch.json'));
-    const parents={},surfaces={},failures={},imageClassifications={},markdownClassifications={},aggregateClassifications={},nativeReviewClassifications={},passCaches={};
+    const parents={},surfaces={},failures={},imageClassifications={},markdownClassifications={},aggregateClassifications={},nativeReviewClassifications={},passCaches={},rawFailureBytes={};
     const publicationRoot=require('../config').FILES.conferencePublicationDir;
     const preReviewGateBatch = evidence.isPreReviewGateBatch(review.value);
     for(const row of review.value.pages)if(row.passed===true) {
@@ -1366,6 +1366,7 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
         check(SHA.test(row.failureSha256||''),'failure content address');
         const f=read(path.join(p.root,'failures',row.failureSha256+'.json'));
         failures[row.failureSha256]={value:f.value,fileSha256:f.sha256};
+        rawFailureBytes[row.failureSha256]=f.bytes;
     }
     for(const classified of [...(m.imageClassifications||[]),...(m.markdownClassifications||[]),...(m.aggregateClassifications||[]),...(m.nativeReviewClassifications||[])]) {
         check(SHA.test(classified.classificationSha256),'image classification content address');
@@ -1426,7 +1427,8 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     }
     const documents={manifest:m,generation:generation.value,reviewBatch:review.value,state:baseline.value,
         actualPhysicalShas:{generation:generation.sha256,state:baseline.sha256,reviewBatch:review.sha256},
-        failures,parents,surfaces,imageClassifications,markdownClassifications,aggregateClassifications,nativeReviewClassifications,aggregateMarkdown,passCaches};
+        failures,parents,surfaces,imageClassifications,markdownClassifications,aggregateClassifications,nativeReviewClassifications,aggregateMarkdown,passCaches,
+        rawReviewBatchBytes:review.bytes,rawFailureBytes};
     evidence.validateReviewIdentity(documents);
     const batch={m,p,analysisRoot,processDirectory,manifestFileSha256:initial.sha256,baseline,parents,aggregateMappingRecord};
     assertCanonicalReviewEvidence(batch);

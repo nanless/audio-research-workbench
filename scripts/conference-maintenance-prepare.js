@@ -14,6 +14,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const codec = require('./lib/protocol-codec');
 const evidence = require('./lib/conference-reader-review-maintenance-evidence');
+const { pythonStableHashFromRaw } = require('./lib/python-stable-json.js');
 const adapter = require('./lib/conference-analysis-adapter');
 const { reconstructReaderDraftSurface } = require('./lib/reader-signed-draft-surface');
 const { inspectFileLockState } = require('./analysis-engine.js');
@@ -126,12 +127,22 @@ function readRegularJsonAny(filename, label, limit = MAX_JSON_BYTES) {
     return { ...loaded, value };
 }
 
-function assertSelfHash(record, field, label) {
+function assertSelfHash(record, field, label, rawBytes = null) {
     const declared = record?.[field];
     if (!SHA_RE.test(declared || '')) fail(`${label} 缺少合法的 ${field}`);
     const body = structuredClone(record);
     delete body[field];
-    if (evidence.stable(body) !== declared) fail(`${label} 的 ${field} 自校验失败`);
+    if (evidence.stable(body) === declared) return;
+    // 审查记录可能含 Python 浮点（如 pdfEvidence 的 108.0）；从原始字节按
+    // Python canonical 规范化再比对，标准 JS stable 通过时不会走到这里。
+    if (rawBytes) {
+        try {
+            if (pythonStableHashFromRaw(rawBytes, [field]) === declared) return;
+        } catch {
+            // 回落到原错误
+        }
+    }
+    fail(`${label} 的 ${field} 自校验失败`);
 }
 
 function serialize(value) {
@@ -365,7 +376,7 @@ function prepareMaintenance(options) {
     const reviewPath = options.reviewFile
         || path.join(publications, 'page-review-batch-failures', `${options.batchSha}.json`);
     const reviewBatch = readRegularJson(reviewPath, '整批页面审查失败记录');
-    assertSelfHash(reviewBatch.value, 'batchSha256', '整批页面审查失败记录');
+    assertSelfHash(reviewBatch.value, 'batchSha256', '整批页面审查失败记录', reviewBatch.bytes);
     const resolvedBatchSha = reviewBatch.value.batchSha256;
     if (options.batchSha && resolvedBatchSha !== options.batchSha) {
         fail(`审查文件 batchSha256 (${resolvedBatchSha}) 与 --batch-sha (${options.batchSha}) 不一致`);
@@ -461,7 +472,7 @@ function prepareMaintenance(options) {
         if (!SHA_RE.test(failureKey || '')) fail(`失败页面缺少合法 failureSha256：${row.path}`);
         const failurePath = path.join(publications, 'page-review-failures', `${failureKey}.json`);
         const record = readRegularJson(failurePath, `页面审查失败记录 ${failureKey}`);
-        assertSelfHash(record.value, 'failureSha256', `失败记录 ${failureKey}`);
+        assertSelfHash(record.value, 'failureSha256', `失败记录 ${failureKey}`, record.bytes);
         failures[failureKey] = record;
         files.set(path.join('failures', `${failureKey}.json`), record.bytes);
 
@@ -643,7 +654,9 @@ function prepareMaintenance(options) {
         imageClassifications: classificationRecords.imageClassifications,
         markdownClassifications: classificationRecords.markdownClassifications,
         aggregateClassifications: classificationRecords.aggregateClassifications,
-        nativeReviewClassifications: classificationRecords.nativeReviewClassifications
+        nativeReviewClassifications: classificationRecords.nativeReviewClassifications,
+        rawReviewBatchBytes: reviewBatch.bytes,
+        rawFailureBytes: Object.fromEntries(Object.entries(failures).map(([key, record]) => [key, record.bytes]))
     });
 
     const maintenanceRoot = path.join(processDir, 'review-reader-maintenance');
