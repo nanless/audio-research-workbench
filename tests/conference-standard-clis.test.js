@@ -1035,6 +1035,59 @@ describe('4. conference:audit:bind', () => {
         assert.deepEqual(rebound.manifest.assertions[0].claims, dry.manifest.assertions[0].claims);
     });
 
+    it('重绑声明式来源审查清单时保留 stage/claimKind/findings/pdfCheck', t => {
+        const { runtime, generation, rulesFile } = setupAuditFixture(t, { defectPresent: true });
+        const base = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--rules-file', rulesFile, '--runtime-root', runtime
+        ]));
+        const declarativeFile = path.join(runtime, 'declarative-source-audit.json');
+        writePrivateJson(declarativeFile, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            generationSha256: generation.value.generationSha256,
+            contract: 'conference-source-audit-declarative-v1',
+            assertions: [{
+                ...base.manifest.assertions[0],
+                stage: 'text',
+                claimKind: 'prose',
+                findings: ['演示用声明式 finding'],
+                pdfCheck: { kind: 'quotes', targets: [{ page: 1, quote: 'demo' }] }
+            }]
+        });
+        const rebound = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--findings-file', declarativeFile, '--runtime-root', runtime
+        ]));
+        assert.equal(rebound.status, 'defects_present');
+        assert.equal(rebound.manifest.contract, 'conference-source-audit-declarative-v1');
+        const assertion = rebound.manifest.assertions[0];
+        assert.equal(assertion.stage, 'text');
+        assert.equal(assertion.claimKind, 'prose');
+        assert.deepEqual(assertion.findings, ['演示用声明式 finding']);
+        assert.deepEqual(assertion.pdfCheck, { kind: 'quotes', targets: [{ page: 1, quote: 'demo' }] });
+    });
+
+    it('声明式来源审查条目缺少声明字段时拒绝重绑', t => {
+        const { runtime, generation, rulesFile } = setupAuditFixture(t, { defectPresent: true });
+        const base = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--rules-file', rulesFile, '--runtime-root', runtime
+        ]));
+        const declarativeFile = path.join(runtime, 'declarative-missing.json');
+        writePrivateJson(declarativeFile, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            generationSha256: generation.value.generationSha256,
+            contract: 'conference-source-audit-declarative-v1',
+            assertions: [{ ...base.manifest.assertions[0], stage: 'text', claimKind: 'prose', findings: ['x'] }]
+        });
+        assert.throws(() => auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--findings-file', declarativeFile, '--runtime-root', runtime
+        ])), /声明式来源审查条目缺少 stage\/claimKind\/findings\/pdfCheck/);
+    });
+
     it('拒绝不唯一（重复出现多次）的原文 excerpt', t => {
         const { runtime, claim } = setupAuditFixture(t, { defectPresent: true });
         const ambiguousRules = path.join(runtime, 'ambiguous-rules.json');
