@@ -254,7 +254,10 @@ function sectionExteriorBytes(analysis, title) {
 function replaceSectionBodyExact(analysis, title, content) {
     const bounds = findSectionBounds(analysis, title);
     if (!bounds) throw contractRejectedError(`修复标签时找不到 ## ${title} 章节。`);
-    return `${analysis.slice(0, bounds.contentStart)}${String(content).trim()}${analysis.slice(bounds.end)}`;
+    const originalBody = analysis.slice(bounds.contentStart, bounds.end);
+    const leading = originalBody.match(/^\s*/u)?.[0] || '';
+    const trailing = originalBody.slice(leading.length).match(/\s*$/u)?.[0] || '';
+    return `${analysis.slice(0, bounds.contentStart)}${leading}${String(content).trim()}${trailing}${analysis.slice(bounds.end)}`;
 }
 
 function replaceMachinePrimaryTagFields(analysis, taskTag, methodTag) {
