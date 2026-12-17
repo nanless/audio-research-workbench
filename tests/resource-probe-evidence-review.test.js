@@ -39,7 +39,9 @@ function makeResponse(status, body = '', headers = {}) {
 function makeEmbeddedGitHubHtml(items, refName = 'main', extraHtml = '', shape = 'legacy') {
     const payload = shape === 'codeViewRepoRoute'
         ? { payload: { codeViewRepoRoute: { refInfo: { name: refName }, tree: { items } } } }
-        : { payload: { refInfo: { name: refName }, tree: { items } } };
+        : shape === 'codeViewTreeRoute'
+            ? { payload: { codeViewTreeRoute: { refInfo: { name: refName }, tree: { items } } } }
+            : { payload: { refInfo: { name: refName }, tree: { items } } };
     return `<!doctype html><html><body>${extraHtml}<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(payload)}</script></body></html>`;
 }
 
@@ -477,7 +479,7 @@ describe('Fix 2: env-schema GITHUB_TOKEN/GH_TOKEN, larger tree budget, 1-level s
                 if (url === 'https://github.com/AudioLab/RateLimitedNewShape/tree/main/src') {
                     return makeResponse(200, makeEmbeddedGitHubHtml([
                         { name: 'train.py', path: 'src/train.py', contentType: 'file' }
-                    ], 'main', '', 'codeViewRepoRoute'));
+                    ], 'main', '', 'codeViewTreeRoute'));
                 }
                 return makeResponse(404, '');
             }
