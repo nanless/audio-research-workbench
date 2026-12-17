@@ -13,6 +13,7 @@ function deferredFieldsMatch(value, header) {
 // remain with the normal conference maintenance engine.
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
+const { pythonStableHashFromRaw } = require('./python-stable-json.js');
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const draftHash = value => sha(JSON.stringify(value));
 function rawReviewFeedback(failure) {
@@ -28,9 +29,19 @@ const stable = value => {
 const SHA = /^[a-f0-9]{64}$/u;
 const fail = message => { throw Object.assign(new Error(message), { code: 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY' }); };
 const check = (value, message) => { if (!value) fail(message); };
-function selfHash(document, key) {
+function selfHash(document, key, rawBytes = null) {
     const body = structuredClone(document); const declared = body[key]; delete body[key];
-    check(SHA.test(declared || '') && stable(body) === declared, key + ' mismatch');
+    if (SHA.test(declared || '') && stable(body) === declared) return;
+    // 审查记录可能含 Python 浮点（如 pdfEvidence 的 108.0）；标准 JS stable
+    // 不通过时，以原始字节按 Python canonical 重算，不接受被篡改的记录。
+    if (rawBytes) {
+        try {
+            if (pythonStableHashFromRaw(rawBytes, [key]) === declared) return;
+        } catch {
+            // 回落到原错误
+        }
+    }
+    fail(key + ' mismatch');
 }
 function sorted(values) { return [...values].sort(); }
 function equalIds(left, right, message) { check(isDeepStrictEqual(sorted(left), sorted(right)), message); }
@@ -60,10 +71,11 @@ function isPreReviewGateBatch(review) {
     return passed.length > 0 && passed.every(isPreReviewGatePassedRow);
 }
 function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: review, state,
-    actualPhysicalShas, failures, parents, surfaces, imageClassifications = {},markdownClassifications = {},aggregateClassifications = {},nativeReviewClassifications = {},aggregateMarkdown = null,passCaches = {} }) {
+    actualPhysicalShas, failures, parents, surfaces, imageClassifications = {},markdownClassifications = {},aggregateClassifications = {},nativeReviewClassifications = {},aggregateMarkdown = null,passCaches = {},
+    rawReviewBatchBytes = null, rawFailureBytes = {} }) {
     check(codec.hasValidHeader(m, 'conference-reader-review-maintenance-batch'), 'maintenance contract');
     selfHash(m, 'manifestSha256'); selfHash(g, 'generationSha256');
-    selfHash(review, 'batchSha256'); selfHash(state, 'stateSha256');
+    selfHash(review, 'batchSha256', rawReviewBatchBytes); selfHash(state, 'stateSha256');
     check(state.processId === m.processId && state.processId === g.processId
         && state.status === 'complete' && Object.values(state.items).every(item => item.status === 'complete'), 'real complete baseline required');
     check(m.generationSha256 === g.generationSha256 && m.baselineStateSha256 === state.stateSha256
@@ -106,7 +118,7 @@ function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: revie
         const { message, ...persistedRow } = row;
         check(message === undefined || typeof message === 'string', 'invalid review display message');
         check(saved && stable(saved.value) === stable(persistedRow), 'review summary differs from immutable rejection');
-        selfHash(saved.value, 'failureSha256');
+        selfHash(saved.value, 'failureSha256', rawFailureBytes?.[row.failureSha256] || null);
         check(SHA.test(saved.fileSha256 || ''), 'missing actual rejection file bytes');
         if(row.failureKind==='transient') {
             nativeFailures.push(row.failureSha256);

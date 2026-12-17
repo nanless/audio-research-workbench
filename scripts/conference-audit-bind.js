@@ -28,6 +28,7 @@ const CONFERENCE_RE = /^[a-z0-9][a-z0-9-]{0,80}$/;
 const MAX_JSON_BYTES = 64 * 1024 * 1024;
 const MAX_AUDIT_MANIFEST_BYTES = 65536;
 const AUDIT_BATCH_CONTRACT = 'conference-source-audit-batch-v1';
+const DECLARATIVE_AUDIT_CONTRACT = 'conference-source-audit-declarative-v1';
 
 const USAGE = [
     'conference-audit-bind — 按最新 generation.json 自动重定位并绑定会议来源审查清单（默认 --dry-run）',
@@ -519,6 +520,11 @@ function bindSourceAudit(options) {
         const { rule, paperId } = entry;
         if (typeof rule !== 'string' || !rule.trim()) fail('规则条目缺少合法 rule');
         if (typeof paperId !== 'string' || !paperId.trim()) fail(`规则 ${rule} 缺少合法 paperId`);
+        const declarative = contract === DECLARATIVE_AUDIT_CONTRACT;
+        if (declarative && (typeof entry.stage !== 'string' || typeof entry.claimKind !== 'string'
+            || !Array.isArray(entry.findings) || !entry.pdfCheck || typeof entry.pdfCheck !== 'object')) {
+            fail(`声明式来源审查条目缺少 stage/claimKind/findings/pdfCheck：${rule}`);
+        }
         if (seenPaperIds.has(paperId)) fail(`规则清单重复绑定同一篇论文：${paperId}`);
         seenPaperIds.add(paperId);
 
@@ -641,7 +647,13 @@ function bindSourceAudit(options) {
             sourceTextSha256: sourceProof.textSha256,
             pdfSha256: sourceProof.pdfSha256,
             claims: locatedClaims,
-            excerpts: locatedExcerpts
+            excerpts: locatedExcerpts,
+            ...(declarative ? {
+                stage: entry.stage,
+                claimKind: entry.claimKind,
+                findings: entry.findings,
+                pdfCheck: entry.pdfCheck
+            } : {})
         });
     }
 

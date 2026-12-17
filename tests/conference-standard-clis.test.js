@@ -25,6 +25,7 @@ const codec = require('../scripts/lib/protocol-codec');
 const processApi = require('../scripts/lib/conference-process');
 const maintenanceEvidence = require('../scripts/lib/conference-reader-review-maintenance-evidence');
 const reanalysisApi = require('../scripts/lib/conference-review-reanalysis');
+const { pythonStableHashFromRaw } = require('../scripts/lib/python-stable-json.js');
 
 const maintPrepare = require('../scripts/conference-maintenance-prepare.js');
 const maintWindow = require('../scripts/conference-maintenance-window.js');
@@ -478,6 +479,63 @@ describe('1. conference:maintenance:prepare', () => {
 
         return { runtime, state, generation, batch, textFailure, imgFailure };
     }
+
+    function buildPythonFloatFixture(t) {
+        const fixture = setupMaintenanceFixture(t);
+        const { runtime, batch, textFailure } = fixture;
+        const marker = '__PY_FLOAT_108__';
+        const failDir = path.join(runtime, 'conference-publications', 'page-review-failures');
+        const batchDir = path.join(runtime, 'conference-publications', 'page-review-batch-failures');
+        const body = structuredClone(textFailure.value);
+        delete body.failureSha256;
+        body.debugMetrics = { bboxes: [[marker, 173.846]] };
+        const failRaw = JSON.stringify(body, null, 2).replace(`"${marker}"`, '108.0');
+        const failHash = pythonStableHashFromRaw(Buffer.from(failRaw, 'utf8'));
+        const failRawWithHash = failRaw.replace('{\n', `{\n  "failureSha256": "${failHash}",\n`);
+        const failBytes = Buffer.from(failRawWithHash, 'utf8');
+        const failPath = path.join(failDir, `${failHash}.json`);
+        fs.writeFileSync(failPath, failBytes, { mode: 0o600 });
+        const savedFailure = JSON.parse(failRawWithHash);
+
+        const pages = structuredClone(batch.value.pages);
+        pages[0] = { ...savedFailure, message: 'text rejected' };
+        const batchBody = structuredClone(batch.value);
+        delete batchBody.batchSha256;
+        batchBody.pages = pages;
+        // 让页面行中的同一个值在批次原始字节里同样保留 108.0。
+        pages[0].debugMetrics.bboxes[0][0] = marker;
+        const batchRaw = JSON.stringify(batchBody, null, 2).replace(`"${marker}"`, '108.0');
+        const batchHash = pythonStableHashFromRaw(Buffer.from(batchRaw, 'utf8'));
+        const batchRawWithHash = batchRaw.replace('{\n', `{\n  "batchSha256": "${batchHash}",\n`);
+        const batchBytes = Buffer.from(batchRawWithHash, 'utf8');
+        const batchPath = path.join(batchDir, `${batchHash}.json`);
+        fs.writeFileSync(batchPath, batchBytes, { mode: 0o600 });
+        return { ...fixture, failPath, failBytes, batchPath, batchBytes, failureHash: failHash, batchHash };
+    }
+
+    it('接受 Python 整型浮点自哈希的审查失败/批次记录（标准 JS stable 不通过时按原始字节规范化）', t => {
+        const { runtime, batchHash } = buildPythonFloatFixture(t);
+        const result = maintPrepare.prepareMaintenance(maintPrepare.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--batch-sha', batchHash, '--batch-id', BATCH_ID,
+            '--runtime-root', runtime
+        ]));
+        assert.equal(result.dryRun, true);
+        assert.equal(result.counts.members, 1);
+        assert.equal(result.counts.deferredImages, 1);
+        assert.equal(result.members[0].paperId, PAPER_1);
+    });
+
+    it('拒绝被单字节篡改的 Python 浮点失败记录', t => {
+        const { runtime, batchHash, failPath } = buildPythonFloatFixture(t);
+        const tampered = fs.readFileSync(failPath, 'utf8').replace('108.0', '108.1');
+        fs.writeFileSync(failPath, Buffer.from(tampered, 'utf8'), { mode: 0o600 });
+        assert.throws(() => maintPrepare.prepareMaintenance(maintPrepare.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--batch-sha', batchHash, '--batch-id', BATCH_ID,
+            '--runtime-root', runtime
+        ])), /failureSha256 自校验失败/);
+    });
 
     it('默认 --dry-run 通过 validateReviewIdentity 且不落盘，--apply 原子写入并输出 migrate-process 命令', t => {
         const { runtime, batch } = setupMaintenanceFixture(t);
@@ -1033,6 +1091,59 @@ describe('4. conference:audit:bind', () => {
         assert.equal(rebound.status, 'defects_present');
         assert.equal(rebound.remainingDefects, 1);
         assert.deepEqual(rebound.manifest.assertions[0].claims, dry.manifest.assertions[0].claims);
+    });
+
+    it('重绑声明式来源审查清单时保留 stage/claimKind/findings/pdfCheck', t => {
+        const { runtime, generation, rulesFile } = setupAuditFixture(t, { defectPresent: true });
+        const base = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--rules-file', rulesFile, '--runtime-root', runtime
+        ]));
+        const declarativeFile = path.join(runtime, 'declarative-source-audit.json');
+        writePrivateJson(declarativeFile, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            generationSha256: generation.value.generationSha256,
+            contract: 'conference-source-audit-declarative-v1',
+            assertions: [{
+                ...base.manifest.assertions[0],
+                stage: 'text',
+                claimKind: 'prose',
+                findings: ['演示用声明式 finding'],
+                pdfCheck: { kind: 'quotes', targets: [{ page: 1, quote: 'demo' }] }
+            }]
+        });
+        const rebound = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--findings-file', declarativeFile, '--runtime-root', runtime
+        ]));
+        assert.equal(rebound.status, 'defects_present');
+        assert.equal(rebound.manifest.contract, 'conference-source-audit-declarative-v1');
+        const assertion = rebound.manifest.assertions[0];
+        assert.equal(assertion.stage, 'text');
+        assert.equal(assertion.claimKind, 'prose');
+        assert.deepEqual(assertion.findings, ['演示用声明式 finding']);
+        assert.deepEqual(assertion.pdfCheck, { kind: 'quotes', targets: [{ page: 1, quote: 'demo' }] });
+    });
+
+    it('声明式来源审查条目缺少声明字段时拒绝重绑', t => {
+        const { runtime, generation, rulesFile } = setupAuditFixture(t, { defectPresent: true });
+        const base = auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--rules-file', rulesFile, '--runtime-root', runtime
+        ]));
+        const declarativeFile = path.join(runtime, 'declarative-missing.json');
+        writePrivateJson(declarativeFile, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            generationSha256: generation.value.generationSha256,
+            contract: 'conference-source-audit-declarative-v1',
+            assertions: [{ ...base.manifest.assertions[0], stage: 'text', claimKind: 'prose', findings: ['x'] }]
+        });
+        assert.throws(() => auditBind.bindSourceAudit(auditBind.parseArgs([
+            '--conference', CONF_ID, '--process-id', PROCESS_ID,
+            '--findings-file', declarativeFile, '--runtime-root', runtime
+        ])), /声明式来源审查条目缺少 stage\/claimKind\/findings\/pdfCheck/);
     });
 
     it('拒绝不唯一（重复出现多次）的原文 excerpt', t => {

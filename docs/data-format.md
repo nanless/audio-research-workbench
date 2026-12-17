@@ -122,7 +122,7 @@ npm run audit:filter-scope -- compare review-1.json review-2.json "${batches[@]}
 
 新的日更来源运行使用 `daily-fresh-source-run` 和对应的结构指纹，位于 `data/runtime/daily-fresh-source-runs/<runId>/`。同一批次仍使用原来的运行身份；已有运行保持原文件字节和原来源引用。新运行里的每篇 `fresh-source-analysis` 声明与该运行的格式和封存文件对应。
 
-取不到官方 PDF 的论文单独记在运行目录的 `daily-source-skips.json`，格式为 `daily-source-skip`。记录绑定批次日期、运行 ID、上限和篇数，每篇保存论文编号、`ARXIV_PDF_NOT_FOUND`、404、固定说明 `reason` 和原始错误 `message`。被跳过的论文属于本次来源运行，但不出现在分析结果和博客页面里；读取这一批时必须同时核验跳过记录与剩余论文集合完全吻合。
+取不到官方 PDF 的论文单独记在运行目录的 `daily-source-skips.json`，格式为 `daily-source-skip`。记录绑定批次日期、运行 ID、上限和篇数。旧通道每篇保存论文编号、`ARXIV_PDF_NOT_FOUND`、404、固定说明 `reason` 和原始错误 `message`；另有一条用户 2026-12-17 授权的有界通道 `ARXIV_VERSION_EVIDENCE_UNAVAILABLE`，每篇保存 `reason`、原始 `message` 和 `evidence`（官方 API 唯一版本与候选一致、abs 同版 200、双 HTML 404、base/v1 PDF URL/HTTP/字节数/SHA 完全一致、PDF 首页与 XMP 无版号）。该通道不放宽版号通过校验；任何条件不满足或证据字段不全仍阻断。被跳过的论文属于本次来源运行，但不出现在分析结果和博客页面里；读取这一批时必须同时核验跳过记录与剩余论文集合完全吻合。
 
 每篇的 `sources/<arxivId>/generation-000001/` 只包含以下四文件：
 

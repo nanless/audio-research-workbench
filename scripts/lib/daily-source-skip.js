@@ -10,11 +10,14 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const protocols = require('./protocol-codec');
+const versionSkip = require('./daily-source-version-skip.js');
 
 const FAMILY = 'daily-source-skip';
 const FILENAME = 'daily-source-skips.json';
 const DEFAULT_LIMIT = 2;
 const MAX_LIMIT = 5;
+const VERSION_EVIDENCE_UNAVAILABLE = versionSkip.SKIP_CODE;
+const VERSION_SKIP_REASON = 'arXiv 官方 API/abs 唯一版本且 base/v1 PDF 字节一致，但 PDF 首页与 XMP 无版号、无 HTML；按用户授权有界跳过待核';
 
 class DailySourceSkipError extends Error {
     constructor(message) {
@@ -71,8 +74,22 @@ function recordFor(plan, skipped, { limit = resolveSkipLimit() } = {}) {
         if (seen.has(arxivId)) fail(`跳过记录中的论文重复：${arxivId}`);
         seen.add(arxivId);
         if (!plan.paperIds.includes(arxivId)) fail(`跳过的论文不在本次来源运行中：${arxivId}`);
+        if (item.errorCode === VERSION_EVIDENCE_UNAVAILABLE) {
+            let evidence;
+            try { evidence = versionSkip.validateEvidence(item.evidence, { arxivId, plan }); }
+            catch (error) { fail(`${arxivId} 的版号不可用跳过证据无效：${error.message}`); }
+            const message = String(item.message || '').trim();
+            if (!message || message.length > 500) fail(`${arxivId} 的跳过记录需要保留原始错误信息（1–500 字符）`);
+            return {
+                arxivId,
+                errorCode: VERSION_EVIDENCE_UNAVAILABLE,
+                reason: typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim() : VERSION_SKIP_REASON,
+                message,
+                evidence,
+            };
+        }
         if (item.errorCode !== 'ARXIV_PDF_NOT_FOUND' || item.status !== 404) {
-            fail(`${arxivId} 只有官方 PDF 全部候选地址返回 404 才能跳过（收到 code=${item.errorCode ?? '(空)'} status=${item.status ?? '(空)'}）`);
+            fail(`${arxivId} 只有官方 PDF 全部候选地址返回 404 或受控版号不可用证据才能跳过（收到 code=${item.errorCode ?? '(空)'} status=${item.status ?? '(空)'}）`);
         }
         const message = String(item.message || '').trim();
         if (!message || message.length > 500) fail(`${arxivId} 的跳过记录需要保留原始错误信息（1–500 字符）`);
@@ -110,12 +127,20 @@ function validate(record, plan, { limit = resolveSkipLimit() } = {}) {
     for (const paper of record.papers) {
         if (!paper || typeof paper !== 'object' || Array.isArray(paper)) fail('跳过记录的论文项必须是对象');
         const keys = Object.keys(paper).sort().join(',');
-        if (keys !== 'arxivId,errorCode,message,reason,status') fail('跳过记录的论文项字段不正确');
         if (!plan.paperIds.includes(paper.arxivId)) fail(`跳过的论文不在本次来源运行中：${paper.arxivId}`);
         if (seen.has(paper.arxivId)) fail(`跳过记录中的论文重复：${paper.arxivId}`);
         seen.add(paper.arxivId);
+        if (paper.errorCode === VERSION_EVIDENCE_UNAVAILABLE) {
+            if (keys !== 'arxivId,errorCode,evidence,message,reason') fail('版号不可用跳过记录的论文项字段不正确');
+            try { versionSkip.validateEvidence(paper.evidence, { arxivId: paper.arxivId, plan }); }
+            catch (error) { fail(`${paper.arxivId} 的版号不可用跳过证据无效：${error.message}`); }
+            if (typeof paper.message !== 'string' || !paper.message.trim()) fail(`${paper.arxivId} 的跳过记录缺少原始错误信息`);
+            if (typeof paper.reason !== 'string' || !paper.reason.trim()) fail(`${paper.arxivId} 的跳过记录缺少跳过理由`);
+            continue;
+        }
+        if (keys !== 'arxivId,errorCode,message,reason,status') fail('跳过记录的论文项字段不正确');
         if (paper.errorCode !== 'ARXIV_PDF_NOT_FOUND' || paper.status !== 404) {
-            fail(`${paper.arxivId} 的跳过记录只接受官方 PDF 404 证据（收到 code=${paper.errorCode ?? '(空)'} status=${paper.status ?? '(空)'}）`);
+            fail(`${paper.arxivId} 的跳过记录只接受官方 PDF 404 或受控版号不可用证据（收到 code=${paper.errorCode ?? '(空)'} status=${paper.status ?? '(空)'}）`);
         }
         if (typeof paper.message !== 'string' || !paper.message.trim()) {
             fail(`${paper.arxivId} 的跳过记录缺少原始错误信息`);
@@ -218,6 +243,10 @@ function skippedPaperIds(record) {
     return new Set((record?.papers || []).map(paper => paper.arxivId));
 }
 
+function dailyVersionEvidenceId(value) {
+    return /^\d{4}\.\d{4,5}$/.test(String(value || ''));
+}
+
 module.exports = {
     FAMILY,
     FILENAME,
@@ -226,6 +255,10 @@ module.exports = {
     DailySourceSkipError,
     resolveSkipLimit,
     isSkippableSourceError,
+    isVersionEvidenceUnavailableError: error => Boolean(error) && error.code === VERSION_EVIDENCE_UNAVAILABLE
+        && dailyVersionEvidenceId(error.arxivId) && error.evidence && typeof error.evidence === 'object',
+    VERSION_EVIDENCE_UNAVAILABLE,
+    VERSION_SKIP_REASON,
     header,
     isSkipRecord,
     recordFor,

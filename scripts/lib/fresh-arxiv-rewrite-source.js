@@ -668,12 +668,32 @@ async function captureFreshArxivRewriteSource(options = {}, overrides = {}) {
         const preferredSourceId = rawText?.source === 'html' ? rawText.sourceId : null;
         const rawPdf = await fetchPdf(id, { preferredSourceId, ...(dailyCandidate ? { dailyCandidate } : {}) });
         const pdf = validatePdfResponse(rawPdf, id, capturedAt, dailyCandidate);
-        const versionEvidence = dailyCandidate ? verifier.buildVersionEvidence(id, dailyCandidate,
-            rawText?.source === 'html' ? rawText.htmlIdEvidence || null : null,
-            verifier.inspectPdf(pdf.bytes), {
-                html: 'https://arxiv.org/html/' + dailyCandidate, htmlFinal: rawText?.url || null,
-                pdf: 'https://arxiv.org/pdf/' + dailyCandidate + '.pdf', pdfFinal: pdf.url
-            }) : null;
+        let versionEvidence;
+        try {
+            versionEvidence = dailyCandidate ? verifier.buildVersionEvidence(id, dailyCandidate,
+                rawText?.source === 'html' ? rawText.htmlIdEvidence || null : null,
+                verifier.inspectPdf(pdf.bytes), {
+                    html: 'https://arxiv.org/html/' + dailyCandidate, htmlFinal: rawText?.url || null,
+                    pdf: 'https://arxiv.org/pdf/' + dailyCandidate + '.pdf', pdfFinal: pdf.url
+                }) : null;
+        } catch (error) {
+            if (dailyCandidate && error?.code === 'DAILY_VERSION_CONFLICT'
+                && /PDF 未检出版号/.test(String(error.message || ''))) {
+                const versionSkip = require('./daily-source-version-skip');
+                const evidence = await versionSkip.collectVersionEvidenceUnavailable({
+                    arxivId: id, candidateId: dailyCandidate, pdfBytes: pdf.bytes,
+                    pdfEvidence: verifier.inspectPdf(pdf.bytes), rawText,
+                    versionedPdf: { sourceId: rawPdf.sourceId, url: rawPdf.url, bytes: rawPdf.bytes }
+                });
+                if (evidence) {
+                    throw Object.assign(new Error(`arXiv 官方 PDF 未检出版号且无 HTML 版，按用户授权有界跳过待核：${id}`), {
+                        code: versionSkip.SKIP_CODE, arxivId: id, candidateId: dailyCandidate,
+                        status: 200, evidence
+                    });
+                }
+            }
+            throw error;
+        }
         const sourceVersion = dailyCandidate ? null : historicalVersionIdentity({ arxivId: id,
             textSourceId: pdf.sourceId, pdf });
         let text; let runtimeSource = rawText;

@@ -64,7 +64,7 @@ HTML 采用文档头中的论文标识、引用 PDF 地址或规范地址核对�
 
 筛选完成、封存来源时，如果某篇入选论文的官方 PDF 在全部候选地址上都是 404，这篇论文同样跳过：程序把跳过原因、原始错误信息和论文编号写进本次来源运行目录 `data/runtime/daily-fresh-source-runs/<runId>/daily-source-skips.json`，然后继续封存和分析其余论文。封存来源阶段每批最多跳过两篇，可用 `PD_DAILY_SOURCE_SKIP_MAX` 调整（0–5，设为 0 时不允许跳过、遇到 404 仍停止整批）；超过上限就停止整批，不会为了继续发布而扩大跳过范围。
 
-跳过记录使用 `daily-source-skip` 格式，绑定本次批次的日期、运行 ID、上限和篇数；每篇保存 `arxivId`、`errorCode: ARXIV_PDF_NOT_FOUND`、`status: 404`、`reason` 和原始 `message`。读取时逐项核验，只接受 `ARXIV_PDF_NOT_FOUND` 加 404 的证据。被跳过的论文不进入深度分析，不生成博客页面，也不计为分析成功；其余论文仍须完整通过来源、分析和审查。页面和汇总里不会出现这篇论文，`digest:status` 的 `analysis.skipped` 会单列已跳过篇数，而不是把缺失写成通过。
+跳过记录使用 `daily-source-skip` 格式，绑定本次批次的日期、运行 ID、上限和篇数；每篇保存 `arxivId`、`errorCode`、`reason`、原始 `message` 与对应证据。旧通道仍是 `ARXIV_PDF_NOT_FOUND`（`status: 404`）；用户于 2026-12-17 授权的第二条有界通道是 `ARXIV_VERSION_EVIDENCE_UNAVAILABLE`：仅当 arXiv 官方 API 唯一版本与候选一致、`/abs/<候选版>` 200 且显示同一版、`/html/<基础编号>` 与 `/html/<候选版>` 均 404、官方 base/v1 PDF 字节完全一致并记录各自 URL/HTTP/字节数/SHA、PDF 首页与 XMP 均无版号且无任何版本冲突，才把完整证据对象写入记录。它不是“版号通过”；缺任一条件、API 多版本或不同版、HTML 可用、PDF 字节不同、证据缺字段仍阻断整批，版号严格校验逻辑不变，旧 404 记录格式不改。被跳过的论文不进入深度分析，不生成博客页面，也不计为分析成功；其余论文仍须完整通过来源、分析和审查。页面和汇总里不会出现这篇论文，`digest:status` 的 `analysis.skipped` 会单列已跳过篇数，而不是把缺失写成通过；证据保留后可另行补跑。
 
 两条 404 跳过通道的可见度不同，不能互相代替：封存阶段的跳过受上面 0–5 上限约束、写入 `daily-source-skips.json`，因此出现在 `digest:status`；筛选阶段的跳过没有篇数上限，只把 `parseSource: official_pdf_404_skipped` 逐篇记进 `filter-decisions.json`，不写 `daily-source-skips.json`，所以既不计入 `analysis.skipped`，也不会触发跳过报警。新记录可查 `stats.filterBreakdown.pdf404`，旧记录按上述 `parseSource` 逐条数。
 

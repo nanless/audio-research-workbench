@@ -491,7 +491,21 @@ async function captureDailyFreshSources(plan, options = {}) {
                 captured = await capture({ rootDir: plan.sourcesDir, arxivId, generation: SOURCE_GENERATION });
             }
         } catch (error) {
-            // 只有官方 PDF 在全部候选地址都 404 时才允许跳过；其他错误保持原样停止。
+            // 受控第二类跳过：仅当官方 API/abs/PDF/HTML 证据都已由采集器核验为
+            // “唯一版本但 PDF 无版号且无 HTML”时，才记录为待核跳过；不放宽通过。
+            if (sourceSkip.isVersionEvidenceUnavailableError(error)
+                && String(error.arxivId || '').replace(/v\d+$/i, '') === arxivId) {
+                require('./daily-source-version-skip.js').validateEvidence(error.evidence, { arxivId, plan });
+                skipped.push({
+                    arxivId,
+                    errorCode: sourceSkip.VERSION_EVIDENCE_UNAVAILABLE,
+                    reason: sourceSkip.VERSION_SKIP_REASON,
+                    message: String(error.message || '').trim(),
+                    evidence: error.evidence,
+                });
+                return null;
+            }
+            // 官方 PDF 在全部候选地址都 404 时允许跳过；其他错误保持原样停止。
             if (!sourceSkip.isSkippableSourceError(error)
                 || String(error.arxivId || '').replace(/v\d+$/i, '') !== arxivId) throw error;
             skipped.push({

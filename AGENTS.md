@@ -67,6 +67,7 @@ npm run digest:prepare -- YYYY-MM-DD --wait-deploy
 - 日更抓取须先同步博客远端，仅以真正已发布独立论文页去重，并从上次已核验检查点派生每源见证受控重叠，覆盖完整窗口后才筛选。原分析输入字节不可得时默认拒绝，仅显式登记的旧检查点恢复可扩展重叠（见[补抓边界](docs/daily-fetch-boundary.md#published-input-drift-recovery)）。
 - 筛选后、分析前，须为每篇入选 arXiv ID 重拉官方 HTML 与 PDF，封存至 `data/runtime/daily-fresh-source-runs/<runId>/sources/<arxivId>/generation-000001/`（`source.txt`、`source.pdf`、`source-runtime.json`、`source-manifest.json`）。分析与恢复只读这四文件；模型用图仅在当前调用的系统临时目录准备。首次封存须[独立获取官方来源](docs/daily-fetch-boundary.md#脚本怎样处理筛选阶段的官方全文)，禁止用筛选文件、跨运行材料或旧缓存补源。
 - 官方 PDF 全地址 404 时，封存阶段默认最多跳过 2 篇（`PD_DAILY_SOURCE_SKIP_MAX`，0–5）写 `daily-source-skips.json`，`digest:status` 单列 `analysis.skipped`；超限或 5xx/超时/认证/解析失败停整批。筛选 404 记入 `filter-decisions.json`。
+- 用户 2026-12-17 另授权一条同样受上限约束的第二类来源跳过：仅当 arXiv 官方 API 唯一版本与候选一致、abs 200 显示同一版、`/html/{id}` 与 `/html/{id}v1` 均 404、base/v1 PDF 字节完全一致且 PDF 首页/XMP 无版号、无任何冲突时，才把 `ARXIV_VERSION_EVIDENCE_UNAVAILABLE` 与全部 URL/HTTP/字节/SHA 证据写入 `daily-source-skips.json`；它不是版号通过，论文不分析、不生成页面、不计成功，缺任一条件仍阻断。旧 404 跳过记录与原有严格版号校验不变。
 - 只读完整性校验用 `npm run validate:data`（仅干净检出或 CI 可加 `--allow-empty`）。
 
 ## 模型、代理、并发与预算

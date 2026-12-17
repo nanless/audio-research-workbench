@@ -5,6 +5,7 @@
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const codec = require('./protocol-codec');
+const { pythonStableHashFromRaw } = require('./python-stable-json.js');
 const { relocatePathWithinRoot, matchesRelocatedRepoPath } = require('./repo-rename-path.js');
 const root = path.resolve(__dirname, '../..');
 const CONTRACT = codec.contract('conference-publication-figure-crops');
@@ -126,9 +127,17 @@ function readFailureSummary(directory, name) {
 function readJson(filename, limit) {
     const result = regular(filename, limit); return { ...result, value: JSON.parse(result.bytes.toString('utf8')) };
 }
-function selfHash(value, key) {
+function selfHash(value, key, rawBytes = null) {
     const body = { ...value }; const declared = body[key]; delete body[key];
-    need(SHA.test(declared || '') && stable(body) === declared, key + ' 不合法');
+    let matches = SHA.test(declared || '') && stable(body) === declared;
+    if (!matches && rawBytes) {
+        try {
+            matches = pythonStableHashFromRaw(rawBytes, [key]) === declared;
+        } catch {
+            matches = false;
+        }
+    }
+    need(matches, key + ' 不合法');
     return declared;
 }
 function writeImmutable(filename, bytes) {
@@ -291,7 +300,7 @@ function verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { r
     const filename = path.join(runtimeRoot, 'conference-publications', 'page-review-batch-failures', batchSha256 + '.json');
     const record = readJson(filename), batch = record.value;
     need(codec.hasValidHeader(batch, 'conference-page-content-review-batch-failure')
-        && batchSha256 === selfHash(batch, 'batchSha256') && batch.protocol === protocol && batch.status === 'blocked'
+        && batchSha256 === selfHash(batch, 'batchSha256', record.bytes) && batch.protocol === protocol && batch.status === 'blocked'
         && Array.isArray(batch.pages) && batch.pages.length === pages.size
         && new Set(batch.pages.map(row => row.path)).size === pages.size
         && batch.pages.every(row => pages.get(row.path)?.sourceSha256 === row.sha256
@@ -309,7 +318,7 @@ function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
 function validateFailure(runtimeRoot, member) {
     need(SHA.test(member.reviewFailureSha256 || ''), '缺少真实审查失败SHA');
     const result = readJson(path.join(runtimeRoot, 'conference-publications', 'page-review-failures', member.reviewFailureSha256 + '.json'));
-    const failure = result.value; selfHash(failure, 'failureSha256');
+    const failure = result.value; selfHash(failure, 'failureSha256', result.bytes);
     need(failure.failureSha256 === member.reviewFailureSha256 && codec.hasValidHeader(failure, 'conference-page-content-review-failure')
         && failure.passed === false && failure.completed === true && failure.failureKind === 'content'
         && failure.stage === 'image' && failure.path === member.pagePath && failure.sha256 === member.pageSha256
@@ -499,6 +508,8 @@ const BEFORE_REANALYSIS_RERENDER_COMMIT = 'aee5cf453f2c7d5cc4a4164d1be2a580862bd
 const BEFORE_REANALYSIS_RERENDER_MODULE_SHA = '124a04e20f500295b57705a6dd7e75be077a32502925ccd9484d5abe7cddc263';
 const BEFORE_REANALYSIS_RERENDER_CANONICAL_PDF_REPLAY_SHA = '6bca89cb62b367b05fe3c8691a554294762e2357cd1b87961b0acd020393c25f';
 const BEFORE_REANALYSIS_RERENDER_RETAINED_SOURCE_REPLAY_SHA = '68795ee7577289631ecc4bf917663b1f6a8bfbea534be09479aef31e344819ec';
+const BEFORE_FLOAT_SELF_HASH_COMMIT = 'b3f346f460827c03e40aad1bb4392ff7941a54ee';
+const BEFORE_FLOAT_SELF_HASH_MODULE_SHA = 'bf1c08eec9d990929c7228fd91e17c496ed43600d13bca12c3134f22c0ada9b0';
 const LEGACY_SOURCE_IMPLEMENTATION = Object.freeze({
     moduleSha256: '561b6f6539ca3c5e0b56098cfb90439e88c0174f176caf6888aa1250e4a88673',
     cliSha256: 'e4842546e5b4778e627f3e1aea0270e67548be36b00a7ac12c8e5ae2eb46c7f9',
@@ -555,6 +566,11 @@ function compatibleReplayImplementation(saved, live, cumulative) {
             commit: BEFORE_COMPLETE_PAGE_COMMIT,
             canonicalPdfReplaySha256: BEFORE_REPLAY_PERF_CANONICAL_PDF_REPLAY_SHA,
             retainedSourceReplaySha256: BEFORE_PHASE_C_RETAINED_SOURCE_REPLAY_SHA
+        }],
+        [BEFORE_FLOAT_SELF_HASH_MODULE_SHA, {
+            commit: BEFORE_FLOAT_SELF_HASH_COMMIT,
+            canonicalPdfReplaySha256: BEFORE_REANALYSIS_RERENDER_CANONICAL_PDF_REPLAY_SHA,
+            retainedSourceReplaySha256: BEFORE_REANALYSIS_RERENDER_RETAINED_SOURCE_REPLAY_SHA
         }]
     ]);
     if (!cumulative) {
@@ -1091,7 +1107,7 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
         need(equal(Object.keys(entry).sort(), ['failureSha256', 'routes']), '拒稿universe含未知字段');
         const failureFile = path.join(failureDirectory, entry.failureSha256 + '.json');
         const failureRecord = readJson(failureFile), failure = failureRecord.value;
-        selfHash(failure, 'failureSha256');
+        selfHash(failure, 'failureSha256', failureRecord.bytes);
         need(failure.failureSha256 === entry.failureSha256, '原拒稿内容地址不闭合');
         if (parentBatch) {
             const row = parentBatch.value.pages.find(page => page.failureSha256 === entry.failureSha256);

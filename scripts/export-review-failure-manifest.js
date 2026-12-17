@@ -14,6 +14,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const codec = require('./lib/protocol-codec');
+const { pythonStableHashFromRaw } = require('./lib/python-stable-json.js');
 const { requireExternalRuntime } = require('./env-loader.js');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -295,8 +296,15 @@ function loadFailureRecord(filename, stem) {
     const record = loaded.value;
     const body = { ...record };
     delete body.failureSha256;
-    if (!SHA_RE.test(record.failureSha256 || '') || record.failureSha256 !== stem
-        || stableHash(body) !== record.failureSha256) {
+    let selfHashMatches = stableHash(body) === record.failureSha256;
+    if (!selfHashMatches) {
+        try {
+            selfHashMatches = pythonStableHashFromRaw(loaded.bytes, ['failureSha256']) === record.failureSha256;
+        } catch {
+            selfHashMatches = false;
+        }
+    }
+    if (!SHA_RE.test(record.failureSha256 || '') || record.failureSha256 !== stem || !selfHashMatches) {
         fail(`失败记录文件名与自身 SHA 不一致：${path.basename(filename)}`);
     }
     if (!codec.hasValidHeader(record, FAILURE_CONTRACT)) fail(`失败记录格式不合法：${path.basename(filename)}`);
@@ -577,12 +585,20 @@ function exportHistorical(options) {
 
 // ---- 声明式路由绑定（conference:figures:bind） ----------------------------
 
-function assertSelfHash(record, field, label) {
+function assertSelfHash(record, field, label, rawBytes = null) {
     const declared = record?.[field];
     if (!SHA_RE.test(declared || '')) fail(`${label}缺少合法的 ${field}`);
     const body = structuredClone(record);
     delete body[field];
-    if (stableHash(body) !== declared) fail(`${label}的 ${field} 自校验失败`);
+    if (stableHash(body) === declared) return;
+    if (rawBytes) {
+        try {
+            if (pythonStableHashFromRaw(rawBytes, [field]) === declared) return;
+        } catch {
+            // 回落到原错误
+        }
+    }
+    fail(`${label}的 ${field} 自校验失败`);
 }
 
 function escapeRegExp(value) {
@@ -723,8 +739,9 @@ function bindConferenceFigures(options) {
     let rows = [];
     if (options.batchSha) {
         const batchPath = path.join(publications, 'page-review-batch-failures', `${options.batchSha}.json`);
-        batchDoc = readJson(batchPath, '整批审查失败记录', MAX_LARGE_JSON_BYTES).value;
-        assertSelfHash(batchDoc, 'batchSha256', '整批审查失败记录');
+        const batchLoaded = readJson(batchPath, '整批审查失败记录', MAX_LARGE_JSON_BYTES);
+        batchDoc = batchLoaded.value;
+        assertSelfHash(batchDoc, 'batchSha256', '整批审查失败记录', batchLoaded.bytes);
         if (batchDoc.batchSha256 !== options.batchSha || batchDoc.status !== 'blocked') {
             fail('整批审查失败记录不是已结算的 blocked 记录');
         }
