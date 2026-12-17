@@ -36,13 +36,10 @@ function makeResponse(status, body = '', headers = {}) {
     };
 }
 
-function makeEmbeddedGitHubHtml(items, refName = 'main', extraHtml = '') {
-    const payload = {
-        payload: {
-            refInfo: { name: refName },
-            tree: { items }
-        }
-    };
+function makeEmbeddedGitHubHtml(items, refName = 'main', extraHtml = '', shape = 'legacy') {
+    const payload = shape === 'codeViewRepoRoute'
+        ? { payload: { codeViewRepoRoute: { refInfo: { name: refName }, tree: { items } } } }
+        : { payload: { refInfo: { name: refName }, tree: { items } } };
     return `<!doctype html><html><body>${extraHtml}<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(payload)}</script></body></html>`;
 }
 
@@ -461,6 +458,52 @@ describe('Fix 2: env-schema GITHUB_TOKEN/GH_TOKEN, larger tree budget, 1-level s
         assert.equal(recovered.placeholderSuspected, false);
         assert.equal(Boolean(recovered.rateLimited), false);
         assert.ok(seenHeaders.filter(h => h.url.startsWith('https://github.com/')).every(h => h.auth === ''), 'NO Authorization header on github.com');
+
+        // GitHub's newer codeViewRepoRoute payload shape must also recover from API rate limiting.
+        const recoveredNewShape = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/RateLimitedNewShape', {
+            githubToken: '',
+            validateUrlImpl: mockValidate,
+            detectProxyImpl: () => '',
+            requestImpl: async (url) => {
+                if (url.startsWith('https://api.github.com/')) {
+                    return makeResponse(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0' });
+                }
+                if (url === 'https://github.com/AudioLab/RateLimitedNewShape') {
+                    return makeResponse(200, makeEmbeddedGitHubHtml([
+                        { name: 'README.md', path: 'README.md', contentType: 'file' },
+                        { name: 'src', path: 'src', contentType: 'directory' }
+                    ], 'main', '', 'codeViewRepoRoute'));
+                }
+                if (url === 'https://github.com/AudioLab/RateLimitedNewShape/tree/main/src') {
+                    return makeResponse(200, makeEmbeddedGitHubHtml([
+                        { name: 'train.py', path: 'src/train.py', contentType: 'file' }
+                    ], 'main', '', 'codeViewRepoRoute'));
+                }
+                return makeResponse(404, '');
+            }
+        });
+        assert.equal(recoveredNewShape.ok, true);
+        assert.equal(recoveredNewShape.fileListingStatus, 'html_fallback');
+        assert.equal(recoveredNewShape.hasCodeFiles, true);
+        assert.equal(recoveredNewShape.fileCount, 2);
+        // Prose remains non-authoritative even when the page uses the newer JSON shape.
+        const spoofNewShape = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/SpoofNewShape', {
+            githubToken: '',
+            validateUrlImpl: mockValidate,
+            detectProxyImpl: () => '',
+            requestImpl: async url => {
+                if (url.startsWith('https://api.github.com/')) return makeResponse(429, { message: 'rate limit' });
+                if (url === 'https://github.com/AudioLab/SpoofNewShape') {
+                    return makeResponse(200, makeEmbeddedGitHubHtml([
+                        { name: 'README.md', path: 'README.md', contentType: 'file' }
+                    ], 'main', '<article>Coming soon: train.py</article>', 'codeViewRepoRoute'));
+                }
+                return makeResponse(404, '');
+            }
+        });
+        assert.equal(spoofNewShape.ok, true);
+        assert.equal(spoofNewShape.fileListingStatus, 'html_fallback');
+        assert.equal(spoofNewShape.hasCodeFiles, false);
 
         // Anti-spoofing negative test: Coming-Soon HTML mentioning "train.py" & "model.safetensors" in prose without embeddedData tree MUST fail closed
         const spoofNoJson = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/SpoofProse', {

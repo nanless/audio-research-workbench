@@ -1871,7 +1871,12 @@ function extractGitHubEmbeddedTreeFromHtml(html) {
             continue;
         }
         const payload = parsed?.payload;
-        const items = payload?.tree?.items;
+        // GitHub now nests the embedded repository tree under
+        // payload.codeViewRepoRoute; keep the earlier payload.tree shape for
+        // stored HTML and older fixtures. Both are structured page data, never
+        // prose, so spoofed Coming-Soon pages remain rejected.
+        const route = payload?.codeViewRepoRoute;
+        const items = route?.tree?.items ?? payload?.tree?.items;
         if (!Array.isArray(items)) continue;
         const files = [];
         const dirs = [];
@@ -1886,7 +1891,7 @@ function extractGitHubEmbeddedTreeFromHtml(html) {
                 if (dirName) dirs.push(dirName);
             }
         }
-        const rawRef = String(payload?.refInfo?.name || '').trim();
+        const rawRef = String(route?.refInfo?.name || payload?.refInfo?.name || '').trim();
         const refName = (/^[A-Za-z0-9._/-]{1,128}$/.test(rawRef) && !/(?:^|\/)\.\.(?:\/|$)/.test(rawRef))
             ? rawRef
             : '';
