@@ -1782,6 +1782,13 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         const isEvaluatedModelClassification = () => type === 'model'
             && /(?:被评测|所评测|参与评测|评测|对比|比较|候选|基线)(?:的)?[^。！？!?；;]{0,40}模型[^。！？!?；;]{0,40}(?:其中|归为|分为|划为|列为|标为|分类为|归类为|称为|判定为|认定为|视为|为(?:四个|两个|三个|几个|开放|开源|公开|闭源|商用|专有|权重))/u.test(value)
             && !/(?:本文|本论文|本研究|本工作|本项目|我们|作者团队)/u.test(value);
+        // “原文未说明代码、数据或权重公开”这类否定披露句，否定词作用于并列资源清单，
+        // 不是声称资源已公开；有转折（但/然而/不过/却）时不豁免。
+        const isNegatedDisclosurePrefix = (segment, localMatchIndex) => {
+            const prefix = segment.slice(0, localMatchIndex);
+            return /(?:未|尚未|并未|没有|未曾|无法|未能)[^。！？!?；;，,]{0,16}(?:说明|披露|提及|交代|写明|列出|报告|给出)[^。！？!?；;]{0,32}$/u.test(prefix)
+                && !/(?:但|然而|不过|却)/u.test(prefix);
+        };
         let match;
         while ((match = matcher.exec(value)) !== null) {
             let exactOccurrence = null;
@@ -1911,6 +1918,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             }
             if (isMathematicalOrScalarWeightMention()
                 || isEvaluatedModelClassification()
+                || isNegatedDisclosurePrefix(segment, localMatchIndex)
                 || isBoundedResourceMeaningNonClaim(value, type, match.index, match.index + match[0].length, { qualificationResource })
                 || isThirdPartyTypeAttribution(segment, type, mentions, localMatchIndex, localMatchEnd)
                 || isDataSourceRepositoryAttribution(segment, type)
@@ -2007,6 +2015,9 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         // 把相邻单元格拼成作者资源的现在时声明；表外正文仍完整核验。
         let prose = maskProtectedMarkdownTableRegions(String(node.text || ''), { excludeQuotes: false });
         for (const table of extractMarkdownTables(prose)) prose = prose.replace(table.markdown, '\n');
+        // 小标题是结构标签，不是资源声明；先与后文分为不同句，避免标题中的“代码/数据”
+        // 名词与下一句的“可访问/可用”谓词拼成不存在的第一方声明。
+        prose = prose.replace(/^[ \t]*(#{1,6}[^\n]*)$/gm, '$1。');
         const text = prose.replace(/\s+/g, ' ').trim();
         if (!text) continue;
         const splitClauses = text.split(/(?<=[。！？!?；;])/u).map(item => item.trim()).filter(Boolean);
