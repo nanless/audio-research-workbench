@@ -805,3 +805,70 @@ describe('Fix 3: GitHub Releases, README-linked HF/Zenodo probing, and JS/Python
         }
     });
 });
+
+describe('official git-tree fallback', () => {
+    it('supplies a complete commit-bound listing only when verifiable', async () => {
+    const commitSha = 'a'.repeat(40), treeSha = 'b'.repeat(40);
+    const rateLimitedRequest = async () => makeResponse(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0' });
+    const optionsFor = files => ({
+        githubToken: '',
+        validateUrlImpl: mockValidate,
+        detectProxyImpl: () => '',
+        requestImpl: rateLimitedRequest,
+        gitTreeLister: async () => ({ ok: true, commitSha, treeSha, defaultBranch: 'main', files })
+    });
+    const noCode = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/SiteOnly', optionsFor([
+        'README.md', 'docs/guide.md'
+    ]));
+    assert.equal(noCode.ok, true);
+    assert.equal(noCode.fileListingStatus, 'complete');
+    assert.equal(noCode.treeTruncated, false);
+    assert.equal(noCode.fileCount, 2);
+    assert.equal(noCode.hasCodeFiles, false);
+    assert.equal(noCode.placeholderSuspected, true);
+    assert.equal(noCode.commitSha, commitSha);
+    assert.equal(noCode.treeSha, treeSha);
+    assert.equal(noCode.revision, commitSha);
+    assert.equal(noCode.fileListingSource, 'git-tree');
+    assert.equal(noCode.fileListSha256, crypto.createHash('sha256').update(['README.md', 'docs/guide.md'].join('\0')).digest('hex'));
+    const noCodeFact = publicationFacts({ type: 'code', originalUrl: 'https://github.com/AudioLab/SiteOnly', availability: 'available' }, [noCode]);
+    assert.equal(noCodeFact.limited, false);
+    assert.equal(noCodeFact.status, 'placeholder');
+
+    const hasCode = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/CodeAndSite', optionsFor([
+        'README.md', 'scripts/train.py'
+    ]));
+    assert.equal(hasCode.ok, true);
+    assert.equal(hasCode.fileListingStatus, 'complete');
+    assert.equal(hasCode.hasCodeFiles, true);
+    assert.equal(hasCode.placeholderSuspected, false);
+    const codeFact = publicationFacts({ type: 'code', originalUrl: 'https://github.com/AudioLab/CodeAndSite', availability: 'available' }, [hasCode]);
+    assert.equal(codeFact.limited, false);
+    assert.equal(codeFact.status, 'files-observed');
+
+    // Invalid commit binding, unsafe paths and failed listings must stay limited/failed, never forged complete.
+    for (const bad of [
+        { ok: true, commitSha: 'short', treeSha, files: ['README.md'] },
+        { ok: true, commitSha, treeSha, files: ['../outside'] },
+        { ok: false, commitSha, treeSha, files: ['README.md'] }
+    ]) {
+        const failed = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/UnverifiedTree', {
+            githubToken: '', validateUrlImpl: mockValidate, detectProxyImpl: () => '',
+            requestImpl: rateLimitedRequest,
+            gitTreeLister: async () => bad
+        });
+        assert.equal(failed.ok, false);
+        assert.equal(failed.rateLimited, true);
+        assert.notEqual(failed.fileListingStatus, 'complete');
+    }
+
+    // Subdirectory/tree-ref URLs are not allowed to borrow the whole default-branch tree.
+    const subdir = await probe.probeGitHubRepositoryMetadata('https://github.com/AudioLab/SubdirRepo/tree/main/src', {
+        githubToken: '', validateUrlImpl: mockValidate, detectProxyImpl: () => '',
+        requestImpl: rateLimitedRequest,
+        gitTreeLister: async () => ({ ok: true, commitSha, treeSha, files: ['README.md', 'src/train.py'] })
+    });
+    assert.equal(subdir.ok, false);
+    assert.equal(subdir.fileListingStatus, undefined);
+});
+});

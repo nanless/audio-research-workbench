@@ -1,6 +1,10 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const childProcess = require('node:child_process');
 const dns = require('dns').promises;
 const net = require('net');
 const https = require('https');
@@ -1902,6 +1906,119 @@ function extractGitHubEmbeddedTreeFromHtml(html) {
     return null;
 }
 
+function gitHubTreeProbeFromListing(parsed, partialMeta, listing) {
+    if (!listing || listing.ok !== true) return null;
+    const commitSha = String(listing.commitSha || '').trim();
+    const treeSha = String(listing.treeSha || '').trim();
+    if (!/^[a-f0-9]{40}$/.test(commitSha) || !/^[a-f0-9]{40}$/.test(treeSha)) return null;
+    const rawFiles = Array.isArray(listing.files) ? listing.files : [];
+    if (!rawFiles.length) return null;
+    const names = [];
+    const seen = new Set();
+    for (const raw of rawFiles) {
+        const name = String(raw || '').trim();
+        if (!name || name === '.' || name.startsWith('/') || name.includes('\0')
+            || /(?:^|\/)\.\.(?:\/|$)/.test(name) || seen.has(name)) return null;
+        seen.add(name);
+        names.push(name);
+    }
+    const signals = collectArtifactFileSignals(names);
+    const fileListSha256 = crypto.createHash('sha256').update(names.join('\0')).digest('hex');
+    const defaultBranch = String(listing.defaultBranch || partialMeta?.defaultBranch || 'main').trim();
+    return {
+        platform: 'github',
+        url: parsed.canonicalUrl,
+        canonicalUrl: parsed.canonicalUrl,
+        ...(parsed.normalizedHref !== parsed.canonicalUrl ? { originalUrl: parsed.normalizedHref } : {}),
+        repoId: parsed.repoId,
+        ok: true,
+        status: 200,
+        defaultBranch: /^[A-Za-z0-9._/-]{1,128}$/.test(defaultBranch) && !/(?:^|\/)\.\.(?:\/|$)/.test(defaultBranch)
+            ? defaultBranch : 'main',
+        archived: partialMeta?.archived === true,
+        privateRepo: partialMeta?.privateRepo === true,
+        spdxLicense: sanitizeArtifactSpdxLicense(partialMeta?.spdxLicense || ''),
+        hasWeightFiles: signals.hasWeightFiles,
+        weightExtensions: signals.weightExtensions,
+        hasCodeFiles: signals.hasCodeFiles,
+        hasDatasetFiles: signals.hasDatasetFiles,
+        fileCount: names.length,
+        treeTruncated: false,
+        fileListingStatus: 'complete',
+        placeholderSuspected: !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles,
+        commitSha,
+        treeSha,
+        revision: commitSha,
+        fileListSha256,
+        fileListingSource: 'git-tree',
+        ...(Number.isInteger(partialMeta?.stargazersCount) ? { stargazersCount: partialMeta.stargazersCount } : {}),
+        ...(partialMeta?.pushedAt ? { pushedAt: partialMeta.pushedAt } : {})
+    };
+}
+
+function listGitHubTreeViaGit(parsed, options) {
+    const spawnSyncImpl = options.spawnSyncImpl || childProcess.spawnSync;
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'audio-research-gh-tree-'));
+    const env = {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null'
+    };
+    const run = args => spawnSyncImpl('git', args, {
+        encoding: 'utf8', timeout: 45000, maxBuffer: 8 * 1024 * 1024, env
+    });
+    try {
+        const clone = run(['-c', 'credential.helper=', 'clone', '--quiet', '--depth', '1',
+            '--filter=blob:none', '--no-checkout', '--single-branch',
+            `https://github.com/${parsed.owner}/${parsed.repo}.git`, directory]);
+        if (clone.error || clone.status !== 0) return null;
+        const head = run(['-C', directory, 'rev-parse', 'HEAD']);
+        const tree = run(['-C', directory, 'rev-parse', 'HEAD^{tree}']);
+        const branch = run(['-C', directory, 'symbolic-ref', '--short', 'HEAD']);
+        const listing = run(['-C', directory, 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+        if (head.error || head.status !== 0 || tree.error || tree.status !== 0
+            || listing.error || listing.status !== 0) return null;
+        const files = String(listing.stdout || '').split('\0').filter(name => name.length > 0);
+        return {
+            ok: true,
+            commitSha: String(head.stdout || '').trim(),
+            treeSha: String(tree.stdout || '').trim(),
+            defaultBranch: branch.status === 0 ? String(branch.stdout || '').trim() : '',
+            files
+        };
+    } catch (_) {
+        return null;
+    } finally {
+        try { fs.rmSync(directory, { recursive: true, force: true }); } catch (_) {}
+    }
+}
+
+async function probeGitHubRepositoryViaGitTree(parsed, partialMeta, options = {}) {
+    if (!parsed || parsed.subpath || parsed.treeRef) return null;
+    if (typeof options.gitTreeLister !== 'function'
+        && (options.requestImpl || options.validateUrlImpl || options.detectProxyImpl)) return null;
+    let listing;
+    try {
+        listing = typeof options.gitTreeLister === 'function'
+            ? await options.gitTreeLister(parsed, options)
+            : listGitHubTreeViaGit(parsed, options);
+    } catch (_) {
+        return null;
+    }
+    return gitHubTreeProbeFromListing(parsed, partialMeta, listing);
+}
+
+function htmlFallbackNeedsCompleteTree(fallback, options) {
+    if (!fallback || fallback.ok !== true) return true;
+    if (fallback.fileListingStatus === 'complete' && fallback.treeTruncated === false) return false;
+    const requested = Array.isArray(options.requestedTypes)
+        ? options.requestedTypes.filter(type => ['code', 'model', 'dataset'].includes(type)) : [];
+    const wanted = requested.length ? requested : ['code'];
+    const flags = { code: 'hasCodeFiles', model: 'hasWeightFiles', dataset: 'hasDatasetFiles' };
+    return wanted.some(type => fallback[flags[type]] !== true);
+}
+
 async function probeGitHubRepositoryViaHtmlFallback(parsed, partialMeta = null, options = {}) {
     require('./conference-reader-operator-correction').assertMayAccessNetwork();
     require('./conference-source-resource-correction').assertMayAccessNetwork();
@@ -2259,8 +2376,14 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
         if (metaRes.rateLimited) {
             const htmlFallback = await probeGitHubRepositoryViaHtmlFallback(parsed, null, options);
             if (htmlFallback && htmlFallback.ok === true) {
-                return attachReadmeLinkedIfRequested(htmlFallback);
+                if (!htmlFallbackNeedsCompleteTree(htmlFallback, options)) {
+                    return attachReadmeLinkedIfRequested(htmlFallback);
+                }
+                const gitTree = await probeGitHubRepositoryViaGitTree(parsed, htmlFallback, options);
+                return attachReadmeLinkedIfRequested(gitTree && gitTree.ok === true ? gitTree : htmlFallback);
             }
+            const gitTree = await probeGitHubRepositoryViaGitTree(parsed, null, options);
+            if (gitTree && gitTree.ok === true) return attachReadmeLinkedIfRequested(gitTree);
         }
         return {
             platform: 'github',
@@ -2472,8 +2595,14 @@ async function probeGitHubRepositoryMetadata(repoUrl, options = {}) {
         if (treeRateLimited && !signals.hasCodeFiles && !signals.hasWeightFiles && !signals.hasDatasetFiles) {
             const htmlFallback = await probeGitHubRepositoryViaHtmlFallback(parsed, partialMeta, options);
             if (htmlFallback && htmlFallback.ok === true) {
-                return attachReadmeLinkedIfRequested(htmlFallback);
+                if (!htmlFallbackNeedsCompleteTree(htmlFallback, options)) {
+                    return attachReadmeLinkedIfRequested(htmlFallback);
+                }
+                const gitTree = await probeGitHubRepositoryViaGitTree(parsed, htmlFallback, options);
+                return attachReadmeLinkedIfRequested(gitTree && gitTree.ok === true ? gitTree : htmlFallback);
             }
+            const gitTree = await probeGitHubRepositoryViaGitTree(parsed, partialMeta, options);
+            if (gitTree && gitTree.ok === true) return attachReadmeLinkedIfRequested(gitTree);
         }
     }
 
