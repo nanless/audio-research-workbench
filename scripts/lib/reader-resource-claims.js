@@ -180,8 +180,8 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                 path: '/implementationSpecs', text: specText, kind: specKey === 'openSourceArtifacts' ? 'reproduction' : 'implementation_spec'
             })) : [])
     ];
-    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|(?:为|是|属于)(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|开源地址|公开仓库|\b(?:public|open[- ]source(?:d)?)\b|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
-    const directDenialPrefix = /(?:(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:再|另行|据此|据此直接)?(?:声称|表示|说明|证明|确认|写|默认|意味着|代表|认为|断言|等同于|视为|当作)[^。！？!?；;，,]{0,36}|(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:把|将)[^。！？!?；;，,]{0,36}(?:等同于|视为|当作)[^。！？!?；;，,]{0,16}|(?:不含|未含|不包含|没有包含|不包括)[^。！？!?；;，,]{0,24}|(?:没有|尚无|并无|不存在)(?:任何)?(?:该|此|对应)?(?:代码|模型|模型权重|权重|检查点|数据集|语料|演示|复现材料|资源)(?:类型)?(?:的)?|(?:没有|尚无|并无|不存在)(?:公开|开源|开放|当前可用|公开可用)$|(?:没有|未曾|尚未)(?:发现|找到|看到|确认|证明|表明|显示|提供|给出)[^。！？!?；;，,]{0,24}|(?:未|尚未|未能|无法)(?:确认|核实|验证|认定)为[^。！？!?；;，,]{0,20}|(?:未|尚未|未能|无法)(?:完成|核验|验证|确认|核实)(?:其|该|当前|本次|链接|地址|是否){0,4}|(?:未|尚未|并未|没有|无)[^。！？!?；;，,]{0,24}(?:记为|标为|列为|判为)[^。！？!?；;，,]{0,16}|(?:未|尚未|并未|没有|无|并非|不是|不(?!但|仅|只)|not\s*))$/i;
+    const affirmative = /(?:已经|已|现已|目前已|当前已|正式)(?:经)?(?:开源|公开|发布|提供|开放|上线|可用|可达)|(?<![不未许])(?:可(?:访问|下载|获取|用)(?!性|状态|于)|可达(?!性|状态|于|验证|核验|检查|确认|测试|与许可|\s*(?:约|近|至多|高达|超过)?\s*[+-]?\d|\s*[一二两三四五六七八九十百千万亿]))|(?:为|是|属于)(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|(?:代码|源代码|代码仓库|仓库|模型权重|权重|检查点|数据集|语料库|在线演示|演示页面|复现材料)(?:为|是|属于)?(?:一个)?(?:(?:开源|公开|开放)(?:项目|资源|仓库)|开源|公开|开放(?!闲聊|域|领域|词表|词汇|集|世界|式|问题|场景|环境|任务|话题|对话|问答))|开源地址|公开仓库|(?<![A-Za-z0-9_./-])(?:public|open[- ]source(?:d)?)(?![A-Za-z0-9_/-])|\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+|publicly\s+)?(?:available|released|open[- ]sourced|accessible|downloadable)\b|\b(?:we|the\s+authors?)\s+(?:release|provide|publish)\b/i;
+    const directDenialPrefix = /(?:(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:再|另行|据此|据此直接|自动|直接|仅凭|简单)?(?:声称|表示|说明|证明|确认|写|默认|意味着|代表|认为|断言|等同于|视为|当作)[^。！？!?；;，,]{0,36}|(?:不(?!但|仅|只)|不能|不应(?:当)?|不可|不宜|不得)(?:把|将)[^。！？!?；;，,]{0,36}(?:等同于|视为|当作)[^。！？!?；;，,]{0,16}|(?:不含|未含|不包含|没有包含|不包括)[^。！？!?；;，,]{0,24}|(?:没有|尚无|并无|不存在)(?:任何)?(?:该|此|对应)?(?:代码|模型|模型权重|权重|检查点|数据集|语料|演示|复现材料|资源)(?:类型)?(?:的)?|(?:没有|尚无|并无|不存在)(?:公开|开源|开放|当前可用|公开可用)$|(?:没有|未曾|尚未)(?:发现|找到|看到|确认|证明|表明|显示|提供|给出)[^。！？!?；;，,]{0,24}|(?:未|尚未|未能|无法)(?:确认|核实|验证|认定)为[^。！？!?；;，,]{0,20}|(?:未|尚未|未能|无法)(?:完成|核验|验证|确认|核实)(?:其|该|当前|本次|链接|地址|是否){0,4}|(?:未|尚未|并未|没有|无)[^。！？!?；;，,]{0,24}(?:记为|标为|列为|判为)[^。！？!?；;，,]{0,16}|(?:未|尚未|并未|没有|无|并非|不是|不(?!但|仅|只)|not\s*))$/i;
     const conditionalPrefix = /(?:是否|能否|若|如果|假设)[^。！？!?；;，,]{0,36}$/i;
     // “手稿本身不构成已发布数据集”“该链接不等于可用资源”是在否定发布/可用
     // 状态，不是作者资源可用声明；只在否定词紧邻前缀时豁免，避免吞掉后文
@@ -1789,6 +1789,14 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             return /(?:未|尚未|并未|没有|未曾|无法|未能)[^。！？!?；;，,]{0,16}(?:说明|披露|提及|交代|写明|列出|报告|给出)[^。！？!?；;]{0,32}$/u.test(prefix)
                 && !/(?:但|然而|不过|却)/u.test(prefix);
         };
+        // “外部数据/许可披露与代码公开是两件不同的事”是在划清概念，
+        // 不是声称第一方代码已公开；仅在完整概念区分短语内豁免。
+        const isOpennessConceptDistinction = (segment, localMatchIndex, localMatchEnd) => {
+            const around = segment.slice(Math.max(0, localMatchIndex - 16), Math.min(segment.length, localMatchEnd + 16));
+            const beforeMatch = segment.slice(Math.max(0, localMatchIndex - 24), localMatchIndex);
+            if (/(?:代码|模型|权重|数据)(?:公开|开源|开放)[^。！？!?；;，,]{0,3}(?:与|和|及)\s*$/u.test(beforeMatch)) return false;
+            return /(?:与|和|及)[^。！？!?；;，,]{0,8}(?:代码|模型|权重|数据)(?:公开|开源|开放)[^。！？!?；;]{0,10}(?:两|2|三|3)?件(?:不同的事|独立的事|事)/u.test(around);
+        };
         let match;
         while ((match = matcher.exec(value)) !== null) {
             let exactOccurrence = null;
@@ -1919,6 +1927,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             if (isMathematicalOrScalarWeightMention()
                 || isEvaluatedModelClassification()
                 || isNegatedDisclosurePrefix(segment, localMatchIndex)
+                || isOpennessConceptDistinction(segment, localMatchIndex, localMatchEnd)
                 || isBoundedResourceMeaningNonClaim(value, type, match.index, match.index + match[0].length, { qualificationResource })
                 || isThirdPartyTypeAttribution(segment, type, mentions, localMatchIndex, localMatchEnd)
                 || isDataSourceRepositoryAttribution(segment, type)

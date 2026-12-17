@@ -335,5 +335,23 @@ class GeneralizedHierarchicalPdfTableTests(unittest.TestCase):
             rule.prove_pdf_bytes(bad_raw, bad_rendered, bad_quotes)
 
 
+class MergeSplitParentheticalTokensTerminationTest(unittest.TestCase):
+    """Non-delta parenthetical sequences must advance instead of spinning forever."""
+
+    def test_unmergeable_parenthetical_terminates_unchanged(self):
+        words = [[0, 0, 5, 10, '('], [5, 0, 25, 10, 'abc'], [25, 0, 30, 10, ')']]
+        self.assertEqual(rule.merge_split_parenthetical_tokens(words), words)
+
+    def test_non_delta_closing_parenthesis_terminates(self):
+        words = [[0, 0, 5, 10, '('], [5, 0, 20, 10, 'see'], [20, 0, 40, 10, 'text)']]
+        self.assertEqual(rule.merge_split_parenthetical_tokens(words), words)
+
+    def test_valid_delta_still_merges(self):
+        words = [[0, 0, 5, 10, '('], [5, 0, 30, 10, '+0.5%'], [30, 0, 35, 10, ')']]
+        merged = rule.merge_split_parenthetical_tokens(words)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0][4], '(+0.5%)')
+
+
 if __name__ == '__main__':
     unittest.main()

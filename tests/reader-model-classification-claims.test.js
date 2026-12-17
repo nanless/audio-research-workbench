@@ -50,12 +50,31 @@ test('否定披露清单与小标题资源名词不误判为本文资源声明',
     );
 });
 
+test('链接可达但不足以证明公开、概念区分与仓库名 Public 不误判为本文资源声明', () => {
+    assert.deepEqual(
+        check('链接可达只能证明论文提及了这些地址，不能自动证明 DialogueSidon 的权重已经公开，也不能证明完整系统开箱即可运行。'),
+        []
+    );
+    assert.deepEqual(
+        check('已披露的合成器是 OmniVoice，外部合成数据按挑战规则披露，这一点与代码公开是两件不同的事。'),
+        []
+    );
+    assert.deepEqual(
+        checkDraft({
+            sections: [{ kind: 'limitation', heading: '边界', body: '当前材料未见公开链接。' }],
+            implementationSpecs: { openSourceArtifacts: '论文提及数据集采用 CC BY-NC 4.0 许可，并给出 GitHub 仓库地址 LTG-UoJ/TaLK-Corpus-Public；' }
+        }),
+        []
+    );
+});
+
 test('仍拦截本文自身模型/权重开源与可下载声明', () => {
     for (const body of [
         '本文模型已开源，权重可下载。',
         '被评测模型中，本文模型为开放权重模型，权重已公开发布。',
         '六个被评测模型均可用，本文模型已开源。',
-        '原文未说明代码但权重公开。'
+        '原文未说明代码但权重公开。',
+        '本文代码已 public.'
     ]) {
         assert.notDeepEqual(check(body), [], body);
     }
