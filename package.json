@@ -30,6 +30,7 @@
     "recover": "node scripts/recover.js",
     "manifest:new": "node scripts/manifest-new.js",
     "fact-feedback:new": "node scripts/workspace-role.js exec daily -- node scripts/fact-feedback-new.js",
+    "fact-feedback:withdraw": "node scripts/workspace-role.js exec daily -- node scripts/withdraw-pending-fact-feedback.js",
     "reader-retry:new": "node scripts/workspace-role.js exec daily -- node scripts/reader-retry-new.js",
     "table:check": "node scripts/table-check.js",
     "papers:compact": "node scripts/workspace-role.js exec daily -- node scripts/compact-papers-ledger.js",

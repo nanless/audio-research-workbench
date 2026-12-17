@@ -50,10 +50,14 @@ function readHistory(runDir, paperId) {
         if (body.contract !== CONTRACT || body.generation !== seq || body.paperId !== paperId
             || body.runId !== path.basename(runDir) || body.previousSha256 !== (last?.sha256 ?? null)
             || !SHA.test(body.feedbackSha256) || sha256 !== digest(body)
-            || !['registered', 'verified'].includes(body.kind)
+            || !['registered', 'verified', 'withdrawn'].includes(body.kind)
             || body.kind === 'verified' && (last?.kind !== 'registered'
                 || body.feedbackSha256 !== last.feedbackSha256 || digest(body.sourceFiles) !== digest(last.sourceFiles)
-                || body.parentArticleSha256 !== last.parentArticleSha256 || digest(body.claims) !== digest(last.claims))) {
+                || body.parentArticleSha256 !== last.parentArticleSha256 || digest(body.claims) !== digest(last.claims))
+            || body.kind === 'withdrawn' && (last?.kind !== 'registered'
+                || body.feedbackSha256 !== last.feedbackSha256 || digest(body.sourceFiles) !== digest(last.sourceFiles)
+                || !SHA.test(String(body.withdrawalRecordSha256 || ''))
+                || !/^[a-f0-9-]{36}$/.test(String(body.withdrawalId || '')))) {
             fail('事实处置身份、代次或摘要不一致');
         }
         records.push(record);
@@ -78,9 +82,10 @@ function claimPositions(paper, feedback) {
 function articleHash(paper) {
     return paper.apiReaderArticle ? hash(paper.apiReaderArticle.trim()) : null;
 }
-function append({ plan, paper, proof, feedback, kind, supersedes = null, legacy = false }) {
+function append({ plan, paper, proof, feedback, kind, supersedes = null, legacy = false,
+    withdrawalRecordSha256 = null, withdrawalId = null }) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) fail('事实处置须持有当前论文锁');
-    if (!['registered', 'verified'].includes(kind) || plan.runId !== proof.runId
+    if (!['registered', 'verified', 'withdrawn'].includes(kind) || plan.runId !== proof.runId
         || path.basename(plan.runDir) !== proof.runId || plan.batchDate !== proof.batchDate
         || digest(feedback) !== proof.feedbackSha256
         || String(paper.arxivId || paper.id).replace(/v\d+$/, '') !== proof.paperId) fail('事实处置与当前论文或反馈不匹配');
@@ -92,11 +97,26 @@ function append({ plan, paper, proof, feedback, kind, supersedes = null, legacy 
         || !require('./completed-bound-fact-feedback').hasCompletedBoundFactFeedbackStages(paper, feedback, plan))) {
         fail('仅已重验的同一事实反馈可登记完成');
     }
+    if (kind === 'withdrawn' && (!paper.analysisFactReviewObligation
+        || digest(paper.analysisFactReviewObligation) !== digest(proof)
+        || !SHA.test(String(withdrawalRecordSha256 || ''))
+        || !/^[a-f0-9-]{36}$/.test(String(withdrawalId || '')))) {
+        fail('仅未完成且已记录的具体反馈义务可登记撤回');
+    }
     const dir = directory(plan.runDir, proof.paperId, true);
     const last = readHistory(plan.runDir, proof.paperId).at(-1);
     const same = last?.feedbackSha256 === proof.feedbackSha256;
     const articleSha256 = articleHash(paper);
     const planSha256 = paper.apiReaderPlanSha256 || null;
+    if (kind === 'withdrawn') {
+        if (last?.kind === 'withdrawn' && last.feedbackSha256 === proof.feedbackSha256
+            && last.withdrawalId === withdrawalId
+            && last.withdrawalRecordSha256 === withdrawalRecordSha256) return last;
+        if (!same || last?.kind !== 'registered'
+            || digest(last.sourceFiles) !== digest(proof.sourceFiles)) {
+            fail('撤回登记须衔接同一反馈的未完成登记');
+        }
+    }
     if (same && (kind === 'registered' || last.kind === 'verified')) {
         if (last.kind === 'verified' && (last.articleSha256 !== articleSha256 || last.planSha256 !== planSha256 || last.analysisSha256 !== hash(paper.analysis || ''))) {
             fail('同一反馈的已核成稿已改变');
@@ -111,10 +131,15 @@ function append({ plan, paper, proof, feedback, kind, supersedes = null, legacy 
     const body = { contract: CONTRACT, kind, generation, paperId: proof.paperId, runId: plan.runId,
         batchDate: plan.batchDate, feedbackSha256: proof.feedbackSha256, sourceFiles: proof.sourceFiles,
         parentArticleSha256: kind === 'verified' ? last.parentArticleSha256 : legacy ? null : articleSha256,
-        claims: kind === 'verified' ? last.claims : claimPositions(legacy ? {} : paper, feedback),
+        claims: kind === 'withdrawn' || kind === 'verified' ? last.claims
+            : claimPositions(legacy ? {} : paper, feedback),
         ...(legacy ? { legacyParentUnavailable: true } : {}),
         analysisSha256: hash(paper.analysis || ''), articleSha256, planSha256,
         previousSha256: last?.sha256 ?? null, at: new Date().toISOString() };
+    if (kind === 'withdrawn') {
+        body.withdrawalRecordSha256 = withdrawalRecordSha256;
+        body.withdrawalId = withdrawalId;
+    }
     const record = { ...body, sha256: digest(body) };
     writeImmutableFile(path.join(dir, String(generation).padStart(8, '0') + '.json'), JSON.stringify(record) + '\n', fail);
     return record;
