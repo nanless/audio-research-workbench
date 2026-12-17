@@ -7749,6 +7749,7 @@ def _normalize_api_reader_explicit_symbol_projection(value):
 def _normalize_api_reader_display_artifacts(value, explicit_cells=True):
     """合并数值一致的明确 TeX 显示副本，以及连续重复的加粗说明标题。"""
     value = _normalize_api_reader_explicit_symbol_projection(value) if explicit_cells else str(value or '')
+    value = blog_formula_tex_display._LEADING_LATEXML_CLINE_RANGE_CELL_PREFIX_RE.sub('', str(value), count=1)
     # LaTeXML 的 PDF 目标锚点不是可排版数学；KaTeX 遇到它会退回 math-fallback。
     from blog_formula_tex_display import project_layout
     value = project_layout(value)

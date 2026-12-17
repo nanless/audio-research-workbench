@@ -496,6 +496,30 @@
     {
       "input": "Metric (\\unknown)",
       "expected": "Metric (\\unknown)"
+    },
+    {
+      "input": "1.2pt]1-9 24L (LB)",
+      "expected": "24L (LB)"
+    },
+    {
+      "input": "1.2pt]1-6 75%",
+      "expected": "75%"
+    },
+    {
+      "input": "1.2pt]1-6 100%",
+      "expected": "100%"
+    },
+    {
+      "input": "  0.8pt]1-4 24L",
+      "expected": "24L"
+    },
+    {
+      "input": "24L (LB)",
+      "expected": "24L (LB)"
+    },
+    {
+      "input": "行首 1.2pt]1-9 24L",
+      "expected": "行首 1.2pt]1-9 24L"
     }
   ]
 }
