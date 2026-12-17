@@ -461,7 +461,7 @@ function failedRerouteCheck(previous, target, manifest, parent, item, root) {
 }
 function archiveFailedReroute({ marker, previous, reroute, transaction, target, manifest, parent, item }) {
     const saved = read(marker);
-    expect(saved.fileSha256 === previous.sha && equal(saved.value, previous.value), '旧义务标记在重路由前变化');
+    expect(saved.fileSha256 === previous.sha, '旧义务标记在重路由前变化');
     const archive = path.join(reroute.oldTransaction, 'abandoned-marker-' + previous.value.dispatchId + '.json');
     writeExact(archive, saved.bytes);
     const record = {
