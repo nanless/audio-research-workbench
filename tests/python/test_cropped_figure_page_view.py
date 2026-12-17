@@ -162,6 +162,45 @@ class CroppedFigurePageViewTests(unittest.TestCase):
                             sealed_caption=caption,
                             pdf_bytes=bad_pdf, source_files=bad_sources)
 
+    def test_colonless_split_pdf_caption_block_remains_unique(self):
+        # 2026-12-17 2612.27231 图 11：印刷 PDF 图注无冒号且只含正文块，HTML
+        # 封存图注多出图内标签；完整前缀仍须唯一绑定同一图号页。
+        block = ('Figure 2 Worked example showing the complete eight-layer pipeline and '
+                 'every intermediate feature tensor is preserved across the full sequence; '
+                 'the diagram and caption remain fully readable when the source figure is '
+                 'extracted from a two-column page layout.')
+        sealed = block + ' 0.5 s 2.0 s 3.5 s 5.0 s A chestnut horse by a stream at sunset'
+        figure = {**self.figure, 'label': 'Figure 2', 'caption': sealed}
+        target = {**self.target, 'caption': sealed, 'captionSha256': sha(sealed.encode())}
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_textbox(fitz.Rect(72, 100, 540, 420), block)
+            pdf_bytes = document.tobytes()
+        sources = {**self.sources, 'source.pdf': sha(pdf_bytes)}
+        _pixels, proof = self.derive(figure=figure, target={**target, 'sourceFiles': sources},
+                                     sealed_caption=sealed, pdf_bytes=pdf_bytes,
+                                     source_files=sources)
+        self.assertEqual(proof['page'], 1)
+        self.assertEqual(proof['figureNumber'], 2)
+        self.assertIn('原论文 PDF 第 1 页', proof['displayLabel'])
+
+    def test_colonless_caption_head_requires_same_number_and_long_prefix(self):
+        sealed = ('Figure 2 Worked example showing the complete eight-layer pipeline and '
+                  'every intermediate feature tensor is preserved across the full sequence')
+        for label, bad_text in (
+                ('Figure 2', 'Figure 2 shows the complete eight-layer pipeline and preserved tensors.'),
+                ('Figure 2', 'Figure 3 Worked example showing the complete eight-layer pipeline and all tensors.'),
+                ('Figure 2', 'Figure 2 Worked example'),
+        ):
+            with self.subTest(bad_text=bad_text):
+                with fitz.open() as document:
+                    page = document.new_page(width=612, height=792)
+                    page.insert_textbox(fitz.Rect(72, 100, 540, 420), bad_text)
+                    bad_pdf = document.tobytes()
+                with fitz.open(stream=bad_pdf, filetype='pdf') as parsed:
+                    with self.assertRaisesRegex(ValueError, 'cropped_figure_full_caption_or_number_not_unique'):
+                        _page_matches(parsed, label, sealed)
+
     def test_appendix_letter_number_and_vector_source_are_supported(self):
         caption = 'Figure A.1: Appendix pipeline diagram.'
         # 矢量原图记录的是清理后的矢量序列化 SHA，允许与当前原始响应字节不同；
