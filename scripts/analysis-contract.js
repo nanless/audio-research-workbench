@@ -2579,7 +2579,7 @@ function validateCoreSummarySemanticContract(analysis, options = {}) {
         } else {
             issues.push('已有证据包含关键定量结果，但摘要没有写清比较对象、评测设置、指标、数值与方向'
             + `（最接近的${useExecutiveAbstract ? '' : '同句'}量化候选缺少：${quantitativeResultState.missing.join('、')}）`
-            + (!useExecutiveAbstract && quantitativeResultState.candidateIssues.length
+            + (quantitativeResultState.candidateIssues.length
                 ? `；含数值的句子还须逐句核对：${quantitativeResultState.candidateIssues.map(candidate =>
                     `第${candidate.sentenceNumber}句缺少${candidate.missing.join('、')}`).join('；')}。这些句子不一定都是结果，不得为运行参数编造指标或结论`
                 : ''));

@@ -210,6 +210,7 @@ test('negative contract checks reject FMD model-name alias, hypothetical FMD, an
         summaryHeader: EXEC_HEADER
     });
     assert.match(String(issueAlias), /已有证据包含关键定量结果/);
+    assert.match(String(issueAlias), /含数值的句子还须逐句核对：第\d+句缺少/);
     const pyIssueAlias = runPythonVerifier(
         mdAlias.replace(/^## 核心摘要\n+/, '').replace(/\n## 方法概述和架构[\s\S]*$/, ''),
         FULL_QUANT_SOURCE + '\n16 layers to 32 layers.'
