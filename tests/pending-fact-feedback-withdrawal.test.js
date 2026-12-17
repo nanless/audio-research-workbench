@@ -303,3 +303,34 @@ test('A 处置链：registered 后只能由同一反馈的 withdrawn 衔接，�
         fs.rmSync(temp, { recursive: true, force: true });
     }
 });
+
+test('B 核心反馈在请求前缺少原核心包失败且零 Reader 候选时，可按受控撤回清除误建 pending', () => {
+    const f = fixture();
+    const coreFeedback = {
+        ...f.feedback,
+        coreFeedback: '只修正核心摘要中的错误数值句。',
+        readerFeedback: '', rejectedReaderClaims: [], rejectedCoreClaims: ['错误句']
+    };
+    f.feedback = coreFeedback;
+    f.entry.feedbackSha256 = daily.stableHash(coreFeedback);
+    f.proof = { ...f.proof, feedbackSha256: f.entry.feedbackSha256 };
+    f.paper.analysisFactReviewObligation = f.proof;
+    f.paper.latestAnalysisAttemptErrorCode = 'DAILY_FACT_REVIEW_INTEGRITY';
+    f.paper.latestAnalysisAttemptError = '事实反馈绑定检查未通过：核心纠错缺少原核心事实反馈包';
+    f.paper.latestAnalysisAttemptRetryable = false;
+    f.candidates = [];
+    f.entry.expectedPaperSha256 = daily.stableHash(f.paper);
+    const built = build(f);
+    assert.deepEqual(built.record.failedCandidates, []);
+    assert.equal(Object.hasOwn(built.afterPaper, 'analysisFactReviewObligation'), false);
+    assert.equal(Object.hasOwn(built.afterPaper, 'latestAnalysisAttemptError'), false);
+    assert.equal(built.afterPaper.analysis, '主文正文');
+    assert.equal(built.record.pendingProofSha256, daily.stableHash(f.proof));
+});
+
+test('B 负例：Reader 反馈零候选仍不能按核心请求前失败撤回', () => {
+    const f = fixture();
+    f.candidates = [];
+    f.entry.expectedPaperSha256 = daily.stableHash(f.paper);
+    assert.throws(() => build(f), /缺少 Reader 候选核对/);
+});

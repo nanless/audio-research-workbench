@@ -255,17 +255,27 @@ function buildWithdrawal({ paper, plan, manifest, entry, feedback, feedbackFile,
     need(SHA.test(String(feedbackFileSha256 || '')), '缺少反馈包原文件 SHA');
     const consumed = consumedStageProofs(paper, pendingProof);
     need(consumed.length === 0, `该反馈已被阶段消费，不能撤回：${consumed.join(', ')}`);
-    need(Array.isArray(candidates) && candidates.length > 0, '缺少 Reader 候选核对');
+    const snapshot = failureSnapshot(paper);
+    need(typeof paper.latestAnalysisAttemptError === 'string' && paper.latestAnalysisAttemptError.trim(),
+        '撤回只适用于已有终态失败记录的反馈');
+    const errorMessage = paper.latestAnalysisAttemptError;
+    const errorCode = paper.latestAnalysisAttemptErrorCode || null;
+    const coreOnly = Boolean(String(feedback.coreFeedback || '').trim())
+        && ['primaryFeedback', 'readerFeedback', 'tagFeedback', 'scoringFeedback']
+            .every(key => !String(feedback[key] || '').trim())
+        && ['rejectedPrimaryClaims', 'rejectedReaderClaims', 'rejectedTagClaims', 'rejectedScoringClaims']
+            .every(key => !(feedback[key] || []).length);
+    // 核心反馈在请求前因缺少真实旧反馈父包而失败时，没有 Reader 候选与费用；
+    // 只有这种情况下允许零候选撤回，Reader 反馈仍须有真实终态失败候选。
+    const corePreRequestFailure = coreOnly && errorCode === 'DAILY_FACT_REVIEW_INTEGRITY'
+        && /核心纠错缺少原核心事实反馈包|核心纠错缺少原主分析反馈身份|核心双反馈来源身份不一致|新核心反馈遗漏旧核心事实约束/.test(errorMessage);
+    need(Array.isArray(candidates) && (candidates.length > 0 || corePreRequestFailure),
+        '缺少 Reader 候选核对');
     for (const candidate of candidates) {
         need(candidate.status === 'failed', `Reader 候选并非终态失败：${candidate.file}`);
     }
-    const snapshot = failureSnapshot(paper);
-    need(typeof paper.latestAnalysisAttemptError === 'string' && paper.latestAnalysisAttemptError.trim(),
-        '撤回只适用于已有终态失败记录的 Reader 反馈');
-    const errorMessage = paper.latestAnalysisAttemptError;
-    const errorCode = paper.latestAnalysisAttemptErrorCode || null;
     need(/当前来源绑定的事实反馈尚未完成/.test(errorMessage)
-        || TERMINAL_READER_CODES.has(errorCode),
+        || TERMINAL_READER_CODES.has(errorCode) || corePreRequestFailure,
     '最新失败不是该 Reader 事实反馈的终态欠账/耗尽结果');
     need(daily.stableHash(paper) === entry.expectedPaperSha256,
         '当前论文父稿 CAS 与撤回清单不一致');
