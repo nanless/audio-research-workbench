@@ -85,6 +85,28 @@ class ConferencePublicationGateStartEndTagTest(unittest.TestCase):
         )
         inspect_html(md, html_doc, [], 'https://example.com/images')
 
+    def test_katex_healed_enumeration_comma_in_inline_formula_pass(self):
+        md = (
+            '---\n'
+            'title: "Test"\n'
+            'date: 2026-12-14\n'
+            '---\n\n'
+            r'子图横轴 \(k=2、4\) 时两条曲线重合。'
+            '\n'
+        )
+        html_doc = (
+            '<!doctype html><html><head><title>Test</title>'
+            '<link rel="canonical" href="https://example.com/posts/test/"/>'
+            '<link rel="stylesheet" href="https://example.com/css/katex.min.css"/></head><body>'
+            '<h1>Test</h1>'
+            '<div class="post-content"><p>'
+            '子图横轴 <span class="katex"><span class="katex-mathml"><math>'
+            r'<semantics><annotation encoding="application/x-tex">k=2,4</annotation></semantics>'
+            '</math></span><span class="katex-html">x</span></span> 时两条曲线重合。'
+            '</p></div></body></html>'
+        )
+        inspect_html(md, html_doc, [], 'https://example.com/images')
+
     def test_katex_mutated_formula_still_fails(self):
         md = (
             '---\n'
