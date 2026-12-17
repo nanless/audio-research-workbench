@@ -29,7 +29,7 @@ ns={'_UNIT_EVIDENCE':contextvars.ContextVar('review',default=None),'os':os,'re':
     '_IMAGE_REPO_SUFFIX_MIME':{'.png':'image/png'}}
 names={'_stable_json_sha256','_javascript_json_utf8','_validate_image_response','_publication_figure_review_context_note','_publication_figure_note_for_url','_open_review_image_under_directory','_load_review_image_from_local_repo',
        '_load_review_image','_prepare_raster_for_review','_validate_image_signature','parse_markdown_images',
-       '_review_image_context_regions','multimodal_review_images'}
+       '_review_image_context_regions','multimodal_review_images','_publication_page_display_url'}
 for node in tree.body:
     if isinstance(node,ast.FunctionDef) and node.name in names:
         exec(compile(ast.Module(body=[node],type_ignores=[]),'<actual proposed review functions>','exec'),ns)
@@ -43,6 +43,51 @@ def context():return {'paperId':'conference:interspeech:2026:conference-paper-id
                     'originalPdfSha256':'b'*64,'completeTargetCaption':'Figure 3: True complete target caption.'}}
 
 class PublicationFigureReviewContextTests(unittest.TestCase):
+    def test_daily_page_view_note_resolves_local_generated_image_url(self):
+        saved_cache = ns.get('_PUBLICATION_IMAGE_NOTE_CACHE')
+        saved_base = ns.get('BASE_PATH')
+        ns['BASE_PATH'] = '/audio-research-portal'
+        try:
+            self._assert_daily_page_view_note_resolves_local_generated_image_url()
+        finally:
+            if saved_cache is None:
+                ns.pop('_PUBLICATION_IMAGE_NOTE_CACHE', None)
+            else:
+                ns['_PUBLICATION_IMAGE_NOTE_CACHE'] = saved_cache
+            if saved_base is None:
+                ns.pop('BASE_PATH', None)
+            else:
+                ns['BASE_PATH'] = saved_base
+
+    def _assert_daily_page_view_note_resolves_local_generated_image_url(self):
+        asset = 'b52986926a3320e7' + '0' * 48
+        url = ns['_publication_page_display_url'](
+            '2612.23634', {'ordinal': 1}, {'assetSha256': asset, 'pageAssetBindingRewrite': None})
+        self.assertEqual(url, '/audio-research-portal/images/papers/2612.23634/figure-1-b52986926a3320e7.png')
+        rewritten = ns['_publication_page_display_url'](
+            '2612.24502', {'ordinal': 4}, {
+                'assetSha256': asset,
+                'pageAssetBindingRewrite': {
+                    'newPath': 'static/images/papers/2612.24502/figure-4-1234567890abcdef.png',
+                    'newPathBindingSha256': '1234567890abcdef' + '0' * 48,
+                },
+            })
+        self.assertEqual(rewritten,
+                         '/audio-research-portal/images/papers/2612.24502/figure-4-1234567890abcdef.png')
+        self.assertEqual(ns['_publication_page_display_url']('2612.23634', {'ordinal': 1}, {}), '')
+        self.assertEqual(ns['_publication_page_display_url'](
+            '2612.23634', {'ordinal': 1}, {'assetSha256': 'not-a-sha'}), '')
+        ns['normalize_publish_arxiv_id'] = lambda value: str(value)
+        ns['_PUBLICATION_IMAGE_NOTE_CACHE'] = {
+            ('2612.23634', url): 'FULL PAGE NOTE',
+        }
+        paper = {'arxivId': '2612.23634'}
+        self.assertEqual(ns['_publication_figure_note_for_url'](paper, url), 'FULL PAGE NOTE')
+        self.assertEqual(ns['_publication_figure_note_for_url'](
+            paper, url.replace('2612.23634', '2612.99999')), '')
+        self.assertEqual(ns['_publication_figure_note_for_url'](
+            {'arxivId': '2612.99999'}, url), '')
+
     def test_full_page_scope_is_explicit_and_true_scientific_checks_remain(self):
         note,pin=ns['_publication_figure_review_context_note'](URL,{URL:context()})
         self.assertEqual(pin,'a'*64)
