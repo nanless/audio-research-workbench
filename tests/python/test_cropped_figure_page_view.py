@@ -184,6 +184,23 @@ class CroppedFigurePageViewTests(unittest.TestCase):
         self.assertEqual(proof['figureNumber'], 2)
         self.assertIn('原论文 PDF 第 1 页', proof['displayLabel'])
 
+    def test_colonless_caption_head_requires_same_number_and_long_prefix(self):
+        sealed = ('Figure 2 Worked example showing the complete eight-layer pipeline and '
+                  'every intermediate feature tensor is preserved across the full sequence')
+        for label, bad_text in (
+                ('Figure 2', 'Figure 2 shows the complete eight-layer pipeline and preserved tensors.'),
+                ('Figure 2', 'Figure 3 Worked example showing the complete eight-layer pipeline and all tensors.'),
+                ('Figure 2', 'Figure 2 Worked example'),
+        ):
+            with self.subTest(bad_text=bad_text):
+                with fitz.open() as document:
+                    page = document.new_page(width=612, height=792)
+                    page.insert_textbox(fitz.Rect(72, 100, 540, 420), bad_text)
+                    bad_pdf = document.tobytes()
+                with fitz.open(stream=bad_pdf, filetype='pdf') as parsed:
+                    with self.assertRaisesRegex(ValueError, 'cropped_figure_full_caption_or_number_not_unique'):
+                        _page_matches(parsed, label, sealed)
+
     def test_appendix_letter_number_and_vector_source_are_supported(self):
         caption = 'Figure A.1: Appendix pipeline diagram.'
         # 矢量原图记录的是清理后的矢量序列化 SHA，允许与当前原始响应字节不同；
