@@ -128,6 +128,15 @@ function node(draft, pointer) {
         }
         return draft.implementationSpecs;
     }
+    // 整表绑定数组是 reader-repair.buildRepairContext 已有的普通节点
+    // （reader-repair.nodeAt 支持 /tableBindings，applyReaderPatch 也允许其
+    // 整体替换），不能只因为序号协议使用索引节点就拒绝。其它根数组
+    // （/sections、/formulaBindings、/conceptBridges）需要各自的 atomicOperation
+    // 授权，普通序号协议不允许，因此不在这里放行。
+    if (pointer === '/tableBindings') {
+        if (!own(draft, 'tableBindings') || !Array.isArray(draft.tableBindings)) fail('node does not exist');
+        return draft.tableBindings;
+    }
     const m = /^\/(sections|conceptBridges|figurePlacements|tableBindings|formulaBindings)\/(0|[1-9]\d*)(\/(body|explanation|explanationQuote|leadQuote))?$/.exec(pointer);
     if (!m || (m[3] && !((m[1] === 'sections' && m[4] === 'body')
         || (m[1] === 'conceptBridges' && m[4] === 'explanation')
