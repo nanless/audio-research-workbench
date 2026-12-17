@@ -13910,12 +13910,22 @@ function applyTagSelection(analysis, selection, options = {}) {
     const supplemental = selection.tags.filter(tag => (
         tag !== selection.primaryTaskTag && tag !== selection.primaryMethodTag
     ));
-    let updated = replaceSectionBodyExact(original, '标签', [
+    const tagBounds = findSectionBounds(original, '标签');
+    if (!tagBounds) throw contractRejectedError('修复标签时找不到 ## 标签 章节。');
+    const tagBody = original.slice(tagBounds.contentStart, tagBounds.end);
+    const tagBodyTrimmedEnd = tagBody.trimEnd().length;
+    const tagLeading = tagBodyTrimmedEnd > 0
+        ? tagBody.slice(0, tagBody.length - tagBody.trimStart().length) : '';
+    const tagTrailing = tagBodyTrimmedEnd > 0 ? tagBody.slice(tagBodyTrimmedEnd) : '';
+    const tagContent = [
         selection.tags.join(' '),
         `主任务标签：${selection.primaryTaskTag}`,
         `主方法标签：${selection.primaryMethodTag}`,
         `补充标签：${supplemental.join(' ')}`
-    ].join('\n'));
+    ].join('\n');
+    // 保留原标签节正文前后的空白分隔行，避免把章节间的空行变化误判成
+    // 改动了标签节以外的内容（旧稿常在标题与标签正文间保留一个空行）。
+    let updated = `${original.slice(0, tagBounds.contentStart)}${tagLeading}${tagContent}${tagTrailing}${original.slice(tagBounds.end)}`;
     updated = replaceMachinePrimaryTagFields(
         updated, selection.primaryTaskTag, selection.primaryMethodTag
     );

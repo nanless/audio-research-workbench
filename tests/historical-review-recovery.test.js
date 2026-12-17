@@ -177,3 +177,31 @@ test('批量恢复须指定完整清单与整数并发，禁止额外限定未�
     for (const n of ['0','9','2.5','-1','']) assert.throws(()=>parse([...args,n]));
     assert.throws(()=>parse([...args,'2','--paper-id',paperId]));
 });
+
+
+test('Reader 定向修订允许仅更新写作计划且保留文章时通过子稿绑定校验', () => {
+    const target = { paperId, action: 'reader', issues: [issue] };
+    const feedback = api.guidance(target).feedback;
+    const stageBase = {
+        reviewFeedbackSha256: hash(feedback),
+        revisionSeedArticleSha256: hash('parent-article'),
+        revisionSeedPlanSha256: hash('parent-plan'),
+        revisionSeedSourceSha256: hash('source-text')
+    };
+    const parent = {
+        directPaperId: paperId, arxivId: '2611.12345', sourceSha256: hash('source-text'),
+        freshRewriteProvenance: { runId }, analysis: 'same', parsed: { hasCode: '是' },
+        analysisStageCheckpoints: {}, apiReaderResources: { id: 'r' }, apiReaderAuthors: ['A'],
+        analysisSource: 'html', scoringRubricVersion: 'v1', structuredArtifactsSha256: hash('artifacts'),
+        apiReaderArticleSha256: hash('parent-article'), apiReaderPlanSha256: hash('parent-plan'),
+        analysisManifest: { stages: { primaryAnalysis: { updatedAt: '2026-01-01T00:00:00.000Z' },
+            apiReaderArticle: stageBase } }
+    };
+    const changedPlan = { ...parent, apiReaderPlanSha256: hash('new-plan'),
+        analysisManifest: { stages: { ...parent.analysisManifest.stages,
+            apiReaderArticle: { ...stageBase } } } };
+    api.validateChild(parent, changedPlan, target);
+    assert.throws(() => api.validateChild(parent, { ...parent,
+        analysisManifest: { stages: { ...parent.analysisManifest.stages, apiReaderArticle: { ...stageBase } } } }, target),
+    /Reader 未绑定原反馈与签发父稿/);
+});

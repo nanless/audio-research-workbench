@@ -243,7 +243,8 @@ function validateChild(parent, next, target) {
             && stage.revisionSeedArticleSha256 === parent.apiReaderArticleSha256
             && stage.revisionSeedPlanSha256 === parent.apiReaderPlanSha256
             && stage.revisionSeedSourceSha256 === parent.sourceSha256
-            && next.apiReaderArticleSha256 !== parent.apiReaderArticleSha256, 'Reader 未绑定原反馈与签发父稿');
+            && (next.apiReaderArticleSha256 !== parent.apiReaderArticleSha256
+                || next.apiReaderPlanSha256 !== parent.apiReaderPlanSha256), 'Reader 未绑定原反馈与签发父稿');
         for (const key of ['analysis','parsed','analysisStageCheckpoints','apiReaderResources','apiReaderAuthors',
             'analysisSource','scoringRubricVersion','structuredArtifactsSha256']) {
             expect(equal(next[key], parent[key]), 'Reader 修订改变上游字段 ' + key);

@@ -6631,6 +6631,18 @@ has_dataset: 否
             maskClassificationFields(normalized));
     });
 
+    it('标签局部修复保留标签节原有空行分隔，不误报越界改动', () => {
+        const { parseAnalysis, applyTagSelection, maskClassificationFields } = require('../scripts/deep-analyzer.js');
+        const { validateTagSectionContract } = require('../scripts/analysis-contract.js');
+        const withBlank = validAnalysisText().replace('## 标签\n', '## 标签\n\n');
+        const selection = { tags: ['#语音识别', '#Transformer', '#鲁棒性'],
+            primaryTaskTag: '#语音识别', primaryMethodTag: '#Transformer' };
+        const repaired = applyTagSelection(withBlank, selection);
+        assert.strictEqual(maskClassificationFields(repaired), maskClassificationFields(withBlank));
+        assert.strictEqual(validateTagSectionContract(repaired, parseAnalysis(repaired)), null);
+        assert.match(repaired, /## 标签\n\n#语音识别 #Transformer #鲁棒性/);
+    });
+
     it('确定性规范化只修文档类型，不从正文猜空主任务和主方法', () => {
         const {
             normalizeAnalysisStructure,

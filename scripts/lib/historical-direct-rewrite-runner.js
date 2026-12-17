@@ -121,6 +121,33 @@ function withHistoricalAnalysisSource(handle, analysis, callback) {
         ...(requiresHistoricalPdfScope(analysis) ? { readerPdfSourceHandle: handle } : {}) }, callback);
 }
 
+function pendingRecoveryCandidateMatches(paper, item, sourceIdentity, files) {
+    try {
+        const root = files.historicalDirectRewriteExecutionDir;
+        if (!root || !sourceIdentity?.sourceDescriptor) return false;
+        const markerFile = path.join(root, item.runId, 'review-obligation.json');
+        if (!fs.existsSync(markerFile)) return false;
+        const marker = JSON.parse(readRegular(markerFile).bytes.toString('utf8'));
+        const descriptor = sourceIdentity.sourceDescriptor;
+        if (marker.status !== 'pending' || marker.paperId !== item.paperId || marker.runId !== item.runId
+            || marker.sourceRunIdentitySha256 !== descriptor.sourceRunIdentitySha256
+            || marker.sourceSnapshotSha256 !== descriptor.sourceSnapshotSha256
+            || !SHA.test(String(marker.manifestSha256 || ''))) return false;
+        const transaction = path.join(root, item.runId, marker.sourceRunIdentitySha256,
+            'review-corrections', marker.manifestSha256);
+        const recoveryFile = path.join(transaction, 'analysis-recovery.json');
+        if (!fs.existsSync(recoveryFile)) return false;
+        const loaded = JSON.parse(readRegular(recoveryFile).bytes.toString('utf8'));
+        const record = loaded?.record;
+        if (!record || typeof record !== 'object' || Array.isArray(record)
+            || record.directPaperId !== item.paperId
+            || record.freshRewriteProvenance?.runId !== item.runId) return false;
+        const replayFields = ['analysis', 'apiReaderArticle', 'apiReaderPlan', 'apiReaderResources', 'apiReaderAuthors',
+            'apiReaderFigures', 'sourceSha256', 'analysisManifest', 'freshRewriteProvenance'];
+        return replayFields.every(field => JSON.stringify(record[field]) === JSON.stringify(paper[field])
+            && require('node:util').isDeepStrictEqual(record[field], paper[field]));
+    } catch (_) { return false; }
+}
 async function replayHistoricalReaderPdfSource(paper, sourceIdentity) {
     return withReaderProofReadScope(async () => {
         const files = require('../config').FILES;
@@ -158,10 +185,15 @@ async function replayHistoricalReaderPdfSource(paper, sourceIdentity) {
             freshArxivSourceRoot: files.freshArxivFetchedSourcesDir, readFreshArxivSource: freshArxiv.readFreshArxivRewriteSource });
         const handle = completed.readerPdfSourceHandle, value = handle && historicalReaderPdfSources.get(handle);
         const equal = require('node:util').isDeepStrictEqual;
-        if (!value || !equal(value.sourceIdentity, sourceIdentity)
-            || ['analysis', 'apiReaderArticle', 'apiReaderPlan', 'apiReaderResources', 'apiReaderAuthors',
-                'apiReaderFigures', 'sourceSha256', 'analysisManifest', 'freshRewriteProvenance']
-                .some(field => !equal(paper[field], completed.analysis[field]))) fail('historical PDF cold Reader differs from the saved canonical analysis');
+        const replayFields = ['analysis', 'apiReaderArticle', 'apiReaderPlan', 'apiReaderResources', 'apiReaderAuthors',
+            'apiReaderFigures', 'sourceSha256', 'analysisManifest', 'freshRewriteProvenance'];
+        const canonicalMatch = value && equal(value.sourceIdentity, sourceIdentity)
+            && replayFields.every(field => equal(paper[field], completed.analysis[field]));
+        // 提交前重放恢复候选时，活动登记表仍是父稿；仅当候选与同一 run 的未结恢复
+        // 事务中保存的 analysis-recovery 记录逐字段一致时，才允许按该候选继续核验。
+        if (!canonicalMatch && !pendingRecoveryCandidateMatches(paper, item, sourceIdentity, files)) {
+            fail('historical PDF cold Reader differs from the saved canonical analysis');
+        }
         const pins = [{ filename: selected.filename, sha256: selected.record.sha256 },
             { filename: chosen.filename, sha256: chosen.record.sha256 },
             { filename: path.join(chosen.active.analysis.directory, 'analysis.json'), sha256: chosen.active.analysis.analysisFileSha256 }];
