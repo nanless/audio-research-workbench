@@ -8326,17 +8326,16 @@ def _reader_missing_figure_caption_matches(paper, plan, figure, source_proof):
         source_proof['structuredArtifactsSha256'], paper['sourceSha256'])
     if artifacts is None:
         proof = paper.get('freshRewriteProvenance') or {}
-        run_id = proof.get('runId')
-        if not isinstance(run_id, str) or not re.fullmatch(
-                r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run_id):
-            return False
+        verifier = globals().get('blog_reader_binding_verifier') or _resolve_publisher_submodule(
+            'blog_reader_binding_verifier')
         paper_id = _daily_fresh_normalized_paper_id(paper)
-        run_dir = DAILY_FRESH_SOURCE_RUNS_DIR / run_id
-        _daily_fresh_safe_directory(run_dir, '空图注封存来源运行目录')
-        _daily_fresh_validate_bundle(run_dir, paper_id, proof, paper)
+        source_dir, _details, _is_daily = verifier._resolve_daily_or_historical_sealed_source_dir(
+            paper, paper_id, proof, root_label='空图注封存来源',
+            run_label='空图注封存来源运行目录', optional=True, hooks=globals())
+        if source_dir is None:
+            return False
         _, runtime = _daily_fresh_read_canonical_json(
-            run_dir / 'sources' / paper_id / 'generation-000001' / 'source-runtime.json',
-            '空图注封存来源', 64 * 1024 * 1024)
+            source_dir / 'source-runtime.json', '空图注封存来源', 64 * 1024 * 1024)
         artifacts = runtime['structuredArtifacts']
     matches = []
     for source in (artifacts or {}).get('figures', []):

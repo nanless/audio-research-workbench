@@ -153,6 +153,97 @@ class PublicationSourceCompatibilityTests(unittest.TestCase):
         with patch.object(publish, '_reader_source_payload_artifacts', return_value={'figures': [source, source]}):
             self.assertFalse(publish._reader_missing_figure_caption_matches(paper, {}, figure, proof))
 
+    def test_original_caption_absence_reads_authenticated_history_sealed_source(self):
+        import tempfile
+
+        figure = {'ordinal': 1, 'url': 'https://arxiv.org/html/2610.99999v2/Fig_1.png',
+                  'sourceDomSha256': 'a' * 64, 'caption': ''}
+        source = {'ordinal': 1, 'recoveryStatus': 'complete', 'sourceDomSha256': 'a' * 64,
+                  'caption': '', 'images': [{'url': figure['url']}]}
+        artifacts = {'figures': [source], 'payloadSha256': 'b' * 64}
+        text = b'History sealed arXiv source for the missing caption fixture.\n'
+        pdf = b'%PDF-1.7\n%%EOF\n'
+        base_runtime = {'paperId': '2610.99999', 'structuredArtifacts': copy.deepcopy(artifacts),
+                        'readerAuthors': {'authors': []}, 'htmlAvailability': 'available',
+                        'htmlAttempts': 1, 'warnings': [], 'imageInfos': []}
+        source_proof = {'structuredArtifactsSha256': artifacts['payloadSha256']}
+
+        def json_bytes(value):
+            return publish._daily_fresh_canonical_json_bytes(value)
+
+        def write_bundle(directory, runtime, generation=1):
+            runtime_bytes = json_bytes(runtime)
+            manifest = {
+                'arxivId': '2610.99999', 'generation': 1,
+                'text': {'source': 'html', 'sourceId': '2610.99999',
+                         'responseSha256': hashlib.sha256(text).hexdigest()},
+                'pdf': {'responseSha256': hashlib.sha256(pdf).hexdigest()},
+                'runtimeMetadata': {'responseSha256': hashlib.sha256(runtime_bytes).hexdigest()},
+            }
+            manifest_bytes = json_bytes(manifest)
+            snapshot = {'paperId': runtime['paperId'], 'source': 'html', 'sourceId': '2610.99999',
+                        'textSha256': hashlib.sha256(text).hexdigest(),
+                        'structuredArtifacts': runtime['structuredArtifacts']}
+            proof = {'runId': '11111111-1111-4111-8111-111111111111',
+                     'sourceGeneration': generation,
+                     'sourceManifestSha256': hashlib.sha256(manifest_bytes).hexdigest(),
+                     'sourceSha256': hashlib.sha256(text).hexdigest(),
+                     'sourceSnapshotSha256': publish._stable_json_sha256(snapshot),
+                     'structuredArtifactsSha256': runtime['structuredArtifacts']['payloadSha256']}
+            paper = {'arxivId': '2610.99999', 'sourceSha256': proof['sourceSha256'],
+                     'freshRewriteProvenance': proof,
+                     'analysisManifest': {'freshRewriteProvenance': dict(proof)}}
+            for name, raw in (('source.txt', text), ('source.pdf', pdf),
+                              ('source-runtime.json', runtime_bytes),
+                              ('source-manifest.json', manifest_bytes)):
+                path = directory / name
+                path.write_bytes(raw)
+                path.chmod(0o600)
+            return paper
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fetched_root = root / 'fetched-arxiv-sources'
+            paper_dir = fetched_root / '2610.99999'
+            source_dir = paper_dir / 'generation-000001'
+            source_dir.mkdir(parents=True, mode=0o700)
+            runs = root / 'daily-fresh-source-runs'
+            base_paper = write_bundle(source_dir, copy.deepcopy(base_runtime))
+            with patch.object(publish, 'DAILY_FRESH_SOURCE_RUNS_DIR', runs), \
+                    patch.object(publish, '_validate_current_model_text_reuse_for_publish') as reuse:
+                self.assertTrue(publish._reader_missing_figure_caption_matches(
+                    base_paper, {}, figure, source_proof))
+                self.assertEqual(reuse.call_count, 1)
+                self.assertEqual(reuse.call_args.args[2], '2610.99999')
+                for change in ({'caption': 'Real caption'}, {'ordinal': 2},
+                               {'sourceDomSha256': 'd' * 64}, {'recoveryStatus': 'partial'},
+                               {'images': [{'url': 'https://arxiv.org/html/2610.99999v2/Fig_2.png'}]}):
+                    runtime = copy.deepcopy(base_runtime)
+                    runtime['structuredArtifacts']['figures'] = [{**source, **change}]
+                    changed = write_bundle(source_dir, runtime)
+                    self.assertFalse(publish._reader_missing_figure_caption_matches(
+                        changed, {}, figure, source_proof))
+                duplicated = copy.deepcopy(base_runtime)
+                duplicated['structuredArtifacts']['figures'] = [source, source]
+                self.assertFalse(publish._reader_missing_figure_caption_matches(
+                    write_bundle(source_dir, duplicated), {}, figure, source_proof))
+                missing_generation = write_bundle(source_dir, copy.deepcopy(base_runtime), generation=2)
+                self.assertFalse(publish._reader_missing_figure_caption_matches(
+                    missing_generation, {}, figure, source_proof))
+                write_bundle(source_dir, copy.deepcopy(base_runtime))
+                (source_dir / 'source.pdf').write_bytes(pdf + b' ')
+                (source_dir / 'source.pdf').chmod(0o600)
+                with self.assertRaises(publish.PublishDataValidationError):
+                    publish._reader_missing_figure_caption_matches(
+                        base_paper, {}, figure, source_proof)
+                write_bundle(source_dir, copy.deepcopy(base_runtime))
+                (source_dir / 'source-runtime.json').write_bytes(
+                    json_bytes(base_runtime) + b' ')
+                (source_dir / 'source-runtime.json').chmod(0o600)
+                with self.assertRaises(publish.PublishDataValidationError):
+                    publish._reader_missing_figure_caption_matches(
+                        base_paper, {}, figure, source_proof)
+
     def test_caption_note_formats_source_whitespace_without_editing_record(self):
         record = {'ordinal': 1, 'caption': 'original\ncaption'}
         before = copy.deepcopy(record)
