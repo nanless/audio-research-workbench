@@ -275,6 +275,24 @@ def _page_matches(document, label, sealed_caption, expected_page=None):
         r'^(?:Figure|Fig\.?)\s+' + re.escape(label) + r'(?!\d)(?!\.\d)\s*[:.]\s*\S',
         re.I,
     )
+    bare_label_head = re.compile(
+        r'^(?:Figure|Fig\.?)\s+' + re.escape(label) + r'(?!\d)(?!\.\d)\s+\S',
+        re.I,
+    )
+    colonless_skeletons = tuple(sorted({
+        _caption_skeleton(colonless), _caption_skeleton(raw_colonless),
+    } - {''}))
+
+    def caption_label_head(text):
+        if label_head.match(text) or text in {colonless, raw_colonless}:
+            return True
+        if not bare_label_head.match(text):
+            return False
+        block_skeleton = _caption_skeleton(text)
+        # 无冒号图注头必须是封存完整图注的实际前缀，避免把正文
+        # “Figure 2 shows…”一类句子误当成图注编号命中。
+        return (len(block_skeleton) >= 24
+                and any(value.startswith(block_skeleton) for value in colonless_skeletons))
     label_pages, caption_pages = [], []
     raw_caption, whole_block = '', False
     hat_glyph_pages, citation_pages = set(), set()
@@ -298,7 +316,7 @@ def _page_matches(document, label, sealed_caption, expected_page=None):
         page_label = False
         for block in blocks:
             text = _pdf_caption_text(block[4])
-            if label_head.match(text) or text in {colonless, raw_colonless}:
+            if caption_label_head(text):
                 page_label = True
             block_skeleton = _caption_skeleton(text)
             sorted_block_skeleton = _caption_skeleton(_sorted_citation_text(text))
@@ -314,7 +332,7 @@ def _page_matches(document, label, sealed_caption, expected_page=None):
             # 图注被 PDF 拆进多个块时，从带图号的块起按页内顺序拼接，记录真实
             # 图注原文供证明与后续复算；不把整页正文当成图注。
             start = next((index for index, block in enumerate(blocks)
-                          if label_head.match(_pdf_caption_text(block[4]))), None)
+                          if caption_label_head(_pdf_caption_text(block[4]))), None)
             if start is not None:
                 collected = []
                 for block in blocks[start:]:
