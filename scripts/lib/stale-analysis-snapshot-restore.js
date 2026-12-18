@@ -6,7 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { getBeijingISOString, normalizedId } = require('../utils');
+const { getBeijingISOString, normalizedId, parseAnalysis } = require('../utils');
 
 const SHA = /^[a-f0-9]{64}$/;
 function fail(message) {
@@ -81,6 +81,14 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
     const restored = structuredClone(paper);
     restored.analysis = payload.analysisCheckpoint;
     restored.analysisCheckpoint = payload.analysisCheckpoint;
+    const restoredParsed = parseAnalysis(payload.analysisCheckpoint);
+    if (!restoredParsed || typeof restoredParsed !== 'object' || Array.isArray(restoredParsed)
+        || !String(restoredParsed.score ?? '').trim()) {
+        fail('恢复正文无法解析为有效评分分析，不能继续');
+    }
+    restored.parsed = restoredParsed;
+    if (typeof restoredParsed.scoringRubricVersion === 'string' && restoredParsed.scoringRubricVersion.trim())
+        restored.scoringRubricVersion = restoredParsed.scoringRubricVersion;
     restored.analysisStageCheckpoints = structuredClone(payload.analysisStageCheckpoints || {});
     restored.analysisManifest = {
         ...(restored.analysisManifest || {}),

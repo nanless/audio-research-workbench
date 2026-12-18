@@ -1189,9 +1189,13 @@ test('旧快照恢复只接受唯一已核验核心快照并保留全部旧证�
     paper.analysisCheckpoint = original;
     paper.analysis = baseline;
     paper.analysisFactReviewObligation = { ...review.proofFor(parent), paperId: '2610.90032' };
+    paper.parsed = { ...paper.parsed, score: '1.1', documentType: 'stale-document-type' };
+    const staleParsed = structuredClone(paper.parsed);
     const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-19T02:00:00.000+08:00' });
     assert.equal(restored.analysis, original);
     assert.equal(restored.analysisCheckpoint, original);
+    assert.deepEqual(restored.parsed, require('../scripts/utils.js').parseAnalysis(original));
+    assert.notDeepEqual(restored.parsed, staleParsed);
     assert.deepEqual(restored.analysisManifest.stages, stages);
     assert.equal(restored.analysisFactReviewObligation.feedbackSha256, coreProof.feedbackSha256);
     assert.deepEqual(restored.analysisStaleSnapshots, paper.analysisStaleSnapshots);
@@ -1216,6 +1220,16 @@ test('旧快照恢复只接受唯一已核验核心快照并保留全部旧证�
     };
     badCoreClaim.analysisStaleSnapshots = [badSnapshot];
     assert.throws(() => saved.restorePaperFromStaleSnapshot(badCoreClaim, f.plan, badSnapshot.payloadSha256), /已拒原句/);
+    const unparseable = structuredClone(paper);
+    const unparseablePayload = structuredClone(payload);
+    unparseablePayload.analysisCheckpoint = '无法解析为评分正文的恢复内容';
+    unparseablePayload.stages.scoringAudit.outputAnalysisSha256 = require('node:crypto').createHash('sha256')
+        .update(unparseablePayload.analysisCheckpoint).digest('hex');
+    const unparseableSnapshot = { ...snapshot, payload: unparseablePayload,
+        payloadSha256: daily.stableHash(unparseablePayload) };
+    unparseable.analysisStaleSnapshots = [unparseableSnapshot];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(unparseable, f.plan, unparseableSnapshot.payloadSha256),
+        /无法解析为有效评分分析/);
 });
 
 test('历史父反馈仅在精确已保存证明且快照绑定过期时放行，其余伪造仍拒', async t => {
