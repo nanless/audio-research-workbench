@@ -954,6 +954,70 @@ describe('3. conference:figures:bind (export-review-failure-manifest.js 声明�
         ]), /送审页面磁盘字节 SHA 与失败记录不一致/);
     });
 
+    it('累计视图本轮无图片 content 失败时允许绑定空 universe 继承清单，无父视图仍拒', t => {
+        const { runtime, generation, failure, page1File } = setupFiguresFixture(t);
+        const textFailure = buildFailureRecord(runtime, {
+            pagePath: PAGE_1, pageSha: page1File.sha256, paperId: PAPER_1, stage: 'text'
+        });
+        const batch = buildReviewBatch(runtime, [{ ...textFailure.value, message: 'text rejected' }]);
+        const cumulativeBody = structuredClone(generation.value);
+        delete cumulativeBody.generationSha256;
+        cumulativeBody.figurePublicationView = {
+            rawFiles: generation.value.files,
+            rawImageFiles: generation.value.imageFiles,
+            nodeDerivation: { derivations: [] }
+        };
+        const cumulativeGen = seal(cumulativeBody, 'generationSha256');
+        writePrivateJson(generation.path, cumulativeGen);
+        const emptyRoutes = path.join(runtime, 'empty-routes.json');
+        writePrivateJson(emptyRoutes, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            baseGenerationSha256: cumulativeGen.generationSha256,
+            knownGeometryOnly: {},
+            readerMaintenance: []
+        });
+        const outPath = path.join(runtime, 'empty-bound.json');
+        const bound = figureBind.main([
+            '--bind-routes', emptyRoutes, '--batch-sha', batch.value.batchSha256,
+            '--runtime-root', runtime, '--out', outPath, '--apply'
+        ]);
+        assert.equal(bound.applied, true);
+        assert.equal(bound.manifest.imageFailureUniverse.length, 0);
+        assert.equal(bound.manifest.members.length, 0);
+        assert.equal(bound.manifest.reviewBatchSha256, batch.value.batchSha256);
+        assert.equal(bound.counts.failureCount, 0);
+
+        // 非累计基础生成没有父视图可继承，空清单不得凭空建立。
+        writePrivateJson(generation.path, generation.value);
+        writePrivateJson(emptyRoutes, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            baseGenerationSha256: generation.value.generationSha256,
+            knownGeometryOnly: {},
+            readerMaintenance: []
+        });
+        assert.throws(() => figureBind.main([
+            '--bind-routes', emptyRoutes, '--batch-sha', batch.value.batchSha256, '--runtime-root', runtime
+        ]), /未找到任何待绑定的图片内容拒稿/);
+
+        // 累计视图下也不能把本批不存在的失败塞进路由计划。
+        writePrivateJson(generation.path, cumulativeGen);
+        writePrivateJson(emptyRoutes, {
+            conferenceId: CONF_ID,
+            processId: PROCESS_ID,
+            baseGenerationSha256: cumulativeGen.generationSha256,
+            knownGeometryOnly: {
+                [failure.value.failureSha256]: {
+                    paperId: PAPER_1, kind: 'source-complete-page', byIssue: { '0': [2] }
+                }
+            }
+        });
+        assert.throws(() => figureBind.main([
+            '--bind-routes', emptyRoutes, '--batch-sha', batch.value.batchSha256, '--runtime-root', runtime
+        ]), /与当前完整图片拒稿集合不一致/);
+    });
+
     it('非累计基础生成不输出 reviewBatchSha256 且拒绝 reviewReanalysis，累计视图保留 reviewBatchSha256', t => {
         const { runtime, generation, failure, routesPath, imgPath, page1File } = setupFiguresFixture(t);
         const batch = buildReviewBatch(runtime, [{ ...failure.value, message: 'image rejected' }]);
