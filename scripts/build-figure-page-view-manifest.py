@@ -406,9 +406,13 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
     region_keys = explicit_keys | {'figureRegionContract', 'figureRegionBBox'}
     for target in targets:
         label = f"{target.get('paperId')} 图 {target.get('figureOrdinal')}"
-        expected = (pdf_keys if target.get('pdfCropContract') else
-                    region_keys if target.get('figureRegionContract') else
-                    explicit_keys if target.get('explicitPdfPage') else base_keys)
+        expected = set(base_keys)
+        if target.get('pdfCropContract'):
+            expected |= {'pdfCropContract', 'pdfCropSourceSha256'}
+        if target.get('explicitPdfPage'):
+            expected |= {'explicitPdfPage', 'explicitPdfPageReason'}
+        if target.get('figureRegionContract'):
+            expected |= {'figureRegionContract', 'figureRegionBBox'}
         if target.get('assetBindingRewrite') is not None:
             expected = expected | {'assetBindingRewrite'}
         if target.get('pdfCropOverride') is not None:
