@@ -169,6 +169,7 @@ class PdfLayoutExtractTest(unittest.TestCase):
             output.mkdir()
             code = (
                 "import importlib.util, json, os, sys\n"
+                f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
                 f"spec = importlib.util.spec_from_file_location('layout_quiet', {str(SCRIPTS / 'pdf-layout-extract.py')!r})\n"
                 "layout = importlib.util.module_from_spec(spec)\n"
                 "spec.loader.exec_module(layout)\n"
