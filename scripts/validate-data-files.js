@@ -1465,8 +1465,10 @@ function validateFilterDecisionsFile(filePath = DEFAULT_FILTER_DECISIONS_FILE) {
     }
     if (stats.filterBreakdown !== undefined) {
         const counts = stats.filterBreakdown;
-        const expected = require('./lib/daily-filter-counts').filterCounts(stats.totalCandidates, data.decisions, counts?.reused).filterBreakdown;
-        if (!require('node:util').isDeepStrictEqual(expected, counts) || expected.pending < 0
+        const filterCountsApi = require('./lib/daily-filter-counts');
+        const normalizedCounts = filterCountsApi.normalizeLegacyFilterBreakdown(counts);
+        const expected = filterCountsApi.filterCounts(stats.totalCandidates, data.decisions, normalizedCounts?.reused).filterBreakdown;
+        if (!require('node:util').isDeepStrictEqual(expected, normalizedCounts) || expected.pending < 0
             || (counts?.reused !== null && (!Number.isSafeInteger(counts?.reused) || counts.reused < 0
                 || counts.reused > expected.modelAccept + expected.modelReject + expected.other))) {
             addIssue(issues, filePath, 'stats.filterBreakdown 与逐篇筛选决定或复用范围不符');

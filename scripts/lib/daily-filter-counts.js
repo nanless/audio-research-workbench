@@ -18,6 +18,16 @@ function filterCounts(total, decisions, reused = null) {
         llmDecided: total - counts.pending - counts.keyword, filterBreakdown: counts };
 }
 
+// Retired skip path left a zero-valued pdf404 key in persisted historical
+// breakdowns. Only that exact legacy zero is normalized; any nonzero or
+// unknown extra field still fails strict comparison.
+function normalizeLegacyFilterBreakdown(breakdown) {
+    if (!breakdown || typeof breakdown !== 'object' || Array.isArray(breakdown)
+        || !Object.hasOwn(breakdown, 'pdf404') || breakdown.pdf404 !== 0) return breakdown;
+    const { pdf404: _retiredZero, ...rest } = breakdown;
+    return rest;
+}
+
 function filterTransports(events, batchId, pairingEvents = events) {
     // Attribute a completed call to its terminal date. A start on a different day
     // must not be counted as both unfinished and completed.
@@ -51,4 +61,4 @@ function filterTransports(events, batchId, pairingEvents = events) {
     return counts;
 }
 
-module.exports = { filterCounts, filterTransports };
+module.exports = { filterCounts, filterTransports, normalizeLegacyFilterBreakdown };

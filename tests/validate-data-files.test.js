@@ -1446,6 +1446,19 @@ describe('validate-data-files', () => {
         };
         fs.writeFileSync(decisionsFile, JSON.stringify(envelope));
         assert.deepStrictEqual(validateFilterDecisionsFile(decisionsFile), []);
+        const currentBreakdown = { keyword: 0, body: 0, modelAccept: 0, modelReject: 0, other: 0, pending: 1, reused: 0 };
+        fs.writeFileSync(decisionsFile, JSON.stringify({
+            ...envelope,
+            stats: { ...envelope.stats, filterBreakdown: { ...currentBreakdown, pdf404: 0 } }
+        }));
+        assert.deepStrictEqual(validateFilterDecisionsFile(decisionsFile), []);
+        for (const corrupted of [{ ...currentBreakdown, pdf404: 1 }, { ...currentBreakdown, extra: 0 }]) {
+            fs.writeFileSync(decisionsFile, JSON.stringify({
+                ...envelope,
+                stats: { ...envelope.stats, filterBreakdown: corrupted }
+            }));
+            assert.match(validateFilterDecisionsFile(decisionsFile).join('\n'), /stats\.filterBreakdown/);
+        }
 
         fs.writeFileSync(decisionsFile, JSON.stringify({
             ...envelope,
