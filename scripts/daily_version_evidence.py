@@ -1,8 +1,11 @@
 """Read document declarations, never infer an edition from dates or figure URLs."""
+import contextlib
+import hashlib
+import io
 import json
+import os
 import re
 import sys
-import hashlib
 from xml.etree import ElementTree
 
 BASE = r"[0-9]{4}\.[0-9]{4,5}"
@@ -37,12 +40,36 @@ def declarations(first_page, xmp):
     return {"firstPage": homepage, "xmp": identifiers}
 
 
+@contextlib.contextmanager
+def _quiet_pymupdf_output():
+    """别让 MuPDF 的原生诊断混进版本证据 stdout 上的 JSON。"""
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    saved_stdout = os.dup(1)
+    try:
+        # PyMuPDF 会绕过 Python 层，把 C 层诊断直接写到 fd 1。
+        # 版本证据由 Node 以 stdout JSON 解析，诊断改送 stderr 才不污染结果。
+        os.dup2(2, 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            yield
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        os.dup2(saved_stdout, 1)
+        os.close(saved_stdout)
+
+
 def pdf_evidence(binary):
     import pymupdf
-    with pymupdf.open(stream=binary, filetype="pdf") as doc:
-        if not doc.is_pdf or not len(doc) or doc.needs_pass:
-            raise ValueError("PDF 无可读首页")
-        return declarations(doc[0].get_text(), doc.get_xml_metadata() or "")
+    with _quiet_pymupdf_output():
+        with pymupdf.open(stream=binary, filetype="pdf") as doc:
+            if not doc.is_pdf or not len(doc) or doc.needs_pass:
+                raise ValueError("PDF 无可读首页")
+            return declarations(doc[0].get_text(), doc.get_xml_metadata() or "")
 
 
 def _validate_official_version_evidence(evidence, base, candidate_id, pdf):

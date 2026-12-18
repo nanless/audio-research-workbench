@@ -17,6 +17,20 @@ class VersionTests(unittest.TestCase):
     first = "arXiv:2612.10000v2 [cs.SD] 1 Dec 2026"
     xml = '<root xmlns:dc="http://purl.org/dc/elements/1.1/">{}</root>'
 
+    def test_mupdf_native_warnings_do_not_pollute_stdout_json(self):
+        import json
+        import subprocess
+        code = ("import json, os, sys\n"
+                f"sys.path.insert(0, {str(scripts)!r})\n"
+                "from daily_version_evidence import _quiet_pymupdf_output\n"
+                "with _quiet_pymupdf_output():\n"
+                "    os.write(1, b\"MuPDF error: syntax error: unknown keyword: 'minorversion'\\n\")\n"
+                "print(json.dumps({'ok': True}))\n")
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), {"ok": True})
+        self.assertNotIn("MuPDF", result.stdout)
+        self.assertIn("MuPDF error", result.stderr)
+
     def test_conflicting_xmp(self):
         for x in ('<item dc:identifier="https://arxiv.org/abs/2612.10000v1"/>',
                   '<dc:identifier>arXiv:2612.10000v1</dc:identifier>'):
