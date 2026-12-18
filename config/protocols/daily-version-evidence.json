@@ -10,6 +10,18 @@
         "identity": "daily candidate and explicit document identifiers must agree"
       },
       "historical": []
+    },
+    {
+      "name": "daily-version-evidence-official-versioned-pdf",
+      "currentVariant": "official-versioned-pdf-bytes-identical",
+      "currentSchema": {
+        "fields": ["candidateId", "resolvedId", "htmlId", "pdf", "requests", "officialVersionEvidence"],
+        "pdfEvidence": ["firstPage", "xmp"],
+        "requests": ["html", "htmlFinal", "pdf", "pdfFinal"],
+        "officialVersionEvidence": ["contract", "candidateId", "api", "abs", "html", "pdf", "pdfEvidence"],
+        "identity": "PDF/HTML carry no version declaration; official API and abs name unique candidate vN and identical base/versioned PDF bytes, versioned PDF URL seals the source without fabricating a document version"
+      },
+      "historical": []
     }
   ]
 }

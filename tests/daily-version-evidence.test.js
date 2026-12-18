@@ -83,3 +83,70 @@ test('锁版真实四件回读，独立取证且同代恢复不再下载', async
     fs.writeFileSync(path.join(saved.directory,'source.pdf'),'%PDF-modified');
     await assert.rejects(api.captureFreshArxivRewriteSource(options,transport));
 });
+
+function noVersionPdf() {
+    return execFileSync('bash',[path.resolve(__dirname,'../scripts/python-runtime.sh'),'-B','-c',
+        'import pymupdf,sys; d=pymupdf.open(); p=d.new_page(); p.insert_text((72,72),"plain figure page"); sys.stdout.buffer.write(d.tobytes())']);
+}
+
+function officialFixture() {
+    const id = '2612.90001', candidate = id + 'v1';
+    const pdf = noVersionPdf();
+    const apiXml = `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><opensearch:totalResults>1</opensearch:totalResults><entry><id>https://arxiv.org/abs/${candidate}</id><link href="https://arxiv.org/pdf/${candidate}" rel="related" type="application/pdf"/></entry></feed>`;
+    const absHtml = `<html><head><meta name="citation_arxiv_id" content="${id}"></head><body><a href="/abs/${candidate}">v1</a></body></html>`;
+    const responseFor = (url, htmlVersionedStatus = 404) => {
+        if (url.startsWith('https://export.arxiv.org/api/query')) return new Response(apiXml, { status: 200 });
+        if (url === `https://arxiv.org/abs/${candidate}`) return new Response(absHtml, { status: 200 });
+        if (url === `https://arxiv.org/html/${id}`) return new Response('', { status: 404 });
+        if (url === `https://arxiv.org/html/${candidate}`) return new Response('', { status: htmlVersionedStatus });
+        if (url === `https://arxiv.org/pdf/${id}.pdf` || url === `https://arxiv.org/pdf/${candidate}.pdf`) {
+            return new Response(pdf, { status: 200, headers: { 'content-type': 'application/pdf' } });
+        }
+        throw new Error('unexpected fetch ' + url);
+    };
+    return { id, candidate, pdf, responseFor };
+}
+
+test('无版号 PDF 只能由官方 API/abs 唯一版本与相同 base/v1 PDF 字节建立来源证据', async () => {
+    const { id, candidate, pdf, responseFor } = officialFixture();
+    const pdfEvidence = versions.inspectPdf(pdf);
+    assert.deepEqual(pdfEvidence, { firstPage: [], xmp: [] });
+    const official = await versions.collectOfficialVersionedPdfEvidence({
+        arxivId: id, candidateId: candidate, pdfBytes: pdf, pdfEvidence,
+        rawText: { source: 'unavailable', htmlAvailability: 'permanent_miss' },
+        fetchImpl: async url => responseFor(url)
+    });
+    assert.ok(official);
+    assert.equal(official.contract, versions.OFFICIAL_VERSION_EVIDENCE_CONTRACT);
+    assert.deepEqual(versions.validateOfficialVersionEvidence(official, { arxivId: id, candidateId: candidate, pdfBytes: pdf }).pdfEvidence, { firstPage: [], xmp: [] });
+    const rawText = { source: 'unavailable', htmlAvailability: 'permanent_miss' };
+    const versionEvidence = versions.buildOfficialVersionedPdfEvidence({
+        base: id, candidateId: candidate, officialVersionEvidence: official, rawText,
+        pdf: { bytes: pdf, sourceId: candidate, url: `https://arxiv.org/pdf/${candidate}.pdf` },
+        pdfEvidence
+    });
+    const manifest = { text: { source: 'pdf', url: `https://arxiv.org/pdf/${candidate}.pdf`, sourceId: candidate },
+        pdf: { url: `https://arxiv.org/pdf/${candidate}.pdf` } };
+    assert.equal(versions.verifyBundleVersion(id, candidate, versionEvidence, manifest, pdf), candidate);
+    assert.throws(() => versions.verifyBundleVersion(id, candidate, versionEvidence, manifest,
+        Buffer.concat([pdf, Buffer.from('x')])), /封存字节|重放/);
+    const tampered = structuredClone(versionEvidence);
+    tampered.officialVersionEvidence.pdf.versionedSha256 = '0'.repeat(64);
+    assert.throws(() => versions.verifyBundleVersion(id, candidate, tampered, manifest, pdf), /官方版本化|PDF 字节|SHA/);
+
+    assert.equal(await versions.collectOfficialVersionedPdfEvidence({
+        arxivId: id, candidateId: candidate, pdfBytes: pdf, pdfEvidence,
+        rawText: { source: 'unavailable', htmlAvailability: 'permanent_miss' },
+        fetchImpl: async url => responseFor(url, 200)
+    }), null);
+    const nonPdf = Buffer.from('%PDF-other');
+    assert.equal(await versions.collectOfficialVersionedPdfEvidence({
+        arxivId: id, candidateId: candidate, pdfBytes: nonPdf, pdfEvidence,
+        rawText: { source: 'unavailable', htmlAvailability: 'permanent_miss' },
+        fetchImpl: async url => responseFor(url)
+    }), null);
+    const conflict = structuredClone(official); conflict.api.totalResults = 2;
+    assert.throws(() => versions.validateOfficialVersionEvidence(conflict, { arxivId: id }), /唯一/);
+    const missing = structuredClone(official); delete missing.pdf.baseSha256;
+    assert.throws(() => versions.validateOfficialVersionEvidence(missing, { arxivId: id }), /字段/);
+});

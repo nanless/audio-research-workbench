@@ -101,7 +101,6 @@ const {
 } = require('../manual/scripts/manual-paper-source-identity.js');
 const { resolveArtifactAuthority } = require('../manual/scripts/manual-fresh-authoring-contract.js');
 const dailyFreshSources = require('./lib/daily-fresh-source-plan.js');
-const dailySourceSkip = require('./lib/daily-source-skip.js');
 const { loadAnalysisWaiver, validateAnalysisWaiver } = require('./analysis-waiver.js');
 
 const ALLOWED_DIGEST_STATUSES = new Set(['seen', 'pending_analysis', 'analyzed', 'analysis_failed']);
@@ -661,21 +660,8 @@ function validateDailyFreshSourceRun(filePath, data, papers, issues, options = {
         || normalizedId(paper);
     const paperIds = papers.map(dailyPaperId);
     const sortedPaperIds = [...paperIds].sort();
-    // 取不到官方来源而被跳过的论文属于本次来源运行，但不应出现在分析结果里。
-    let skippedIds = new Set();
-    try {
-        const skipRecord = dailySourceSkip.readDailySourceSkips(plan, { limit: dailySourceSkip.MAX_LIMIT });
-        skippedIds = dailySourceSkip.skippedPaperIds(skipRecord);
-    } catch (error) {
-        addIssue(issues, filePath, `每日来源跳过记录未通过核验: ${error.message}`);
-        return sourceTexts;
-    }
-    const expectedAnalysisIds = plan.paperIds.filter(id => !skippedIds.has(id)).sort();
-    if (plan.paperIds.length > 0 && expectedAnalysisIds.length === 0) {
-        addIssue(issues, filePath, '本批入选论文全部被来源跳过，没有可分析论文');
-        return sourceTexts;
-    }
-    if (paperIds.some(id => !id || skippedIds.has(id)) || new Set(paperIds).size !== paperIds.length
+    const expectedAnalysisIds = plan.paperIds.slice().sort();
+    if (paperIds.some(id => !id) || new Set(paperIds).size !== paperIds.length
         || sortedPaperIds.length !== expectedAnalysisIds.length
         || !sortedPaperIds.every((id, index) => id === expectedAnalysisIds[index])) {
         addIssue(issues, filePath, 'dailyFreshSourceRun 中的论文集合与深度分析论文集合不完全一致，或论文标识为空、重复。');
@@ -1926,7 +1912,6 @@ function validateFilteredDeepPapersConsistency(files = Config.FILES, options = {
         if (deepIds.length !== deep.papers.length || deepIdSet.size !== deepIds.length) {
             addIssue(issues, deepPath, 'deep-analysis-result.json 包含空或重复的归一化论文 ID');
         }
-        let skippedIds = new Set();
         if (deep.dailyFreshSourceRun !== undefined) {
             try {
                 const plan = dailyFreshSources.readDailyFreshSourcePlan(deep.dailyFreshSourceRun, {
@@ -1956,34 +1941,11 @@ function validateFilteredDeepPapersConsistency(files = Config.FILES, options = {
                     addIssue(issues, deepPath, 'dailyFreshSourceRun.paperIds 与 complete filtered-papers.json 不一致');
                     planBindingOk = false;
                 }
-                if (planBindingOk) {
-                    const skipRecord = dailySourceSkip.readDailySourceSkips(plan, { limit: dailySourceSkip.MAX_LIMIT });
-                    skippedIds = dailySourceSkip.skippedPaperIds(skipRecord);
-                }
             } catch (error) {
-                addIssue(issues, deepPath, `核验封存来源跳过记录失败: ${error.message}`);
+                addIssue(issues, deepPath, `核验封存来源计划失败: ${error.message}`);
             }
         }
-        const skippedOutsideFiltered = [...skippedIds].filter(id => !filteredIdSet.has(id));
-        const skippedPresentInDeep = [...skippedIds].filter(id => deepIdSet.has(id));
-        if (skippedOutsideFiltered.length > 0) {
-            addIssue(
-                issues,
-                deepPath,
-                `每日来源跳过记录包含不在 filtered-papers.json 中的论文 ID: ${skippedOutsideFiltered.join(', ')}`
-            );
-        }
-        if (skippedPresentInDeep.length > 0) {
-            addIssue(
-                issues,
-                deepPath,
-                `每日来源跳过记录中的论文不得出现在 deep-analysis-result.json: ${skippedPresentInDeep.join(', ')}`
-            );
-        }
-        const expectedDeepIdSet = new Set([...filteredIdSet].filter(id => !skippedIds.has(id)));
-        if (filteredIdSet.size > 0 && expectedDeepIdSet.size === 0) {
-            addIssue(issues, deepPath, '本批入选论文全部被来源跳过，没有可分析论文');
-        }
+        const expectedDeepIdSet = new Set(filteredIdSet);
         const missing = [...expectedDeepIdSet].filter(id => !deepIdSet.has(id));
         const unexpected = [...deepIdSet].filter(id => !expectedDeepIdSet.has(id));
         if (missing.length > 0 || unexpected.length > 0) {

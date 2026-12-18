@@ -2115,6 +2115,7 @@ async function filterPapersWithLLM(papers, options = {}) {
     const loadDecision = (id, decision) => {
         const key = normalizedId(id);
         if (!key || !decision || typeof decision.related !== 'boolean' || decision.retryable || decision.fallback) return;
+        if (decision.parseSource === 'official_pdf_404_skipped') return;
         if (!currentPaperIds.has(key)) return;
         if (decision.inputSha256 !== validatedDecisionInputSha256(paperById.get(key), decision, decisionMetadata)) return;
         decisions.set(key, decision);
@@ -2140,16 +2141,12 @@ async function filterPapersWithLLM(papers, options = {}) {
         if (!evaluateKeywordPrefilter(paper).requiresScopeEvidence) continue;
         const id = normalizedId(paper);
         const existing = decisions.get(id);
-        // 续跑时仅当已存决定具备完整 inputSha256 绑定（合法 PDF 404 跳过或携带对应 filterScopeEvidence）才跳过官方全文取证。
+        // 续跑时仅当已存决定具备完整 inputSha256 绑定且携带对应 filterScopeEvidence 才跳过官方全文取证。
         if (existing && typeof existing.related === 'boolean' && !existing.retryable && !existing.fallback) {
-            const isVerifiedPdf404Skip = existing.parseSource === 'official_pdf_404_skipped'
-                && existing.inputSha256 === buildFilterInputSha256(paper);
             const isVerifiedScopeDecision = Boolean(existing.filterScopeEvidence)
                 && existing.inputSha256 === buildFilterInputSha256(paper, existing.filterScopeEvidence);
-            if (isVerifiedPdf404Skip || isVerifiedScopeDecision) {
-                if (isVerifiedScopeDecision) {
-                    scopeById.set(id, existing.filterScopeEvidence);
-                }
+            if (isVerifiedScopeDecision) {
+                scopeById.set(id, existing.filterScopeEvidence);
                 skippedAlreadyDecidedScopeCount += 1;
                 continue;
             }
@@ -2175,10 +2172,7 @@ async function filterPapersWithLLM(papers, options = {}) {
         const id = normalizedId(paper);
         const existing = decisions.get(id);
         const ps = existing?.parseSource;
-        if (ps === 'official_pdf_404_skipped'
-            && existing.inputSha256 === buildFilterInputSha256(paper)) {
-            scopeExcludedIds.add(id);
-        } else if (ps === 'scope_body_audio_anchor_prefilter'
+        if (ps === 'scope_body_audio_anchor_prefilter'
             && existing.filterScopeEvidence
             && existing.inputSha256 === buildFilterInputSha256(paper, existing.filterScopeEvidence)) {
             scopeExcludedIds.add(id);
@@ -2238,20 +2232,6 @@ async function filterPapersWithLLM(papers, options = {}) {
 
     const applyScopeOutcome = (outcome) => {
         const { id, paper } = outcome;
-        if (outcome.kind === 'pdf_404') {
-            decisions.set(id, {
-                id, paper_id: paper.paper_id || paper.arxivId || paper.id || id,
-                title: paper.title || '', related: false,
-                reason: '官方 PDF 返回 404，本批跳过，未判断论文是否相关',
-                rawResponse: '', parseSource: 'official_pdf_404_skipped',
-                error: outcome.error.message, errorCode: outcome.error.code, errorStatus: 404,
-                fallback: false, retryable: false, decidedAt: getBeijingISOString(),
-                inputSha256: buildFilterInputSha256(paper), ...decisionMetadata,
-                arxivId: id
-            });
-            scopeExcludedIds.add(id);
-            return null;
-        }
         const evidence = outcome.evidence;
         const bodyAnchor = outcome.bodyAnchor || { pass: true };
         if (!bodyAnchor.pass) {
@@ -2328,20 +2308,10 @@ async function filterPapersWithLLM(papers, options = {}) {
                         scopeOutcomes[index] = outcome;
                     }
                 } catch (error) {
-                    if (error.code !== 'ARXIV_PDF_NOT_FOUND' || error.status !== 404 || error.arxivId !== id) {
-                        if (!fatalScopeError) fatalScopeError = error;
-                        stopDispatch = true;
-                        wakeQueueWaiters();
-                        break;
-                    }
-                    const outcome = { kind: 'pdf_404', id, paper, error };
-                    completed += 1;
-                    console.log(`[filter] 跳过官方 PDF 返回 404 的论文：${id}`);
-                    if (streamToFilterPool) {
-                        applyScopeOutcome(outcome);
-                    } else {
-                        scopeOutcomes[index] = outcome;
-                    }
+                    if (!fatalScopeError) fatalScopeError = error;
+                    stopDispatch = true;
+                    wakeQueueWaiters();
+                    break;
                 }
             }
         };

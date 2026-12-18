@@ -9,7 +9,7 @@ test('funnel partitions pending decisions, PDF 404 and reused model results', ()
         'conclusion_line','format_repair:last_line'].map((parseSource,i)=>({parseSource,related:i===4}));
     decisions.push({related:null,retryable:true});
     const stats = filterCounts(7, decisions, 1);
-    assert.deepEqual(stats.filterBreakdown,{keyword:1,body:1,pdf404:1,modelAccept:1,modelReject:1,other:0,pending:2,reused:1});
+    assert.deepEqual(stats.filterBreakdown,{keyword:1,body:1,modelAccept:1,modelReject:1,other:1,pending:2,reused:1});
     assert.equal(stats.llmDecided,4);
     assert.equal(stats.llmCandidates,6);
 });

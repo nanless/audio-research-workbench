@@ -63,7 +63,7 @@ Node 与 Python 使用同一目录锁和原子写入方式；锁只覆盖账号�
 
 按规范论文 ID 保存模型或关键词预筛的决定、理由、原始响应、解析方式、输入 SHA 和配置指纹。根对象包含 `decisions`、`retryableDecisions` 和 `stats`，并保存 `filterModel`、`filterPromptHash`、`filterConfigFingerprint` 和 `rawPapersSha256`；逐篇决定必须有布尔 `related` 和 `inputSha256`，`retryable`/`fallback` 为真会被数据校验拒绝。`filter-decision` 的合同和结构指纹计入本批筛选配置身份；解析规则变化会使旧决定失效。同日续跑时，模型、模板、协议或规则指纹不匹配的决定不能冒充当前决定。仍有效的候选数据不必重新抓取，历史记录按原声明核验。
 
-官方 PDF 在全部候选地址上都返回 404 时，筛选阶段可写一条跳过记录，避免整批停在这一篇：字段为 `related: false`、`retryable: false`、`fallback: false`、`parseSource: official_pdf_404_skipped`、`errorCode: ARXIV_PDF_NOT_FOUND`、`errorStatus: 404`，并保留原始 `error`、`reason`、`decidedAt` 和输入 SHA；该记录不带 `filterScopeEvidence`。`error` 不逐字比对，只要求是含本论文规范化编号的非空文本；新记录另写入 `arxivId`，旧记录可缺。它只说明这篇取不到官方来源，不是“论文不相关”的模型结论；读取时须逐字段核验，跳过项不进入后续正常筛选与分析集合。
+日更不允许筛选阶段跳过：官方 PDF 在官方候选地址上取不到时显式失败并停止整批，不能再写入 `related: false` 的 `official_pdf_404_skipped` 记录或把论文移出筛选/分析集合。历史决定中的该 `parseSource` 不再被接受为有效决定；缺证据先尝试官方可用来源，否则阻断。
 
 抓取来源完整后，日更先按撤稿声明、类别、题名、摘要和多义词等规则分流。需要补证的论文先取得自己的官方材料，其余就绪论文可并行送判。关闭 `PD_FILTER_PIPELINE_SCOPE` 才会先等齐全部取证。取证失败停止继续派发，但不撤销已发请求。详见[筛选阶段的官方全文](daily-fetch-boundary.md#脚本怎样处理筛选阶段的官方全文)。
 
@@ -122,7 +122,7 @@ npm run audit:filter-scope -- compare review-1.json review-2.json "${batches[@]}
 
 新的日更来源运行使用 `daily-fresh-source-run` 和对应的结构指纹，位于 `data/runtime/daily-fresh-source-runs/<runId>/`。同一批次仍使用原来的运行身份；已有运行保持原文件字节和原来源引用。新运行里的每篇 `fresh-source-analysis` 声明与该运行的格式和封存文件对应。
 
-取不到官方 PDF 的论文单独记在运行目录的 `daily-source-skips.json`，格式为 `daily-source-skip`。记录绑定批次日期、运行 ID、上限和篇数。旧通道每篇保存论文编号、`ARXIV_PDF_NOT_FOUND`、404、固定说明 `reason` 和原始错误 `message`；另有一条用户 2026-12-17 授权的有界通道 `ARXIV_VERSION_EVIDENCE_UNAVAILABLE`，每篇保存 `reason`、原始 `message` 和 `evidence`（官方 API 唯一版本与候选一致、abs 同版 200、双 HTML 404、base/v1 PDF URL/HTTP/字节数/SHA 完全一致、PDF 首页与 XMP 无版号）。该通道不放宽版号通过校验；任何条件不满足或证据字段不全仍阻断。被跳过的论文属于本次来源运行，但不出现在分析结果和博客页面里；读取这一批时必须同时核验跳过记录与剩余论文集合完全吻合。
+运行目录中的历史 `daily-source-skips.json` 仅作为旧记录原样保留，不再授权任何论文跳过、排除、分析成功或发布资格；发布与校验必须覆盖运行清单中的全部论文和全部来源。历史上 PDF 首页/XMP 无版号的候选，只有同时取得官方 API/abs 唯一候选版本、两个 HTML 地址均 404、base 与版本化 PDF 均为 200 且字节相同的证据，才按官方版本化 `/pdf/<id>vN` 封存，并以 `daily-version-evidence-official-versioned-pdf` 如实记录“PDF/HTML 无版号、版本由官方 API/abs 与版本化 PDF 字节一致确认”；任何条件缺失都停止整批，不伪造版号或跳过。
 
 每篇的 `sources/<arxivId>/generation-000001/` 只包含以下四文件：
 
@@ -468,7 +468,7 @@ npm run digest:status -- --date YYYY-MM-DD
 |---|---|
 | `dataSources` | 本次实际读取的候选、筛选决定、入选集和分析结果来源状态（`rawCandidates`、`filteredPapers`、`filterDecisions`、`deepAnalysisResult`），取值为 `current`、`archive`、`missing` 或 `invalid`。 |
 | `filter.pendingDecisions` | 候选总数减已决定数，即尚无明确决定的数量。可重试决定另计 `filter.retryableDecisions`。 |
-| `analysis.expected` / `analysis.missing` | 入选集扣除已跳过论文后的大小，以及其中未进入分析结果的篇数。`analysis.total` 是结果记录数，`analysis.skipped` 只统计封存阶段官方 PDF 404 已跳过篇数；筛选阶段的 404 跳过不设上限，只记在 `filter-decisions.json`，不计入这里。 |
+| `analysis.expected` / `analysis.missing` | 入选集全部论文的大小，以及其中未进入分析结果的篇数。来源跳过通道已全部停用，`analysis.total` 应等于 `analysis.expected`，`analysis.skipped` 固定为 0；历史报告保留原值用于解释。 |
 | `blog.remoteOidVerified` | 实际远端 OID 是否与发布提交一致。 |
 | `blog.publicationVerified` | 完整发布凭证是否通过核验；与远端提交分别报告。 |
 | `visuals.gateComplete` | 长图完成门是否通过；不生图记录有效时也可为 `true`。 |
@@ -477,7 +477,7 @@ npm run digest:status -- --date YYYY-MM-DD
 | `visuals.status` | 通过资产与发布绑定检查时为 `complete`；不生图记录有效时为 `waived`；原 `pending`/`partial_failed` 保留；检查不通过为 `incomplete`，清单不存在为 `missing`。文本摘要和 Markdown 日报把 `waived` 显示为「已豁免」，不会显示成「未完成」。 |
 | `visuals.waived` / `cover.waived` | 当前发布的不生图记录是否有效，以及是否同时替代长图和汇总封面的完成条件。 |
 | `fetch.rawCandidateCount` | 候选快照可读且为空才是 `0`；不可读为 `null`，摘要显示 `?`。 |
-| `readProblems` | 文件存在但无法读取的项目：`invalid-json` 或 `unreadable`，后者带实际错误 `code`；封存来源跳过记录读取失败另记 `daily-source-skip`。尚未生成的缺失文件不进入此数组。 |
+| `readProblems` | 文件存在但无法读取的项目：`invalid-json` 或 `unreadable`，后者带实际错误 `code`；来源计划/来源证据校验失败记 `daily-source-plan`。尚未生成的缺失文件不进入此数组。 |
 
 分析未完成时先区分“逐篇复验不通过”与“集合缺篇”。前者按当前词表、来源和阶段检查保存稿，应定位具体阻断再选择必要修复，不直接推断原运行失败或整批重跑。
 

@@ -418,22 +418,7 @@ async function captureFilterScopeEvidence(paper, batchDate, overrides = {}) {
 }
 function validatedDecisionInputSha256(paper, decision, options = {}) {
     if (decision?.filterModel === 'manual_offline' && !options.allowManual) fail('API 筛选决定不能声明为人工决定');
-    const pdfUnavailable = decision?.parseSource === 'official_pdf_404_skipped';
-    if (pdfUnavailable) {
-        // 跳过的身份契约是 errorCode/errorStatus/arxivId 三元组加上 error 文本里的规范化
-        // arXiv ID；error 的具体措辞不参与核验，只要求它是含该 ID 的非空字符串，且 ID 按
-        // 编号边界匹配（`2610.9001` 不能被 `2610.90011` 冒充，`<id>v2` 仍可通过），
-        // 因此改写文案不影响历史跳过记录，逐字旧文案也照常通过。
-        const skippedArxivId = sources.normalizedArxivId(paper.arxivId || paper.paper_id || paper.id);
-        if (decision.related !== false || decision.retryable !== false
-            || decision.fallback !== false || decision.errorCode !== 'ARXIV_PDF_NOT_FOUND'
-            || decision.errorStatus !== 404 || decision.filterScopeEvidence
-            || typeof decision.error !== 'string' || decision.error.trim() === ''
-            || !errorMentionsArxivId(decision.error, skippedArxivId)
-            || (decision.arxivId !== undefined && decision.arxivId !== skippedArxivId)) {
-            fail('官方 PDF 404 跳过记录不完整');
-        }
-    }
+    if (decision?.parseSource === 'official_pdf_404_skipped') fail('官方 PDF 404 跳过通道已停用');
     const scopeBodyAnchorRejected = decision?.parseSource === 'scope_body_audio_anchor_prefilter';
     if (scopeBodyAnchorRejected) {
         if (decision.related !== false || decision.retryable !== false
@@ -453,7 +438,7 @@ function validatedDecisionInputSha256(paper, decision, options = {}) {
     }
     const definitiveModelDecision = typeof decision?.related === 'boolean'
         && !decision.retryable && !decision.fallback && decision.parseSource !== 'keyword_prefilter'
-        && !pdfUnavailable && !scopeBodyAnchorRejected
+        && !scopeBodyAnchorRejected
         && decision.filterModel !== 'manual_offline';
     if (definitiveModelDecision && evaluateKeywordPrefilter(paper).requiresScopeEvidence
         && !decision.filterScopeEvidence) fail('需要官方全文确认模态的正式模型决定缺少来源证明');

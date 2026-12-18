@@ -82,7 +82,7 @@ test('用户明确授权的 PD_DAILY_CORRECTION_LIMIT 只能把名额抬高到�
     }
 });
 
-test('CP-P1-9: largeBatchCorrectionLimit 扣除 daily-source-skips.json 中的 PDF 404 跳过论文', t => {
+test('CP-P1-9: largeBatchCorrectionLimit 必须覆盖已封存全部论文，历史 daily-source-skips 不再豁免', t => {
     const savedLimit = process.env.PD_DAILY_CORRECTION_LIMIT;
     delete process.env.PD_DAILY_CORRECTION_LIMIT;
     t.after(() => {
@@ -96,22 +96,16 @@ test('CP-P1-9: largeBatchCorrectionLimit 扣除 daily-source-skips.json 中的 P
         Config.FILES.dailyFreshSourceRunsDir = previous;
         fs.rmSync(root, { recursive: true, force: true });
     });
-    const dailySourceSkip = require('../scripts/lib/daily-source-skip');
     const allPapers = Array.from({ length: 121 }, (_, i) => ({ arxivId: `2611.${70000 + i}v1` }));
     const plan = daily.createDailyFreshSourcePlan({
-        batchDate: '2026-11-26',
-        batchId: 'synthetic-operator-skip-121',
-        papers: allPapers
+        batchDate: '2026-11-26', batchId: 'synthetic-operator-skip-121', papers: allPapers
     });
-    dailySourceSkip.writeDailySourceSkips(plan, [{
-        arxivId: '2611.70000',
-        errorCode: 'ARXIV_PDF_NOT_FOUND',
-        status: 404,
-        message: 'arXiv PDF 2611.70000 download failed: HTTP 404'
-    }], { limit: dailySourceSkip.MAX_LIMIT });
-
-    const remainingPapers = allPapers.slice(1); // 120 papers
-    assert.equal(operator.largeBatchCorrectionLimit(plan, remainingPapers), 12);
-    // Passing the full 121 including the skipped paper must fail exact set equality.
-    assert.throws(() => operator.largeBatchCorrectionLimit(plan, allPapers), /complete original sealed batch/);
+    fs.writeFileSync(path.join(plan.runDir, 'daily-source-skips.json'), JSON.stringify({
+        contract: 'daily-source-skip', schemaFingerprint: 'd9ff723fdb0cf0dbba09ba6928df45a326444e31de7204d7ebf23c884e1d4afd',
+        batchDate: '2026-11-26', runId: plan.runId, limit: 2, count: 1,
+        papers: [{ arxivId: '2611.70000', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404,
+            reason: 'legacy skip', message: 'HTTP 404' }]
+    }));
+    assert.equal(operator.largeBatchCorrectionLimit(plan, allPapers), 12);
+    assert.throws(() => operator.largeBatchCorrectionLimit(plan, allPapers.slice(1)), /complete original sealed batch/);
 });

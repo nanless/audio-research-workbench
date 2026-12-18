@@ -1399,26 +1399,26 @@ describe('digest:status 显式零候选空日', () => {
         }
     });
 
-    it('拒绝跨 batchId 借用封存来源跳过记录，并拒绝全跳过的空分析结果', () => {
+    it('历史来源跳过记录不再豁免缺篇，报告仍按完整入选集统计', () => {
         const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'digest-skip-bind-'));
         const prevRunsDir = Config.FILES.dailyFreshSourceRunsDir;
         try {
             withDigestPaths(dir, ({ current }) => {
                 Config.FILES.dailyFreshSourceRunsDir = path.join(dir, 'daily-runs');
                 const daily = require('../scripts/lib/daily-fresh-source-plan.js');
-                const skip = require('../scripts/lib/daily-source-skip.js');
                 const date = '2026-10-19';
                 const planA = daily.createDailyFreshSourcePlan({
                     batchDate: date, batchId: 'a'.repeat(16),
                     papers: [{ arxivId: '2610.00001' }, { arxivId: '2610.00002' }]
                 });
-                skip.writeDailySourceSkips(planA, [{
-                    arxivId: '2610.00002', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404,
-                    message: 'arXiv PDF 2610.00002 download failed: HTTP 404'
-                }], { limit: 3 });
-                // filtered.batchId 与 planA.batchId 不一致，不能扣除 planA 的跳过记录
+                fs.writeFileSync(path.join(planA.runDir, 'daily-source-skips.json'), JSON.stringify({
+                    contract: 'daily-source-skip', schemaFingerprint: 'd9ff723fdb0cf0dbba09ba6928df45a326444e31de7204d7ebf23c884e1d4afd',
+                    batchDate: date, runId: planA.runId, limit: 2, count: 1,
+                    papers: [{ arxivId: '2610.00002', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404,
+                        reason: 'legacy skip', message: 'HTTP 404' }]
+                }));
                 fs.writeFileSync(Config.FILES.filteredPapers, JSON.stringify({
-                    batchDate: date, batchId: 'b'.repeat(16), status: 'complete',
+                    batchDate: date, batchId: 'a'.repeat(16), status: 'complete',
                     papers: [
                         { arxivId: '2610.00001', fetchBatchDate: date },
                         { arxivId: '2610.00002', fetchBatchDate: date }
@@ -1429,23 +1429,11 @@ describe('digest:status 显式零候选空日', () => {
                     dailyFreshSourceRun: daily.dailyFreshSourceReference(planA),
                     papers: [{ arxivId: '2610.00001', fetchBatchDate: date }]
                 }));
-                const badReport = buildDigestRunReport(date, { today: date });
-                assert.strictEqual(badReport.analysis.complete, false);
-                assert.strictEqual(badReport.analysis.skipped, 0);
-                assert.strictEqual(badReport.analysis.expected, 2);
-
-                // 同 batchId 下，limit=3 的合法跳过记录被正常识别并扣除（即使默认上限为 2）
-                fs.writeFileSync(Config.FILES.filteredPapers, JSON.stringify({
-                    batchDate: date, batchId: 'a'.repeat(16), status: 'complete',
-                    papers: [
-                        { arxivId: '2610.00001', fetchBatchDate: date },
-                        { arxivId: '2610.00002', fetchBatchDate: date }
-                    ]
-                }));
-                const okSkipReport = buildDigestRunReport(date, { today: date });
-                assert.strictEqual(okSkipReport.analysis.skipped, 1);
-                assert.strictEqual(okSkipReport.analysis.expected, 1);
-                assert.strictEqual(okSkipReport.analysis.missing, 0);
+                const report = buildDigestRunReport(date, { today: date });
+                assert.strictEqual(report.analysis.complete, false);
+                assert.strictEqual(report.analysis.skipped, 0);
+                assert.strictEqual(report.analysis.expected, 2);
+                assert.strictEqual(report.analysis.missing, 1);
             });
         } finally {
             Config.FILES.dailyFreshSourceRunsDir = prevRunsDir;

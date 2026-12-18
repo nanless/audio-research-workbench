@@ -77,6 +77,59 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             expected_bundles(run, [base], original=True)
 
+    def test_official_versioned_pdf_without_document_stamp(self):
+        import hashlib
+        import pymupdf
+        import protocol_codec
+        from daily_version_evidence import pdf_evidence, verify_bundle_version
+
+        base = "2612.90001"
+        candidate = base + "v1"
+        with pymupdf.open() as d:
+            d.new_page().insert_text((60, 70), "plain figure page")
+            pdf = d.tobytes()
+        digest = hashlib.sha256(pdf).hexdigest()
+        official = {
+            "contract": "official-versioned-pdf-evidence-v1",
+            "candidateId": candidate,
+            "api": {"url": f"https://export.arxiv.org/api/query?id_list={base}",
+                    "httpStatus": 200, "totalResults": 1, "entryId": candidate},
+            "abs": {"url": f"https://arxiv.org/abs/{candidate}",
+                    "httpStatus": 200, "metadataId": base, "versionedId": candidate},
+            "html": {"baseUrl": f"https://arxiv.org/html/{base}", "baseHttpStatus": 404,
+                     "versionedUrl": f"https://arxiv.org/html/{candidate}", "versionedHttpStatus": 404},
+            "pdf": {"baseUrl": f"https://arxiv.org/pdf/{base}.pdf", "baseHttpStatus": 200,
+                    "baseBytes": len(pdf), "baseSha256": digest,
+                    "versionedUrl": f"https://arxiv.org/pdf/{candidate}.pdf", "versionedHttpStatus": 200,
+                    "versionedBytes": len(pdf), "versionedSha256": digest, "bytesIdentical": True},
+            "pdfEvidence": {"firstPage": [], "xmp": []},
+        }
+        evidence = protocol_codec.record("daily-version-evidence-official-versioned-pdf", {
+            "candidateId": candidate,
+            "resolvedId": candidate,
+            "htmlId": None,
+            "pdf": pdf_evidence(pdf),
+            "requests": {"html": f"https://arxiv.org/html/{candidate}", "htmlFinal": None,
+                         "pdf": f"https://arxiv.org/pdf/{candidate}.pdf",
+                         "pdfFinal": f"https://arxiv.org/pdf/{candidate}.pdf"},
+            "officialVersionEvidence": official,
+        })
+        manifest = {"text": {"source": "pdf", "sourceId": candidate,
+                             "url": f"https://arxiv.org/pdf/{candidate}.pdf"},
+                    "pdf": {"url": f"https://arxiv.org/pdf/{candidate}.pdf"}}
+        verify = lambda runtime, raw: verify_bundle_version(base, candidate, runtime, manifest, raw)
+        self.assertEqual(verify({"versionEvidence": evidence}, pdf), candidate)
+        with self.assertRaises(ValueError):
+            verify({"versionEvidence": evidence}, pdf + b"x")
+        tampered = dict(evidence)
+        tampered["requests"] = dict(evidence["requests"], pdfFinal=f"https://arxiv.org/pdf/{base}v2.pdf")
+        with self.assertRaises(ValueError):
+            verify({"versionEvidence": tampered}, pdf)
+        tampered = dict(evidence)
+        tampered["officialVersionEvidence"] = dict(official, candidateId=base + "v2")
+        with self.assertRaises(ValueError):
+            verify({"versionEvidence": tampered}, pdf)
+
 
 if __name__ == "__main__":
     unittest.main()
