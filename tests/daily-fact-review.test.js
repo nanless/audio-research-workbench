@@ -1248,6 +1248,10 @@ test('历史父反馈仅在精确已保存证明且快照绑定过期时放行�
     const scopes = operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, parent, core);
     assert.equal(scopes.parentBound.proof.feedbackSha256, parentProof.feedbackSha256);
     assert.equal(scopes.coreBound.proof.feedbackSha256, review.proofFor(core).feedbackSha256);
+    assert.equal(operatorFacts.validateOperatorFeedbackForTail(parent, f.plan, paper).proof.feedbackSha256,
+        parentProof.feedbackSha256);
+    assert.throws(() => operatorFacts.validateOperatorFeedbackForTail(
+        { ...parent, rejectedReaderClaims: ['改动'] }, f.plan, paper), /父反馈证明与已保存|绑定检查未通过/);
     const noFile = structuredClone(paper);
     fs.rmSync(storedFile);
     assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(noFile, f.plan, parent, core), /历史父反馈文件缺失/);
