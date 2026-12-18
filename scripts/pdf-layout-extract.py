@@ -305,7 +305,7 @@ def render(path: Path, directory: Path, pages: list[int], dpi: int) -> dict:
     output = safe_output_directory(directory)
     if not pages or any(page < 1 for page in pages):
         fail("要渲染的页码必须都是正整数")
-    with contextlib.redirect_stdout(sys.stderr):
+    with _quiet_pymupdf_output():
         document = fitz.open(stream=data, filetype="pdf")
         try:
             if document.needs_pass:

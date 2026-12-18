@@ -162,6 +162,30 @@ class PdfLayoutExtractTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 layout.render(path, output, [1], 144)
 
+    def test_render_keeps_native_mupdf_diagnostics_off_json_stdout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_pdf(directory, [["one"]])
+            output = Path(directory) / "out"
+            output.mkdir()
+            code = (
+                "import importlib.util, json, os, sys\n"
+                f"spec = importlib.util.spec_from_file_location('layout_quiet', {str(SCRIPTS / 'pdf-layout-extract.py')!r})\n"
+                "layout = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(layout)\n"
+                "raw = layout.fitz.open\n"
+                "def noisy(*args, **kwargs):\n"
+                "    os.write(1, b\"MuPDF error: syntax error: unknown keyword: 'minorversion'\\n\")\n"
+                "    return raw(*args, **kwargs)\n"
+                "layout.fitz.open = noisy\n"
+                f"print(json.dumps(layout.render(__import__('pathlib').Path({str(path)!r}), __import__('pathlib').Path({str(output)!r}), [1], 72)))\n"
+            )
+            completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT))
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(completed.stdout)
+            self.assertEqual(len(payload["files"]), 1)
+            self.assertNotIn("MuPDF", completed.stdout)
+            self.assertIn("MuPDF error", completed.stderr)
+
     def test_render_cli_reports_requested_page_count(self):
         with tempfile.TemporaryDirectory() as directory:
             path = write_pdf(directory, [["one"], ["two"]])
