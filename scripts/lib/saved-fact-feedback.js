@@ -92,14 +92,37 @@ function readSavedStageReaderFeedback(paper, plan, proofs) {
         ? stages.scoringAudit?.scoringFactReview : stages[parentStage]?.factReview;
     const readerProof = stages.apiReaderArticle?.factReview;
     if (!parentProof || !readerProof || parentProof.feedbackSha256 === readerProof.feedbackSha256) return null;
+    // A fixed-core recovery can retain the primary parent proof plus an
+    // independent core-only summary proof and a new Reader-only child proof.
+    // Allow only that one completed coreSummaryRepair proof when its actual
+    // core-only packet validates; every other non-Reader stage must still
+    // match the primary parent proof exactly.
+    let separateCoreProof = null;
+    if (parentStage === 'primaryAnalysis' && stages.coreSummaryRepair?.factReview
+        && daily.stableHash(stages.coreSummaryRepair.factReview) !== daily.stableHash(parentProof)) {
+        const coreProof = stages.coreSummaryRepair.factReview;
+        facts.validateProof(coreProof);
+        if (stages.coreSummaryRepair.status !== 'complete') return null;
+        const coreFile = path.join(daily.factFeedbackDirectory(plan), coreProof.feedbackSha256 + '.json');
+        if (!fs.existsSync(coreFile)) return null;
+        const corePacket = facts.readFeedback(coreFile);
+        const coreBound = facts.validateFeedback(corePacket, plan, paper);
+        if (daily.stableHash(coreBound.proof) !== daily.stableHash(coreProof) || !coreOnlyFeedback(corePacket)) return null;
+        separateCoreProof = coreProof;
+    }
     for (const [stage, value] of Object.entries(stages)) {
-        for (const proof of [value?.factReview, value?.scoringFactReview].filter(Boolean)) {
+        for (const [field, proof] of [['factReview', value?.factReview], ['scoringFactReview', value?.scoringFactReview]]) {
+            if (!proof) continue;
             facts.validateProof(proof);
+            const separateCore = stage === 'coreSummaryRepair' && field === 'factReview' && separateCoreProof
+                && daily.stableHash(proof) === daily.stableHash(separateCoreProof);
             const expected = ['apiReaderArticle', 'apiReaderTableAudit'].includes(stage) ? readerProof : parentProof;
-            if (daily.stableHash(proof) !== daily.stableHash(expected)) return null;
+            if (!separateCore && daily.stableHash(proof) !== daily.stableHash(expected)) return null;
         }
     }
-    if (proofs.some(proof => ![parentProof.feedbackSha256, readerProof.feedbackSha256].includes(proof.feedbackSha256))) return null;
+    const acceptedProofHashes = new Set([parentProof.feedbackSha256, readerProof.feedbackSha256,
+        ...(separateCoreProof ? [separateCoreProof.feedbackSha256] : [])]);
+    if (proofs.some(proof => !acceptedProofHashes.has(proof.feedbackSha256))) return null;
     const filenames = [parentProof, readerProof].map(proof => path.join(daily.factFeedbackDirectory(plan), proof.feedbackSha256 + '.json'));
     if (!fs.existsSync(filenames[0])) return null;
     const parent = facts.readFeedback(filenames[0]), reader = readReaderPacket(filenames[1], readerProof);
