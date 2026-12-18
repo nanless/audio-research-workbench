@@ -413,16 +413,17 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
             || parent.sourceQuotes.some(quote => !reader.sourceQuotes.includes(quote)))) fail('新Reader反馈遗漏旧Reader事实约束');
     }
     const savedReader = paper.analysisManifest.stages.apiReaderArticle?.factReview;
+    const sameProofReaderParent = Boolean(!restoringSaved && previous && savedPrimary !== undefined
+        && savedReader !== undefined
+        && daily.stableHash(previous.proof) === daily.stableHash(savedPrimary)
+        && daily.stableHash(savedPrimary) === daily.stableHash(savedReader));
     if (savedReader !== undefined && daily.stableHash(validateProof(savedReader)) !== daily.stableHash(freshBound.proof)
         && (!previous || daily.stableHash(savedReader) !== daily.stableHash(previous.proof))) {
         // A new Reader correction may follow an already verified parent/child
         // pair. Recover both actual packets; the new child never impersonates
         // either old proof and must retain every old child constraint.
-        const sameProofParent = !restoringSaved && previous
-            && savedPrimary !== undefined && daily.stableHash(previous.proof) === daily.stableHash(savedPrimary)
-            && daily.stableHash(savedPrimary) === daily.stableHash(savedReader);
         let oldReader;
-        if (sameProofParent) {
+        if (sameProofReaderParent) {
             if (!String(previous.feedback.readerFeedback || '').trim()) fail('Reader纠错缺少原Reader事实反馈包');
             oldReader = { proof: previous.proof, feedback: previous.feedback };
             parentStage = 'sameProofReaderParent';
@@ -447,6 +448,7 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
     const maximumRenderedChars = restoringSaved ? 8000 : 4000;
     if (readerText.length > maximumRenderedChars) fail(`Reader双反馈与来源引文合计超过${maximumRenderedChars}字符（实际${readerText.length}字符）`);
     return require('./reader-fact-table-claim-location').withVerified(paper, context.plan, () => scope.run(Object.freeze({ ...(previous || { feedback: reader, proof: null }), readerBound: freshBound, readerOnly: true, readerText,
+        ...(sameProofReaderParent ? { sameProofReaderParent: true } : {}),
         ...(readOnly === READ_ONLY_READER_COMPLETION ? { readOnlyCompletion: true } : {}),
         ...(restoringSaved ? { restoredUpstreamFacts: Object.fromEntries(Object.entries(paper.analysisManifest?.stages || {})
             .filter(([name]) => !['apiReaderArticle', 'apiReaderTableAudit'].includes(name))

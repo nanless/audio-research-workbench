@@ -97,7 +97,18 @@ test('同证明 primary+Reader 上游允许严格 reader-only 父上下文，其
                 && /Reader|事实约束|来源/.test(error.message))));
 
     const sentinel = new Error('mock reader refresh reached');
-    t.mock.method(deep, 'refreshApiReaderArticleFromSource', async () => { throw sentinel; });
+    let observedScope = null;
+    t.mock.method(deep, 'refreshApiReaderArticleFromSource', async (target) => {
+        const activeScope = facts.current(sample.id);
+        let preflightError = null;
+        try {
+            const source = require('../scripts/lib/model-text-sanitization').currentModelInputSource(target);
+            require('../scripts/lib/reader-parent-upstream-preflight').inspectSavedReaderParentUpstream(target, source);
+        } catch (error) { preflightError = error; }
+        observedScope = { readerOnly: activeScope?.readerOnly,
+            sameProofReaderParent: activeScope?.sameProofReaderParent, preflightError };
+        throw sentinel;
+    });
     const bytes = fs.readFileSync(parentFile);
     fs.unlinkSync(parentFile);
     await daily.withDailyFreshAnalysisContext(sample.plan, () =>
@@ -109,4 +120,9 @@ test('同证明 primary+Reader 上游允许严格 reader-only 父上下文，其
         engine.withPaperAnalysisLock(paper, () => assert.rejects(
             saved.analyzeWithRecoveredFeedback(paper, sample.plan, () => assert.fail('不得退回完整分析'), feedback),
             error => error === sentinel || error.code === 'READER_RETURN_PROTECTION_REJECTED')));
+    assert.equal(observedScope.readerOnly, true);
+    assert.equal(observedScope.sameProofReaderParent, true);
+    assert.ok(!observedScope.preflightError
+        || !/Reader父阶段预检须在当前日更论文锁/.test(observedScope.preflightError.message),
+    `同证明 Reader 作用域不应被上游预检拒绝：${observedScope.preflightError?.message}`);
 });

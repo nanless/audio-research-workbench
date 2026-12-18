@@ -288,7 +288,7 @@ npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.
 
 人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。若旧父反馈的原始分析快照已被后续失败挤出保留链，但形状、四份来源与逐字引文均通过校验，且 `feedbackSha256` 精确等于已保存 `primaryAnalysis.factReview`（无主分析证明时可退到 Reader 证明）且 fact-feedback 目录内文件与证明一致，可在该人工入口作为历史父反馈使用；新核心反馈仍须通过严格校验与核心作用域。
 
-Reader 显式纠错通常须有已保存的独立 Reader 父反馈包。若恢复后的固定上游里 `primaryAnalysis.factReview` 与 `apiReaderArticle.factReview` 是同一合法证明（常见于仅保留旧父证明且固定核心摘要另有 5cc 证明的恢复状态），且 Reader 阶段已完成、`completedReaderUpstream=true`、当前 `analysis`/`analysisCheckpoint` 一致并匹配新反馈的 `coreAnalysisSha256`/`coreSummarySha256`、四来源与引文通过、新反馈为严格 reader-only 时，可用 fact-feedback 目录中该同一证明的真实旧包作为 Reader 父上下文；旧 Reader 事实约束仍须由新反馈完整继承，不补造假父包、不改旧证明。父/Reader 证明不同却缺失、上游未完成、非 reader-only、来源/引文/身份/快照不符或证明被伪造仍拒绝。
+Reader 显式纠错通常须有已保存的独立 Reader 父反馈包。若恢复后的固定上游里 `primaryAnalysis.factReview` 与 `apiReaderArticle.factReview` 是同一合法证明（常见于仅保留旧父证明且固定核心摘要另有 5cc 证明的恢复状态），且 Reader 阶段已完成、`completedReaderUpstream=true`、当前 `analysis`/`analysisCheckpoint` 一致并匹配新反馈的 `coreAnalysisSha256`/`coreSummarySha256`、四来源与引文通过、新反馈为严格 reader-only 时，可用 fact-feedback 目录中该同一证明的真实旧包作为 Reader 父上下文；旧 Reader 事实约束仍须由新反馈完整继承，不补造假父包、不改旧证明。父/Reader 证明不同却缺失、上游未完成、非 reader-only、来源/引文/身份/快照不符或证明被伪造仍拒绝。该严格同证明 Reader 作用域在完成 deferred 官方图收尾与 Reader 父阶段上游预检时，允许保留固定上游已签 primary/core factReview（scope proof 仍取已保存父证明）；其他 reader-only 形态仍须无上游 factReview 或完整上游作用域。
 
 已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。
 
