@@ -294,7 +294,7 @@ Reader 兼容候选歧义时（同篇同 run/source/input 的多个真实 failed
 
 Reader 选择恢复候选时，同来源的零请求 blocked-before-transport 空占位（`status=failed`、`attempts=0`、`fullAttempts=0`、无 `draft`、`transportFailures=1`、`lastTransportError` 明确为“付费候选只读重放禁止发送新的模型请求。”、无 issues/恢复修订/显式轮等）不当作内容候选，也不覆盖原字节，允许进入下一正常候选或新轮；有 draft、计数非零、真实传输/模型失败、错误不符或来源/run 不同的候选不豁免。
 
-已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。恢复时按已校验的分析检查点重新生成派生 `parsed` 评分视图（仅在解析出有效评分时同步 `scoringRubricVersion`），不改变分析正文或 score；若该恢复前状态遗留了旧派生视图，资源同步只允许在存在合法 `staleSnapshotRecoveryHistory`、评分阶段输出 SHA 绑定当前正文且最终分/文档类型与重新解析一致时重建该派生视图，无恢复史、凭证不符或评分不一致仍拒绝。
+已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。恢复时按已校验的分析检查点重新生成派生 `parsed` 评分视图（仅在解析出有效评分时同步 `scoringRubricVersion`），不改变分析正文或 score；若该恢复前状态遗留了旧派生视图，资源同步（以及 Reader 上游保护比较前）只允许在存在合法 `staleSnapshotRecoveryHistory`、评分阶段输出 SHA 绑定当前正文且最终分/文档类型与重新解析一致时重建该派生视图，无恢复史、凭证不符或评分不一致仍拒绝。
 
 已保存 `imageDownload` pending 的延迟官方图收尾在复算下载指纹时，若当前封存来源 `imageInfos` 非空按其正常化候选；若为空，仅只读回退既有 `paper.imageManifest.candidates`/`allImageUrls` 等原前供候选来重建 expected fingerprint，并与 pending 指纹逐字精确比较。该回退只用于 pending 指纹复核，不发起下载、不替代来源图证明；候选篡改、错源、指纹不符或无有效 pending 仍拒绝。
 

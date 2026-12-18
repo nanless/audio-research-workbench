@@ -338,6 +338,7 @@ function prepareNormalReaderOrdinalSupersession(paper) {
 
 async function refreshProtectedReader(paper, options = {}, feedbackSha256 = null, parentUpstreamProof = null) {
     const target = structuredClone(paper);
+    require('./reader-resource-sync').normalizeRestoredDerivedParsed(target);
     const normalRecovery = feedbackSha256 === null && target.analysisManifest?.stages?.apiReaderArticle?.ordinalCompletionProof
         ? require('./reader-completed-source-recovery').prepare(target) : null;
     if (feedbackSha256 === null) prepareNormalReaderOrdinalSupersession(target);

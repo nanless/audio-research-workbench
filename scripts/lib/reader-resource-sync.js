@@ -35,6 +35,40 @@ function readerResourceIdentityRebind(paper, manifest, resources) {
     };
 }
 
+function normalizeRestoredDerivedParsed(paper) {
+    const manifest = paper?.analysisManifest, scoring = manifest?.stages?.scoringAudit;
+    const originalParsed = parseAnalysis(paper?.analysis);
+    const scoreFields = ['score','documentType','innovationScore','technicalRigorScore','experimentalSufficiencyScore',
+        'clarityScore','impactScore','openSourceScore','reproducibilityScore','engineeringScore','scoringReason'];
+    if (!paper?.parsed || !originalParsed
+        || !scoreFields.some(field => stableHash(paper.parsed[field] ?? null)
+            !== stableHash(originalParsed[field] ?? null))) return false;
+    const restored = Array.isArray(paper.staleSnapshotRecoveryHistory)
+        && paper.staleSnapshotRecoveryHistory.some(entry => entry?.contract === 'stale-analysis-snapshot-restore-v1'
+            && typeof entry.restoredAt === 'string' && entry.restoredAt.trim());
+    const finalScoreText = String(scoring?.finalScore ?? '').trim();
+    const parsedScoreText = String(originalParsed?.score ?? '').trim();
+    const finalScoreNumber = Number(finalScoreText), parsedScoreNumber = Number(parsedScoreText);
+    const scoreMatches = Boolean(finalScoreText && parsedScoreText
+        && (Number.isFinite(finalScoreNumber) && Number.isFinite(parsedScoreNumber)
+            ? finalScoreNumber === parsedScoreNumber : finalScoreText === parsedScoreText));
+    if (!restored || !parsedScoreText || scoring?.status !== 'complete'
+        || scoring.outputAnalysisSha256 !== sha(paper.analysis)
+        || scoring.auditSha256 !== stableHash(scoring.audit)
+        || !scoringAuditBindsFinalAnalysis(paper)
+        || !scoreMatches
+        || typeof scoring.audit?.documentType !== 'string'
+        || scoring.audit.documentType !== originalParsed.documentType) return false;
+    // The validated stale-snapshot restore used to leave the derived parsed
+    // view from the pre-restore body. Rebuild only that derived view from the
+    // bound scoring analysis after proving its score audit matches; never
+    // change the analysis, score or audit.
+    paper.parsed = originalParsed;
+    if (typeof originalParsed.scoringRubricVersion === 'string' && originalParsed.scoringRubricVersion.trim())
+        paper.scoringRubricVersion = originalParsed.scoringRubricVersion;
+    return true;
+}
+
 // 根据已保存并通过核验的资源记录更新正文中的可达状态，不联网、不调用模型，也不改变评分。
 // 本函数只修改传入的论文对象，锁和文件保存由调用方负责。资源状态若影响评分依据，
 // 必须重新审查评分，不能只改绑定记录来继续发布。
@@ -66,32 +100,8 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
     const scoreFields = ['score','documentType','innovationScore','technicalRigorScore','experimentalSufficiencyScore',
         'clarityScore','impactScore','openSourceScore','reproducibilityScore','engineeringScore','scoringReason'];
     if (paper.parsed && scoreFields.some(field => stableHash(paper.parsed[field] ?? null)
-        !== stableHash(originalParsed?.[field] ?? null))) {
-        const restored = Array.isArray(paper.staleSnapshotRecoveryHistory)
-            && paper.staleSnapshotRecoveryHistory.some(entry => entry?.contract === 'stale-analysis-snapshot-restore-v1'
-                && typeof entry.restoredAt === 'string' && entry.restoredAt.trim());
-        const scoring = manifest.stages.scoringAudit;
-        const finalScoreText = String(scoring.finalScore ?? '').trim();
-        const parsedScoreText = String(originalParsed?.score ?? '').trim();
-        const finalScoreNumber = Number(finalScoreText), parsedScoreNumber = Number(parsedScoreText);
-        const scoreMatches = Boolean(finalScoreText && parsedScoreText
-            && (Number.isFinite(finalScoreNumber) && Number.isFinite(parsedScoreNumber)
-                ? finalScoreNumber === parsedScoreNumber : finalScoreText === parsedScoreText));
-        if (!restored || !originalParsed || !parsedScoreText
-            || scoring.status !== 'complete'
-            || scoring.outputAnalysisSha256 !== sha(paper.analysis)
-            || !scoreMatches
-            || typeof scoring.audit?.documentType !== 'string'
-            || scoring.audit.documentType !== originalParsed.documentType) {
-            throw new Error('已保存的解析评分、文档类型或评分理由与重新解析正文的结果不同；请先重新审查评分。');
-        }
-        // The validated stale-snapshot restore used to leave the derived parsed
-        // view from the pre-restore body. Rebuild only that derived view from
-        // the bound scoring analysis after proving its score audit matches;
-        // never change the analysis, score or audit.
-        paper.parsed = originalParsed;
-        if (typeof originalParsed.scoringRubricVersion === 'string' && originalParsed.scoringRubricVersion.trim())
-            paper.scoringRubricVersion = originalParsed.scoringRubricVersion;
+        !== stableHash(originalParsed?.[field] ?? null)) && !normalizeRestoredDerivedParsed(paper)) {
+        throw new Error('已保存的解析评分、文档类型或评分理由与重新解析正文的结果不同；请先重新审查评分。');
     }
     const updatedAnalysis = deep.applyApiReaderResourceAvailability(paper.analysis, resources);
     // 如果同步后的正文与原文相同，就返回原对象，不尝试修复读者文章的绑定。
@@ -185,4 +195,4 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
     return paper;
 }
 
-module.exports = { CONTRACT, synchronizeReaderResourceAvailability };
+module.exports = { CONTRACT, normalizeRestoredDerivedParsed, synchronizeReaderResourceAvailability };
