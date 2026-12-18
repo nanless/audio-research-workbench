@@ -56,6 +56,7 @@ function assertKnownBatchAnalyzeArguments(argv = process.argv.slice(2)) {
         repeatableValueFlags: ['--fact-feedback-file'],
         usage: 'npm run batch -- [--retry-failed-readers --reader-retry-manifest FILE] '
             + '[--refresh-reader-diagnostics] [--fact-feedback-file FILE ...] '
+            + '[--core-summary-fact-feedback-file FILE ...] '
             + '[--reader-fact-local | --reader-fact-local=auto] '
             + '[--reader-operator-corrections FILE] [--reader-signed-corrections FILE]'
     });
@@ -323,6 +324,19 @@ function parseFactFeedbackFiles(argv = process.argv.slice(2)) {
     return files;
 }
 
+function parseCoreSummaryFactFeedbackFiles(argv = process.argv.slice(2)) {
+    const files = [];
+    for (let index = 0; index < argv.length; index++) {
+        if (argv[index] !== '--core-summary-fact-feedback-file') continue;
+        const filename = argv[++index];
+        if (typeof filename !== 'string' || !filename.trim() || filename.startsWith('--')) {
+            throw new Error('--core-summary-fact-feedback-file 后须提供核心事实反馈 JSON 文件路径，可重复提供此参数。');
+        }
+        files.push(filename);
+    }
+    return files;
+}
+
 function getBatchAnalysisRunSummary(papers, plan, feedbacks = new Map()) {
     return getAnalysisRunSummary(papers, paper => {
         const feedback = feedbacks.get(normalizedId(paper));
@@ -457,6 +471,22 @@ async function main(options = {}) {
         if (feedbacks.has(feedback.paperId)) throw new Error(`同一论文不能提供两份事实反馈：${feedback.paperId}`);
         feedbacks.set(feedback.paperId, feedback);
     }
+    const coreFeedbackFiles = options.coreSummaryFactFeedbackFiles === undefined
+        ? parseCoreSummaryFactFeedbackFiles() : options.coreSummaryFactFeedbackFiles;
+    if (!Array.isArray(coreFeedbackFiles) || coreFeedbackFiles.some(filename => (
+        typeof filename !== 'string' || !filename.trim()
+    ))) throw new Error('核心事实反馈路径须为非空字符串组成的数组。');
+    const coreFeedbacks = new Map();
+    if (coreFeedbackFiles.length && operatorManifestPath === undefined) {
+        throw new Error('--core-summary-fact-feedback-file 仅与 --reader-operator-corrections 同时使用');
+    }
+    for (const filename of coreFeedbackFiles) {
+        const feedback = factReview.readFeedback(filename);
+        if (!savedFacts.coreOnlyFeedback(feedback)) throw new Error(`核心事实反馈必须为严格核心专用反馈：${filename}`);
+        if (!feedbacks.has(feedback.paperId)) throw new Error(`核心事实反馈缺少同篇父反馈：${feedback.paperId}`);
+        if (coreFeedbacks.has(feedback.paperId)) throw new Error(`同一论文不能提供两份核心事实反馈：${feedback.paperId}`);
+        coreFeedbacks.set(feedback.paperId, feedback);
+    }
     if (signedManifestPath !== undefined && (operatorManifestPath !== undefined || explicitManifest
         || options.analyzeFn || options.analyzeBatch || !feedbacks.size))
         throw new Error('签名长文尾修仅允许严格事实反馈，不可混用候选修正、付费授权或自定义分析器');
@@ -488,6 +518,12 @@ async function main(options = {}) {
         const paper = papers.find(item => normalizedId(item) === id);
         if (!paper) throw new Error(`事实反馈论文不在当前完整日更集合内：${id}`);
         factReview.validateFeedback(feedback, dailySourcePlan, paper);
+    }
+    for (const [id, feedback] of coreFeedbacks) {
+        const paper = papers.find(item => normalizedId(item) === id);
+        if (!paper) throw new Error(`核心事实反馈论文不在当前完整日更集合内：${id}`);
+        require('./lib/operator-fact-feedback').validateOperatorParentCoreFeedback(
+            paper, dailySourcePlan, feedbacks.get(id), feedback);
     }
     const batchDate = inferAnalysisBatchDate(
         papers,
@@ -637,10 +673,15 @@ async function main(options = {}) {
                 // Reader恢复可直接刷新正文，不必调用整篇分析回调；新轮范围须覆盖整个恢复入口。
                 const recover = () => {
                     const paperFeedback = feedbacks.get(normalizedId(paper));
+                    const paperCoreFeedback = coreFeedbacks.get(normalizedId(paper));
                     const retiredRounds = readerExplicitRound.retireResolvedExplicitRounds(
                         dailySourcePlan.readerAttemptsDir, paper);
                     if (retiredRounds > 0) {
                         console.log(`   [reader-explicit-round] 已退休 ${retiredRounds} 个已归档候选对应的遗留显式轮：${normalizedId(paper)}`);
+                    }
+                    if (operatorManifestPath !== undefined && paperCoreFeedback) {
+                        return require('./lib/operator-fact-feedback').runWithOperatorParentCoreFeedback(
+                            paper, dailySourcePlan, paperFeedback, paperCoreFeedback, () => normalAnalyze());
                     }
                     if (!grant && !operatorManifestPath && !signedManifestPath
                         && !options.analyzeFn && !options.analyzeBatch

@@ -286,6 +286,8 @@ OpenAI Responses 的普通既有节点修复可使用 `reader-target-ordinal-pat
 npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.json --refresh-reader-diagnostics
 ```
 
+人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。
+
 清单必须覆盖当前完整失败集合，不能拆分清单、隐藏失败项或包含已成功论文。名额按原封存入选集篇数 `N` 计算为 `min(15, max(10, floor(N / 10)))`：`N<110` 时固定 10 篇，`N≥110` 才随批次增大，绝不超过 15 篇。用户明确授权的批次可用 `PD_DAILY_CORRECTION_LIMIT`（1–15）把名额抬高，该变量只允许抬高、不能降低默认值，超出范围直接报错。
 
 `npm run manifest:new` 可准备新清单。新清单和成员分别使用 `daily-reader-operator-correction-batch` 与 `reader-human-source-edit`，各自带结构指纹。程序核对历史清单和成员时仍读取其实际原字节和 SHA。只有通过正常修正和冷核的结果才具有相应的 Reader 资格。存在多个同篇活动失败候选时，必须用可重复的 `--candidate-sha PAPER_ID=SHA` 显式绑定该篇最新失败候选；程序仍核候选身份、来源、当前失败时间/错误和完整失败集，不按时间自动挑选。
