@@ -1177,6 +1177,13 @@ test('compatibleReplayImplementation accepts be263ebb (fe690611c5a2) SHAs for bo
     assert.deepEqual(api.compatibleReplayImplementation(savedBe263Complete, liveWithComplete, true), savedBe263Complete);
     assert.deepEqual(api.compatibleReplayImplementation(savedBe263Complete, liveWithComplete, false), savedBe263Complete);
 
+    // Previous pre-empty-inheritance module implementation must still replay old views.
+    const savedZero = { ...live, moduleSha256: '403acce1bf79393d003d8f16bbef18e1d123d2c91962316f04d88e1e0a41e451' };
+    assert.deepEqual(api.compatibleReplayImplementation(savedZero, live, true), savedZero);
+    assert.deepEqual(api.compatibleReplayImplementation(savedZero, live, false), savedZero);
+    const savedZeroComplete = { ...liveWithComplete, moduleSha256: '403acce1bf79393d003d8f16bbef18e1d123d2c91962316f04d88e1e0a41e451' };
+    assert.deepEqual(api.compatibleReplayImplementation(savedZeroComplete, liveWithComplete, true), savedZeroComplete);
+
     // Forged module, geometry, or retained-source SHA MUST NOT match saved
     assert.deepEqual(api.compatibleReplayImplementation({ ...savedBe263, moduleSha256: 'a'.repeat(64) }, live, true), live);
     assert.deepEqual(api.compatibleReplayImplementation({ ...savedBe263, geometrySha256: 'b'.repeat(64) }, live, true), live);
