@@ -69,6 +69,22 @@ function normalizeRestoredDerivedParsed(paper) {
     return true;
 }
 
+function alignRestoredOpenSourceResourceBinding(paper) {
+    const manifest = paper?.analysisManifest, stage = manifest?.stages?.openSourceScan;
+    const resources = paper?.apiReaderResources;
+    const restored = Array.isArray(paper?.staleSnapshotRecoveryHistory)
+        && paper.staleSnapshotRecoveryHistory.some(entry => entry?.contract === 'stale-analysis-snapshot-restore-v1'
+            && typeof entry.restoredAt === 'string' && entry.restoredAt.trim());
+    const format = require('./reader-identity-format');
+    if (!restored || stage?.status !== 'complete' || !resources
+        || !format.hasIdentity(resources, 'resources')
+        || resources.identitySha256 !== stableHash(identityBody(resources))
+        || !format.openSourceBinding(stage, resources)
+        || stage.resourceEvidenceSha256 === resources.identitySha256) return false;
+    stage.resourceEvidenceSha256 = resources.identitySha256;
+    return true;
+}
+
 // 根据已保存并通过核验的资源记录更新正文中的可达状态，不联网、不调用模型，也不改变评分。
 // 本函数只修改传入的论文对象，锁和文件保存由调用方负责。资源状态若影响评分依据，
 // 必须重新审查评分，不能只改绑定记录来继续发布。
@@ -195,4 +211,4 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
     return paper;
 }
 
-module.exports = { CONTRACT, normalizeRestoredDerivedParsed, synchronizeReaderResourceAvailability };
+module.exports = { CONTRACT, normalizeRestoredDerivedParsed, alignRestoredOpenSourceResourceBinding, synchronizeReaderResourceAvailability };

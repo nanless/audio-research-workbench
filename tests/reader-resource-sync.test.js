@@ -5,7 +5,7 @@ const deep=require('../scripts/deep-analyzer.js');
 const engine=require('../scripts/analysis-engine.js');
 const {parseAnalysis}=require('../scripts/utils.js');
 const {stableHash:hash,sha256:sha}=require('../scripts/lib/fresh-rewrite-run.js');
-const {synchronizeReaderResourceAvailability:sync}=require('../scripts/lib/reader-resource-sync.js');
+const {synchronizeReaderResourceAvailability:sync,alignRestoredOpenSourceResourceBinding:align}=require('../scripts/lib/reader-resource-sync.js');
 const binding=require('../scripts/lib/reader-resource-binding.js');
 
 test('preserve validates the actual signed Reader after neutral resource projection, without validating a changed-main hypothetical Reader',()=>{
@@ -477,6 +477,42 @@ test('已校验恢复史可用绑定评分正文重建派生 parsed；无恢复�
         mutate(f.paper);
         const before = structuredClone(f.paper);
         assert.throws(() => sync(f.paper, f.sourceDetails), /评分|绑定|未通过|保留 Reader/, label);
+        assert.deepEqual(f.paper, before, `${label} 不得改写输入`);
+    }
+});
+
+
+test('恢复态openSourceScan派生资源绑定可按已验证资源对齐，缺恢复史/资源或契约不符仍拒',()=>{
+    const positive = fixture();
+    sealReader(positive.paper);
+    positive.paper.staleSnapshotRecoveryHistory = [{
+        contract: 'stale-analysis-snapshot-restore-v1', restoredAt: '2026-12-19T02:28:13.585+08:00'
+    }];
+    positive.paper.analysisManifest.stages.openSourceScan.status = 'complete';
+    const expected = positive.paper.apiReaderResources.identitySha256;
+    positive.paper.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = '0'.repeat(64);
+    assert.equal(align(positive.paper), true);
+    assert.equal(positive.paper.analysisManifest.stages.openSourceScan.resourceEvidenceSha256, expected);
+    assert.equal(align(positive.paper), false);
+    const cases = [
+        ['无恢复史', p => { delete p.staleSnapshotRecoveryHistory; }],
+        ['恢复史契约伪造', p => { p.staleSnapshotRecoveryHistory = [{ contract: 'forged', restoredAt: 'x' }]; }],
+        ['阶段未完成', p => { p.analysisManifest.stages.openSourceScan.status = 'failed'; }],
+        ['资源身份摘要不符', p => { p.apiReaderResources.identitySha256 = 'f'.repeat(64); }],
+        ['资源头无效', p => { delete p.apiReaderResources.contract; }],
+        ['协议契约不符', p => { p.analysisManifest.stages.openSourceScan.resourceEvidenceContract = 'forged'; }]
+    ];
+    for (const [label, mutate] of cases) {
+        const f = fixture();
+        sealReader(f.paper);
+        f.paper.staleSnapshotRecoveryHistory = [{
+            contract: 'stale-analysis-snapshot-restore-v1', restoredAt: '2026-12-19T02:28:13.585+08:00'
+        }];
+        f.paper.analysisManifest.stages.openSourceScan.status = 'complete';
+        f.paper.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = '0'.repeat(64);
+        mutate(f.paper);
+        const before = structuredClone(f.paper);
+        assert.equal(align(f.paper), false, label);
         assert.deepEqual(f.paper, before, `${label} 不得改写输入`);
     }
 });
