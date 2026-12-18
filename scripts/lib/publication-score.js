@@ -14,6 +14,30 @@ function review(reason, rows = []) {
         code: 'PUBLICATION_EVIDENCE_REVIEW', retryable: false, pending
     });
 }
+// Hugging Face 的公开模型页在仓库私有/受限或不存在时持续返回 401/404，
+// 这与代理超时或连接重置不是同一件事。只有同一链接已有逐项记录的
+// 稳定不可用 HTTP 结果、且本次仍未取得可用证据时，才允许评分按
+// unavailable 继续；未记录的 timeout/连接错误仍保持 temporarily_unreachable
+// 并由 preflightPublication 拒绝。Reader 对“已开源/可用”的正向声明仍由
+// resourceAvailabilityClaims 依据原始 availability 单独拦截。
+const STABLE_UNAVAILABLE_HTTP = new Set([401, 404, 410]);
+function matchingResourceProbes(resource, probes) {
+    if (!Array.isArray(probes)) return [];
+    const urls = new Set([resource?.originalUrl, resource?.finalUrl].filter(Boolean));
+    return probes.filter(probe => probe && [
+        probe.url, probe.canonicalUrl, probe.originalUrl, probe.finalUrl
+    ].some(url => url && urls.has(url)));
+}
+function persistentUnavailableHuggingFaceModel(resource, probes) {
+    if (resource?.type !== 'model' || resource?.availability !== 'temporarily_unreachable') return false;
+    let parsed;
+    try { parsed = new URL(resource.originalUrl); } catch (_) { return false; }
+    if (!['huggingface.co', 'www.huggingface.co'].includes(parsed.hostname.toLowerCase())) return false;
+    const matches = matchingResourceProbes(resource, probes);
+    return matches.length > 0 && matches.every(probe =>
+        probe.ok === false && probe.retryable !== true
+        && STABLE_UNAVAILABLE_HTTP.has(Number(probe.status)));
+}
 
 // Only called after resource identity verification. Do not use the model's old
 // score or rationale as a fallback, including for unknown or conflicting probes.
@@ -31,7 +55,9 @@ function preflightPublication(identity, sourceText, probes, paperId) {
     const disputed = rows.filter(({fact}) => fact.status === 'review' && fact.files.length);
     if (disputed.length) return review('作者归属或发布时点与文件证据不一致', disputed);
     const incomplete = rows.filter(({fact,resource}) => Object.hasOwn(labels, fact.type)
-        && (['unknown','review'].includes(fact.status) || resource.availability === 'temporarily_unreachable'));
+        && (['unknown','review'].includes(fact.status)
+            || (resource.availability === 'temporarily_unreachable'
+                && !persistentUnavailableHuggingFaceModel(resource, probes))));
     if (incomplete.length) return review('缺少同址文件证据或暂时不可达', incomplete);
     return rows;
 }
@@ -66,4 +92,4 @@ function publicationScore(documentType, identity, sourceText, probes, promise, v
         return result('none', '当时仅核实外部链接或暂不支持文件级核验的地址可达，未据此认定代码、权重或数据文件已公开，不排除后续核实。');
     return result('none', '当时尚未核实可用的作者核心文件、演示或明确发布承诺，不排除后续发布。');
 }
-module.exports = { publicationScore, preflightPublication };
+module.exports = { publicationScore, preflightPublication, persistentUnavailableHuggingFaceModel };

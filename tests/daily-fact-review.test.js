@@ -1037,3 +1037,62 @@ test('已登记且落盘的未完成事实反馈义务在下游阶段中断回�
     fs.rmSync(savedFile);
     assert.throws(() => review.validateFeedback(scoringFeedback, sample.plan, sample.paper), /正文绑定已过期/);
 });
+
+test('已消费旧义务在合法新主分析/评分证明取代后可由新官方组合反馈接替，旧证明仍当前或非官方反馈拒绝', async t => {
+    const f = await fixture(t);
+    const engine = require('../scripts/analysis-engine');
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const oldBound = review.validateFeedback(f.feedback, f.plan, f.paper);
+    review.withFactReview(oldBound, () => {});
+    const oldProof = oldBound.proof;
+    deep.captureStaleAnalysisSnapshot(f.paper, f.paper.analysisManifest, 'coreSummaryRepair', oldProof.feedbackSha256);
+    const nextFeedback = {
+        ...f.feedback,
+        coreFeedback: '', rejectedCoreClaims: [], readerFeedback: '', rejectedReaderClaims: [],
+        primaryFeedback: '按原文修正主文事实说明。', rejectedPrimaryClaims: ['错误主文原句']
+    };
+    const nextBound = review.validateFeedback(nextFeedback, f.plan, f.paper);
+    f.paper.analysisManifest.stages.primaryAnalysis.factReview = nextBound.proof;
+    f.paper.analysisFactReviewObligation = oldProof;
+    const previous = pending.read(f.paper, f.plan);
+    assert.equal(pending.supersedesStaleConsumedObligation(f.paper, previous, nextFeedback), true);
+    assert.equal(pending.supersedesStaleConsumedObligation(f.paper, previous, {
+        ...nextFeedback, primaryFeedback: '', rejectedPrimaryClaims: [], readerFeedback: '仅 Reader 修正。', rejectedReaderClaims: []
+    }), false, '纯 Reader 新反馈不能接替旧组合义务');
+    const stillCurrent = structuredClone(f.paper);
+    stillCurrent.analysisManifest.stages.apiReaderArticle.factReview = oldProof;
+    assert.equal(pending.supersedesStaleConsumedObligation(stillCurrent, previous, nextFeedback), false,
+        '旧证明仍在当前阶段时不能覆盖');
+    const unconsumed = structuredClone(f.paper);
+    delete unconsumed.analysisStaleSnapshots;
+    assert.equal(pending.supersedesStaleConsumedObligation(unconsumed, previous, nextFeedback), false,
+        '没有已消费快照的未完成义务不能覆盖');
+    await engine.withPaperAnalysisLock(f.paper, () => pending.register(f.paper, f.plan, nextFeedback));
+    assert.deepEqual(f.paper.analysisFactReviewObligation, nextBound.proof);
+    const history = require('../scripts/lib/daily-fact-dispositions').readHistory(f.plan.runDir, ID);
+    assert.equal(history.at(-1).kind, 'registered');
+    assert.equal(history.at(-1).feedbackSha256, nextBound.proof.feedbackSha256);
+    assert.equal(review.proofFor(review.readFeedback(
+        path.join(daily.factFeedbackDirectory(f.plan), oldProof.feedbackSha256 + '.json'))).feedbackSha256,
+        oldProof.feedbackSha256);
+
+    const fail = await fixture(t);
+    const oldFail = review.validateFeedback(fail.feedback, fail.plan, fail.paper);
+    review.withFactReview(oldFail, () => {});
+    const nextFailFeedback = {
+        ...fail.feedback,
+        coreFeedback: '', rejectedCoreClaims: [], readerFeedback: '', rejectedReaderClaims: [],
+        primaryFeedback: '按原文修正主文事实说明。', rejectedPrimaryClaims: ['错误主文原句']
+    };
+    const nextFailBound = review.validateFeedback(nextFailFeedback, fail.plan, fail.paper);
+    fail.paper.analysisManifest.stages.primaryAnalysis.factReview = nextFailBound.proof;
+    fail.paper.analysisFactReviewObligation = oldFail.proof;
+    await engine.withPaperAnalysisLock(fail.paper, () => {
+        assert.throws(() => pending.register(fail.paper, fail.plan, nextFailFeedback),
+            /不能用新反馈覆盖尚未完成的原事实反馈义务/);
+    });
+    assert.deepEqual(fail.paper.analysisFactReviewObligation, oldFail.proof);
+    const expired = { ...nextFailFeedback, sourceFiles: { ...nextFailFeedback.sourceFiles, 'source.pdf': 'a'.repeat(64) } };
+    await assert.rejects(engine.withPaperAnalysisLock(fail.paper, () => pending.register(fail.paper, fail.plan, expired)),
+        /来源SHA已过期/);
+});

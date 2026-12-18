@@ -79,3 +79,23 @@ test('仍拦截本文自身模型/权重开源与可下载声明', () => {
         assert.notDeepEqual(check(body), [], body);
     }
 });
+
+test('同一模型链接状态为 temporarily_unreachable 时仍拒绝 Reader 声称已开源或可用', () => {
+    const sourceText = 'Model: https://huggingface.co/Lab/Model';
+    const sourceQuote = sourceText;
+    const resource = {
+        type: 'model', origin: 'paper_source',
+        originalUrl: 'https://huggingface.co/Lab/Model',
+        finalUrl: 'https://huggingface.co/Lab/Model',
+        redirects: [], sourceQuote, sourceQuoteSha256: sha(sourceQuote),
+        availability: 'temporarily_unreachable', retryable: true, status: null
+    };
+    const identityBody = {
+        contract: 'api-reader-resource-identity-v1',
+        sourceTextSha256: sha(sourceText),
+        resources: [resource]
+    };
+    const identity = { ...identityBody, identitySha256: stableFingerprint(identityBody) };
+    const draft = { sections: [{ kind: 'problem', heading: '公开状态', body: '本文模型已开源，权重可下载。' }] };
+    assert.notDeepEqual(claims.readerResourceClaimIssues(draft, identity, sourceText), []);
+});
