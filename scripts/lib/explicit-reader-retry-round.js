@@ -747,6 +747,87 @@ function retireExplicitRoundForCandidate(directory, envelope) {
         retiredAt: new Date().toISOString(), retirementReason: 'reanalyze-selected' });
     return true;
 }
+function retireResolvedExplicitRound(directory, resolvedFile, paper) {
+    const repair = require('./reader-repair');
+    const base = path.basename(resolvedFile);
+    const match = /^([a-f0-9]{64})\.[a-f0-9-]{36}\.resolved\.json$/.exec(base);
+    if (!match) throw new Error('Reader 已归档候选文件名不合法');
+    if (typeof paper?.analysis !== 'string' || !paper.analysis.trim()) return false;
+    const stages = paper.analysisManifest?.stages || {};
+    if (stages.primaryAnalysis?.status !== 'complete' || stages.scoringAudit?.status !== 'complete') return false;
+    const scoringFact = stages.scoringAudit.scoringFactReview;
+    const obligation = paper.analysisFactReviewObligation;
+    if (!scoringFact || !/^[a-f0-9]{64}$/.test(scoringFact.feedbackSha256 || '')
+        || (obligation && obligation.feedbackSha256 !== scoringFact.feedbackSha256)) return false;
+    const checked = proofReadScope.readReaderProofJson(resolvedFile, {
+        unsafeMessage: 'Reader 已归档候选不安全'
+    });
+    const envelope = checked.value;
+    if (!repair.isCandidateEnvelope(envelope)
+        || repair.hashDraft(envelope.identity) !== match[1]
+        || repair.hashDraft(envelope.payload) !== envelope.payloadSha256
+        || idOf({ arxivId: envelope.identity?.paperId }) !== idOf(paper)) {
+        throw new Error('Reader 已归档候选身份或内容摘要不一致');
+    }
+    const proof = envelope.payload?.explicitReaderRetryRound;
+    if (!proof) {
+        const root = path.join(directory, 'explicit-retry-rounds');
+        if (fs.existsSync(root)) {
+            for (const name of fs.readdirSync(root).filter(item => /^[a-f0-9-]{36}\.json$/.test(item))) {
+                let receipt;
+                try { receipt = JSON.parse(fs.readFileSync(path.join(root, name), 'utf8')); }
+                catch (_) { continue; }
+                if (['active', 'prepared'].includes(receipt?.status)
+                    && receipt.grant?.identitySha256 === match[1]
+                    && receipt.grant?.paperId === idOf(paper)) {
+                    throw new Error('Reader 已归档候选缺少底层显式新轮证明');
+                }
+            }
+        }
+        return false;
+    }
+    if (!isBaseRound(proof)) throw new Error('Reader 已归档候选缺少底层显式新轮证明');
+    const loc = paths(directory, proof.roundId);
+    if (!matchesRelocatedRepoPath(proof.receiptFile, loc.receipt)) {
+        throw new Error('Reader 已归档候选的新轮证明路径不合法');
+    }
+    const receiptChecked = readMigrationEnvelope(loc.receipt);
+    const receipt = receiptChecked.envelope;
+    if (!isBaseRound(receipt) || receipt.grant?.roundId !== proof.roundId
+        || receipt.status !== 'active') {
+        if (receipt?.status === 'retired') return false;
+        throw new Error('Reader 已归档候选对应的显式轮回执状态或证明不一致');
+    }
+    assertGrant(receipt.grant);
+    if (receipt.grant.identitySha256 !== hashDraft(envelope.identity)
+        || receipt.grant.paperId !== idOf(paper)
+        || (receipt.grant.wholeSha256 !== hash(paper.analysis)
+            && receipt.grant.wholeSha256 !== hash(paper.analysisCheckpoint || ''))) {
+        throw new Error('Reader 已归档候选与当前主文或显式轮身份不一致');
+    }
+    if (fs.existsSync(path.join(directory, `${hashDraft(envelope.identity)}.json`))) {
+        throw new Error('Reader 仍有活跃失败候选，不能退休已归档候选的显式轮');
+    }
+    return retireExplicitRoundForCandidate(directory, envelope);
+}
+function retireResolvedExplicitRounds(directory, paper) {
+    if (!fs.existsSync(directory)) return 0;
+    const id = idOf(paper);
+    let count = 0;
+    for (const name of fs.readdirSync(directory).filter(name =>
+        /^[a-f0-9]{64}\.[a-f0-9-]{36}\.resolved\.json$/.test(name)).sort()) {
+        const file = path.join(directory, name);
+        let envelope;
+        try {
+            envelope = JSON.parse(fs.readFileSync(file, 'utf8'));
+        } catch (_) {
+            continue;
+        }
+        if (idOf({ arxivId: envelope?.identity?.paperId }) !== id) continue;
+        if (retireResolvedExplicitRound(directory, file, paper)) count += 1;
+    }
+    return count;
+}
 function hasPreparedOrScopedRound(directory, identity) {
     if (grantScope.getStore()) return true;
     const root = path.join(directory, 'explicit-retry-rounds');
@@ -769,6 +850,7 @@ function hasPreparedOrScopedRound(directory, identity) {
 
 module.exports = { hasPreparedOrScopedRound, isBaseRound, isLocalGrant, CONTRACT, LOCAL_REPAIR_CONTRACT, PARENT_RECOVERY_CONTRACT: parentRecovery.CONTRACT, withExplicitLocalRepairRound, assertGrant, withExplicitRound, beginExplicitRound,
     withPhysicalBudget, consumePhysicalRequest, validatePersistedRound, restoreExplicitRoundOriginalDraft, retireExplicitRoundForCandidate,
+    retireResolvedExplicitRound, retireResolvedExplicitRounds,
     sameRoundIdentityAfterPublicMigration, exhaustedInitialFullWithoutLocalDraft };
 
 // 向无依赖叶钩子注册实际请求消费回调（动态派发至 module.exports.consumePhysicalRequest，兼容测试桩化）。

@@ -1655,3 +1655,91 @@ test('退休失败候选同步终止其活跃显式轮回执：保留账本、�
     fs.writeFileSync(receiptFile, JSON.stringify(stored), { mode: 0o600 });
     assert.equal(retry.hasPreparedOrScopedRound(directory, f.identity), false);
 });
+
+function activePaperForResolvedRound() {
+    const feedbackSha256 = 'c'.repeat(64);
+    return { ...paper, analysis: paper.analysisCheckpoint || paper.analysis,
+        analysisCheckpoint: undefined,
+        analysisManifest: { stages: {
+            primaryAnalysis: { status: 'complete' },
+            scoringAudit: { status: 'complete', scoringFactReview: { feedbackSha256 } }
+        } },
+        analysisFactReviewObligation: { feedbackSha256 } };
+}
+async function prepareResolvedRound(f) {
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        retry.beginExplicitRound(directory, f.identity, f.payload, paper);
+        repair.retireFailedCandidate(directory, f.identity);
+    }));
+    const names = fs.readdirSync(directory).filter(name => /^[a-f0-9]{64}\.[a-f0-9-]{36}\.resolved\.json$/.test(name));
+    assert.equal(names.length, 1);
+    return path.join(directory, names[0]);
+}
+test('已归档候选匹配活跃显式轮且当前主分析/评分合法时退休遗留轮，保留原证', async t => {
+    const f = setup(t);
+    const resolvedFile = await prepareResolvedRound(f);
+    const resolvedBytes = fs.readFileSync(resolvedFile);
+    const envelope = JSON.parse(resolvedBytes.toString('utf8'));
+    const receiptFile = envelope.payload.explicitReaderRetryRound.receiptFile;
+    const before = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    assert.equal(retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), 1);
+    const after = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    assert.equal(after.status, 'retired');
+    assert.equal(after.retirementReason, 'reanalyze-selected');
+    assert.equal(after.reservedOutputTokens, before.reservedOutputTokens);
+    assert.deepEqual(after.requests, before.requests);
+    assert.equal(sha(fs.readFileSync(after.archivedFile)), f.grant.envelopeSha256);
+    assert.deepEqual(fs.readFileSync(resolvedFile), resolvedBytes);
+    assert.equal(retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), 0);
+    assert.equal(retry.hasPreparedOrScopedRound(directory, f.identity), false);
+});
+test('仍有活跃失败候选时拒绝退休已归档轮', async t => {
+    const f = setup(t);
+    await f.locked(() => retry.withExplicitRound(paper, f.grant, () => {
+        retry.beginExplicitRound(directory, f.identity, f.payload, paper);
+    }));
+    const bare = path.join(directory, `${repair.hashDraft(f.identity)}.json`);
+    assert.ok(fs.existsSync(bare));
+    const copy = path.join(directory, `${repair.hashDraft(f.identity)}.${crypto.randomUUID()}.resolved.json`);
+    fs.copyFileSync(bare, copy);
+    const receiptFile = path.join(directory, 'explicit-retry-rounds', `${f.grant.roundId}.json`);
+    assert.throws(() => retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), /仍有活跃失败候选/);
+    assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).status, 'active');
+});
+test('已归档候选身份、主文或轮回执不匹配时拒绝退休', async t => {
+    {
+        const f = setup(t);
+        const resolvedFile = await prepareResolvedRound(f);
+        const envelope = JSON.parse(fs.readFileSync(resolvedFile, 'utf8'));
+        envelope.identity = { ...envelope.identity, parserImplementationSha256: '9'.repeat(64) };
+        fs.writeFileSync(resolvedFile, JSON.stringify(envelope), { mode: 0o600 });
+        assert.throws(() => retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), /身份或内容摘要不一致/);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'explicit-retry-rounds', `${f.grant.roundId}.json`), 'utf8')).status, 'active');
+    }
+    {
+        const f = setup(t);
+        await prepareResolvedRound(f);
+        const changed = { ...activePaperForResolvedRound(), analysis: '新的另一份主文。' };
+        assert.throws(() => retry.retireResolvedExplicitRounds(directory, changed), /当前主文或显式轮身份不一致/);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'explicit-retry-rounds', `${f.grant.roundId}.json`), 'utf8')).status, 'active');
+    }
+    {
+        const f = setup(t);
+        await prepareResolvedRound(f);
+        const receiptFile = path.join(directory, 'explicit-retry-rounds', `${f.grant.roundId}.json`);
+        const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+        receipt.grant.roundId = crypto.randomUUID();
+        fs.writeFileSync(receiptFile, JSON.stringify(receipt), { mode: 0o600 });
+        assert.throws(() => retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), /状态或证明不一致|证明路径不合法/);
+    }
+});
+test('没有对应活跃显式轮的归档旧候选不被触碰', async t => {
+    setup(t);
+    const name = `${repair.hashDraft(oldEnvelope.identity)}.${crypto.randomUUID()}.resolved.json`;
+    const file = path.join(directory, name);
+    fs.writeFileSync(file, JSON.stringify({
+        ...repair.candidateEnvelopeHeader(), identity: oldEnvelope.identity,
+        payload: oldEnvelope.payload, payloadSha256: repair.hashDraft(oldEnvelope.payload)
+    }), { mode: 0o600 });
+    assert.equal(retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), 0);
+});

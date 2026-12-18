@@ -291,6 +291,15 @@ async function reanalyzeSelected(ids, options = {}) {
     if (retiredReaderCandidates > 0) {
         console.log(`已保留并退休 ${retiredReaderCandidates} 个所选论文的旧 Reader 失败候选`);
     }
+    if (!fullStageOptions) {
+        for (const paper of papers) {
+            const paperId = normalizedId(paper);
+            if (!idSet.has(paperId) || isSuccessfulAnalysisRecord(paper)) continue;
+            const retired = require('./lib/explicit-reader-retry-round').retireResolvedExplicitRounds(
+                dailySourcePlan.readerAttemptsDir, paper);
+            if (retired > 0) console.log(`已退休 ${retired} 个已归档候选对应的遗留显式 Reader 轮：${paperId}`);
+        }
+    }
     const batchDate = inferAnalysisBatchDate(
         papers,
         Array.isArray(data) ? {} : data,

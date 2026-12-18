@@ -126,6 +126,8 @@ npm run batch -- --retry-failed-readers --reader-retry-manifest /absolute/path/r
 
 首次清单用于把已有任务授权落实为一笔有明确输入身份和限额的技术窗口。原候选已经保存 `explicitReaderRetryRound`、相应回执为 `active` 后，继续该轮应直接走普通恢复：
 
+已归档为 `*.resolved.json` 的旧候选若仍对应 `active` 显式轮回执，且归档信封的 identity、payload 摘要与活跃回执的 identity/roundId、当前论文 analysis 的 wholeSha 精确匹配，当前主分析与评分阶段均已完成并保留对应评分事实证明，且同身份没有仍活跃的失败候选时，官方 `batch`／`reanalyze:selected` 恢复预检可按既有 `retireExplicitRoundForCandidate` 语义把该旧回执标记为 retired；原回执、归档候选、请求与费用均保留。证明缺失、身份或主文不符、仍有失败候选或主分析/评分未完成时仍拒绝。
+
 ```bash
 npm run batch -- --refresh-reader-diagnostics
 ```

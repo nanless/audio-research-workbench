@@ -637,6 +637,11 @@ async function main(options = {}) {
                 // Reader恢复可直接刷新正文，不必调用整篇分析回调；新轮范围须覆盖整个恢复入口。
                 const recover = () => {
                     const paperFeedback = feedbacks.get(normalizedId(paper));
+                    const retiredRounds = readerExplicitRound.retireResolvedExplicitRounds(
+                        dailySourcePlan.readerAttemptsDir, paper);
+                    if (retiredRounds > 0) {
+                        console.log(`   [reader-explicit-round] 已退休 ${retiredRounds} 个已归档候选对应的遗留显式轮：${normalizedId(paper)}`);
+                    }
                     if (!grant && !operatorManifestPath && !signedManifestPath
                         && !options.analyzeFn && !options.analyzeBatch
                         && !paperFeedback) {
