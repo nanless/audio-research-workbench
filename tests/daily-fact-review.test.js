@@ -1096,3 +1096,32 @@ test('已消费旧义务在合法新主分析/评分证明取代后可由新官�
     await assert.rejects(engine.withPaperAnalysisLock(fail.paper, () => pending.register(fail.paper, fail.plan, expired)),
         /来源SHA已过期/);
 });
+
+test('恢复已保存的新反馈时也会接替已消费旧义务，避免完成稿保存因旧 obligation 失败', async t => {
+    const f = await fixture(t);
+    const engine = require('../scripts/analysis-engine');
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const savedFacts = require('../scripts/lib/saved-fact-feedback');
+    const oldBound = review.validateFeedback(f.feedback, f.plan, f.paper);
+    review.withFactReview(oldBound, () => {});
+    deep.captureStaleAnalysisSnapshot(f.paper, f.paper.analysisManifest, 'coreSummaryRepair', oldBound.proof.feedbackSha256);
+    const nextFeedback = {
+        ...f.feedback,
+        coreFeedback: '', rejectedCoreClaims: [], readerFeedback: '', rejectedReaderClaims: [],
+        primaryFeedback: '按原文修正主文事实说明。', rejectedPrimaryClaims: ['错误主文原句']
+    };
+    const nextBound = review.validateFeedback(nextFeedback, f.plan, f.paper);
+    review.withFactReview(nextBound, () => {});
+    f.paper.analysisManifest.stages.primaryAnalysis.factReview = nextBound.proof;
+    f.paper.analysisFactReviewObligation = oldBound.proof;
+    assert.equal(pending.supersedesStaleConsumedObligation(
+        f.paper, pending.read(f.paper, f.plan), nextFeedback), true);
+    let called = 0;
+    await engine.withPaperAnalysisLock(f.paper, () => savedFacts.analyzeWithRecoveredFeedback(
+        f.paper, f.plan, async () => { called++; return 'resumed'; }, nextFeedback));
+    assert.equal(called, 1);
+    assert.deepEqual(f.paper.analysisFactReviewObligation, nextBound.proof);
+    const history = require('../scripts/lib/daily-fact-dispositions').readHistory(f.plan.runDir, ID);
+    assert.equal(history.at(-1).kind, 'registered');
+    assert.equal(history.at(-1).feedbackSha256, nextBound.proof.feedbackSha256);
+});

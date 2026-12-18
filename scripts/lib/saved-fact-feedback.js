@@ -164,7 +164,16 @@ function withRecoveredFeedback(paper, plan, callback, explicitFeedback = null) {
     }
     const bound = facts.validateFeedback(original.feedback, plan, original.paper);
     const run = () => {
-        if (explicitFeedback) require('./pending-fact-feedback').register(paper, plan, explicitFeedback);
+        const pending = require('./pending-fact-feedback');
+        const pendingAlignment = () => {
+            if (explicitFeedback) return pending.register(paper, plan, explicitFeedback);
+            if (!Object.hasOwn(paper, pending.FIELD)) return;
+            const previous = pending.read(paper, plan);
+            if (daily.stableHash(previous.proof) !== daily.stableHash(bound.proof)
+                && pending.supersedesStaleConsumedObligation(paper, previous, original.feedback))
+                pending.register(paper, plan, original.feedback);
+        };
+        pendingAlignment();
         return callback();
     };
     // 没有主文父包的单节修复仍须恢复其原核心作用域；通用反馈作用域会允许主文模型。
