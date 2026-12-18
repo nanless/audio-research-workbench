@@ -806,6 +806,9 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
         bbox = target.get('figureRegionBBox')
         if _is_avant_cross_number_target(target):
             region = None  # Whole page by contract. No separate crop rectangle is authorized.
+        elif (EXPLICIT_FULL_PAGE_FORCED_TARGETS.get((paper_id, figure['ordinal'])) == page_number
+              and bbox is None):
+            region = None  # Controlled full page; no figure-region crop is requested.
         elif paper_id in {'2612.05429', '2612.05554'} and bbox is not None:
             region = {'bbox': [float(v) for v in bbox]}
         else:

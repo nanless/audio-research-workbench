@@ -1796,8 +1796,7 @@ def _review_source_figure_semantics_note(paper, *, include_page_view_targets=Tru
             continue
         # 认证 PDF 裁切图走独立的整页证明；普通原图仍走裁切原图恢复。
         derived = (_reader_pdf_crop_page_asset(paper, figure, page_view)
-                   if (figure.get('pdfCropContract')
-                       and not page_view['target'].get('explicitPdfPage')) else
+                   if figure.get('pdfCropContract') else
                    _reader_cropped_figure_pdf_page_asset(paper, figure, page_view))
         note = _publication_page_note(derived[1])
         paper_id = normalize_publish_arxiv_id(paper.get('arxivId') or '')
@@ -9027,9 +9026,8 @@ def _api_reader_payload_uncached(paper):
                     raise PublishDataValidationError('同一张原图不能同时登记坏 PNG 恢复与裁切整页出版。')
                 explicit_page_view = (page_view is not None
                                       and page_view['target'].get('explicitPdfPage'))
-                pdf_crop_page_view = (page_view
-                                      if pdf_crop and not explicit_page_view else None)
-                if page_view is not None and (not pdf_crop or explicit_page_view):
+                pdf_crop_page_view = page_view if pdf_crop else None
+                if page_view is not None and not pdf_crop:
                     raw_asset, derived_proof = _reader_cropped_figure_pdf_page_asset(paper, item, page_view)
                     actual_sha = hashlib.sha256(raw_asset).hexdigest()
                     filename = f"figure-{item['ordinal']}-{actual_sha[:16]}.png"
@@ -14165,8 +14163,8 @@ def _derived_figure_asset_bindings(papers, *, reader_payloads=None):
             PDF_CROP_PAGE_CONTRACT as _PDF_CROP_PAGE_CONTRACT,
         )
         for target in page_view['value']['targets']:
-            expected = (_PDF_CROP_PAGE_CONTRACT if 'pdfCropContract' in target
-                        else _EXPLICIT_PAGE_CONTRACT if target.get('explicitPdfPage')
+            expected = (_EXPLICIT_PAGE_CONTRACT if target.get('explicitPdfPage')
+                        else _PDF_CROP_PAGE_CONTRACT if 'pdfCropContract' in target
                         else _PAGE_VIEW_CONTRACT)
             matches = [item for item in result if item.get('contract') == expected
                        and item.get('paperId') == target['paperId']

@@ -1222,7 +1222,8 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         sealed_label = re.sub(r'\s+', ' ', originals[0].get('label') or '').strip()
         reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
         override = target.get('pdfCropOverride') is True
-        expected_kind = 'pdf_crop' if override else 'external_url'
+        expected_kind = ('pdf_crop' if override or _pdf_crop_page_view_target_identity(target)
+                         else 'external_url')
         inline_svg = (isinstance(images, list) and len(images) == 1
                       and isinstance(images[0], dict)
                       and images[0].get('kind') == 'inline_svg')
@@ -1347,7 +1348,7 @@ def _reader_pdf_crop_page_asset(paper, figure, page_view, *, hooks: Mapping | No
     """把已认证 PDF 裁切图出版为同页完整原页；原裁切资产与像素证明保留不改。"""
     with _hooks_scope(hooks):
         from pdf_figure_table_extract import pdf_crop_source_descriptor
-        from reader_cropped_figure_page_asset import derive_pdf_crop_page_asset
+        from reader_cropped_figure_page_asset import derive_explicit_page_asset, derive_pdf_crop_page_asset
         target = page_view['target']
         proof = paper['freshRewriteProvenance']
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
@@ -1397,12 +1398,16 @@ def _reader_pdf_crop_page_asset(paper, figure, page_view, *, hooks: Mapping | No
         if hashlib.sha256(crop_pixels).hexdigest() != figure.get('assetSha256'):
             raise _H.PublishDataValidationError('PDF 裁切图重新裁切的像素与 Reader 实际输入不一致。')
         try:
+            manifest = {'file': page_view['file'], 'sha256': page_view['sha256']}
+            if target.get('explicitPdfPage'):
+                return derive_explicit_page_asset(
+                    paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                    target=target, old_pixels=crop_pixels, pdf_bytes=sources['source.pdf'],
+                    source_files=files, page_view_manifest=manifest)
             return derive_pdf_crop_page_asset(
                 paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
                 target=target, old_pixels=crop_pixels, pdf_bytes=sources['source.pdf'],
-                source_files=files,
-                page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']},
-                crop_resource=resource)
+                source_files=files, page_view_manifest=manifest, crop_resource=resource)
         except (ValueError, RuntimeError) as exc:
             raise _H.PublishDataValidationError(
                 f'PDF 裁切图无法派生同页完整原页（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
