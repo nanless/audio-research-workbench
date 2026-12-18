@@ -2234,4 +2234,31 @@ test('固定核心恢复谱系允许独立coreOnly证明仅存于核心摘要阶
         assert.equal(require('../scripts/lib/completed-bound-fact-feedback')
             .hasCompletedBoundFactFeedbackStages(altered, childFeedback, sample.plan), false, label);
     }
+
+    // 历史父包原 coreAnalysis 不在活动快照中：只允许由已保存 primary stage proof、
+    // 原文件和完整包形/来源验证恢复父上下文；缺文件或伪造仍拒。
+    const staleParentFeedback = { ...parentFeedback, coreAnalysisSha256: '1'.repeat(64) };
+    const staleParentProof = facts.proofFor(staleParentFeedback);
+    const staleFile = path.join(daily.factFeedbackDirectory(sample.plan), staleParentProof.feedbackSha256 + '.json');
+    fs.writeFileSync(staleFile, JSON.stringify(staleParentFeedback), { mode: 0o600 });
+    const stalePaper = structuredClone(paper);
+    stalePaper.analysisManifest.stages.primaryAnalysis.factReview = staleParentProof;
+    stalePaper.analysisManifest.stages.scoringAudit.factReview = staleParentProof;
+    assert.equal(saved.readSavedFeedback(stalePaper, sample.plan)?.feedback.coreAnalysisSha256, '1'.repeat(64));
+    assert.equal(pending.completed(stalePaper, sample.plan), true);
+
+    const absentFeedback = { ...parentFeedback, coreAnalysisSha256: '2'.repeat(64) };
+    const absentPaper = structuredClone(stalePaper);
+    const absentProof = facts.proofFor(absentFeedback);
+    absentPaper.analysisManifest.stages.primaryAnalysis.factReview = absentProof;
+    absentPaper.analysisManifest.stages.scoringAudit.factReview = absentProof;
+    assert.equal(saved.readSavedFeedback(absentPaper, sample.plan), null);
+    assert.equal(pending.completed(absentPaper, sample.plan), false);
+
+    const forgedParent = structuredClone(stalePaper);
+    const forgedProof = { ...staleParentProof, feedbackSha256: 'f'.repeat(64) };
+    forgedParent.analysisManifest.stages.primaryAnalysis.factReview = forgedProof;
+    forgedParent.analysisManifest.stages.scoringAudit.factReview = forgedProof;
+    assert.equal(saved.readSavedFeedback(forgedParent, sample.plan), null);
+    assert.equal(pending.completed(forgedParent, sample.plan), false);
 });

@@ -127,7 +127,7 @@ function readSavedStageReaderFeedback(paper, plan, proofs) {
     if (!fs.existsSync(filenames[0])) return null;
     const parent = facts.readFeedback(filenames[0]), reader = readReaderPacket(filenames[1], readerProof);
     if (!reader) return null;
-    const parentBound = facts.validateFeedback(parent, plan, paper);
+    const parentBound = facts.validateHistoricalSavedParentFeedback(parent, plan, paper, parentProof);
     const readerBound = facts.validateFeedback(reader, plan, paper);
     if (daily.stableHash(parentBound.proof) !== daily.stableHash(parentProof)
         || daily.stableHash(readerBound.proof) !== daily.stableHash(readerProof) || !readerOnlyFeedback(reader)) return null;

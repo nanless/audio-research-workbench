@@ -351,7 +351,8 @@ function withReadOnlyReaderCompletion(readerBound, paper, callback) {
     if (recovered?.readerFeedback) {
         if (daily.stableHash(proofFor(recovered.readerFeedback)) !== daily.stableHash(readerBound.proof))
             fail('Reader完成核验的原子包不一致');
-        parent = validateFeedback(recovered.feedback, context.plan, recovered.paper);
+        parent = validateHistoricalSavedParentFeedback(recovered.feedback, context.plan,
+            recovered.paper, proofFor(recovered.feedback));
     } else if (recovered && daily.stableHash(proofFor(recovered.feedback)) !== daily.stableHash(readerBound.proof)) {
         fail('Reader完成核验缺少对应父子反馈');
     } else if (Object.entries(paper.analysisManifest?.stages || {}).some(([name, value]) =>
