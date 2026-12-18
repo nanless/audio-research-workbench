@@ -1133,3 +1133,132 @@ test('恢复已保存的新反馈时也会接替已消费旧义务，避免完�
     assert.equal(history.at(-1).kind, 'registered');
     assert.equal(history.at(-1).feedbackSha256, nextBound.proof.feedbackSha256);
 });
+
+test('旧快照恢复只接受唯一已核验核心快照并保留全部旧证据（正反）', async t => {
+    const f = await fixture(t);
+    const saved = require('../scripts/lib/stale-analysis-snapshot-restore');
+    const parent = structuredClone(f.feedback);
+    const core = {
+        ...structuredClone(f.feedback),
+        coreFeedback: '只修正核心摘要中的错误断言。',
+        rejectedCoreClaims: ['旧核心摘要断言'],
+        readerFeedback: '',
+        rejectedReaderClaims: [],
+        sourceQuotes: [quote],
+    };
+    const parentProof = review.proofFor(parent);
+    const coreProof = review.proofFor(core);
+    const feedbackDir = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true });
+    for (const [proof, value] of [[parentProof, parent], [coreProof, core]]) {
+        fs.writeFileSync(path.join(feedbackDir, proof.feedbackSha256 + '.json'), JSON.stringify(value), { mode: 0o600 });
+    }
+    const stages = {
+        imageDiscovery: { status: 'complete' },
+        imageDownload: { status: 'pending' },
+        demoLinkScan: { status: 'complete' },
+        primaryAnalysis: { status: 'complete', factReview: parentProof },
+        openSourceScan: { status: 'complete', factReview: parentProof },
+        revision: { status: 'complete', factReview: parentProof },
+        tableRepair: { status: 'not_needed', factReview: parentProof },
+        methodRepair: { status: 'not_needed', factReview: parentProof },
+        structureRepair: { status: 'not_needed', factReview: parentProof },
+        tagSelection: { status: 'not_needed' },
+        coreSummaryRepair: { status: 'complete', factReview: coreProof },
+        scoringAudit: { status: 'complete', factReview: parentProof },
+        apiReaderArticle: { status: 'complete', factReview: parentProof },
+    };
+    const payload = {
+        analysisCheckpoint: original,
+        analysisStageCheckpoints: { primaryAnalysis: original, coreSummaryRepair: original, scoringAudit: original },
+        stages,
+        contracts: {},
+    };
+    const snapshot = {
+        contract: 'stale-analysis-snapshot-v1',
+        invalidatedStage: 'coreSummaryRepair',
+        replacementFingerprint: coreProof.feedbackSha256,
+        payloadSha256: daily.stableHash(payload),
+        payload,
+        capturedAt: '2026-12-19T01:59:31.851+08:00',
+    };
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages.primaryAnalysis.factReview = parentProof;
+    paper.analysisManifest.stages.coreSummaryRepair = { status: 'complete', factReview: coreProof };
+    paper.analysisStaleSnapshots = [structuredClone(snapshot)];
+    paper.analysisCheckpoint = original;
+    paper.analysis = baseline;
+    paper.analysisFactReviewObligation = { ...review.proofFor(parent), paperId: '2610.90032' };
+    const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-19T02:00:00.000+08:00' });
+    assert.equal(restored.analysis, original);
+    assert.equal(restored.analysisCheckpoint, original);
+    assert.deepEqual(restored.analysisManifest.stages, stages);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, coreProof.feedbackSha256);
+    assert.deepEqual(restored.analysisStaleSnapshots, paper.analysisStaleSnapshots);
+    assert.equal(restored.staleSnapshotRecoveryHistory.length, 1);
+    assert.notEqual(restored.analysisFactReviewObligation.paperId, '2610.90032');
+    assert.equal(paper.analysis, baseline, '原对象保持不变');
+    const badSha = 'f'.repeat(64);
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(paper, f.plan, badSha), /唯一.*旧快照/);
+    const tampered = structuredClone(paper);
+    tampered.analysisStaleSnapshots[0].payloadSha256 = badSha;
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(tampered, f.plan, badSha), /结构校验|指纹/);
+    const forged = structuredClone(paper);
+    forged.analysisManifest.stages.primaryAnalysis.factReview = { ...parentProof, paperId: '2610.90032' };
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(forged, f.plan, snapshot.payloadSha256), /当前已保存父证明/);
+    const badCoreClaim = structuredClone(paper);
+    const badPayload = structuredClone(payload);
+    badPayload.analysisCheckpoint = original.replace('## 核心摘要\n', '## 核心摘要\n旧核心摘要断言');
+    const badSnapshot = {
+        ...snapshot,
+        payloadSha256: daily.stableHash(badPayload),
+        payload: badPayload,
+    };
+    badCoreClaim.analysisStaleSnapshots = [badSnapshot];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(badCoreClaim, f.plan, badSnapshot.payloadSha256), /已拒原句/);
+});
+
+test('历史父反馈仅在精确已保存证明且快照绑定过期时放行，其余伪造仍拒', async t => {
+    const f = await fixture(t);
+    const operatorFacts = require('../scripts/lib/operator-fact-feedback');
+    const parent = {
+        ...structuredClone(f.feedback),
+        coreFeedback: '',
+        rejectedCoreClaims: [],
+    };
+    const parentProof = review.proofFor(parent);
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages.primaryAnalysis.factReview = parentProof;
+    paper.analysisCheckpoint = baseline;
+    paper.analysis = baseline;
+    const directory = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(directory, { recursive: true });
+    const storedFile = path.join(directory, parentProof.feedbackSha256 + '.json');
+    fs.writeFileSync(storedFile, JSON.stringify(parent), { mode: 0o600 });
+    const core = {
+        ...structuredClone(f.feedback),
+        coreFeedback: '只修正核心摘要中的错误断言。',
+        rejectedCoreClaims: ['旧核心摘要断言'],
+        readerFeedback: '',
+        rejectedReaderClaims: [],
+        coreAnalysisSha256: review.sha(baseline),
+        coreSummarySha256: review.sha(deep.extractSectionByTitle(baseline, '核心摘要')),
+    };
+    assert.throws(() => review.validateFeedback(parent, f.plan, paper), /绑定已过期/);
+    const scopes = operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, parent, core);
+    assert.equal(scopes.parentBound.proof.feedbackSha256, parentProof.feedbackSha256);
+    assert.equal(scopes.coreBound.proof.feedbackSha256, review.proofFor(core).feedbackSha256);
+    const noFile = structuredClone(paper);
+    fs.rmSync(storedFile);
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(noFile, f.plan, parent, core), /历史父反馈文件缺失/);
+    fs.writeFileSync(storedFile, JSON.stringify({ ...parent, readerFeedback: '被改动' }), { mode: 0o600 });
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(noFile, f.plan, parent, core), /历史父反馈文件内容不同/);
+    fs.writeFileSync(storedFile, JSON.stringify(parent), { mode: 0o600 });
+    const forgedProof = structuredClone(paper);
+    forgedProof.analysisManifest.stages.primaryAnalysis.factReview = { ...parentProof, feedbackSha256: '0'.repeat(64) };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(forgedProof, f.plan, parent, core), /父反馈证明与已保存事实审查证明不一致/);
+    const badQuote = { ...structuredClone(parent), sourceQuotes: ['原文没有这句'] };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, badQuote, core), /父反馈证明与已保存事实审查证明不一致|绑定检查未通过/);
+    const illegalPrimary = { ...structuredClone(core), primaryFeedback: '夹带主文改动', rejectedPrimaryClaims: ['旧主文句'] };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, parent, illegalPrimary), /严格核心专用/);
+});

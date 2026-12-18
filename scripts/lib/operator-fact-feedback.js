@@ -15,15 +15,18 @@ function validateOperatorParentCoreFeedback(paper, plan, parentFeedback, coreFee
         && !String(parentFeedback.readerFeedback || '').trim()) {
         throw new Error('operator 父反馈缺少主分析或 Reader 上下文');
     }
-    const parentBound = facts.validateFeedback(parentFeedback, plan, paper);
+    facts.validateShape(parentFeedback);
+    const parentProof = facts.proofFor(parentFeedback);
     const savedPrimary = paper.analysisManifest?.stages?.primaryAnalysis?.factReview;
     const savedReader = paper.analysisManifest?.stages?.apiReaderArticle?.factReview;
     const saved = savedPrimary || savedReader;
     if (!saved) throw new Error('operator 父反馈缺少已保存的主分析或 Reader 证明');
     const verified = facts.validateProof(saved);
-    if (daily.stableHash(verified) !== daily.stableHash(parentBound.proof)) {
+    if (daily.stableHash(verified) !== daily.stableHash(parentProof)) {
         throw new Error('operator 父反馈证明与已保存事实审查证明不一致');
     }
+    const parentBound = facts.validateHistoricalSavedParentFeedback(
+        parentFeedback, plan, paper, verified);
     const coreBound = facts.validateFeedback(coreFeedback, plan, paper);
     if (daily.stableHash(coreBound.proof) === daily.stableHash(parentBound.proof)) {
         throw new Error('operator 新核心反馈不能与父反馈相同');

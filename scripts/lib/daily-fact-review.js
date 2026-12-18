@@ -138,6 +138,37 @@ function validateFeedback(feedback, plan, paper) {
     validatedContexts.set(bound, { plan, paper, bytes: originalBytes.get(feedback) });
     return bound;
 }
+function validateHistoricalSavedParentFeedback(feedback, plan, paper, expectedProof) {
+    const expected = proofFor(feedback);
+    const saved = validateProof(expectedProof);
+    if (daily.stableHash(saved) !== daily.stableHash(expected)) fail('历史父反馈与已保存证明不同');
+    try {
+        return validateFeedback(feedback, plan, paper);
+    } catch (error) {
+        if (!(error?.code === 'DAILY_FACT_REVIEW_INTEGRITY'
+            && error.message === '事实反馈绑定检查未通过：当前核心摘要正文绑定已过期，不能套用旧反馈')) throw error;
+    }
+    const stageProofs = ['primaryAnalysis', 'coreSummaryRepair', 'apiReaderArticle', 'tagSelection']
+        .map(stage => paper.analysisManifest?.stages?.[stage]?.factReview).filter(Boolean);
+    if (!stageProofs.some(proof => daily.stableHash(validateProof(proof)) === daily.stableHash(expected))) {
+        fail('历史父反馈没有已保存阶段证明');
+    }
+    const file = require('node:path').join(daily.factFeedbackDirectory(plan), expected.feedbackSha256 + '.json');
+    if (!fs.existsSync(file)) fail('历史父反馈文件缺失');
+    const stored = readFeedback(file);
+    if (daily.stableHash(stored) !== expected.feedbackSha256) fail('历史父反馈文件内容不同');
+    // Shape, identity, sealed four-source files and quoted evidence have all
+    // passed above; only the old analysis snapshot binding was evicted. The
+    // caller has already matched this exact feedback proof to a saved stage.
+    const freeze = value => {
+        if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+        return value;
+    };
+    const bound = freeze({ feedback: structuredClone(feedback), proof: expected });
+    accepted.add(bound);
+    validatedContexts.set(bound, { plan, paper, bytes: originalBytes.get(feedback) });
+    return bound;
+}
 function withReadOnlySavedFactReview(bound, callback) {
     if (!accepted.has(bound)) fail('原反馈未核验');
     const context = validatedContexts.get(bound);
@@ -549,4 +580,4 @@ function validateRepairedClaims(stage, text, paperId) {
     if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => checkedText.includes(claim))) fail('模型输出仍包含已证实错误的原句');
 }
 module.exports = { CONTRACT, READER_SCOPE_MODEL_REJECTED, READER_PRIMARY_REQUIRED, sha, readFeedback, validateShape, validateFeedback, validateProof, proofFor,
-    withReadOnlySavedFactReview, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };
+    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };

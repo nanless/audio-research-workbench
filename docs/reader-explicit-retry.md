@@ -286,7 +286,9 @@ OpenAI Responses 的普通既有节点修复可使用 `reader-target-ordinal-pat
 npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.json --refresh-reader-diagnostics
 ```
 
-人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。
+人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。若旧父反馈的原始分析快照已被后续失败挤出保留链，但形状、四份来源与逐字引文均通过校验，且 `feedbackSha256` 精确等于已保存 `primaryAnalysis.factReview`（无主分析证明时可退到 Reader 证明）且 fact-feedback 目录内文件与证明一致，可在该人工入口作为历史父反馈使用；新核心反馈仍须通过严格校验与核心作用域。
+
+已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。
 
 清单必须覆盖当前完整失败集合，不能拆分清单、隐藏失败项或包含已成功论文。名额按原封存入选集篇数 `N` 计算为 `min(15, max(10, floor(N / 10)))`：`N<110` 时固定 10 篇，`N≥110` 才随批次增大，绝不超过 15 篇。用户明确授权的批次可用 `PD_DAILY_CORRECTION_LIMIT`（1–15）把名额抬高，该变量只允许抬高、不能降低默认值，超出范围直接报错。
 
