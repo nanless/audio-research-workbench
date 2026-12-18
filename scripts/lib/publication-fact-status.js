@@ -58,8 +58,13 @@ function factStatus(runDir, paper, date) {
             ['scoringAudit', primary, 'factReview'], ['scoringAudit', active('scoringFeedback'), 'scoringFactReview']
         ].filter(([, enabled]) => enabled);
         if (!required.length || !required.every(([stage, , field = 'factReview']) => {
-            const proof = stages[stage]?.[field];
-            return stages[stage]?.status === 'complete' && proof?.feedbackSha256 === last.feedbackSha256
+            const stageRecord = stages[stage];
+            const proof = stageRecord?.[field];
+            // 核心摘要已满足约束时阶段按 not_needed 记录同反馈证明，
+            // 与写入端 completed-bound-fact-feedback 的完成语义一致。
+            const completed = stageRecord?.status === 'complete'
+                || (stage === 'coreSummaryRepair' && stageRecord?.status === 'not_needed');
+            return completed && proof?.feedbackSha256 === last.feedbackSha256
                 && proof.paperId === paperId && proof.runId === runId && isDeepStrictEqual(proof.sourceFiles, last.sourceFiles);
         })) return block('缺少同稿阶段反馈证明');
         return { ...report, status: 'verified' };
