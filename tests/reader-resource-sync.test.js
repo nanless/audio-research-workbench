@@ -5,7 +5,7 @@ const deep=require('../scripts/deep-analyzer.js');
 const engine=require('../scripts/analysis-engine.js');
 const {parseAnalysis}=require('../scripts/utils.js');
 const {stableHash:hash,sha256:sha}=require('../scripts/lib/fresh-rewrite-run.js');
-const {synchronizeReaderResourceAvailability:sync,alignRestoredOpenSourceResourceBinding:align}=require('../scripts/lib/reader-resource-sync.js');
+const {synchronizeReaderResourceAvailability:sync,alignRestoredOpenSourceResourceBinding:align,rebindReaderResourcesFromVerifiedBundle:rebind}=require('../scripts/lib/reader-resource-sync.js');
 const binding=require('../scripts/lib/reader-resource-binding.js');
 
 test('preserve validates the actual signed Reader after neutral resource projection, without validating a changed-main hypothetical Reader',()=>{
@@ -515,4 +515,9 @@ test('恢复态openSourceScan派生资源绑定可按已验证资源对齐，缺
         assert.equal(align(f.paper), false, label);
         assert.deepEqual(f.paper, before, `${label} 不得改写输入`);
     }
+});
+
+
+test('Reader资源身份重绑须持真实论文锁并只接受64位身份SHA',()=>{
+    assert.throws(()=>rebind({}, {text:''}, 'a'.repeat(64)), /须持真实论文锁/);
 });

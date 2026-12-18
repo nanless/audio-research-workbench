@@ -1176,3 +1176,20 @@ describe('日更人工作业记录与保留序号补丁候选的刷新前置守�
         assert.match(results[0].apiReaderArticle, /受控事实局部修订已完成核对/);
     });
 });
+
+
+describe('refresh-api-reader 零请求 Reader 资源身份重绑入口', () => {
+    it('只接受64位资源身份SHA，拒绝混用其它刷新模式、反馈或注入操作', async () => {
+        await assert.rejects(refreshApiReader('2612.27098', { rebindReaderResourcesIdentitySha256: 'bad' }),
+            /64 位小写 SHA256/);
+        await assert.rejects(refreshApiReader('2612.27098', {
+            rebindReaderResourcesIdentitySha256: 'a'.repeat(64), operations: { article: async () => ({}) }
+        }), /不能混用/);
+        await assert.rejects(refreshApiReader('2612.27098', {
+            rebindReaderResourcesIdentitySha256: 'a'.repeat(64), reviewFeedback: 'x'
+        }), /不能混用/);
+        await assert.rejects(refreshApiReader('2612.27098', {
+            rebindReaderResourcesIdentitySha256: 'a'.repeat(64), readerFactLocalRevision: true
+        }), /不能混用/);
+    });
+});

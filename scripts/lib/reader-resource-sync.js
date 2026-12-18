@@ -85,6 +85,80 @@ function alignRestoredOpenSourceResourceBinding(paper) {
     return true;
 }
 
+function rebindReaderResourcesFromVerifiedBundle(paper, sourceDetails, resourceIdentitySha256) {
+    const engine = require('../analysis-engine.js'), deep = require('../deep-analyzer.js');
+    const format = require('./reader-identity-format');
+    const quoteBinding = require('./reader-resource-binding');
+    const fail = message => { throw new Error(`Reader 资源身份重绑未通过：${message}`); };
+    if (!engine.paperAnalysisLockHeld(paper)) fail('须持真实论文锁');
+    if (!/^[a-f0-9]{64}$/.test(String(resourceIdentitySha256 || ''))) fail('资源身份 SHA 不合法');
+    const sourceText = String(sourceDetails?.text || '');
+    if (!sourceText || sha(sourceText) !== paper.sourceSha256
+        || sha(sourceText) !== paper.analysisManifest?.sourceAcquisition?.sourceSha256
+        || !engine.hasValidIntegratedApiReaderRecords(paper)
+        || Object.hasOwn(paper, 'analysisFactReviewObligation')
+        || paper.latestAnalysisAttemptError) fail('当前稿或封存来源不是完整成功记录');
+    const matches = (paper.apiReaderFailedBundleHistory || []).filter(packet => {
+        const resources = packet?.fields?.apiReaderResources;
+        return resources?.identitySha256 === resourceIdentitySha256
+            && packet.sourceSha256 === paper.sourceSha256
+            && resources.sourceTextSha256 === paper.sourceSha256;
+    });
+    const unique = new Map(matches.map(packet => [stableHash(packet.fields.apiReaderResources), packet]));
+    if (unique.size !== 1) fail('已保存失败资源束不唯一或不存在');
+    const resources = [...unique.values()][0].fields.apiReaderResources;
+    if (!format.hasIdentity(resources, 'resources')
+        || resources.identitySha256 !== stableHash(identityBody(resources))
+        || !Array.isArray(resources.resources) || !resources.resources.length) fail('资源身份头或摘要不合法');
+    deep.replayVerifiedReaderResourceIdentity(resources, sourceText);
+    for (const item of resources.resources) {
+        if (!quoteBinding.resourceClassificationIsCurrent(item, sourceText)
+            || (item.origin === 'paper_source' && !sourceText.includes(item.sourceQuote))) fail('资源分类或逐字引文不合法');
+        if (item.origin === 'validated_demo') {
+            const links = paper.analysisManifest?.stages?.demoLinkScan?.discoveredLinks;
+            if (!Array.isArray(links) || !links.includes(item.originalUrl)) fail('Demo 链接未在原扫描记录中');
+        }
+    }
+    const stage = paper.analysisManifest?.stages?.openSourceScan;
+    if (stage?.status !== 'complete' || !format.openSourceBinding(stage, resources)) fail('资源与既有 openSourceScan 契约不同');
+    const currentResources = paper.apiReaderResources;
+    if (stage.resourceEvidenceSha256 !== currentResources?.identitySha256) fail('当前上游资源绑定已不一致');
+    if (deep.applyApiReaderResourceAvailability(paper.analysis, resources) !== paper.analysis) fail('资源摘要与固定核心正文不一致');
+    deep.enforceReaderResourceClaims(deep.readerResourceClaimDraftFromArticle(paper.apiReaderPlan, paper.apiReaderArticle),
+        resources, sourceText);
+    const updated = structuredClone(paper);
+    const reader = updated.analysisManifest.stages.apiReaderArticle;
+    Object.assign(updated.analysisManifest.stages.openSourceScan, format.assignOpenSourceBinding({ ...stage }, resources));
+    updated.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = resources.identitySha256;
+    updated.apiReaderResources = structuredClone(resources);
+    reader.resourceIdentitySha256 = resources.identitySha256;
+    reader.resourceCount = resources.resources.length;
+    if (Object.hasOwn(reader, 'readerIdentityProtocols'))
+        Object.assign(reader, format.stageFields(updated.apiReaderAuthors, resources));
+    if (!engine.hasValidIntegratedApiReaderRecords(updated) || !engine.isSuccessfulAnalysisRecord(updated)) {
+        fail('重绑后的完整集成记录或成功资格未通过');
+    }
+    const left = structuredClone(paper), right = structuredClone(updated);
+    left.apiReaderResources = right.apiReaderResources = null;
+    left.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = null;
+    right.analysisManifest.stages.openSourceScan.resourceEvidenceSha256 = null;
+    left.analysisManifest.stages.apiReaderArticle.resourceIdentitySha256 = null;
+    right.analysisManifest.stages.apiReaderArticle.resourceIdentitySha256 = null;
+    left.analysisManifest.stages.apiReaderArticle.resourceCount = null;
+    right.analysisManifest.stages.apiReaderArticle.resourceCount = null;
+    const rightProtocols = right.analysisManifest.stages.apiReaderArticle.readerIdentityProtocols;
+    left.analysisManifest.stages.apiReaderArticle.readerIdentityProtocols = null;
+    right.analysisManifest.stages.apiReaderArticle.readerIdentityProtocols = null;
+    if (stableHash(left) !== stableHash(right)) fail('重绑改变了允许派生绑定以外的字段');
+    if (updated.apiReaderResources.identitySha256 !== resourceIdentitySha256
+        || stableHash(updated.apiReaderResources) === stableHash(paper.apiReaderResources)) fail('资源身份未按指定核验束更新');
+    if (Object.hasOwn(paper.analysisManifest.stages.apiReaderArticle, 'readerIdentityProtocols')
+        && stableHash(rightProtocols) !== stableHash(format.stageFields(paper.apiReaderAuthors, resources).readerIdentityProtocols)) {
+        fail('Reader 身份协议派生字段不受支持');
+    }
+    return updated;
+}
+
 // 根据已保存并通过核验的资源记录更新正文中的可达状态，不联网、不调用模型，也不改变评分。
 // 本函数只修改传入的论文对象，锁和文件保存由调用方负责。资源状态若影响评分依据，
 // 必须重新审查评分，不能只改绑定记录来继续发布。
@@ -211,4 +285,4 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
     return paper;
 }
 
-module.exports = { CONTRACT, normalizeRestoredDerivedParsed, alignRestoredOpenSourceResourceBinding, synchronizeReaderResourceAvailability };
+module.exports = { CONTRACT, normalizeRestoredDerivedParsed, alignRestoredOpenSourceResourceBinding, rebindReaderResourcesFromVerifiedBundle, synchronizeReaderResourceAvailability };
