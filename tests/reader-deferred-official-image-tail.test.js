@@ -162,3 +162,38 @@ test('不能借同正文替换来源图片元数据或四源身份', async t => 
         }
     });
 });
+
+test('封存来源图元为空时按原pending的前供图候选同源收尾，篡改候选仍拒', async t => {
+    const f = await createReviewedReaderSample(t, { noFigures: false, imageInfos: [] });
+    assert.equal(f.paper.apiReaderFigures.length, 1);
+    assert.deepEqual(f.source.imageInfos, []);
+    delete f.paper.analysisManifest.stages.apiReaderArticle.factReview;
+    delete f.paper.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256;
+    f.paper.analysisStageCheckpoints.scoringAudit = f.paper.analysis;
+    delete f.paper.analysisManifest.stages.imageSupplement;
+    const preprovided = deep.normalizeImageInfos([{
+        url: `https://arxiv.org/html/${f.id}v1/figure.png`,
+        caption: 'Figure 1: An overview of the evidence model.'
+    }]);
+    f.paper.imageManifest = { candidates: preprovided };
+    const pendingCandidates = deep.selectImageCandidates(deep.normalizeImageInfos(preprovided), 20);
+    assert.equal(pendingCandidates.length, 1);
+    f.paper.analysisManifest.stages.imageDownload = { status: 'pending',
+        reason: 'deferred_until_legacy_image_supplement', attempted: 0, downloaded: 0, outcomes: [],
+        fingerprint: normal.buildImageDownloadFingerprint(pendingCandidates) };
+    f.run = fn => forbidden(() => daily.withDailyFreshAnalysisContext(f.plan, () =>
+        engine.withPaperAnalysisLock(f.paper, () => fresh.withFreshPaperContext(f.paper, () =>
+            daily.withDailyFreshPaperSource(f.plan, f.paper, source => fn(f.paper, source))))));
+    await f.run((paper, source) => {
+        assert.deepEqual(source.imageInfos, []);
+        const tampered = structuredClone(paper);
+        tampered.imageManifest.candidates[0].url = 'https://example.invalid/tampered.png';
+        const beforeTampered = structuredClone(tampered);
+        assert.throws(() => deep.finalizeDeferredDailyReaderImages(tampered, source));
+        assert.deepEqual(tampered, beforeTampered);
+        assert.equal(deep.finalizeDeferredDailyReaderImages(paper, source), true);
+        assert.equal(paper.analysisManifest.stages.imageDownload.status, 'skipped');
+        assert.equal(paper.analysisManifest.stages.imageSupplement.status, 'skipped');
+        assert.equal(paper.analysisManifest.stages.imageSupplement.officialFigureCount, 1);
+    });
+});

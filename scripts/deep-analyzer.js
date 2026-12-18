@@ -7392,7 +7392,10 @@ function finalizeDeferredDailyReaderImages(paper, sourceDetails) {
     // Check resource/scoring/Reader consistency without accepting any rewrite.
     require('./lib/reader-resource-sync').synchronizeReaderResourceAvailability(
         paper, sourceDetails, { preserveUpstream: true });
-    const candidates = selectImageCandidates(normalizeImageInfos(sourceDetails.imageInfos), IMAGE_CANDIDATE_MAX);
+    const sourceImageInfos = Array.isArray(sourceDetails.imageInfos) ? sourceDetails.imageInfos : [];
+    const pendingCandidates = sourceImageInfos.length ? sourceImageInfos
+        : getPreProvidedImageUrls(paper, { allowDirectContext: true });
+    const candidates = selectImageCandidates(normalizeImageInfos(pendingCandidates), IMAGE_CANDIDATE_MAX);
     if (!paper.apiReaderFigures.length) {
         const reader = manifest.stages.apiReaderArticle;
         if (!Array.isArray(sourceDetails.structuredArtifacts?.figures)
@@ -9853,10 +9856,12 @@ function checkpointImageSupplementFailure(paper, analysis, manifest, imageManife
     }
 }
 
-function getPreProvidedImageUrls(paper) {
+function getPreProvidedImageUrls(paper, options = {}) {
     // 直接来源作用域由每日核验来源包或历史直接运行器提供。调用方手里的恢复 URL 可能来自
     // 更早的分析或 current 缓存，所以这次运行只允许用当前来源的图片元数据。
-    if (require('./lib/direct-rewrite-analysis-context.js').getDirectRewriteAnalysisContext()) return [];
+    // 延迟图片收尾只拿该列表与既有 pending 精确指纹复核，不发起下载或多项信任。
+    if (!options.allowDirectContext
+        && require('./lib/direct-rewrite-analysis-context.js').getDirectRewriteAnalysisContext()) return [];
     let restored = normalizeImageInfos((paper?.analysisRecoveryImageManifest || paper?.imageManifest)?.candidates);
     for (const value of [paper?.allImageUrls, paper?.imageUrls]) {
         restored = mergeImageInfoMetadata(restored, value);
