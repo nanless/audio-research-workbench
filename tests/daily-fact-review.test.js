@@ -1056,6 +1056,14 @@ test('已消费旧义务在合法新主分析/评分证明取代后可由新官�
     f.paper.analysisFactReviewObligation = oldProof;
     const previous = pending.read(f.paper, f.plan);
     assert.equal(pending.supersedesStaleConsumedObligation(f.paper, previous, nextFeedback), true);
+    const cleared = structuredClone(f.paper);
+    delete cleared.analysisManifest.stages.primaryAnalysis.factReview;
+    assert.equal(pending.supersedesStaleConsumedObligation(cleared, previous, nextFeedback), true,
+        '已消费旧证明可仅留在快照链，失败清空当前阶段证明时不要求已有 successors');
+    const clearedAndUnconsumed = structuredClone(cleared);
+    delete clearedAndUnconsumed.analysisStaleSnapshots;
+    assert.equal(pending.supersedesStaleConsumedObligation(clearedAndUnconsumed, previous, nextFeedback), false,
+        '阶段证明和已消费快照都不存在时仍拒绝');
     assert.equal(pending.supersedesStaleConsumedObligation(f.paper, previous, {
         ...nextFeedback, primaryFeedback: '', rejectedPrimaryClaims: [], readerFeedback: '仅 Reader 修正。', rejectedReaderClaims: []
     }), false, '纯 Reader 新反馈不能接替旧组合义务');
