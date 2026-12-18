@@ -441,7 +441,7 @@ test('已校验恢复史可用绑定评分正文重建派生 parsed；无恢复�
         const audit = { ...scoring.audit, documentType: '方法研究' };
         scoring.audit = audit;
         scoring.auditSha256 = hash(audit);
-        scoring.finalScore = '6.9';
+        scoring.finalScore = '6.90';
         return paper;
     };
     const positive = fixture();

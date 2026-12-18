@@ -71,10 +71,16 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
             && paper.staleSnapshotRecoveryHistory.some(entry => entry?.contract === 'stale-analysis-snapshot-restore-v1'
                 && typeof entry.restoredAt === 'string' && entry.restoredAt.trim());
         const scoring = manifest.stages.scoringAudit;
-        if (!restored || !originalParsed || !String(originalParsed.score ?? '').trim()
+        const finalScoreText = String(scoring.finalScore ?? '').trim();
+        const parsedScoreText = String(originalParsed?.score ?? '').trim();
+        const finalScoreNumber = Number(finalScoreText), parsedScoreNumber = Number(parsedScoreText);
+        const scoreMatches = Boolean(finalScoreText && parsedScoreText
+            && (Number.isFinite(finalScoreNumber) && Number.isFinite(parsedScoreNumber)
+                ? finalScoreNumber === parsedScoreNumber : finalScoreText === parsedScoreText));
+        if (!restored || !originalParsed || !parsedScoreText
             || scoring.status !== 'complete'
             || scoring.outputAnalysisSha256 !== sha(paper.analysis)
-            || String(scoring.finalScore ?? '').trim() !== String(originalParsed.score ?? '').trim()
+            || !scoreMatches
             || typeof scoring.audit?.documentType !== 'string'
             || scoring.audit.documentType !== originalParsed.documentType) {
             throw new Error('已保存的解析评分、文档类型或评分理由与重新解析正文的结果不同；请先重新审查评分。');
