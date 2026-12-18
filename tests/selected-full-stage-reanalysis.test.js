@@ -985,3 +985,53 @@ test('Reader原输入恢复只核指定快照，不清旧失败或旧候选，�
     assert.deepEqual(saved[1], sample.other);
 
 });
+
+test('operator 父反馈 + 新 core 反馈双作用域：父证明已保存且新 core 仅核心', async t => {
+    const sample = await createSample(t);
+    const core = structuredClone(sample.feedback);
+    delete core.primaryFeedback;
+    delete core.rejectedPrimaryClaims;
+    core.readerFeedback = '';
+    core.rejectedReaderClaims = [];
+    core.coreFeedback = '只修正核心摘要中的一处已证实错误。';
+    core.rejectedCoreClaims = ['旧核心摘要中的错误断言'];
+    const operatorFacts = require('../scripts/lib/operator-fact-feedback');
+    let observed;
+    await daily.withDailyFreshAnalysisContext(sample.plan, () => engine.withPaperAnalysisLock(sample.paper, () =>
+        fresh.withFreshPaperContext(sample.paper, () => operatorFacts.runWithOperatorParentCoreFeedback(
+            sample.paper, sample.plan, sample.feedback, core, () => {
+                const active = facts.current(sample.id);
+                observed = {
+                    coreOnly: active.coreOnly,
+                    coreFeedback: active.coreBound.feedback.coreFeedback,
+                    parentProof: active.originalCoreScope.proof.feedbackSha256,
+                };
+            }))));
+    assert.equal(observed.coreOnly, true);
+    assert.equal(observed.coreFeedback, core.coreFeedback);
+    assert.equal(observed.parentProof, facts.proofFor(sample.feedback).feedbackSha256);
+});
+test('operator 父反馈伪造、证明不匹配或夹带新 primary 修正均拒绝', async t => {
+    const sample = await createSample(t);
+    const operatorFacts = require('../scripts/lib/operator-fact-feedback');
+    const core = structuredClone(sample.feedback);
+    delete core.primaryFeedback;
+    delete core.rejectedPrimaryClaims;
+    core.readerFeedback = '';
+    core.rejectedReaderClaims = [];
+    core.coreFeedback = '只修正核心摘要。';
+    core.rejectedCoreClaims = ['旧核心摘要中的错误断言'];
+    const forgedParent = { ...structuredClone(sample.feedback), primaryFeedback: sample.feedback.primaryFeedback + '追加' };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(
+        sample.paper, sample.plan, forgedParent, core), /父反馈证明与已保存事实审查证明不一致/);
+    const mismatchedPaper = structuredClone(sample.paper);
+    mismatchedPaper.analysisManifest.stages.primaryAnalysis.factReview = {
+        ...mismatchedPaper.analysisManifest.stages.primaryAnalysis.factReview,
+        feedbackSha256: '0'.repeat(64),
+    };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(
+        mismatchedPaper, sample.plan, sample.feedback, core), /父反馈证明与已保存事实审查证明不一致|绑定检查未通过/);
+    const illegalNewPrimary = { ...structuredClone(core), primaryFeedback: '夹带新主文改动。', rejectedPrimaryClaims: ['旧主文句'] };
+    assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(
+        sample.paper, sample.plan, sample.feedback, illegalNewPrimary), /必须为严格核心专用反馈/);
+});
