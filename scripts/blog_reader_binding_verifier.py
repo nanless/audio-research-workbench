@@ -983,6 +983,7 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
             _ACCEPTED_MEDIA_TYPES,
             _FIGURE_ID_PATTERN,
             EXPLICIT_PAGE_CONTRACT,
+            EXPLICIT_FULL_PAGE_FORCED_TARGETS,
             EXPLICIT_PAGE_PAPERS,
             LAYOUT_REGION_TARGET_CONTRACT,
             MANIFEST_CONTRACT,
@@ -1021,16 +1022,24 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
             region_target = isinstance(target, dict) and 'figureRegionContract' in target
             binding_target = isinstance(target, dict) and binding_key in target
             override_target = isinstance(target, dict) and target.get('pdfCropOverride') is True
-            expected_keys = (pdf_crop_keys if pdf_crop_target else
-                             region_keys if region_target else
-                             explicit_keys if explicit_target else keys)
+            expected_keys = set(keys)
+            if pdf_crop_target:
+                expected_keys |= {'pdfCropContract', 'pdfCropSourceSha256'}
+            if explicit_target:
+                expected_keys |= {'explicitPdfPage', 'explicitPdfPageReason'}
+            if region_target:
+                expected_keys |= {'figureRegionContract', 'figureRegionBBox'}
             if binding_target:
                 expected_keys = expected_keys | {binding_key}
             if override_target:
                 expected_keys = expected_keys | {'pdfCropOverride'}
+            forced_full_target = (pdf_crop_target and explicit_target and not region_target
+                and isinstance(target, dict)
+                and EXPLICIT_FULL_PAGE_FORCED_TARGETS.get(
+                    (target.get('paperId'), target.get('figureOrdinal'))) == target.get('explicitPdfPage'))
             if (not isinstance(target, dict)
                     or set(target) != expected_keys
-                    or (pdf_crop_target and explicit_target)
+                    or (pdf_crop_target and explicit_target and not forced_full_target)
                     or (region_target and not explicit_target)
                     or not re.fullmatch(r'\d{4}\.\d{4,5}', str(target['paperId']))
                     or type(target['figureOrdinal']) is not int or target['figureOrdinal'] < 1

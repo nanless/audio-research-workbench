@@ -42,7 +42,7 @@ LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
 LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
 EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429', '2612.08199', '2612.26953'})
 # 受控的完整页强制例外：仅该论文的该唯一 PDF 页，经已保存审查的页眉/裁切残缺证据授权整页派生。
-EXPLICIT_FULL_PAGE_FORCED_PAGES = {'2612.26953': 1}
+EXPLICIT_FULL_PAGE_FORCED_TARGETS = {('2612.26953', 1): 1}
 # The HTML omits a prior PDF figure. Bind the only authorized cross-number
 # display to the original analysis input, caption, URL and unmodified source.
 _AVANT_CROSS_NUMBER_TARGET = {
@@ -781,7 +781,7 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
         forced = ('强制整页' in observation
                   and figure.get('pdfCropContract') == PDF_CROP_CONTRACT) \
             or (paper_id == '2612.05554' and target.get('figureRegionBBox') is not None) \
-            or (EXPLICIT_FULL_PAGE_FORCED_PAGES.get(paper_id) == page_number
+            or (EXPLICIT_FULL_PAGE_FORCED_TARGETS.get((paper_id, figure['ordinal'])) == page_number
                 and target.get('figureRegionBBox') is None
                 and figure.get('pdfCropContract') == PDF_CROP_CONTRACT)
         need(forced, 'explicit_page_original_is_not_edge_cropped')
