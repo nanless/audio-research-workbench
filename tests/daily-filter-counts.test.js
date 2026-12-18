@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { filterCounts, filterTransports } = require('../scripts/lib/daily-filter-counts');
+const { filterCounts, filterTransports, normalizeLegacyFilterBreakdown } = require('../scripts/lib/daily-filter-counts');
 const usage = require('../scripts/lib/llm-usage');
 
 test('funnel partitions pending decisions, PDF 404 and reused model results', () => {
@@ -12,6 +12,14 @@ test('funnel partitions pending decisions, PDF 404 and reused model results', ()
     assert.deepEqual(stats.filterBreakdown,{keyword:1,body:1,modelAccept:1,modelReject:1,other:1,pending:2,reused:1});
     assert.equal(stats.llmDecided,4);
     assert.equal(stats.llmCandidates,6);
+});
+
+test('只有历史 pdf404:0 可归一化，非零跳过或其他多余字段仍拒绝', () => {
+    const current = { keyword: 1, body: 1, modelAccept: 1, modelReject: 1, other: 1, pending: 2, reused: 1 };
+    assert.deepEqual(normalizeLegacyFilterBreakdown({ ...current, pdf404: 0 }), current);
+    assert.deepEqual(normalizeLegacyFilterBreakdown({ ...current, pdf404: 1 }), { ...current, pdf404: 1 });
+    assert.deepEqual(normalizeLegacyFilterBreakdown({ ...current, extra: 0 }), { ...current, extra: 0 });
+    assert.equal(normalizeLegacyFilterBreakdown(null), null);
 });
 
 test('physical requests pair by event id, not by decision count', () => {

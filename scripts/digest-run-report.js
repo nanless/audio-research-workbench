@@ -423,9 +423,12 @@ function filterSnapshotsAreConsistent(raw, decisions, filtered, targetDate, { em
     const filteredStats = filtered.stats || {};
     if (decisionStats.filterBreakdown !== undefined || filteredStats.filterBreakdown !== undefined) {
         const counts = decisionStats.filterBreakdown;
-        const expected = require('./lib/daily-filter-counts').filterCounts(rawIds.size, decisions.decisions, counts?.reused).filterBreakdown;
+        const filterCountsApi = require('./lib/daily-filter-counts');
+        const normalizedCounts = filterCountsApi.normalizeLegacyFilterBreakdown(counts);
+        const normalizedFiltered = filterCountsApi.normalizeLegacyFilterBreakdown(filteredStats.filterBreakdown);
+        const expected = filterCountsApi.filterCounts(rawIds.size, decisions.decisions, normalizedCounts?.reused).filterBreakdown;
         const equal = require('node:util').isDeepStrictEqual;
-        if (!equal(expected, counts) || !equal(counts, filteredStats.filterBreakdown)) return false;
+        if (!equal(expected, normalizedCounts) || !equal(normalizedCounts, normalizedFiltered)) return false;
     }
     if (
         decisionStats.complete !== true
