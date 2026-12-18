@@ -13,6 +13,29 @@ const uuid = /^[a-f0-9-]{36}\.json$/;
 const hash = value => require('./reader-repair').hashDraft(value);
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 const fail = text => { throw new Error(`Unsent Reader recovery refused: ${text}`); };
+const BLOCKED_REPLAY_TRANSPORT_ERROR = '付费候选只读重放禁止发送新的模型请求。';
+// A read-only preflight may be stopped before transport and leave an
+// attempts=0 placeholder that still carries a normalized rawDraft. It is not a
+// paid response, not selectable content, and must not block the next normal
+// request. Match only the exact zero-attempt blocked shape in the same source.
+function isBlockedEmptyPlaceholder(candidateIdentity, payload, expectedIdentity) {
+    if (!candidateIdentity || !payload || !expectedIdentity) return false;
+    if (payload.status !== 'failed' || payload.attempts !== 0 || payload.fullAttempts !== 0
+        || payload.draft !== null && payload.draft !== undefined || payload.transportFailures !== 1
+        || payload.lastTransportError !== BLOCKED_REPLAY_TRANSPORT_ERROR
+        || !Array.isArray(payload.issues) || payload.issues.length
+        || payload.noProgress !== 0 || payload.failureSignature !== ''
+        || payload.validationFailureStreak !== 0 || payload.validationFailureSignature !== ''
+        || payload.readerRecoveryRevisions?.length || payload.explicitReaderRetryRound
+        || payload.implementationRepairAllowance || payload.implementationRepairAllowanceProof
+        || payload.implementationRepairAllowanceLineage || payload.unfundedTransportFailureHistory?.length) return false;
+    const a = candidateIdentity.freshAnalysis, b = expectedIdentity.freshAnalysis;
+    return Boolean(a && b && candidateIdentity.paperId === expectedIdentity.paperId
+        && candidateIdentity.sourceSha256 === expectedIdentity.sourceSha256
+        && ['runId', 'paperId', 'sourceSha256', 'sourceSnapshotSha256', 'sourceManifestSha256',
+            'sourceGeneration', 'structuredArtifactsSha256'].every(key => a[key] === b[key]));
+}
+
 function isUnsent(event) {
     return isUsageEventFormat(event) && event.kind === 'request'
         && event.outcome === 'blocked_before_transport' && event.transportStarted === false
@@ -281,4 +304,4 @@ function afterInstall(directory,identity) {
         fs.renameSync(original.filename,archive); // same verified bytes, retain the original failure inode
     }
 }
-module.exports={withRecovery,suppressExact,suppressCandidate,excludedUsage,beforeInstall,afterInstall,isUnsent,isEmpty,validateHistory};
+module.exports={isBlockedEmptyPlaceholder,withRecovery,suppressExact,suppressCandidate,excludedUsage,beforeInstall,afterInstall,isUnsent,isEmpty,validateHistory};

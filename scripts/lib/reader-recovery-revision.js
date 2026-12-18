@@ -377,7 +377,8 @@ function loadReaderRecoveryRevisionInternal(directory, identity, options, assert
         return loadFailedCandidate(directory, identity);
     }
     const unsentEmpty = require('./reader-unsent-empty-candidate');
-    const exact = unsentEmpty.suppressExact(directory, identity) ? null : loadFailedCandidate(directory, identity);
+    const exactRaw = unsentEmpty.suppressExact(directory, identity) ? null : loadFailedCandidate(directory, identity);
+    const exact = exactRaw && unsentEmpty.isBlockedEmptyPlaceholder(identity, exactRaw, identity) ? null : exactRaw;
     if (exact) {
         require('./reader-completed-source-recovery').validateSavedPayload(directory, identity, exact);
         if (options.resolvedReaderCandidate !== undefined) throw new Error('显式归档复验不能覆盖现有活动候选');
@@ -511,9 +512,10 @@ function loadReaderRecoveryRevisionInternal(directory, identity, options, assert
             checked = readFailedCandidateEnvelope(directory, null, path.join(directory, name));
         }
         if (!checked) throw new Error('Reader 恢复候选在审查期间消失');
-        scannedCandidates.push(checked);
         const { envelope, envelopeSha256 } = checked;
         const payload = envelope.payload;
+        if (unsentEmpty.isBlockedEmptyPlaceholder(envelope.identity, payload, identity)) continue;
+        scannedCandidates.push(checked);
         require('./reader-completed-source-recovery').validateSavedPayload(directory, envelope.identity, payload);
         // 只允许从同输入的旧签名模式收紧为资源局部模式，不允许解除已保存的局部限制。
         if (envelope.identity.resourceLocalRevisionContract !== undefined

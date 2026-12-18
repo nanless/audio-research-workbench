@@ -290,6 +290,8 @@ npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.
 
 Reader 显式纠错通常须有已保存的独立 Reader 父反馈包。若恢复后的固定上游里 `primaryAnalysis.factReview` 与 `apiReaderArticle.factReview` 是同一合法证明（常见于仅保留旧父证明且固定核心摘要另有 5cc 证明的恢复状态），且 Reader 阶段已完成、`completedReaderUpstream=true`、当前 `analysis`/`analysisCheckpoint` 一致并匹配新反馈的 `coreAnalysisSha256`/`coreSummarySha256`、四来源与引文通过、新反馈为严格 reader-only 时，可用 fact-feedback 目录中该同一证明的真实旧包作为 Reader 父上下文；旧 Reader 事实约束仍须由新反馈完整继承，不补造假父包、不改旧证明。父/Reader 证明不同却缺失、上游未完成、非 reader-only、来源/引文/身份/快照不符或证明被伪造仍拒绝。该严格同证明 Reader 作用域在完成 deferred 官方图收尾与 Reader 父阶段上游预检时，允许保留固定上游已签 primary/core factReview（scope proof 仍取已保存父证明）；其他 reader-only 形态仍须无上游 factReview 或完整上游作用域。
 
+Reader 选择恢复候选时，同来源的零请求 blocked-before-transport 空占位（`status=failed`、`attempts=0`、`fullAttempts=0`、无 `draft`、`transportFailures=1`、`lastTransportError` 明确为“付费候选只读重放禁止发送新的模型请求。”、无 issues/恢复修订/显式轮等）不当作内容候选，也不覆盖原字节，允许进入下一正常候选或新轮；有 draft、计数非零、真实传输/模型失败、错误不符或来源/run 不同的候选不豁免。
+
 已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。
 
 清单必须覆盖当前完整失败集合，不能拆分清单、隐藏失败项或包含已成功论文。名额按原封存入选集篇数 `N` 计算为 `min(15, max(10, floor(N / 10)))`：`N<110` 时固定 10 篇，`N≥110` 才随批次增大，绝不超过 15 篇。用户明确授权的批次可用 `PD_DAILY_CORRECTION_LIMIT`（1–15）把名额抬高，该变量只允许抬高、不能降低默认值，超出范围直接报错。

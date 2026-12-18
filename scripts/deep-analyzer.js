@@ -4679,7 +4679,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             throw new Error('已保存首轮签名请求的只读输入证明只接受最多一张认证原图，无候选或重试窗口');
         }
     }
-    const priorCandidate = inputProofOnly ? null : operatorCorrection?.payload || repair.loadFailedCandidate(candidateDirectory, identity);
+    const loadedPriorCandidate = inputProofOnly ? null : operatorCorrection?.payload || repair.loadFailedCandidate(candidateDirectory, identity);
+    const priorCandidate = loadedPriorCandidate
+        && require('./lib/reader-unsent-empty-candidate').isBlockedEmptyPlaceholder(identity, loadedPriorCandidate, identity)
+        ? null : loadedPriorCandidate;
     if (priorCandidate) {
         const retryApi = require('./lib/explicit-reader-retry-round');
         const oldCandidate = candidate; const oldIssues = currentIssues;
