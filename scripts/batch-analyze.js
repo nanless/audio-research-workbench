@@ -422,7 +422,7 @@ function finalizeBatchZeroWorkState(resultPath, fallbackBatchDate, entryPlan = n
     });
 }
 
-async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks = new Map()) {
+async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks = new Map(), options = {}) {
     const initial = readJsonFileStrict(resultPath);
     const candidates = (Array.isArray(initial) ? initial : initial.papers || []).filter(paper =>
         paper.latestAnalysisAttemptError || paper.digestStatus?.latestAttemptStatus === 'analysis_failed'
@@ -438,7 +438,13 @@ async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks
                 entryPlan, paper, label: '锁内完成态规范化'
             });
             const feedback = feedbacks.get(normalizedId(paper));
-            if (feedback) factReview.validateFeedback(feedback, plan, paper);
+            if (feedback) {
+                if (options.allowHistoricalParent) {
+                    require('./lib/operator-fact-feedback').validateOperatorFeedbackForTail(feedback, plan, paper);
+                } else {
+                    factReview.validateFeedback(feedback, plan, paper);
+                }
+            }
             let proofReplayed = false;
             if (paper.analysisManifest?.stages?.apiReaderArticle?.status === 'complete'
                 && paper.apiReaderPlan?.tableBindings?.some(binding => binding.pdfCellConfirmation)) {
@@ -658,7 +664,9 @@ async function main(options = {}) {
         );
     }
 
-    await reconcileCompletedFailureMarkers(RESULT_FILE, dailySourcePlan, feedbacks);
+    await reconcileCompletedFailureMarkers(RESULT_FILE, dailySourcePlan, feedbacks, {
+        allowHistoricalParent: operatorManifestPath !== undefined && coreFeedbacks.size > 0,
+    });
 
     if (notAnalyzed.length === 0) {
         const finalPayload = finalizeBatchZeroWorkState(RESULT_FILE, batchDate, dailySourcePlan, feedbacks);
@@ -775,7 +783,16 @@ async function main(options = {}) {
             const lockedPlan = dailyFreshSources.requireLockedDailyFreshSourceRecoveryPlan(current, {
                 entryPlan: dailySourcePlan, paper: latest || paper, label: '锁内批量分析恢复'
             });
-            if (feedback) factReview.validateFeedback(feedback, lockedPlan, latest);
+            if (feedback) {
+                if (operatorManifestPath !== undefined && coreFeedbacks.has(normalizedId(paper))) {
+                    require('./lib/operator-fact-feedback').validateOperatorParentCoreFeedback(
+                        latest || paper, lockedPlan, feedback, coreFeedbacks.get(normalizedId(paper)));
+                } else if (operatorManifestPath !== undefined) {
+                    require('./lib/operator-fact-feedback').validateOperatorFeedbackForTail(feedback, lockedPlan, latest || paper);
+                } else {
+                    factReview.validateFeedback(feedback, lockedPlan, latest);
+                }
+            }
             if (missingFactContext(latest || paper)) {
                 console.log(`⚠️ ${normalizedId(paper)} 缺少之前的纠错说明，保留未完成记录，本次跳过`);
                 return { paper: latest || paper, skip: true };
