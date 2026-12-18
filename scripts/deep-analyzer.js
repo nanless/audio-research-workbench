@@ -4787,6 +4787,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             sourceText: options.sourceText,
             structuredArtifacts: options.structuredArtifacts,
             ...(options.resolvedReaderCandidate !== undefined ? { resolvedReaderCandidate:options.resolvedReaderCandidate, paper:options.resolvedReaderCandidateParent || paper } : {}),
+            ...(options.readerCandidateSha !== undefined ? { readerCandidateSha: options.readerCandidateSha } : {}),
             ...(options.paidReaderResponseReplay !== undefined
                 ? { paidReaderResponseReplay: options.paidReaderResponseReplay } : {}) }
     );
@@ -6163,6 +6164,7 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
             ...(options.readerReviewParentSeedHandle ? { readerReviewParentSeedHandle: options.readerReviewParentSeedHandle } : {}),
             ...(options.paidReaderResponseReplay !== undefined
                 ? { paidReaderResponseReplay: options.paidReaderResponseReplay } : {}),
+            ...(options.readerCandidateSha !== undefined ? { readerCandidateSha: options.readerCandidateSha } : {}),
             readerResources,
             ...(revisionSeed ? {
                 initialDraft: revisionSeed.initialDraft,
@@ -7137,6 +7139,7 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
             resourceLocalRevision: options.resourceLocalRevision === true,
             revisionSeed: readerRevisionSeed,
             reviewFeedback: requestedReviewFeedback,
+            ...(options.readerCandidateSha ? { readerCandidateSha: options.readerCandidateSha } : {}),
             ...(options.readerReviewParentSeedHandle ? {
                 readerReviewParentSeedHandle: options.readerReviewParentSeedHandle,
                 preserveScientificUpstream: true } : {})
@@ -8000,7 +8003,20 @@ const CORE_PROTECTED_STAGES = new Set(['primaryAnalysis', 'demoLinkScan', 'openS
     'revision', 'tableRepair', 'methodRepair', 'structureRepair', 'tagSelection', 'taxonomySeal']);
 function prepareCompletedCoreRecovery(paper, source) {
     const facts = require('./lib/daily-fact-review'), active = facts.current(getPaperArxivId(paper));
-    if (!active?.coreOnly || !source?.text) return false;
+    const sameProofReaderParent = active?.readerOnly && active.sameProofReaderParent === true;
+    if ((!active?.coreOnly && !sameProofReaderParent) || !source?.text) return false;
+    if (sameProofReaderParent) {
+        // The strict same-proof Reader scope already validated the saved
+        // primary/Reader proofs and its completed fixed upstream. Preserve
+        // those upstream stages exactly as core-only recovery preserves its
+        // completed checkpoint instead of re-invalidating them from a
+        // restored/rolled-over text checkpoint.
+        if (!require('./lib/completed-reader-upstream').completedReaderUpstream(paper, source)) return false;
+        completedCoreRecovery.set(paper, { sourceSha256: crypto.createHash('sha256').update(source.text).digest('hex'),
+            stages: structuredClone(paper.analysisManifest.stages) });
+        if (!paper.analysisCheckpoint) paper.analysisCheckpoint = paper.analysis;
+        return true;
+    }
     const expected = active.coreBound.proof.coreAnalysisSha256;
     const candidates = [paper, ...(paper.analysisStaleSnapshots || []).flatMap(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
@@ -8047,8 +8063,9 @@ function prepareCompletedCoreRecovery(paper, source) {
     return true;
 }
 function protectedCompletedCoreStage(paper, manifest, stage, sourceText) {
-    const record = completedCoreRecovery.get(paper);
-    return Boolean(record && require('./lib/daily-fact-review').current(getPaperArxivId(paper))?.coreOnly
+    const record = completedCoreRecovery.get(paper), active = require('./lib/daily-fact-review').current(getPaperArxivId(paper));
+    const protectedScope = active?.coreOnly || (active?.readerOnly && active.sameProofReaderParent === true);
+    return Boolean(record && protectedScope
         && CORE_PROTECTED_STAGES.has(stage)
         && crypto.createHash('sha256').update(sourceText).digest('hex') === record.sourceSha256
         && isRecoveryStageComplete(manifest, stage)

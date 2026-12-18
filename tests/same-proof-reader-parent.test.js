@@ -126,3 +126,54 @@ test('同证明 primary+Reader 上游允许严格 reader-only 父上下文，其
         || !/Reader父阶段预检须在当前日更论文锁/.test(observedScope.preflightError.message),
     `同证明 Reader 作用域不应被上游预检拒绝：${observedScope.preflightError?.message}`);
 });
+
+test('严格同证明 Reader 作用域保护已完成固定上游以兼容恢复检查点错位，损坏上游仍拒', async t => {
+    const sample = await createReviewedReaderSample(t);
+    const paper = sample.paper;
+    const readerProof = paper.analysisManifest.stages.apiReaderArticle.factReview;
+    paper.analysisManifest.stages.primaryAnalysis.factReview = readerProof;
+    paper.analysisManifest.stages.coreSummaryRepair.factReview = {
+        ...readerProof, feedbackSha256: 'b'.repeat(64),
+    };
+    const parentFile = path.join(daily.factFeedbackDirectory(sample.plan), readerProof.feedbackSha256 + '.json');
+    fs.mkdirSync(path.dirname(parentFile), { recursive: true });
+    fs.writeFileSync(parentFile, JSON.stringify(sample.feedback), { mode: 0o600 });
+    const feedback = readerOnly(sample);
+    const sentinel = new Error('mock same-proof reader refresh reached');
+    let observed = null;
+    let brokenObserved = null;
+    t.mock.method(deep, 'refreshApiReaderArticleFromSource', async target => {
+        const activeScope = facts.current(sample.id);
+        const source = require('../scripts/lib/model-text-sanitization').currentModelInputSource(target);
+        require('./helpers/normal-reader-parent-fingerprints').installCurrentParentFingerprints(target, source);
+        target.analysisStageCheckpoints.primaryAnalysis = 'rolled-over checkpoint that no longer matches saved openSourceScan input';
+        let preflightError = null;
+        try {
+            const proof = require('../scripts/lib/reader-parent-upstream-preflight')
+                .inspectSavedReaderParentUpstream(target, source);
+            observed = { sameProofReaderParent: activeScope?.sameProofReaderParent,
+                current: proof.current, prerequisiteCurrent: proof.prerequisiteCurrent,
+                invalidatedStages: proof.invalidatedStages };
+        } catch (error) { preflightError = error; observed = { preflightError }; }
+        const broken = structuredClone(target);
+        broken.analysisManifest.stages.scoringAudit.status = 'failed';
+        try {
+            const proof = require('../scripts/lib/reader-parent-upstream-preflight')
+                .inspectSavedReaderParentUpstream(broken, source);
+            brokenObserved = { current: proof.current, prerequisiteCurrent: proof.prerequisiteCurrent };
+        } catch (error) { brokenObserved = { error: error.message }; }
+        throw sentinel;
+    });
+    await daily.withDailyFreshAnalysisContext(sample.plan, () =>
+        engine.withPaperAnalysisLock(paper, () => assert.rejects(
+            saved.analyzeWithRecoveredFeedback(paper, sample.plan, () => assert.fail('不得退回完整分析'), feedback),
+            error => error === sentinel || error.code === 'READER_RETURN_PROTECTION_REJECTED')));
+    assert.equal(observed.sameProofReaderParent, true);
+    assert.equal(observed.preflightError, undefined,
+        `严格同证明上游保护不得被预检拒绝：${observed.preflightError?.message}`);
+    assert.equal(observed.current, true);
+    assert.equal(observed.prerequisiteCurrent, true);
+    assert.deepEqual(observed.invalidatedStages, []);
+    assert.equal(brokenObserved.current, false,
+        `已完成上游损坏时仍须拒绝：${JSON.stringify(brokenObserved)}`);
+});

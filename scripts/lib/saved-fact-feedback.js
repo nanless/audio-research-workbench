@@ -388,6 +388,7 @@ async function refreshProtectedReader(paper, options = {}, feedbackSha256 = null
                 ...(recoveryReaderResources ? { recoveryReaderResources } : {}),
                 ...(normalRecovery ? { completedSourceReaderRecovery: normalRecovery, requireExistingSourceCandidate: true } : {}),
                 ...(local ? { readerFactLocalRevision: true } : { resumeSavedSourceReader: true }),
+                ...(options.readerCandidateSha ? { readerCandidateSha: options.readerCandidateSha } : {}),
                 ...(parentUpstreamProof ? { parentUpstreamProof } : {}),
                 naturalResourceProse: options.naturalResourceProse === true
             })));

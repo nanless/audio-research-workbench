@@ -72,7 +72,7 @@ function inspectSavedReaderParentUpstream(paper, source) {
     // Match normal core-only continuation: its strict completed checkpoint
     // qualification protects historical upstream stages on this private clone.
     // A failed qualification never grants a cold-read shortcut.
-    if (facts.current(paper.arxivId)?.coreOnly
+    if ((facts.current(paper.arxivId)?.coreOnly || sameProofReaderParent)
         && !deep.prepareCompletedCoreRecovery(clone, actual)) {
         return { current: false, invalidatedStages: [], prerequisiteCurrent: false, proof };
     }

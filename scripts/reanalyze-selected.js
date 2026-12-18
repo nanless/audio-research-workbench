@@ -50,6 +50,7 @@ const KNOWN_SELECTED_REANALYZE_OPTION_KEYS = new Set([
     'paidCoreLiteralCorrectionFiles',
     'resolvedReaderCandidates',
     'readerFeedbackFiles',
+    'readerCandidateShas',
     'readerInputSnapshotRecovery',
     'feedbackFiles',
     'originalFeedbackFiles',
@@ -179,6 +180,20 @@ async function reanalyzeSelected(ids, options = {}) {
     if (options.resolvedReaderCandidates !== undefined && (!options.resolvedReaderCandidates || typeof options.resolvedReaderCandidates !== 'object' || Array.isArray(options.resolvedReaderCandidates) || Object.keys(options.resolvedReaderCandidates).some(id=>!idSet.has(id)))) throw new Error('resolvedReaderCandidates 必须只包含明确选定论文：'
         + (options.resolvedReaderCandidates && typeof options.resolvedReaderCandidates === 'object'
             ? Object.keys(options.resolvedReaderCandidates).filter(id => !idSet.has(id)).join(', ') : '(非对象)'));
+    if (options.readerCandidateShas !== undefined) {
+        const entries = options.readerCandidateShas;
+        if (!entries || typeof entries !== 'object' || Array.isArray(entries)
+            || Object.entries(entries).some(([id, sha]) => !idSet.has(id) || normalizedId(id) !== id || !/^[a-f0-9]{64}$/.test(sha || ''))) {
+            throw new Error('readerCandidateShas 必须为仅含本次选定论文规范 ID 到 64 位小写候选 SHA 的对象：'
+                + (entries && typeof entries === 'object' && !Array.isArray(entries)
+                    ? Object.entries(entries).filter(([id, sha]) => !idSet.has(id) || normalizedId(id) !== id || !/^[a-f0-9]{64}$/.test(sha || '')).map(([id]) => id).join(', ')
+                    : '(非对象)'));
+        }
+        if (options.refreshReaderDiagnostics !== true)
+            throw new Error('显式指定兼容 Reader 候选必须同时启用 refreshReaderDiagnostics');
+        if (options.resolvedReaderCandidates && Object.keys(options.readerCandidateShas).some(id => options.resolvedReaderCandidates[id] !== undefined))
+            throw new Error('显式兼容 Reader 候选不能与已归档 Reader 复验同时指定同一篇');
+    }
     const savedFacts = require('./lib/saved-fact-feedback');
     const assertOrdinaryReaderUpstream = paper => {
         if (!savedFacts.completedReaderUpstream(paper, dailySourcePlan))
@@ -447,7 +462,8 @@ async function reanalyzeSelected(ids, options = {}) {
         analyzeFn: async paper => {
             const analyze = () => dailyFreshSources.createDailyAnalyzeFn(dailySourcePlan, { coreSummaryDiagnosticIds: options.coreSummaryDiagnosticIds,
                 paidCoreLiteralCorrectionHandles: Object.fromEntries(paidCoreLiteralHandles),
-                resolvedReaderCandidates: options.resolvedReaderCandidates, naturalResourceProse: options.naturalResourceProse === true })(paper);
+                resolvedReaderCandidates: options.resolvedReaderCandidates, readerCandidateShas: options.readerCandidateShas,
+                naturalResourceProse: options.naturalResourceProse === true })(paper);
             const bound = boundFeedbacks.get(normalizedId(paper));
             const core = readCoreLocked(paper);
             const reader = readReaderLocked(paper);
@@ -456,7 +472,8 @@ async function reanalyzeSelected(ids, options = {}) {
                     analyze: (target, sourceOptions) => savedFacts.analyzeWithRecoveredFeedback(
                         target, dailySourcePlan,
                         () => { throw new Error('独立Reader纠错不进入完整分析'); },
-                        reader.feedback, { ...sourceOptions, naturalResourceProse: options.naturalResourceProse === true })
+                        reader.feedback, { ...sourceOptions, naturalResourceProse: options.naturalResourceProse === true }),
+                    readerCandidateShas: options.readerCandidateShas
                 })(paper);
             }
             const execute = () => {
@@ -590,10 +607,13 @@ function parseSelectedReanalyzeCliArgs(argv) {
     const feedbackFiles = [];
     const readerFeedbackFiles = [];
     const coreFeedbackFiles = [];
+    const readerCandidateShas = {};
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--natural-resource-prose') {
             options.naturalResourceProse = true;
+        } else if (arg === '--refresh-reader-diagnostics') {
+            options.refreshReaderDiagnostics = true;
         } else if (arg === '--fact-feedback-file') {
             const next = argv[++i];
             if (!next || next.startsWith('--')) throw new Error('--fact-feedback-file 缺少文件路径');
@@ -606,6 +626,12 @@ function parseSelectedReanalyzeCliArgs(argv) {
             const next = argv[++i];
             if (!next || next.startsWith('--')) throw new Error('--core-summary-fact-feedback-file 缺少文件路径');
             coreFeedbackFiles.push(next);
+        } else if (arg === '--reader-candidate-sha') {
+            const next = argv[++i];
+            const match = /^(\d{4}\.\d{4,5})=([a-f0-9]{64})$/.exec(String(next || ''));
+            if (!match) throw new Error('--reader-candidate-sha 须为 PAPER_ID=64位小写十六进制候选 SHA');
+            if (readerCandidateShas[match[1]]) throw new Error(`重复的 --reader-candidate-sha：${match[1]}`);
+            readerCandidateShas[match[1]] = match[2];
         } else if (arg.startsWith('--')) {
             throw new Error(`无法识别参数: ${arg}`);
         } else {
@@ -615,6 +641,7 @@ function parseSelectedReanalyzeCliArgs(argv) {
     if (feedbackFiles.length) options.feedbackFiles = feedbackFiles;
     if (readerFeedbackFiles.length) options.readerFeedbackFiles = readerFeedbackFiles;
     if (coreFeedbackFiles.length) options.coreFeedbackFiles = coreFeedbackFiles;
+    if (Object.keys(readerCandidateShas).length) options.readerCandidateShas = readerCandidateShas;
     return { ids, options };
 }
 
@@ -628,7 +655,7 @@ if (require.main === module) {
         process.exit(1);
     }
     if (parsed.ids.length === 0) {
-        console.error('❌ 用法: node scripts/reanalyze-selected.js [--natural-resource-prose] [--fact-feedback-file <path>] [--reader-fact-feedback-file <path>] [--core-summary-fact-feedback-file <path>] <arxivId1> [arxivId2] ...');
+        console.error('❌ 用法: node scripts/reanalyze-selected.js [--natural-resource-prose] [--fact-feedback-file <path>] [--reader-fact-feedback-file <path>] [--core-summary-fact-feedback-file <path>] [--reader-candidate-sha PAPER_ID=SHA] [--refresh-reader-diagnostics] <arxivId1> [arxivId2] ...');
         process.exit(1);
     }
 

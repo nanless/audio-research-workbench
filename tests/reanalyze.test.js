@@ -101,6 +101,24 @@ test('reanalyze-selected CLI 事实反馈参数正确映射到 reanalyzeSelected
     assert.equal(Object.hasOwn(parsed.options, 'readerFactFeedbackFiles'), false);
     assert.equal(Object.hasOwn(parsed.options, 'coreSummaryFactFeedbackFiles'), false);
 
+    const explicitCandidate = 'a'.repeat(64);
+    const withCandidate = selected.parseSelectedReanalyzeCliArgs([
+        '--refresh-reader-diagnostics',
+        '--reader-candidate-sha', `2611.00001=${explicitCandidate}`,
+        '2611.00001'
+    ]);
+    assert.deepEqual(withCandidate.ids, ['2611.00001']);
+    assert.deepEqual(withCandidate.options, {
+        refreshReaderDiagnostics: true,
+        readerCandidateShas: { '2611.00001': explicitCandidate }
+    });
+    for (const bad of [
+        ['--reader-candidate-sha', '2611.00001=bad', '2611.00001'],
+        ['--reader-candidate-sha', 'bad=bad', '2611.00001'],
+        ['--reader-candidate-sha', `2611.00001=${explicitCandidate}`,
+            '--reader-candidate-sha', `2611.00001=${'b'.repeat(64)}`, '2611.00001']
+    ]) assert.throws(() => selected.parseSelectedReanalyzeCliArgs(bad), /reader-candidate-sha/);
+
     // 旧别名键或未知键必须立即报错，不能静默丢弃。
     for (const badOptions of [
         { factReviewFeedbackFiles: ['/tmp/a.json'] },

@@ -923,6 +923,7 @@ function createDailyAnalyzeFn(plan, options = {}) {
             return analyze(paper, { coreSummaryDiagnosticId: options.coreSummaryDiagnosticIds?.[normalizedId(paper)],
             paidCoreLiteralCorrection: options.paidCoreLiteralCorrectionHandles?.[normalizedId(paper)],
             resolvedReaderCandidate: options.resolvedReaderCandidates?.[normalizedId(paper)],
+            readerCandidateSha: options.readerCandidateShas?.[normalizedId(paper)],
             naturalResourceProse: options.naturalResourceProse === true,
             readerFactLocalRevision: options.readerFactLocalRevision === true });
         }, options);
