@@ -350,7 +350,8 @@ async function restoreStaleSnapshots(specs) {
     const entryPlan = dailyFreshSources.requireDailyFreshSourceRecoveryPlan(data, {
         papers, label: 'stale snapshot recovery'
     });
-    const restore = require('./lib/stale-analysis-snapshot-restore').restorePaperFromStaleSnapshot;
+    const staleRestore = require('./lib/stale-analysis-snapshot-restore');
+    const restore = staleRestore.restorePaperFromStaleSnapshot;
     for (const spec of specs) {
         const paper = papers.find(item => normalizedId(item) === spec.paperId);
         if (!paper) throw new Error(`旧快照恢复论文不在当前完整日更集合内：${spec.paperId}`);
@@ -362,6 +363,7 @@ async function restoreStaleSnapshots(specs) {
                 entryPlan, paper: target, label: 'stale snapshot recovery'
             });
             const restored = restore(target, plan, spec.payloadSha256);
+            staleRestore.reconcileRestoredDisposition(restored, plan);
             const nextPapers = currentPapers.map(item => normalizedId(item) === spec.paperId ? restored : item);
             return Array.isArray(current) ? nextPapers : { ...current, papers: nextPapers };
         }));

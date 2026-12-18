@@ -104,4 +104,21 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
     return restored;
 }
 
-module.exports = { restorePaperFromStaleSnapshot };
+function reconcileRestoredDisposition(restored, plan) {
+    const dispositions = require('./daily-fact-dispositions');
+    const facts = require('./daily-fact-review');
+    const daily = require('./daily-fresh-source-plan');
+    const proof = facts.validateProof(restored.analysisManifest?.stages?.coreSummaryRepair?.factReview);
+    const history = dispositions.readHistory(plan.runDir, proof.paperId);
+    const head = history.at(-1);
+    if (!head || head.feedbackSha256 === proof.feedbackSha256) return null;
+    if (head.kind !== 'registered') fail('旧快照恢复无法衔接当前事实处置');
+    const feedback = facts.readFeedback(path.join(daily.factFeedbackDirectory(plan), proof.feedbackSha256 + '.json'));
+    const record = dispositions.append({
+        plan, paper: restored, feedback, proof, kind: 'registered', supersedes: head.feedbackSha256,
+    });
+    restored.analysisFactReviewObligation = structuredClone(proof);
+    return record;
+}
+
+module.exports = { restorePaperFromStaleSnapshot, reconcileRestoredDisposition };
