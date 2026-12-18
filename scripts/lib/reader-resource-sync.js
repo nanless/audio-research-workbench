@@ -67,7 +67,25 @@ function synchronizeReaderResourceAvailability(paper, sourceDetails, options = {
         'clarityScore','impactScore','openSourceScore','reproducibilityScore','engineeringScore','scoringReason'];
     if (paper.parsed && scoreFields.some(field => stableHash(paper.parsed[field] ?? null)
         !== stableHash(originalParsed?.[field] ?? null))) {
-        throw new Error('已保存的解析评分、文档类型或评分理由与重新解析正文的结果不同；请先重新审查评分。');
+        const restored = Array.isArray(paper.staleSnapshotRecoveryHistory)
+            && paper.staleSnapshotRecoveryHistory.some(entry => entry?.contract === 'stale-analysis-snapshot-restore-v1'
+                && typeof entry.restoredAt === 'string' && entry.restoredAt.trim());
+        const scoring = manifest.stages.scoringAudit;
+        if (!restored || !originalParsed || !String(originalParsed.score ?? '').trim()
+            || scoring.status !== 'complete'
+            || scoring.outputAnalysisSha256 !== sha(paper.analysis)
+            || String(scoring.finalScore ?? '').trim() !== String(originalParsed.score ?? '').trim()
+            || typeof scoring.audit?.documentType !== 'string'
+            || scoring.audit.documentType !== originalParsed.documentType) {
+            throw new Error('已保存的解析评分、文档类型或评分理由与重新解析正文的结果不同；请先重新审查评分。');
+        }
+        // The validated stale-snapshot restore used to leave the derived parsed
+        // view from the pre-restore body. Rebuild only that derived view from
+        // the bound scoring analysis after proving its score audit matches;
+        // never change the analysis, score or audit.
+        paper.parsed = originalParsed;
+        if (typeof originalParsed.scoringRubricVersion === 'string' && originalParsed.scoringRubricVersion.trim())
+            paper.scoringRubricVersion = originalParsed.scoringRubricVersion;
     }
     const updatedAnalysis = deep.applyApiReaderResourceAvailability(paper.analysis, resources);
     // 如果同步后的正文与原文相同，就返回原对象，不尝试修复读者文章的绑定。

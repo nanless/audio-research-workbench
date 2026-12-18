@@ -433,3 +433,50 @@ test('保留上游不能吞代码模型数据集标记变化或不完整来源�
         assert.equal(JSON.stringify(f.paper),before);
     }
 });
+
+test('已校验恢复史可用绑定评分正文重建派生 parsed；无恢复史/凭证或评分不符仍拒',()=>{
+    const staleParsed = paper => {
+        paper.parsed = { ...parseAnalysis(paper.analysis), score: '1.1', documentType: '旧文档类型', scoringReason: '旧评分理由' };
+        const scoring = paper.analysisManifest.stages.scoringAudit;
+        const audit = { ...scoring.audit, documentType: '方法研究' };
+        scoring.audit = audit;
+        scoring.auditSha256 = hash(audit);
+        scoring.finalScore = '6.9';
+        return paper;
+    };
+    const positive = fixture();
+    sealReader(positive.paper);
+    positive.paper.staleSnapshotRecoveryHistory = [{
+        contract: 'stale-analysis-snapshot-restore-v1', restoredAt: '2026-12-19T02:28:13.585+08:00'
+    }];
+    staleParsed(positive.paper);
+    const result = sync(positive.paper, positive.sourceDetails);
+    assert.equal(result.parsed.score, '6.9');
+    assert.equal(result.parsed.documentType, '方法研究');
+    assert.notEqual(result.parsed.scoringReason, '旧评分理由');
+
+    const cases = [
+        ['无恢复史', paper => { delete paper.staleSnapshotRecoveryHistory; }],
+        ['伪造恢复史契约', paper => { paper.staleSnapshotRecoveryHistory = [{ contract: 'forged', restoredAt: 'x' }]; }],
+        ['恢复史缺时间', paper => { paper.staleSnapshotRecoveryHistory = [{ contract: 'stale-analysis-snapshot-restore-v1', restoredAt: '' }]; }],
+        ['评分最终分不符', paper => { paper.analysisManifest.stages.scoringAudit.finalScore = '8.0'; }],
+        ['文档类型不符', paper => {
+            const scoring = paper.analysisManifest.stages.scoringAudit;
+            scoring.audit = { ...scoring.audit, documentType: '实验研究' };
+            scoring.auditSha256 = hash(scoring.audit);
+        }],
+        ['评分输出 SHA 不符', paper => { paper.analysisManifest.stages.scoringAudit.outputAnalysisSha256 = 'f'.repeat(64); }]
+    ];
+    for (const [label, mutate] of cases) {
+        const f = fixture();
+        sealReader(f.paper);
+        f.paper.staleSnapshotRecoveryHistory = [{
+            contract: 'stale-analysis-snapshot-restore-v1', restoredAt: '2026-12-19T02:28:13.585+08:00'
+        }];
+        staleParsed(f.paper);
+        mutate(f.paper);
+        const before = structuredClone(f.paper);
+        assert.throws(() => sync(f.paper, f.sourceDetails), /评分|绑定|未通过|保留 Reader/, label);
+        assert.deepEqual(f.paper, before, `${label} 不得改写输入`);
+    }
+});
