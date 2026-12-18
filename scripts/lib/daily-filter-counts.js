@@ -1,15 +1,15 @@
 'use strict';
 
-// New counts are disjoint. The two legacy llm* fields intentionally include
-// deterministic body rejections and PDF skips so old receipts can still replay.
+// New counts are disjoint. Legacy PDF-404 skip decisions are no longer produced
+// or accepted; historical records fall into the ordinary unknown bucket.
 function filterCounts(total, decisions, reused = null) {
-    const counts = { keyword:0, body:0, pdf404:0, modelAccept:0, modelReject:0, other:0, pending:total, reused };
+    const counts = { keyword:0, body:0, modelAccept:0, modelReject:0, other:0, pending:total, reused };
     for (const row of Object.values(decisions || {})) {
         if (!row || typeof row.related !== 'boolean' || row.retryable || row.fallback) continue;
         counts.pending--;
         if (row.parseSource === 'keyword_prefilter') counts.keyword++;
         else if (row.parseSource === 'scope_body_audio_anchor_prefilter') counts.body++;
-        else if (row.parseSource === 'official_pdf_404_skipped') counts.pdf404++;
+        else if (row.parseSource === 'official_pdf_404_skipped') counts.other++;
         else if (/^(?:format_repair:)?(?:json|conclusion_line|last_line)$/.test(row.parseSource)) {
             counts[row.related ? 'modelAccept' : 'modelReject']++;
         } else counts.other++;

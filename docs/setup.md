@@ -155,7 +155,6 @@ npm run validate:data -- --allow-empty
 | `PD_TIERED_REASONING_EFFORT` | 默认 `1`（开启按阶段分级推理强度）；设为 `0` 恢复全阶段统一档位 |
 | `PD_OPENAI_RESPONSES_PROMPT_CACHE_KEY` | 默认 `1`（按阶段注入稳定前缀缓存键）；设为 `0` 关闭 |
 | `PD_ARXIV_MAX_CONCURRENCY` | 默认 3，范围 1–6；arXiv 源站并发闸门上限，共享 `Retry-After` 退避 |
-| `PD_DAILY_SOURCE_SKIP_MAX` | 默认 2，范围 0–5；封存阶段官方 PDF 全地址 404 或受控版号不可用证据时本批最多跳过篇数 |
 | `PD_DAILY_CORRECTION_LIMIT` | 默认 `min(15, max(10, floor(N/10)))`，范围 1–15；仅允许抬高、不能降低默认值 |
 | `PD_BLOG_REVIEW_CONCURRENCY` | 日更默认 16、会议默认 5，两者均支持 1–32；会议先审单篇再审汇总以复用已通过零告警图片 |
 | `PD_BLOG_REVIEW_LLM_MAX_INFLIGHT` | 默认 12，范围 1–32；发布审查进程级 LLM 并发总上限，防止页面并发与图片并发叠乘打满单账号 |

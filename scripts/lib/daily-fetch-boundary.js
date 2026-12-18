@@ -291,12 +291,9 @@ function verifiedPreviousWindow(dataRoot, date, papers, indexPath, indexSha256) 
     const filteredIds = ids(filtered.papers);
     const deepIds = ids(deep.papers);
     if (new Set(filteredIds).size !== filteredIds.length || new Set(deepIds).size !== deepIds.length) fail();
-    let skippedIds = new Set();
     if (deep.dailyFreshSourceRun !== undefined) {
-        let skipRecord;
         try {
             const dailyFreshSources = require('./daily-fresh-source-plan');
-            const dailySourceSkip = require('./daily-source-skip');
             const plan = dailyFreshSources.readDailyFreshSourcePlan(deep.dailyFreshSourceRun, {
                 rootDir: path.join(dataRoot, 'runtime', 'daily-fresh-source-runs')
             });
@@ -304,19 +301,11 @@ function verifiedPreviousWindow(dataRoot, date, papers, indexPath, indexSha256) 
                 || (filtered.batchId !== undefined && plan.batchId !== filtered.batchId)
                 || (deep.batchId !== undefined && plan.batchId !== deep.batchId)
                 || JSON.stringify([...plan.paperIds].sort()) !== JSON.stringify(filteredIds)) fail();
-            skipRecord = dailySourceSkip.readDailySourceSkips(plan, { limit: dailySourceSkip.MAX_LIMIT });
-            skippedIds = dailySourceSkip.skippedPaperIds(skipRecord);
         } catch {
             fail();
         }
-        const filteredSet = new Set(filteredIds);
-        const deepSet = new Set(deepIds);
-        const expectedSet = new Set(expected);
-        for (const id of skippedIds) {
-            if (!filteredSet.has(id) || deepSet.has(id) || expectedSet.has(id)) fail();
-        }
     }
-    const effectiveFilteredIds = filteredIds.filter(id => !skippedIds.has(id));
+    const effectiveFilteredIds = filteredIds;
     if ((filteredIds.length > 0 && effectiveFilteredIds.length === 0)
         || JSON.stringify(effectiveFilteredIds) !== JSON.stringify(expected)
         || JSON.stringify(deepIds) !== JSON.stringify(expected)) fail();

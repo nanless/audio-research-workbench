@@ -326,14 +326,13 @@ test('旧非流水线损坏页面跳过，声称正式页的损坏YAML仍拒绝'
     assert.throws(() => readCommittedPublishedPaperIds(f.root), /开头的元数据/);
 });
 
-test('上一日存在官方 PDF 404 跳过记录时，次日补更边界校验扣除 skippedIds 后正常续抓', t => {
+test('历史官方 PDF 404 跳过记录不再豁免缺篇，次日补更边界必须显式拒绝', t => {
     const f = createPublishedBlogRepo(t);
     const dataRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'boundary-skip-data-')));
     t.after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
     const currentShape = resolveDailyFetchBoundary(f.root, { until: '2026-10-03T01:00:00.000Z', dataRoot });
     const pipeline = require('../scripts/full-fetch.js');
     const daily = require('../scripts/lib/daily-fresh-source-plan.js');
-    const skip = require('../scripts/lib/daily-source-skip.js');
     const { mergeAndDeduplicate } = require('../scripts/fetch-huggingface-papers.js');
     const stable = pipeline.stableContentSha256;
     const { contract, schemaFingerprint, identitySha256, ...fields } = currentShape;
@@ -364,11 +363,6 @@ test('上一日存在官方 PDF 404 跳过记录时，次日补更边界校验�
     const plan = daily.createDailyFreshSourcePlan({
         batchDate: '2026-10-03', batchId: 'b'.repeat(16), papers, rootDir: runsDir
     });
-    skip.writeDailySourceSkips(plan, [
-        { arxivId: '2610.09997', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.09997 download failed: HTTP 404' },
-        { arxivId: '2610.09998', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.09998 download failed: HTTP 404' },
-        { arxivId: '2610.09999', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.09999 download failed: HTTP 404' }
-    ], { limit: 3 });
     const deep = {
         batchDate: '2026-10-03', batchId: 'b'.repeat(16),
         timestamp: '2026-10-03T12:00:00+08:00',
@@ -386,18 +380,7 @@ test('上一日存在官方 PDF 404 跳过记录时，次日补更边界校验�
         files: [{ path: old.provenance.indexPath, sha256: old.provenance.indexSha256 },
             ...old.provenance.papers.map(p => ({ path: p.path, sha256: p.sha256 }))]
     });
-    const nextBoundary = resolveDailyFetchBoundary(f.root, { until, dataRoot });
-    assert.equal(nextBoundary.since, old.until);
-    assert.equal(nextBoundary.provenance.boundaryBasis, 'verified-previous-fetch-until');
-
-    // filtered.batchId 与 plan.batchId 不一致时拒绝。
-    put('archive/2026-10-03/filtered-papers.json', { ...filtered, batchId: 'c'.repeat(16) });
-    assert.throws(() => resolveDailyFetchBoundary(f.root, { until, dataRoot }), /拒绝缩短/);
-    put('archive/2026-10-03/filtered-papers.json', filtered);
-
-    // 移除 skip 记录后，filtered 与 deep 集合不再一致，必须拒绝缩短
-    fs.rmSync(path.join(plan.runDir, skip.FILENAME));
-    assert.throws(() => resolveDailyFetchBoundary(f.root, { until, dataRoot }), /拒绝缩短/);
+    assert.throws(() => resolveDailyFetchBoundary(f.root, { until, dataRoot }), /拒绝缩短|不一致|缺少|必须/);
 });
 
 test('CRLF 元数据独立页在 readCommittedPublishedPaperIds 中正常识别，不误跳为旧页面', t => {

@@ -52,7 +52,8 @@ async function captureHistoricalSource(plan, id, pdfSuffix = '') {
 test('日更入选后单独获取 HTML 和 PDF，失败不回退筛选材料，成功后只读正式封存', async t => {
     fixture(t);
     const entry = fs.readFileSync(require.resolve('../scripts/full-fetch.js'), 'utf8');
-    const captureStep = entry.slice(entry.indexOf('let dailySourcePlan ='), entry.indexOf('const sourceSkipRecord =', entry.indexOf('let dailySourcePlan =')));
+    const captureStep = entry.slice(entry.indexOf('let dailySourcePlan ='),
+        entry.indexOf('const analysisPapers = filteredNew;', entry.indexOf('let dailySourcePlan =')));
     assert.match(captureStep, /dailyFreshSources\.captureDailyFreshSources\(dailySourcePlan,/);
     assert.doesNotMatch(captureStep, /sameRunScopeEvidenceById|buildSameRunFilterScopeEvidenceMap/);
 
@@ -113,7 +114,7 @@ test('分析并发十路时来源封存仍正常执行，下载最多八路且�
     }
 });
 
-test('官方 PDF 全部候选地址 404 的论文按上限跳过并留下可核验记录', async t => {
+test('官方 PDF 全部候选地址 404 时显式阻断整批，不写跳过记录', async t => {
     fixture(t);
     const papers = [{ arxivId: '2610.81001' }, { arxivId: '2610.81002' }, { arxivId: '2610.81003' }];
     const plan = daily.createDailyFreshSourcePlan({ batchDate: '2026-10-09', batchId: 'source-skip', papers });
@@ -129,27 +130,14 @@ test('官方 PDF 全部候选地址 404 的论文按上限跳过并留下可核�
                 url: `https://arxiv.org/pdf/${options.arxivId}` })
         });
     };
-    const outcome = await daily.captureDailyFreshSources(plan, { capture, concurrency: 1 });
-    assert.equal(outcome.results.length, 2);
-    assert.equal(outcome.skipped.length, 1);
-    assert.equal(outcome.skipped[0].arxivId, '2610.81002');
-    const skip = require('../scripts/lib/daily-source-skip.js');
-    const record = skip.writeDailySourceSkips(plan, outcome.skipped);
-    assert.equal(record.count, 1);
-    assert.equal(skip.readDailySourceSkips(plan).papers[0].arxivId, '2610.81002');
-    // 非 404 的来源错误照旧停止整批。
-    const failing = async options => {
-        if (options.arxivId === '2610.81003') {
-            const error = new Error('network down'); error.code = 'ECONNRESET'; throw error;
-        }
-        return capture(options);
-    };
-    await assert.rejects(daily.captureDailyFreshSources(plan, { capture: failing, concurrency: 1 }), /network down/);
+    await assert.rejects(daily.captureDailyFreshSources(plan, { capture, concurrency: 1 }),
+        /HTTP 404|ARXIV_PDF_NOT_FOUND/);
+    assert.equal(fs.existsSync(path.join(plan.runDir, 'daily-source-skips.json')), false);
 });
 
-test('超过可跳过上限时整批停止，不把多数缺失写成通过', async t => {
+test('缺少官方 PDF 或版本证据时没有可跳过上限，任何一篇缺失都阻断整批', async t => {
     fixture(t);
-    const papers = [{ arxivId: '2610.81101' }, { arxivId: '2610.81102' }, { arxivId: '2610.81103' }];
+    const papers = [{ arxivId: '2610.81101' }, { arxivId: '2610.81102' }];
     const plan = daily.createDailyFreshSourcePlan({ batchDate: '2026-10-09', batchId: 'source-skip-limit', papers });
     const capture = async options => {
         const error = new Error(`arXiv PDF ${options.arxivId} download failed: HTTP 404`);
@@ -157,7 +145,7 @@ test('超过可跳过上限时整批停止，不把多数缺失写成通过', as
         throw error;
     };
     await assert.rejects(daily.captureDailyFreshSources(plan, { capture, concurrency: 1 }),
-        /超过可跳过上限/);
+        /HTTP 404|ARXIV_PDF_NOT_FOUND/);
 });
 
 test('历史版本信息进入日更分析和结果，两条来源证明保持一致', async t => {
@@ -667,39 +655,31 @@ test('同一批次使用原运行身份，原封存清单与来源引用可按�
         { rootDir: sourceRoot }), /封存运行不匹配/);
 });
 
-test('以较高跳过上限封存的批次在默认环境下仍可正常执行日更恢复计划校验', async t => {
+test('历史 daily-source-skips 记录不再豁免缺源或缺篇批次', async t => {
     fixture(t);
-    const skip = require('../scripts/lib/daily-source-skip.js');
-    const prevLimitEnv = process.env.PD_DAILY_SOURCE_SKIP_MAX;
-    delete process.env.PD_DAILY_SOURCE_SKIP_MAX;
-    t.after(() => {
-        if (prevLimitEnv === undefined) delete process.env.PD_DAILY_SOURCE_SKIP_MAX;
-        else process.env.PD_DAILY_SOURCE_SKIP_MAX = prevLimitEnv;
-    });
     const batchDate = '2026-10-09';
-    const batchId = 'skip-limit-3-recovery';
+    const batchId = 'legacy-skip-ignored';
     const papers = [{ arxivId: '2610.83001' }, { arxivId: '2610.83002' }];
     const plan = daily.createDailyFreshSourcePlan({ batchDate, batchId, papers });
-    const capture = async options => {
-        if (options.arxivId === '2610.83002') {
-            const error = new Error(`arXiv PDF ${options.arxivId} download failed: HTTP 404`);
-            error.code = 'ARXIV_PDF_NOT_FOUND'; error.status = 404; error.arxivId = options.arxivId;
-            throw error;
-        }
-        return require('../scripts/lib/fresh-arxiv-rewrite-source.js').captureFreshArxivRewriteSource(options, {
+    const capture = async options => require('../scripts/lib/fresh-arxiv-rewrite-source.js')
+        .captureFreshArxivRewriteSource(options, {
             fetchText: async () => sourcePayload(options.arxivId),
             fetchPdf: async () => ({ bytes: Buffer.from('%PDF-1.7\nControlled source\n%%EOF\n'),
                 url: `https://arxiv.org/pdf/${options.arxivId}` })
         });
-    };
-    const outcome = await daily.captureDailyFreshSources(plan, { capture, concurrency: 1 });
-    skip.writeDailySourceSkips(plan, outcome.skipped, { limit: 3 });
+    await daily.captureDailyFreshSources(plan, { capture, concurrency: 1 });
+    fs.writeFileSync(path.join(plan.runDir, 'daily-source-skips.json'), JSON.stringify({
+        contract: 'daily-source-skip', schemaFingerprint: 'd9ff723fdb0cf0dbba09ba6928df45a326444e31de7204d7ebf23c884e1d4afd',
+        batchDate, runId: plan.runId, limit: 2, count: 1,
+        papers: [{ arxivId: '2610.83002', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404,
+            reason: 'legacy skip', message: 'HTTP 404' }]
+    }));
     const ref = daily.dailyFreshSourceReference(plan);
-    const payload = { batchDate, batchId, dailyFreshSourceRun: ref, papers: [{ arxivId: '2610.83001' }] };
+    const payload = { batchDate, batchId, dailyFreshSourceRun: ref, papers: papers };
     const filtered = { batchDate, batchId, status: 'complete', papers };
-    // 默认上限为 2 时，恢复入口必须放行合法 limit=3（<= MAX_LIMIT）的已封存跳过记录。
-    const recoveredPlan = daily.requireDailyFreshSourceRecoveryPlan(payload);
-    assert.equal(recoveredPlan.runId, plan.runId);
+    assert.equal(daily.requireDailyFreshSourceRecoveryPlan(payload).runId, plan.runId);
+    assert.throws(() => daily.requireDailyFreshSourceRecoveryPlan({ ...payload, papers: [papers[0]] }),
+        /不完全吻合/);
     const prepared = daily.prepareDailyFreshSourceRecoveryPayload({ ...payload, papers: [] }, filtered);
-    assert.deepEqual(prepared.papers.map(p => p.arxivId), ['2610.83001']);
+    assert.deepEqual(prepared.papers.map(p => p.arxivId).sort(), ['2610.83001', '2610.83002']);
 });

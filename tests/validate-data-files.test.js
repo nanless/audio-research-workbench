@@ -1677,24 +1677,25 @@ describe('显式数据路径与 v7 缺少候选的诊断', () => {
         }
     });
 
-    it('filtered 与 deep 跨文件一致性校验会扣除已核验的 daily-source-skip 404 跳过论文，且拒绝跳过论文残留在 deep 中', () => {
-        const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'validator-source-skip-'));
+    it('filtered 与 deep 跨文件一致性校验要求覆盖全部入选论文，历史 daily-source-skips 不再豁免', () => {
+        const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'validator-source-no-skip-'));
         const runsDir = path.join(folder, 'daily-runs');
         try {
             const daily = require('../scripts/lib/daily-fresh-source-plan.js');
-            const skip = require('../scripts/lib/daily-source-skip.js');
             const batchDate = '2026-10-19';
             const batchId = 'a'.repeat(16);
             const plan = daily.createDailyFreshSourcePlan({
                 batchDate, batchId, rootDir: runsDir,
                 papers: [{ arxivId: '2610.00001' }, { arxivId: '2610.00002' }, { arxivId: '2610.00003' }, { arxivId: '2610.00004' }]
             });
-            // 使用 limit=3（高于默认 2）验证历史只读校验以 MAX_LIMIT 放行合法记录，且通过 files.dailyFreshSourceRunsDir 隔离读取。
-            skip.writeDailySourceSkips(plan, [
-                { arxivId: '2610.00002', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.00002 download failed: HTTP 404' },
-                { arxivId: '2610.00003', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.00003 download failed: HTTP 404' },
-                { arxivId: '2610.00004', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.00004 download failed: HTTP 404' }
-            ], { limit: 3 });
+            fs.writeFileSync(path.join(plan.runDir, 'daily-source-skips.json'), JSON.stringify({
+                contract: 'daily-source-skip', schemaFingerprint: 'd9ff723fdb0cf0dbba09ba6928df45a326444e31de7204d7ebf23c884e1d4afd',
+                batchDate, runId: plan.runId, limit: 2, count: 3,
+                papers: ['2610.00002', '2610.00003', '2610.00004'].map(arxivId => ({
+                    arxivId, errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404,
+                    reason: 'legacy skip', message: `arXiv PDF ${arxivId} download failed: HTTP 404`
+                }))
+            }));
             const ref = daily.dailyFreshSourceReference(plan);
             const filteredPath = path.join(folder, 'filtered-papers.json');
             const deepPath = path.join(folder, 'deep-analysis-result.json');
@@ -1708,45 +1709,11 @@ describe('显式数据路径与 v7 缺少候选的诊断', () => {
                 papers: [{ arxivId: '2610.00001' }]
             }));
             const { validateFilteredDeepPapersConsistency } = require('../scripts/validate-data-files.js');
-            const okIssues = validateFilteredDeepPapersConsistency(filesArg);
-            assert.deepStrictEqual(okIssues, []);
+            const issues = validateFilteredDeepPapersConsistency(filesArg);
+            assert.ok(issues.length > 0, '历史跳过记录不得让缺少三篇的分析结果通过');
+            assert.ok(issues.some(msg => /集合|一致|deep-analysis-result|入选/.test(msg)), issues.join('\n'));
 
-            // 若被跳过论文仍出现在 deep 中，必须报错。
-            fs.writeFileSync(deepPath, JSON.stringify({
-                batchDate, batchId, dailyFreshSourceRun: ref,
-                papers: [{ arxivId: '2610.00001' }, { arxivId: '2610.00002' }]
-            }));
-            const badIssues = validateFilteredDeepPapersConsistency(filesArg);
-            assert.ok(badIssues.some(msg => msg.includes('不得出现在 deep-analysis-result.json')), badIssues.join('\n'));
-
-            // 跨 batchId 借用同日其他运行的 skip 记录必须被拒绝。
-            fs.writeFileSync(deepPath, JSON.stringify({
-                batchDate, batchId: 'b'.repeat(16), dailyFreshSourceRun: ref,
-                papers: [{ arxivId: '2610.00001' }]
-            }));
-            const crossBatchIssues = validateFilteredDeepPapersConsistency(filesArg);
-            assert.ok(crossBatchIssues.some(msg => msg.includes('batchId')), crossBatchIssues.join('\n'));
-
-            // 全部入选论文被跳过（expectedDeep 为空）必须被拒绝。
-            const allSkipPlan = daily.createDailyFreshSourcePlan({
-                batchDate, batchId: 'c'.repeat(16), rootDir: runsDir,
-                papers: [{ arxivId: '2610.00009' }]
-            });
-            skip.writeDailySourceSkips(allSkipPlan, [
-                { arxivId: '2610.00009', errorCode: 'ARXIV_PDF_NOT_FOUND', status: 404, message: 'arXiv PDF 2610.00009 download failed: HTTP 404' }
-            ]);
-            fs.writeFileSync(filteredPath, JSON.stringify({
-                batchDate, batchId: 'c'.repeat(16), status: 'complete',
-                papers: [{ arxivId: '2610.00009' }]
-            }));
-            fs.writeFileSync(deepPath, JSON.stringify({
-                batchDate, batchId: 'c'.repeat(16), dailyFreshSourceRun: daily.dailyFreshSourceReference(allSkipPlan),
-                papers: []
-            }));
-            const allSkipIssues = validateFilteredDeepPapersConsistency(filesArg);
-            assert.ok(allSkipIssues.some(msg => msg.includes('全部被来源跳过')), allSkipIssues.join('\n'));
-
-            // 独立调用时，filtered 或 deep 包含重复归一化 ID 必须报错。
+            // 独立调用时，filtered 包含重复归一化 ID 必须报错。
             fs.writeFileSync(filteredPath, JSON.stringify({
                 batchDate, batchId, status: 'complete',
                 papers: [{ arxivId: '2610.00001v1' }, { arxivId: '2610.00001v2' }]

@@ -360,7 +360,6 @@
 | `lib/daily-scoring-refresh-checkpoint-cli.js` | Publication only asks the same recovery helper whether work is pending. |
 | `lib/daily-scoring-refresh-checkpoint.js` | A completed scoring refresh is pending Reader work, never a completed paper. |
 | `lib/daily-source-format.js` | Node 内部共享支撑模块 |
-| `lib/daily-source-skip.js` | 日更入选后，若某篇论文的官方 PDF 在全部候选地址上都返回 404，这篇论文在当前批次 |
 | `lib/daily-version-evidence.js` | Node 内部共享支撑模块 |
 | `lib/daily-xml-file-stdin.js` | Private transport for the daily XML validators. A finite regular-file fd |
 | `lib/deep-arxiv-source-fetch.js` | arXiv 官方 HTML / PDF / 原文抓取、内容限流与响应清理辅助模块（非 Reader 解析路径）。 |

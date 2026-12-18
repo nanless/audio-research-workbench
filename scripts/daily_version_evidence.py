@@ -2,11 +2,15 @@
 import json
 import re
 import sys
+import hashlib
 from xml.etree import ElementTree
 
 BASE = r"[0-9]{4}\.[0-9]{4,5}"
 VERSION = BASE + r"v[1-9][0-9]*"
 DC_IDENTIFIER = "{http://purl.org/dc/elements/1.1/}identifier"
+OFFICIAL_VERSIONED_PDF_CONTRACT = "daily-version-evidence-official-versioned-pdf"
+OFFICIAL_VERSION_EVIDENCE_CONTRACT = "official-versioned-pdf-evidence-v1"
+SHA = re.compile(r"[a-f0-9]{64}")
 
 
 def declarations(first_page, xmp):
@@ -41,6 +45,114 @@ def pdf_evidence(binary):
         return declarations(doc[0].get_text(), doc.get_xml_metadata() or "")
 
 
+def _validate_official_version_evidence(evidence, base, candidate_id, pdf):
+    def fail(message):
+        raise ValueError(message)
+
+    keys = {"contract", "candidateId", "api", "abs", "html", "pdf", "pdfEvidence"}
+    if (not isinstance(evidence, dict) or set(evidence) != keys
+            or evidence.get("contract") != OFFICIAL_VERSION_EVIDENCE_CONTRACT):
+        fail("官方版本化 PDF 证据字段不完整或包含未知字段")
+    match = re.fullmatch(r"(\d{4}\.\d{4,5})(v[1-9][0-9]*)", str(evidence.get("candidateId") or ""))
+    if not match or match.group(1) != base or evidence.get("candidateId") != candidate_id:
+        fail("官方版本化 PDF 证据的候选版本与论文编号不符")
+
+    def exact(value, expected, label):
+        if not isinstance(value, dict) or set(value) != set(expected):
+            fail(f"官方版本化 PDF 证据 {label} 字段不符")
+
+    api = evidence.get("api")
+    exact(api, ["url", "httpStatus", "totalResults", "entryId"], "api")
+    if (api.get("url") != f"https://export.arxiv.org/api/query?id_list={base}"
+            or type(api.get("httpStatus")) is not int or api["httpStatus"] != 200
+            or type(api.get("totalResults")) is not int or api["totalResults"] != 1
+            or api.get("entryId") != candidate_id):
+        fail("arXiv API 证据不是唯一同一版本")
+    abs_record = evidence.get("abs")
+    exact(abs_record, ["url", "httpStatus", "metadataId", "versionedId"], "abs")
+    if (abs_record.get("url") != f"https://arxiv.org/abs/{candidate_id}"
+            or type(abs_record.get("httpStatus")) is not int or abs_record["httpStatus"] != 200
+            or abs_record.get("metadataId") != base
+            or abs_record.get("versionedId") != candidate_id):
+        fail("abs 证据不是同一版本")
+    html = evidence.get("html")
+    exact(html, ["baseUrl", "baseHttpStatus", "versionedUrl", "versionedHttpStatus"], "html")
+    if (html.get("baseUrl") != f"https://arxiv.org/html/{base}"
+            or html.get("versionedUrl") != f"https://arxiv.org/html/{candidate_id}"
+            or type(html.get("baseHttpStatus")) is not int or html["baseHttpStatus"] != 404
+            or type(html.get("versionedHttpStatus")) is not int or html["versionedHttpStatus"] != 404):
+        fail("HTML 并未同时 404")
+    pdf_record = evidence.get("pdf")
+    exact(pdf_record, ["baseUrl", "baseHttpStatus", "baseBytes", "baseSha256",
+                       "versionedUrl", "versionedHttpStatus", "versionedBytes",
+                       "versionedSha256", "bytesIdentical"], "pdf")
+    if (pdf_record.get("baseUrl") != f"https://arxiv.org/pdf/{base}.pdf"
+            or pdf_record.get("versionedUrl") != f"https://arxiv.org/pdf/{candidate_id}.pdf"
+            or type(pdf_record.get("baseHttpStatus")) is not int or pdf_record["baseHttpStatus"] != 200
+            or type(pdf_record.get("versionedHttpStatus")) is not int or pdf_record["versionedHttpStatus"] != 200
+            or pdf_record.get("bytesIdentical") is not True):
+        fail("base/版本化 PDF 证据不完整")
+    if (type(pdf_record.get("baseBytes")) is not int or pdf_record["baseBytes"] < 5
+            or type(pdf_record.get("versionedBytes")) is not int
+            or pdf_record["versionedBytes"] != pdf_record["baseBytes"]
+            or not SHA.fullmatch(str(pdf_record.get("baseSha256") or ""))
+            or pdf_record.get("baseSha256") != pdf_record.get("versionedSha256")):
+        fail("PDF 字节或 SHA 不一致")
+    pdf_decl = evidence.get("pdfEvidence")
+    exact(pdf_decl, ["firstPage", "xmp"], "pdfEvidence")
+    if (not isinstance(pdf_decl.get("firstPage"), list) or pdf_decl["firstPage"]
+            or not isinstance(pdf_decl.get("xmp"), list) or pdf_decl["xmp"]):
+        fail("PDF 无版号证据不成立")
+    actual = pdf_evidence(pdf)
+    if (len(pdf) != pdf_record["baseBytes"]
+            or hashlib.sha256(pdf).hexdigest() != pdf_record["baseSha256"]
+            or actual != pdf_decl):
+        fail("官方版本化 PDF 证据与封存字节不符")
+    return evidence
+
+
+def _verify_official_versioned_pdf(base, candidate_id, runtime, manifest, pdf):
+    import protocol_codec
+    evidence = runtime.get("versionEvidence")
+    expected_keys = {"contract", "schemaFingerprint", "candidateId", "resolvedId",
+                     "htmlId", "pdf", "requests", "officialVersionEvidence"}
+    if (not isinstance(evidence, dict) or set(evidence) != expected_keys
+            or not protocol_codec.is_current_header(evidence, OFFICIAL_VERSIONED_PDF_CONTRACT)
+            or not re.fullmatch(BASE, base)
+            or not isinstance(candidate_id, str) or not re.fullmatch(BASE + r"v[1-9][0-9]*", candidate_id)
+            or evidence.get("candidateId") != candidate_id
+            or evidence.get("resolvedId") != candidate_id
+            or evidence.get("htmlId") is not None):
+        raise ValueError("官方版本化 PDF 版本证据缺失或格式未知")
+    actual = pdf_evidence(pdf)
+    if evidence.get("pdf") != actual or actual.get("firstPage") or actual.get("xmp"):
+        raise ValueError("与封存 PDF 重放不符")
+    _validate_official_version_evidence(evidence.get("officialVersionEvidence"), base, candidate_id, pdf)
+    requests = evidence.get("requests")
+    if (not isinstance(requests, dict)
+            or set(requests) != {"html", "htmlFinal", "pdf", "pdfFinal"}):
+        raise ValueError("版本证据请求字段不完整")
+    for field, url in requests.items():
+        if field == "htmlFinal" and url is None:
+            continue
+        kind = "pdf" if field.startswith("pdf") else "html"
+        suffix = ".pdf" if kind == "pdf" else "/"
+        ids = [candidate_id]
+        if not isinstance(url, str):
+            raise ValueError("版本证据请求地址无效")
+        if url not in {f"https://arxiv.org/{kind}/{i}{end}" for i in ids for end in ("", suffix)}:
+            raise ValueError("版本证据请求地址指向其他论文或修订版")
+    html = manifest.get("text", {}).get("source") == "html"
+    if (html or manifest.get("text", {}).get("source") != "pdf"
+            or requests.get("pdf") != f"https://arxiv.org/pdf/{candidate_id}.pdf"
+            or requests.get("html") != f"https://arxiv.org/html/{candidate_id}"
+            or requests.get("pdfFinal") != manifest.get("pdf", {}).get("url")
+            or manifest.get("text", {}).get("url") != requests.get("pdfFinal")
+            or manifest.get("text", {}).get("sourceId") not in (candidate_id, evidence.get("resolvedId"))):
+        raise ValueError("官方版本化 PDF 正文来源或地址不符")
+    return evidence["resolvedId"]
+
+
 def verdict(base, candidate, page, observation, others=()):
     explicit = {row["id"] for rows in observation.values() for row in rows}
     missing = []
@@ -61,6 +173,8 @@ def verify_bundle_version(base, candidate_id, runtime, manifest, pdf):
     """Replay the document evidence after the caller has verified all file hashes."""
     import protocol_codec
     evidence = runtime.get("versionEvidence")
+    if isinstance(evidence, dict) and evidence.get("contract") == OFFICIAL_VERSIONED_PDF_CONTRACT:
+        return _verify_official_versioned_pdf(base, candidate_id, runtime, manifest, pdf)
     if (not isinstance(evidence, dict) or not protocol_codec.is_current_header(evidence, "daily-version-evidence")
             or set(evidence) != {"contract", "schemaFingerprint", "candidateId", "resolvedId", "htmlId", "pdf", "requests"}
             or "sourceVersion" in runtime or not re.fullmatch(BASE, base)):

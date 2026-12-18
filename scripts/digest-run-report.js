@@ -874,10 +874,8 @@ function buildDigestRunReport(targetDate, options = {}) {
         && filtered?.status === 'complete'
         && filterSnapshotsComplete
     );
-    // 官方 PDF 全部候选地址 404 的论文按规则少量跳过；跳过记录保存在封存来源运行目录里。
     const dailySourceIssues = [];
     const factDispositions = [];
-    let sourceSkipRecord = null;
     if (deep && !Array.isArray(deep) && deep.dailyFreshSourceRun) {
         try {
             const plan = require('./lib/daily-fresh-source-plan.js')
@@ -914,21 +912,13 @@ function buildDigestRunReport(targetDate, options = {}) {
                     if (state.status !== 'unrecorded') factDispositions.push(state);
                     if (state.blocked) dailySourceIssues.push(state.paperId + '：' + state.reason);
                 }
-                const dailySourceSkip = require('./lib/daily-source-skip.js');
-                sourceSkipRecord = dailySourceSkip.readDailySourceSkips(plan, { limit: dailySourceSkip.MAX_LIMIT });
             }
         } catch (error) {
             readProblems.push({ path: Config.FILES.deepAnalysisResult,
-                kind: 'daily-source-skip', message: error.message });
+                kind: 'daily-source-plan', message: error.message });
         }
     }
-    const sourceSkippedIds = new Set((sourceSkipRecord?.papers || []).map(paper => paper.arxivId));
-    const skippedOutsideFiltered = [...sourceSkippedIds].filter(id =>
-        !filteredBatch.some(paper => normalizedId(paper) === id));
-    const analysisBatch = filteredBatch.filter(paper => !sourceSkippedIds.has(normalizedId(paper)));
-    if (filtered && filteredBatch.length > 0 && analysisBatch.length === 0) {
-        dailySourceIssues.push('本批入选论文全部被来源跳过，没有可分析论文');
-    }
+    const analysisBatch = filteredBatch;
     // total 统计实际分析记录，expected 和 missing 另行表示入选集合并扣除已跳过的论文。
     const deepIds = new Set(deepBatch.map(normalizedId).filter(Boolean));
     const analysisExpected = filtered ? analysisBatch.length : null;
@@ -966,19 +956,15 @@ function buildDigestRunReport(targetDate, options = {}) {
     const analysisComplete = Boolean(deep && filtered) && analysisWaiverCheck.valid
         && (emptyDailyBatch
             ? (deepBatch.length === 0 && filteredBatch.length === 0
-                && failed.length === 0 && skippedOutsideFiltered.length === 0
+                && failed.length === 0
                 && successful.length === 0 && waived.length === 0)
             : (productionAnalysisComplete
                 && failed.length === 0
-                && skippedOutsideFiltered.length === 0
                 && successful.length + waived.length === analysisBatch.length
                 && samePaperIds([...successful, ...waived], analysisBatch)));
     const errors = [];
     if (!fetchComplete) errors.push('抓取来源健康或批次绑定不完整');
     if (!filteredComplete) errors.push('筛选状态、决定覆盖或批次绑定不完整');
-    if (skippedOutsideFiltered.length > 0) {
-        errors.push(`跳过记录的论文不在本批入选集: ${skippedOutsideFiltered.join(', ')}`);
-    }
     if (unresolvedScoringIds.length > 0) {
         errors.push(`评分稳定性二次审计尚未收敛: ${unresolvedScoringIds.join(', ')}`);
     }
@@ -1065,8 +1051,8 @@ function buildDigestRunReport(targetDate, options = {}) {
             total: deepBatch.length,
             expected: analysisExpected,
             missing: analysisMissing,
-            skipped: sourceSkippedIds.size,
-            skippedIds: [...sourceSkippedIds],
+            skipped: 0,
+            skippedIds: [],
             successful: successful.length,
             waived: waived.length,
             waivedIds: waived.map(normalizedId).filter(Boolean),
@@ -1156,7 +1142,7 @@ function formatDigestRunSummary(report) {
         `  筛选 ${state(report.filter.complete)} | 入选数=${report.filter.selectedCount} | 候选数=${report.filter.totalCandidates ?? '?'} | 尚未保存决定数=${report.filter.pendingDecisions ?? '?'}`,
         ...(report.filter.filterBreakdown ? [
             '  筛选分层 | 题摘排除=' + report.filter.filterBreakdown.keyword +
-            ' | 正文排除=' + report.filter.filterBreakdown.body + ' | 筛选404=' + report.filter.filterBreakdown.pdf404 +
+            ' | 正文排除=' + report.filter.filterBreakdown.body +
             ' | 模型入选=' + report.filter.filterBreakdown.modelAccept + ' | 模型拒绝=' + report.filter.filterBreakdown.modelReject +
             ' | 复用=' + (report.filter.filterBreakdown.reused ?? '未知')
         ] : []),
@@ -1210,10 +1196,10 @@ function formatDigestRunSummary(report) {
         let what;
         if (problem?.kind === 'invalid-json') {
             what = '存在，但 JSON 解析失败';
-        } else if (problem?.kind === 'daily-source-skip') {
+        } else if (problem?.kind === 'daily-source-plan') {
             what = problem?.message
-                ? `来源跳过记录校验失败（${problem.message}）`
-                : '来源跳过记录校验失败';
+                ? `来源计划校验失败（${problem.message}）`
+                : '来源计划校验失败';
         } else {
             what = `存在，但无法读取（${problem?.code || '未知错误'}）`;
         }
