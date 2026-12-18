@@ -81,8 +81,9 @@ function truncatedTableCompletionIndices(previous, next, paper) {
 }
 // 旧的来源绑定反馈已经被后续合法的主分析/评分证明取代时，允许一份新的
 // 官方组合或评分反馈接替它。仅凭旧的已消费记录不能替换：旧证明必须已不在
-// 当前阶段证明中，且确实出现在被失效原稿的快照链里；旧证明仍在阶段中、
-// 新反馈过期或不属于组合/评分范围时继续拒绝。
+// 当前阶段证明中，且确实出现在被失效原稿的快照链里；失败恢复可能已清空
+// 当前阶段证明，故不要求当前已有后继阶段证明。旧证明仍在阶段中、未经快照
+// 链消费、新反馈过期或不属于组合/评分范围时继续拒绝。
 function supersedesStaleConsumedObligation(paper, previous, feedback) {
     if (!previous?.proof || !feedback
         || !(String(feedback.primaryFeedback || '').trim()
@@ -104,7 +105,7 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
     if (!consumed) return false;
     const successors = currentProofs.filter(proof => proof.feedbackSha256 !== oldProof.feedbackSha256);
     for (const proof of successors) facts.validateProof(proof);
-    return successors.length > 0;
+    return true;
 }
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
