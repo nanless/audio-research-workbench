@@ -79,6 +79,33 @@ function truncatedTableCompletionIndices(previous, next, paper) {
     }
     return changed.length ? changed : null;
 }
+// 旧的来源绑定反馈已经被后续合法的主分析/评分证明取代时，允许一份新的
+// 官方组合或评分反馈接替它。仅凭旧的已消费记录不能替换：旧证明必须已不在
+// 当前阶段证明中，且确实出现在被失效原稿的快照链里；旧证明仍在阶段中、
+// 新反馈过期或不属于组合/评分范围时继续拒绝。
+function supersedesStaleConsumedObligation(paper, previous, feedback) {
+    if (!previous?.proof || !feedback
+        || !(String(feedback.primaryFeedback || '').trim()
+            || String(feedback.scoringFeedback || '').trim())) return false;
+    const oldProof = previous.proof;
+    const currentProofs = Object.values(paper.analysisManifest?.stages || {})
+        .flatMap(stage => [stage?.factReview, stage?.scoringFactReview].filter(Boolean));
+    if (currentProofs.some(proof => daily.stableHash(proof) === daily.stableHash(oldProof))) return false;
+    const consumed = (paper.analysisStaleSnapshots || []).some(snapshot => {
+        if (!snapshot || typeof snapshot !== 'object') return false;
+        if (snapshot.replacementFingerprint === oldProof.feedbackSha256) return true;
+        for (const stage of Object.values(snapshot.payload?.stages || {})) {
+            if (!stage || typeof stage !== 'object') continue;
+            if ([stage.factReview, stage.scoringFactReview].some(proof =>
+                proof && daily.stableHash(proof) === daily.stableHash(oldProof))) return true;
+        }
+        return false;
+    });
+    if (!consumed) return false;
+    const successors = currentProofs.filter(proof => proof.feedbackSha256 !== oldProof.feedbackSha256);
+    for (const proof of successors) facts.validateProof(proof);
+    return successors.length > 0;
+}
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
     const bound = facts.validateFeedback(feedback, plan, paper);
@@ -87,9 +114,15 @@ function register(paper, plan, feedback) {
         && !completed(paper, plan)) {
         const previous = read(paper, plan);
         const completedIndices = previous && truncatedTableCompletionIndices(previous.feedback, feedback, paper);
-        if (!completedIndices) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
+        const staleConsumed = !completedIndices && previous
+            && supersedesStaleConsumedObligation(paper, previous, feedback);
+        if (!completedIndices && !staleConsumed) throw new Error('不能用新反馈覆盖尚未完成的原事实反馈义务');
         supersedes = previous.proof.feedbackSha256;
-        console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
+        if (completedIndices) {
+            console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
+        } else {
+            console.log(`    [fact-feedback] 已消费旧义务 ${previous.proof.feedbackSha256.slice(0, 12)} 已被当前阶段的新事实证明取代，按官方新反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 接替（原包与历史保留）`);
+        }
     } else if (Object.hasOwn(paper, FIELD)
         && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)) {
         // 原义务已由既有阶段证明完成时，可登记新的独立反馈并保留原包与处置链；
@@ -136,4 +169,5 @@ function recordVerified(paper, plan) {
         throw error;
     }
 }
-module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead };
+module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead,
+    supersedesStaleConsumedObligation };

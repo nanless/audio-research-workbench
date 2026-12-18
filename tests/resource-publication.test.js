@@ -50,6 +50,26 @@ test('按资源状态裁决，承诺、试听、受控、未支持主机与占�
         assert.match(out.reason, /暂不支持文件级核验/);
     }
 });
+test('HF 模型链接已有持久 401/404 证据可按 unavailable 继续评分，未记录超时仍拒且不得记可用',()=>{
+    const model = item('model', 'temporarily_unreachable');
+    for (const status of [401, 404]) {
+        const out = decide([model], '方法研究', null, [{ url: model.originalUrl, ok: false, status }]);
+        assert.equal(out.score, 0, '持久不可用不得改写为已开源或可用');
+        assert.doesNotMatch(out.reason, /已核实|已开源|可访问/);
+    }
+    for (const probes of [
+        [],
+        [{ url: model.originalUrl, ok: false, status: null, error: 'ETIMEDOUT' }],
+        [{ url: model.originalUrl, ok: false, status: 401, retryable: true }],
+        [{ url: model.originalUrl, ok: false, status: 401 }, { url: model.originalUrl, ok: false, status: null }]
+    ]) {
+        assert.throws(() => decide([model], '方法研究', null, probes), { code: 'PUBLICATION_EVIDENCE_REVIEW' });
+    }
+    // 相同证据若指向其他资源类型，不自动放宽。
+    const code = item('code', 'temporarily_unreachable');
+    assert.throws(() => decide([code], '方法研究', null,
+        [{ url: code.originalUrl, ok: false, status: 401 }]), { code: 'PUBLICATION_EVIDENCE_REVIEW' });
+});
 test('七类核心集合和文档证据决定档位，数据集不代替评测代码',()=>{
     assert.equal(decide([item('dataset')],'数据集与基准').score,6);
     for (const [type, sets] of Object.entries(policy.requiredAlternatives)) for (const keys of sets) {
