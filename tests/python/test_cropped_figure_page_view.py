@@ -23,6 +23,7 @@ from reader_cropped_figure_page_asset import (
     _page_matches,
     MANIFEST_CONTRACT,
     PDF_CROP_PAGE_CONTRACT,
+    derive_explicit_page_asset,
     derive_page_asset,
     derive_pdf_crop_page_asset,
     edge_crop_diagnostic,
@@ -1243,3 +1244,57 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ControlledExplicitPageTests(unittest.TestCase):
+    def test_26953_explicit_page_1_only_for_authorized_full_page(self):
+        clean = png_bytes(cropped=False)
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_image(fitz.Rect(120, 160, 480, 360), stream=png_bytes(cropped=True))
+            page.insert_text((72, 400), CAPTION)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.26953.pdf#pd-pdf-figure-2-{crop_sha[:16]}'
+        figure = {'ordinal': 2, 'label': 'Figure 2:', 'caption': CAPTION, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.26953', 'figureOrdinal': 2, 'printedFigureNumber': 2,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': CAPTION,
+                  'captionSha256': sha(CAPTION.encode()),
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1', 'pdfCropSourceSha256': crop_sha,
+                  'sourceFiles': dict(sources), 'cropObservation': '已保存审查：页眉残留且左缘裁切残缺。',
+                  'explicitPdfPage': 1, 'explicitPdfPageReason': '该页唯一包含 Figure 2 完整图注。'}
+        manifest = {'file': '/private/cropped-figure-page-view.json', 'sha256': 'f' * 64}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.26953', figure=figure, sealed_caption=CAPTION, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest=manifest)
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 1)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+        self.assertEqual(proof['explicitPdfPage']['page'], 1)
+        wrong = {**target, 'explicitPdfPage': 2}
+        with self.assertRaisesRegex(ValueError, 'explicit_page|caption|figure'):
+            derive_explicit_page_asset(
+                paper_id='2612.26953', figure=figure, sealed_caption=CAPTION, target=wrong,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest=manifest)
+        with self.assertRaisesRegex(ValueError, 'explicit_page_paper_not_authorized'):
+            derive_explicit_page_asset(
+                paper_id='2610.90001', figure={**figure, 'url': url}, sealed_caption=CAPTION,
+                target={**target, 'paperId': '2610.90001'}, old_pixels=clean,
+                pdf_bytes=raw_pdf, source_files=sources, page_view_manifest=manifest)
+        no_contract = {k: v for k, v in figure.items() if k != 'pdfCropContract'}
+        with self.assertRaisesRegex(ValueError, 'explicit_page_original_is_not_edge_cropped'):
+            derive_explicit_page_asset(
+                paper_id='2612.26953', figure=no_contract, sealed_caption=CAPTION, target=target,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest=manifest)
