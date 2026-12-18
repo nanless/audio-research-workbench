@@ -240,6 +240,8 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         figures = [figure for figure in paper.get('apiReaderFigures') or []
                    if isinstance(figure, dict) and figure.get('ordinal') == ordinal
                    and isinstance(figure.get('url'), str)]
+        if not figures and item.get('readerArticleSha256') != paper.get('apiReaderArticleSha256'):
+            continue  # 所属 Reader 身份已被替换且该图号不再存在，旧整页目标不移植到新 Reader。
         need(len(figures) == 1, f'{paper_id} 图 {ordinal} 的既有整页目标不唯一')
         description = item.get('cropObservation')
         need(isinstance(description, str) and description.strip(),
