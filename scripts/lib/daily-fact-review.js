@@ -418,11 +418,23 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
         // A new Reader correction may follow an already verified parent/child
         // pair. Recover both actual packets; the new child never impersonates
         // either old proof and must retain every old child constraint.
-        const recovered = require('./saved-fact-feedback').readSavedFeedback(paper, context.plan);
-        if (restoringSaved || !previous || !recovered?.readerFeedback
-            || daily.stableHash(previous.proof) !== daily.stableHash(proofFor(recovered.feedback)))
-            fail('Reader纠错缺少原Reader事实反馈包');
-        const oldReader = validateFeedback(recovered.readerFeedback, context.plan, paper);
+        const sameProofParent = !restoringSaved && previous
+            && savedPrimary !== undefined && daily.stableHash(previous.proof) === daily.stableHash(savedPrimary)
+            && daily.stableHash(savedPrimary) === daily.stableHash(savedReader);
+        let oldReader;
+        if (sameProofParent) {
+            if (!String(previous.feedback.readerFeedback || '').trim()) fail('Reader纠错缺少原Reader事实反馈包');
+            oldReader = { proof: previous.proof, feedback: previous.feedback };
+            parentStage = 'sameProofReaderParent';
+        } else {
+            const recovered = require('./saved-fact-feedback').readSavedFeedback(paper, context.plan);
+            if (restoringSaved || !previous || !recovered?.readerFeedback
+                || daily.stableHash(previous.proof) !== daily.stableHash(proofFor(recovered.feedback)))
+                fail('Reader纠错缺少原Reader事实反馈包');
+            const validated = validateFeedback(recovered.readerFeedback, context.plan, paper);
+            oldReader = { proof: validated.proof, feedback: validated.feedback };
+            parentStage = recovered.savedParentStage || 'fullStageReanalysis';
+        }
         if (daily.stableHash(oldReader.proof) !== daily.stableHash(savedReader)
             || !require('./saved-fact-feedback').completedReaderUpstream(paper, context.plan))
             fail('Reader纠错缺少原Reader事实反馈包');
@@ -430,7 +442,6 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
             || oldReader.feedback.rejectedReaderClaims.some(claim => !reader.rejectedReaderClaims.includes(claim))
             || oldReader.feedback.sourceQuotes.some(quote => !reader.sourceQuotes.includes(quote)))
             fail('新Reader反馈遗漏旧Reader事实约束');
-        parentStage = recovered.savedParentStage || 'fullStageReanalysis';
     }
     const readerText = renderReaderFactReviewText(reader, previous?.feedback, restoringSaved, parentStage);
     const maximumRenderedChars = restoringSaved ? 8000 : 4000;
