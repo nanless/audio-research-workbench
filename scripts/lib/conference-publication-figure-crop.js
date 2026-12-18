@@ -311,8 +311,8 @@ function verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { r
         '累计出版视图须绑定已结算完整的真实父审查');
     return { ...record, filename };
 }
-function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256) {
-    return verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { requireImageContentFailure: true });
+function cumulativeReviewBatch(runtimeRoot, generation, protocol, batchSha256, { requireImageContentFailure = true } = {}) {
+    return verifiedReviewBatch(runtimeRoot, generation, protocol, batchSha256, { requireImageContentFailure });
 }
 
 function validateFailure(runtimeRoot, member) {
@@ -987,7 +987,8 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
             && Array.isArray(previousView.rawFiles) && Array.isArray(previousView.rawImageFiles),
         '累计出版视图缺少真实原生 raw 或固定范围');
         selfHash(previousView, 'viewSha256');
-        parentBatch = cumulativeReviewBatch(runtimeRoot, base.value, selection.reviewProtocolSha256, selection.reviewBatchSha256);
+        parentBatch = cumulativeReviewBatch(runtimeRoot, base.value, selection.reviewProtocolSha256, selection.reviewBatchSha256,
+            { requireImageContentFailure: !(Array.isArray(selection.imageFailureUniverse) && selection.imageFailureUniverse.length === 0) });
         const owner = viewOwnerCompletion(runtimeRoot, base.value, ctx.completionCache);
         const descendantEntry = {
             batch: parentBatch.value,
@@ -1069,12 +1070,17 @@ function operation(input, replay = false, maintenanceHandle = undefined, registe
     const liveFailureLookup = new Set(originalFailureSet);
     const declaredFailureLookup = new Set(declaredFailureSet);
     let retroactiveWitnessPins = [];
+    const inheritedEmptyUniverse = Boolean(parentBatch)
+        && Array.isArray(selection.imageFailureUniverse)
+        && selection.imageFailureUniverse.length === 0
+        && originalFailureSet.length === 0;
     const exactUniverseMatch = Array.isArray(selection.imageFailureUniverse)
-        && originalFailureSet.length >= 1
-        && liveFailureLookup.size === originalFailureSet.length
-        && declaredFailureSet.length >= 1
-        && declaredFailureLookup.size === declaredFailureSet.length
-        && equal(declaredFailureSet, originalFailureSet);
+        && (inheritedEmptyUniverse
+            || (originalFailureSet.length >= 1
+                && liveFailureLookup.size === originalFailureSet.length
+                && declaredFailureSet.length >= 1
+                && declaredFailureLookup.size === declaredFailureSet.length
+                && equal(declaredFailureSet, originalFailureSet)));
     if (!exactUniverseMatch) {
         const subsetOfLive = Array.isArray(selection.imageFailureUniverse)
             && !parentBatch && replay === true

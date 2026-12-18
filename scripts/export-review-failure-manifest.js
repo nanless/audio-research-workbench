@@ -662,7 +662,8 @@ function validateBoundManifestSelfCheck(manifest, { hasPreviousView = null } = {
     if (hasPreviousView === true && !SHA_RE.test(manifest.reviewBatchSha256 || '')) {
         fail('累计出版视图清单必须携带合法的 reviewBatchSha256');
     }
-    if (!Array.isArray(manifest.imageFailureUniverse) || manifest.imageFailureUniverse.length === 0) {
+    if (!Array.isArray(manifest.imageFailureUniverse)
+        || (manifest.imageFailureUniverse.length === 0 && hasPreviousView !== true)) {
         fail('绑定清单 imageFailureUniverse 不能为空');
     }
     const expectedKeys = new Set();
@@ -784,7 +785,9 @@ function bindConferenceFigures(options) {
             .sort((a, b) => a.failureSha256.localeCompare(b.failureSha256));
     }
 
-    if (!rows.length) fail('未找到任何待绑定的图片内容拒稿');
+    if (!rows.length && (!plan || !previousView || !options.batchSha)) {
+        fail('未找到任何待绑定的图片内容拒稿');
+    }
 
     // 仅传 --from-generation 而未传 --bind-routes 时，自动预填全部可推导 SHA 的草稿预览（不猜图号）。
     if (!plan) {

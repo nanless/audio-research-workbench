@@ -1025,6 +1025,117 @@ test('fail-closed security guards: modified root paper, short-circuit content fa
     );
 });
 
+test('zero-new image failures cumulative view inherits parent derivations; missing parent/protocol mismatch/root empty still fail closed', async t => {
+    const h = createHarness(t);
+    const g0 = h.sealGeneration({ files: h.rawFiles, imageFiles: h.rawImageFiles });
+    const f1 = h.writeFailure({ paperKey: 'p1', stage: 'image', failureKind: 'content' });
+    const m2 = h.writeManifest('figure-crop-manifest-empty-v2.json', {
+        baseGen: g0,
+        imageFailureUniverse: [{
+            failureSha256: f1.value.failureSha256,
+            routes: [{ issueIndex: 0, kind: 'source-page-view', figureOrdinals: [1] }]
+        }],
+        members: [h.buildMember('p1', 1, f1)]
+    });
+    const outV2 = await h.cropApi.derivePublicationFigureCrops({
+        runtimeRoot: h.runtimeRoot,
+        conferenceId: h.conferenceId,
+        processId: h.processId,
+        manifestPath: m2.filename,
+        expectedGenerationSha256: g0.value.generationSha256
+    });
+    assert.equal(outV2.status, 'complete');
+    assert.equal(outV2.derivations.length, 1);
+    const g1 = h.buildProjectedGeneration(h.rawFiles, h.rawImageFiles, m2.filename, outV2);
+
+    // Parent view exists, and this review batch has zero image/content failures
+    // (only a text failure). An empty cumulative universe must inherit the old view.
+    const textFailure = h.writeFailure({ paperKey: 'p2', stage: 'text', failureKind: 'content' });
+    const b1 = h.writeBatchFailure(g1.value, {
+        failedByPath: new Map([[h.papers.p2.pagePath, textFailure]])
+    });
+    const m3 = h.writeManifest('figure-crop-manifest-empty-v3.json', {
+        baseGen: g1,
+        reviewBatchSha256: b1.value.batchSha256,
+        imageFailureUniverse: [],
+        members: []
+    });
+    const outV3 = await h.cropApi.derivePublicationFigureCrops({
+        runtimeRoot: h.runtimeRoot,
+        conferenceId: h.conferenceId,
+        processId: h.processId,
+        manifestPath: m3.filename,
+        expectedGenerationSha256: g1.value.generationSha256
+    });
+    assert.equal(outV3.status, 'complete');
+    assert.equal(outV3.derivations.length, 1);
+    assert.equal(outV3.derivations[0].paperId, h.papers.p1.paperId);
+    assert.ok(outV3.parentGenerationViewSha256);
+    h.buildProjectedGeneration(h.rawFiles, h.rawImageFiles, m3.filename, outV3);
+    const replayed = await h.cropApi.replayPublicationFigureCrops({
+        runtimeRoot: h.runtimeRoot,
+        conferenceId: h.conferenceId,
+        processId: h.processId,
+        manifestPath: m3.filename,
+        expectedGenerationSha256: g1.value.generationSha256,
+        expectedDerivation: outV3
+    });
+    assert.equal(replayed.derivationSha256, outV3.derivationSha256);
+
+    // Negative: cumulative view without a review batch still cannot be empty.
+    const m3NoBatch = h.writeManifest('figure-crop-manifest-empty-no-batch.json', {
+        baseGen: g1,
+        imageFailureUniverse: [],
+        members: []
+    });
+    await assert.rejects(
+        () => h.cropApi.derivePublicationFigureCrops({
+            runtimeRoot: h.runtimeRoot,
+            conferenceId: h.conferenceId,
+            processId: h.processId,
+            manifestPath: m3NoBatch.filename,
+            expectedGenerationSha256: g1.value.generationSha256
+        }),
+        /累计出版视图须.*绑定.*真实父审查/
+    );
+
+    // Negative: wrong protocol on the empty cumulative manifest is rejected.
+    const m3BadProto = h.writeManifest('figure-crop-manifest-empty-bad-protocol.json', {
+        baseGen: g1,
+        proto: h.otherProtocol,
+        reviewBatchSha256: b1.value.batchSha256,
+        imageFailureUniverse: [],
+        members: []
+    });
+    await assert.rejects(
+        () => h.cropApi.derivePublicationFigureCrops({
+            runtimeRoot: h.runtimeRoot,
+            conferenceId: h.conferenceId,
+            processId: h.processId,
+            manifestPath: m3BadProto.filename,
+            expectedGenerationSha256: g1.value.generationSha256
+        }),
+        /累计出版视图须.*绑定.*真实父审查/
+    );
+
+    // Negative: no parent view at all cannot use an empty universe.
+    const mRootEmpty = h.writeManifest('figure-crop-manifest-root-empty.json', {
+        baseGen: g0,
+        imageFailureUniverse: [],
+        members: []
+    });
+    await assert.rejects(
+        () => h.cropApi.derivePublicationFigureCrops({
+            runtimeRoot: h.runtimeRoot,
+            conferenceId: h.conferenceId,
+            processId: h.processId,
+            manifestPath: mRootEmpty.filename,
+            expectedGenerationSha256: g0.value.generationSha256
+        }),
+        /清单没有逐项记录原同协议完整图片拒稿universe/
+    );
+});
+
 test('compatibleReplayImplementation accepts be263ebb (fe690611c5a2) SHAs for both cumulative and root cold replay and rejects forged SHAs', () => {
     const mod = { exports: {} };
     const fn = vm.runInThisContext(wrap(
