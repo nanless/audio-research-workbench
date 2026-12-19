@@ -1283,6 +1283,48 @@ class ControlledExplicitPageTests(unittest.TestCase):
         self.assertEqual(proof['page'], 4)
         self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
 
+    def test_28904_explicit_page_3_is_authorized_for_cropped_original(self):
+        clean = png_bytes(cropped=False)
+        caption = 'Figure 1: Synthetic architecture figure for explicit page 3.'
+        with fitz.open() as document:
+            for _ in range(2):
+                document.new_page(width=612, height=792)
+            page = document.new_page(width=612, height=792)
+            page.draw_rect(fitz.Rect(72, 100, 540, 620), color=(0, 0, 0), fill=(0.8, 0.8, 0.8))
+            page.insert_text((72, 650), caption)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.28904.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {'ordinal': 1, 'label': 'Figure 1:', 'caption': caption, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.28904', 'figureOrdinal': 1, 'printedFigureNumber': 1,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': caption,
+                  'captionSha256': sha(caption.encode()),
+                  'sourceFiles': dict(sources),
+                  'cropObservation': '图像底部边缘存在裁切缺陷，按显式 PDF 第 3 页整页派生。',
+                  'explicitPdfPage': 3, 'explicitPdfPageReason': '复核整页后按第 3 页派生。'}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.28904', figure=figure, sealed_caption=caption, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 3)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+        wrong = {**target, 'explicitPdfPage': 2}
+        with self.assertRaisesRegex(ValueError, 'explicit_page|caption|figure'):
+            derive_explicit_page_asset(
+                paper_id='2612.28904', figure=figure, sealed_caption=caption, target=wrong,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+
     def test_26953_explicit_page_1_only_for_authorized_full_page(self):
         clean = png_bytes(cropped=False)
         caption = 'Figure 1: Worked example showing the complete eight-layer pipeline.'
