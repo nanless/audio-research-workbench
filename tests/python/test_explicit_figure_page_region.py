@@ -267,7 +267,7 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bbox'):
             builder.build(self.DATE, root=self.root, explicit_pages=wrong)
 
-    def test_explicit_pages_allow_2612_28192_and_2612_27757_but_not_unknown(self):
+    def test_explicit_pages_allow_reviewed_targets_but_not_unknown(self):
         spec = {
             'contract': 'daily-publication-explicit-figure-pages-v1',
             'targets': [
@@ -275,6 +275,12 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
                  'reason': '核验 PDF 第 4 页 Figure 3 底部裁切。'},
                 {'paperId': '2612.27757', 'figureOrdinal': 2, 'page': 7,
                  'reason': '核验 PDF 第 7 页 Figure 3 左缘裁切。'},
+                {'paperId': '2612.29415', 'figureOrdinal': 3, 'page': 9,
+                 'reason': '核验 PDF 第 9 页 Figure 3 底部裁切。'},
+                {'paperId': '2612.29323', 'figureOrdinal': 1, 'page': 1,
+                 'reason': '核验 PDF 第 1 页 Figure 1 底部裁切。'},
+                {'paperId': '2612.27501', 'figureOrdinal': 1, 'page': 4,
+                 'reason': '核验 PDF 第 4 页 Figure 2 顶部裁切。'},
             ],
         }
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
@@ -282,7 +288,9 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
             path = handle.name
         try:
             loaded = builder.load_explicit_pages(path)
-            self.assertEqual(set(loaded), {('2612.28192', 3), ('2612.27757', 2)})
+            self.assertEqual(set(loaded), {('2612.28192', 3), ('2612.27757', 2),
+                                           ('2612.29415', 3), ('2612.29323', 1),
+                                           ('2612.27501', 1)})
             bad = {'contract': spec['contract'], 'targets': [
                 {**spec['targets'][0], 'paperId': '2612.99999'}]}
             bad_path = path + '.bad'

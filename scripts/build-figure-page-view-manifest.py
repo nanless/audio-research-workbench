@@ -217,19 +217,32 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
             if len(figures) == 1:
                 target = figures[0]
             else:
-                named = caption_phrase_matches(description, figures)
-                if len(named) == 1:
-                    target = named[0]
+                explicit_matches = [
+                    (key, entry) for key, entry in (explicit_pages or {}).items()
+                    if key[0] == paper_id and entry.get('page') is not None
+                ]
+                if len(explicit_matches) == 1:
+                    # 已受控登记的显式页目标可作为页面级无图号失败描述的唯一归属；
+                    # 未登记或同一论文多条显式目标仍不得猜图号。
+                    ordinal = explicit_matches[0][0][1]
+                    target = next((figure for figure in figures
+                                   if figure.get('ordinal') == ordinal), None)
+                    need(target is not None,
+                         f'{paper_id} 显式页图号不在失败候选: {ordinal}')
                 else:
-                    # 无图号/无独有题名时只接受“页面内唯一的印刷 PDF 裁切图”：
-                    # 这类图片的像素里才带印刷图注（失败描述说的正是像素底部图注
-                    # 被切断），其余候选（SVG/HTML 图）不含印刷图注，不猜。
-                    crop_figures = [figure for figure in figures
-                                    if figure.get('pdfCropContract')]
-                    need(len(crop_figures) == 1,
-                         f'{paper_id} 裁切失败缺少图号且候选不唯一: '
-                         f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
-                    target = crop_figures[0]
+                    named = caption_phrase_matches(description, figures)
+                    if len(named) == 1:
+                        target = named[0]
+                    else:
+                        # 无图号/无独有题名时只接受“页面内唯一的印刷 PDF 裁切图”：
+                        # 这类图片的像素里才带印刷图注（失败描述说的正是像素底部图注
+                        # 被切断），其余候选（SVG/HTML 图）不含印刷图注，不猜。
+                        crop_figures = [figure for figure in figures
+                                        if figure.get('pdfCropContract')]
+                        need(len(crop_figures) == 1,
+                             f'{paper_id} 裁切失败缺少图号且候选不唯一: '
+                             f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
+                        target = crop_figures[0]
         observations.setdefault(target['url'], description)
     # 已发布的整页目标必须保留在清单里，否则重新生成会把它们退回裁切图。
     for item in previous or []:
