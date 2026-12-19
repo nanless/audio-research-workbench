@@ -267,6 +267,31 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bbox'):
             builder.build(self.DATE, root=self.root, explicit_pages=wrong)
 
+    def test_explicit_page_on_pdf_crop_figure_omits_crop_fields_for_publication(self):
+        generation_path = (self.root / f'data/current/blog-generation-manifest-{self.DATE}.json')
+        generation = json.loads(generation_path.read_text())
+        figure = generation['publishedPapers'][0]['apiReaderFigures'][0]
+        figure['pdfCropContract'] = 'reader-pdf-figure-crop-v1'
+        figure['pdfCropSourceSha256'] = 'f' * 64
+        generation_path.write_text(json.dumps(generation))
+        spec = {('2612.03219', 1): {'paperId': '2612.03219', 'figureOrdinal': 1,
+                                    'page': 1, 'reason': '显式页测试'}}
+        value = builder.build(self.DATE, root=self.root, explicit_pages=spec)
+        target = value['targets'][0]
+        self.assertEqual(target['explicitPdfPage'], 1)
+        self.assertNotIn('pdfCropContract', target)
+        self.assertNotIn('pdfCropSourceSha256', target)
+        view_root = self.root / 'data/runtime'
+        view_root.mkdir(parents=True, exist_ok=True)
+        manifest = view_root / 'page-view.json'
+        manifest.write_text(json.dumps(value))
+        manifest.chmod(0o600)
+        with patch.object(publish, 'CURRENT_DIR', self.root / 'data/current'), \
+                patch.dict('os.environ', {
+                    'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE': str(manifest)}):
+            parsed = publish._publication_figure_page_view_input()
+        self.assertEqual(parsed['value']['targets'], [target])
+
     def test_explicit_pages_allow_reviewed_targets_but_not_unknown(self):
         spec = {
             'contract': 'daily-publication-explicit-figure-pages-v1',

@@ -396,7 +396,7 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                 target['pdfCropOverride'] = True
                 target['cropObservation'] = spec['reason']
         if figure.get('pdfCropContract') and not (
-                spec is not None and spec.get('pdfCropOverride')):
+                spec is not None and (spec.get('pdfCropOverride') or spec.get('page') is not None)):
             images = originals[0].get('images')
             need(isinstance(images, list) and len(images) == 1
                  and isinstance(images[0], dict)
