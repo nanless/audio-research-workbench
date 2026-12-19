@@ -47,7 +47,14 @@ LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
 LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
 EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429', '2612.08199', '2612.26953', '2612.28192', '2612.27757', '2612.29415', '2612.29323', '2612.27501'})
 # 受控的完整页强制例外：仅该论文的该唯一 PDF 页，经已保存审查的页眉/裁切残缺证据授权整页派生。
-EXPLICIT_FULL_PAGE_FORCED_TARGETS = {('2612.26953', 1): 1}
+EXPLICIT_FULL_PAGE_FORCED_TARGETS = {
+    ('2612.26953', 1): 1,
+    ('2612.28192', 3): 4,
+    ('2612.27757', 2): 7,
+    ('2612.29415', 3): 9,
+    ('2612.29323', 1): 1,
+    ('2612.27501', 1): 4,
+}
 # The HTML omits a prior PDF figure. Bind the only authorized cross-number
 # display to the original analysis input, caption, URL and unmodified source.
 _AVANT_CROSS_NUMBER_TARGET = {
