@@ -280,6 +280,15 @@ async function reanalyzeSelected(ids, options = {}) {
         const feedback = feedbacks.get(id);
         return Boolean(feedback?.primaryFeedback?.trim() && feedback.readerFeedback?.trim());
     };
+    // 独立评分反馈只触发 scoringAudit 重审：保留已核验 Reader/资源身份，不能把整篇 Reader 重置重写。
+    const scoringOnlyFeedback = id => {
+        const feedback = feedbacks.get(id);
+        return Boolean(feedback && String(feedback.scoringFeedback || '').trim()
+            && !['primaryFeedback', 'coreFeedback', 'readerFeedback', 'tagFeedback']
+                .some(key => String(feedback[key] || '').trim())
+            && !['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedReaderClaims', 'rejectedTagClaims']
+                .some(key => (feedback[key] || []).length));
+    };
     let retiredReaderCandidates = 0;
     try {
         const names = fullStageOptions ? [] : fs.readdirSync(dailySourcePlan.readerAttemptsDir)
@@ -336,7 +345,7 @@ async function reanalyzeSelected(ids, options = {}) {
         const aid = normalizedId(p);
         if (idSet.has(aid)) {
             const cleanPaper = dailyFreshSources.prepareDailyPaper(
-                fullStageOptions || options.refreshResourceProbes === true || options.resolvedReaderCandidates?.[aid] || options.coreSummaryDiagnosticIds?.[aid] || coreFeedbacks.has(aid) || readerFeedbacks.has(aid) || combinedReaderFacts(aid) ? p : resetReaderForSelectedReanalysis(p), dailySourcePlan
+                fullStageOptions || options.refreshResourceProbes === true || options.resolvedReaderCandidates?.[aid] || options.coreSummaryDiagnosticIds?.[aid] || coreFeedbacks.has(aid) || readerFeedbacks.has(aid) || feedbacks.has(aid) || combinedReaderFacts(aid) || scoringOnlyFeedback(aid) ? p : resetReaderForSelectedReanalysis(p), dailySourcePlan
             );
             toReanalyze.push(cleanPaper);
         }
@@ -448,7 +457,7 @@ async function reanalyzeSelected(ids, options = {}) {
             }
             return {
                 paper: dailyFreshSources.prepareDailyPaper(
-                    !firstPreparation || options.refreshResourceProbes === true || options.resolvedReaderCandidates?.[normalizedId(paper)] || options.paidFinalAnalysisRecovery?.[normalizedId(paper)] || options.coreSummaryDiagnosticIds?.[normalizedId(paper)] || coreFeedbacks.has(normalizedId(paper)) || readerFeedbacks.has(normalizedId(paper)) || combinedReaderFacts(normalizedId(paper)) ? { ...paper, ...latest } : resetReaderForSelectedReanalysis({ ...paper, ...latest }), lockedPlan
+                    !firstPreparation || options.refreshResourceProbes === true || options.resolvedReaderCandidates?.[normalizedId(paper)] || options.paidFinalAnalysisRecovery?.[normalizedId(paper)] || options.coreSummaryDiagnosticIds?.[normalizedId(paper)] || coreFeedbacks.has(normalizedId(paper)) || readerFeedbacks.has(normalizedId(paper)) || boundFeedbacks.has(normalizedId(paper)) || combinedReaderFacts(normalizedId(paper)) || scoringOnlyFeedback(normalizedId(paper)) ? { ...paper, ...latest } : resetReaderForSelectedReanalysis({ ...paper, ...latest }), lockedPlan
                 ),
                 skip: false
             };
