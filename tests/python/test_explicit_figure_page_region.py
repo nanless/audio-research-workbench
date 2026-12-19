@@ -267,6 +267,33 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bbox'):
             builder.build(self.DATE, root=self.root, explicit_pages=wrong)
 
+    def test_explicit_pages_allow_2612_28192_and_2612_27757_but_not_unknown(self):
+        spec = {
+            'contract': 'daily-publication-explicit-figure-pages-v1',
+            'targets': [
+                {'paperId': '2612.28192', 'figureOrdinal': 3, 'page': 4,
+                 'reason': '核验 PDF 第 4 页 Figure 3 底部裁切。'},
+                {'paperId': '2612.27757', 'figureOrdinal': 2, 'page': 7,
+                 'reason': '核验 PDF 第 7 页 Figure 3 左缘裁切。'},
+            ],
+        }
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
+            json.dump(spec, handle)
+            path = handle.name
+        try:
+            loaded = builder.load_explicit_pages(path)
+            self.assertEqual(set(loaded), {('2612.28192', 3), ('2612.27757', 2)})
+            bad = {'contract': spec['contract'], 'targets': [
+                {**spec['targets'][0], 'paperId': '2612.99999'}]}
+            bad_path = path + '.bad'
+            with open(bad_path, 'w') as handle:
+                json.dump(bad, handle)
+            with self.assertRaisesRegex(ValueError, '不在允许显式页的论文清单内'):
+                builder.load_explicit_pages(bad_path)
+        finally:
+            Path(path).unlink(missing_ok=True)
+            Path(path + '.bad').unlink(missing_ok=True)
+
 
 if __name__ == '__main__':
     unittest.main()

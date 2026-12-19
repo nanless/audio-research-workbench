@@ -1610,6 +1610,11 @@ def project_artifact_table_cell_tex_display(article, plan, *, hooks: Mapping | N
             start, end = pipes[column].end(), pipes[column + 1].start()
             original = line[start:end]
             current_text = original.strip()
+            source_text = str(cell.get('sourceText') or '').strip()
+            # 纯整数且与来源逐字相同的格（如合计 8080）不得被“重复数字”折叠改成 80；
+            # 这是合法原值，不是 TeX 双写显示副本。
+            if current_text == source_text and re.fullmatch(r'\d+', current_text):
+                continue
             projected = project_fn(current_text)
             if projected == current_text:
                 continue

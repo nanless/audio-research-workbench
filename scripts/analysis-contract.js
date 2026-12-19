@@ -1781,11 +1781,14 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             ].join(' ').slice(0, 480);
             const tableDenied = /\b(?:hypothetical(?:ly)?|illustrative|planned|expected|predicted|future|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|(?:not|never)\s+(?:observed|measured|reported|evaluated))\b/i;
             if (!tableDenied.test(`${tableLeadContext} ${tableCaptionProbe}`)
-                && (/\b(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|kappa|Spearman|Pearson|accuracy)\b/i.test(tableCaptionProbe)
+                // PDF 两栏标题常把 "A Comparison of" 抽成 "AComparisonof"，不能靠词边界漏掉真实的均值/比值结果表。
+                && (/(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|kappa|Spearman|Pearson|accuracy)/i.test(tableCaptionProbe)
                     || /\b(?:FAD|FMD|FID|WER|CER|MOS|PESQ|STOI|EER|ICC|BLEU|SI-SDR|mAP|MAP|F1)\b/.test(tableCaptionProbe))) {
                 const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
                 const hasMetricHeader = /\b(?:FAD|FMD|FID|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|MAP|RMSE|MAE|SNR)\s*[↑↓]?(?![A-Za-z0-9_])/.test(tableBlock)
-                    || /\b(?:kappa|Spearman|Pearson|Accuracy|f1[- ]score)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
+                    || /\b(?:kappa|Spearman|Pearson|Accuracy|f1[- ]score)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock)
+                    // 均值/比值结果表（如 Mean Duration、Ratio G_to_S）没有模型指标缩写，但列头与成对数值已给出可核结果。
+                    || (/\bMean\b/i.test(tableBlock) && /\bRatio\b/i.test(tableBlock));
                 const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
                 const pValueMatches = tableBlock.match(/(?<![A-Za-z0-9_])p\s*(?:=|<|≤)\s*(?:0?\.\d+|10\s*[−–-]\s*\d+|\d+(?:\.\d+)?\s*[×x]\s*10\s*[−–-]\s*\d+)/giu) || [];
                 const hasPerceptualOrStatisticalTrials = /\b\d+\s*\/\s*\d+\s*(?:trials?|ratings?|correct|non-tied)?\s*\(\s*\d+(?:\.\d+)?%/iu.test(tableBlock)

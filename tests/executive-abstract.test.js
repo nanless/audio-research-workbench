@@ -558,3 +558,25 @@ test('封存来源双栏交错 % points 等价与 (%) 表头同名指标识别',
     assert.ok(missingNativeMetric);
     assert.match(missingNativeMetric, /已有证据包含关键定量结果|缺少完整关键定量结果|指标名称/);
 });
+
+test('PDF 栏间粘连的均值/比值对照结果表仍算可核定量来源', () => {
+    const source = [
+        'Table 2. AComparisonofSingletonvs.GeminateConsonantsforNative',
+        'Speakers',
+        'Singleton Geminate Ratio Pairs Mean Mean G_to_S',
+        'b vs bb 69.357 189.473 2.732',
+        'm vs mm 77.403 193.787 2.504',
+        'k vs kk 110.980 242.147 2.182'
+    ].join('\n');
+    assert.equal(contract.classifySourceQuantitativeEvidence(source), true);
+    const datasetStats = [
+        'Table 2. Dataset statistics for the corpus.',
+        'Split Samples Mean Ratio',
+        'Train 100 1.2 0.5',
+        'Dev 200 1.4 0.7',
+        'Test 300 1.6 0.8'
+    ].join('\n');
+    assert.equal(contract.classifySourceQuantitativeEvidence(datasetStats), false);
+    const plain = 'This paper studies consonant duration without quantitative evaluation.';
+    assert.equal(contract.classifySourceQuantitativeEvidence(plain), false);
+});

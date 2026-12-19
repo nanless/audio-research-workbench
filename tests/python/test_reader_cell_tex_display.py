@@ -75,6 +75,26 @@ class ReaderCellTexDisplayTest(unittest.TestCase):
         self.assertEqual(plan['tableBindings'][0]['cellBindings'][0]['sourceText'], source_cell)
         self.assertEqual(article.count(source_cell), 1)
 
+    def test_plain_integer_source_cell_is_not_folded_or_truncated(self):
+        """合法合计 8080 与来源逐字相同，不能被展示投影折成 80。"""
+        article = '| Item | Total |\n| --- | --- |\n| Total | 8080 |\n'
+        plan = {'tableBindings': [{'tableIndex': 1, 'sourceType': 'artifact_table',
+                                   'sourceTableOrdinal': 1, 'cellBindings': [
+                                       {'renderedRow': 1, 'renderedColumn': 1,
+                                        'renderedText': '8080', 'sourceText': '8080'}]}]}
+        projected = publish._project_artifact_table_cell_tex_display(article, plan)
+        self.assertIn('| Total | 8080 |', projected)
+        self.assertNotIn('| Total | 80 |', projected)
+        # 仍须投影真实 TeX 双写格，不能因该守卫跳过。
+        source_cell = 'FDPANNs\\mathrm{\\textbf{FD}_{\\textbf{PANNs}}}↓'
+        tex_article = f'| Method | {source_cell} |\n| --- | --- |\n| A | 1.0 |\n'
+        tex_plan = {'tableBindings': [{'tableIndex': 1, 'sourceType': 'artifact_table',
+                                       'sourceTableOrdinal': 1, 'cellBindings': [
+                                           {'renderedRow': 0, 'renderedColumn': 1,
+                                            'sourceText': source_cell}]}]}
+        self.assertIn('| Method | FDPANNs↓ |',
+                      publish._project_artifact_table_cell_tex_display(tex_article, tex_plan))
+
     def test_rendered_tables_must_not_keep_bare_tex(self):
         publish._assert_rendered_tables_have_no_bare_tex(
             '| Method | FDPANNs↓ |\n| --- | --- |\n| A | 1.0 |\n')
