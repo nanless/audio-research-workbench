@@ -37,6 +37,11 @@ def locate(figures, pages):
 
 def sealed_locations(figures, raw, expected_sha):
     import pymupdf
+    try:
+        pymupdf.TOOLS.mupdf_display_errors(False)
+        pymupdf.TOOLS.mupdf_display_warnings(False)
+    except Exception:
+        pass
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError('封存 PDF 摘要不一致，无法核对图号')
     with pymupdf.open(stream=raw, filetype='pdf') as doc:

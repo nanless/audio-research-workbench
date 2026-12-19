@@ -3,6 +3,11 @@ from pathlib import Path
 import json,hashlib,re,sys,copy,os,stat,threading
 try:
     import fitz
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+        fitz.TOOLS.mupdf_display_warnings(False)
+    except Exception:
+        pass
 except ImportError as error:
     raise RuntimeError('PDF逐格确认缺少PyMuPDF，不能接受未重放的确认记录') from error
 sys.path.insert(0,str(Path(__file__).resolve().parent))

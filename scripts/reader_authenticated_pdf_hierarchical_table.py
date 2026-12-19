@@ -10,6 +10,11 @@ import re
 import stat
 import sys
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from reader_sealed_pdf_quote_evidence import extract_pdf_quote_document, quote_evidence, sha, stable, need, normalize_quote
 
 CONTRACT = 'reader-authenticated-pdf-hierarchical-table-v1'

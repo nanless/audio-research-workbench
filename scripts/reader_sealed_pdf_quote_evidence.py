@@ -13,6 +13,11 @@ import sys
 import threading
 import fitz
 try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
+try:
     from pdf_author_extract import PYMUPDF_LOCK
 except ImportError:
     PYMUPDF_LOCK = threading.RLock()

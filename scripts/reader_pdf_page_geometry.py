@@ -14,6 +14,11 @@ import math
 import re
 import struct
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 
 DPI = 144
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
