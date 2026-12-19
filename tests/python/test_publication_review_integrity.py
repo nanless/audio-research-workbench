@@ -78,6 +78,10 @@ class ImageReview(unittest.TestCase):
     def test_strict_observation_and_reuse(self):
         good = dict(chartType='架构图', axesAndScale='无坐标轴', legendSeries=['无图例'],
                     errorBarsAndUnits='无误差棒', keyVisualFacts=['左侧是输入', '蓝色箭头指向编码器'])
+        negated_legend = {**good, 'legendSeries': ['图例文字与色块可辨，未见图例不可辨。']}
+        self.assertTrue(blog._validate_image_response(
+            dict(passed=True, issues=[], figureObservation=negated_legend),
+            required=True, context='合成原图')[0])
         for value in (None, False, {}, {**good, 'keyVisualFacts':['只有一条']},
                       {**good, 'chartType':'图表类型'}, {**good, 'errorBarsAndUnits':'无法判断'},
                       {**good, 'legendSeries':['图例不可辨']}, {**good, 'axesAndScale':'  '}):

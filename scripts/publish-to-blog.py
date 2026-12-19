@@ -2568,7 +2568,7 @@ def _validate_image_response(review, *, required, context):
     mini_inset_re = re.compile(r'微型|微缩|缩略|装饰|内嵌|嵌入|小图|示意子图|微文字|极小|细小|微小|子面板|工具栏')
     primary_subject_re = re.compile(r'主体|主图|整体|全图|整张|整幅|全部|主模块|核心模块|主要模块|流程文字|模块名称|箭头方向')
     negated_unreadable_re = re.compile(
-        r'(?:不存在|并非|没有|无|不构成|未出现|非).{0,6}(?:不可辨|无法辨|看不清|难以辨认|无法识别)'
+        r'(?:不存在|并非|没有|无|不构成|未出现|未见|未发现|非).{0,6}(?:不可辨|无法辨|看不清|难以辨认|无法识别)'
     )
     chart_type = observation['chartType']
     is_pure_schematic = bool(schematic_type_re.search(chart_type)) and not bool(quant_type_re.search(chart_type))
@@ -2578,7 +2578,8 @@ def _validate_image_response(review, *, required, context):
         + [('legendSeries', item) for item in legend]
         + [('errorBarsAndUnits', observation['errorBarsAndUnits'])]
     ):
-        if unreadable_re.search(text):
+        cleaned = negated_unreadable_re.sub('', text)
+        if unreadable_re.search(cleaned):
             blocking = (field_name, text)
             break
     if blocking is None:
