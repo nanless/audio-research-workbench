@@ -38,7 +38,9 @@ function factStatus(runDir, paper, date) {
             parentArticleSha256: last.parentArticleSha256, articleSha256: last.articleSha256 });
         if (Object.hasOwn(paper, 'analysisFactReviewObligation')) return block('正式稿仍有事实待办');
         if (!last) return report;
-        if (last.kind !== 'verified') return block('反馈已登记但未完成核验');
+        if (last.kind !== 'verified' && last.kind !== 'withdrawn') {
+            return block('反馈已登记但未完成核验');
+        }
         const proof = paper.freshRewriteProvenance;
         const feedback = readFeedback(runDir, last.feedbackSha256);
         if (last.batchDate !== date || feedback.batchDate !== date || proof?.runId !== runId
@@ -49,6 +51,9 @@ function factStatus(runDir, paper, date) {
         if (last.articleSha256 !== (paper.apiReaderArticle ? hash(paper.apiReaderArticle.trim()) : null)
             || last.planSha256 !== (paper.apiReaderPlanSha256 || null)
             || last.analysisSha256 !== hash(paper.analysis || '')) return block('处置与当前正式稿不同');
+        // 官方撤回已解除误建且未消费的事实义务：保留处置审计，不冒充 verified，
+        // 也不要求为已撤回的反馈补造阶段证明；当前稿仍须与撤回记录绑定一致。
+        if (last.kind === 'withdrawn') return { ...report, status: 'withdrawn' };
         const stages = paper.analysisManifest?.stages || {};
         const active = field => Boolean(String(feedback[field] || '').trim());
         const primary = active('primaryFeedback');

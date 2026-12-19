@@ -10194,7 +10194,7 @@ def _daily_publication_fact_pins(papers, date):
         for paper, row in zip(group, rows):
             pid = _daily_fresh_normalized_paper_id(paper)
             if (not isinstance(row, dict) or row.get('paperId') != pid or row.get('runId') != directory.name
-                    or row.get('blocked') is not False or row.get('status') not in ('verified', 'unrecorded')):
+                    or row.get('blocked') is not False or row.get('status') not in ('verified', 'unrecorded', 'withdrawn')):
                 raise PublishDataValidationError(f'{pid} 事实处置尚未完成或与当前稿不一致')
             if row['status'] == 'verified':
                 pins[pid] = {k: row[k] for k in ('runId', 'generation', 'feedbackSha256', 'sha256')}

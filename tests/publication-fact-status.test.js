@@ -16,7 +16,8 @@ const canonical = value => Array.isArray(value) ? value.map(canonical)
         : value;
 const stable = value => hash(JSON.stringify(canonical(value)));
 
-function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tamperProof = false } = {}) {
+function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tamperProof = false,
+    withdrawn = false } = {}) {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'publication-fact-status-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const runId = '22222222-2222-4222-8222-222222222222';
@@ -73,7 +74,10 @@ function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tam
     };
     const firstBody = { ...base, kind: 'registered', generation: 1, previousSha256: null };
     const first = { ...firstBody, sha256: stable(firstBody) };
-    const secondBody = { ...base, kind: 'verified', generation: 2, previousSha256: first.sha256 };
+    const secondBody = withdrawn
+        ? { ...base, kind: 'withdrawn', generation: 2, previousSha256: first.sha256,
+            withdrawalRecordSha256: 'a'.repeat(64), withdrawalId: '22222222-2222-4222-8222-222222222222' }
+        : { ...base, kind: 'verified', generation: 2, previousSha256: first.sha256 };
     const second = { ...secondBody, sha256: stable(secondBody) };
     fs.writeFileSync(path.join(directory, '00000001.json'), JSON.stringify(first) + '\n', { mode: 0o600 });
     fs.writeFileSync(path.join(directory, '00000002.json'), JSON.stringify(second) + '\n', { mode: 0o600 });
@@ -95,4 +99,20 @@ test('核心摘要阶段 not_needed 的宽限不适用于其他阶段', t => {
 test('核心摘要阶段证明被篡改仍拒绝', t => {
     const f = fixture(t, { tamperProof: true });
     assert.equal(factStatus(f.runDir, f.paper, f.date).reason, '缺少同稿阶段反馈证明');
+});
+
+test('官方撤回的未完成反馈解除阻塞但不冒充 verified', t => {
+    const f = fixture(t, { withdrawn: true });
+    const status = factStatus(f.runDir, f.paper, f.date);
+    assert.equal(status.status, 'withdrawn');
+    assert.equal(status.blocked, false);
+    assert.equal(status.reason, undefined);
+});
+
+test('撤回后当前稿变化或仍有事实义务仍拒绝', t => {
+    const f = fixture(t, { withdrawn: true });
+    assert.equal(factStatus(f.runDir, { ...f.paper, analysis: f.paper.analysis + 'x' }, f.date).reason,
+        '处置与当前正式稿不同');
+    assert.equal(factStatus(f.runDir, { ...f.paper, analysisFactReviewObligation: { feedbackSha256: 'f'.repeat(64) } },
+        f.date).reason, '正式稿仍有事实待办');
 });
