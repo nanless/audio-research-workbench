@@ -1118,6 +1118,46 @@ function supersedeOrdinalCompletionBeforeReset(paper) {
     const manifest = paper?.analysisManifest, stage = manifest?.stages?.apiReaderArticle;
     if (!stage) return false;
     const proof = stage.ordinalCompletionProof;
+    if (!(proof?.path && proof?.sha256)) {
+        // 旧阶段没有 ordinalCompletionProof，但重做前的阶段历史与完成目录中已有
+        // 更新的一笔失败尝试完成文件。若历史指针本身仍指向目录内较早的真实文件，
+        // 把最新文件核验后登记为被接替历史，避免下一轮误判 latest completion not selected；
+        // 不授予当前完成，不替代生成校验。
+        const previous = paper.readerRevisionHistory, prov = paper?.freshRewriteProvenance;
+        if (previous?.contract === 'daily-reader-revision-history-v1'
+            && previous?.completionProof?.path && previous?.completionProof?.sha256
+            && isFreshSourceProvenance(prov)) {
+            const attempts = path.join(require('../config').FILES.dailyFreshSourceRunsDir, prov.runId, 'reader-attempts');
+            const dir = completionDirectory(attempts), files = completionFiles(dir, paper);
+            const previousSeq = Number(path.basename(previous.completionProof.path).slice(-13, -5));
+            if (files.length > 0 && files.every((name, index) => Number(name.slice(-13, -5)) === index + 1)
+                && Number.isSafeInteger(previousSeq) && previousSeq >= 1 && files.length > previousSeq) {
+                const previousFile = path.join(dir, files[previousSeq - 1]);
+                if (path.resolve(previous.completionProof.path) !== path.resolve(previousFile)
+                    || read(previousFile).sha256 !== previous.completionProof.sha256) {
+                    fail('orphaned ordinal completion history differs', 'run');
+                }
+                const file = path.join(dir, files.at(-1)), checked = read(file), saved = checked.value;
+                if (!format.isCompilation(saved) || saved.kind !== 'normal-final-completion'
+                    || saved.paperId !== canonical(paper) || saved.sequence !== files.length
+                    || !isDeepStrictEqual(saved.freshRewriteProvenance, prov)) {
+                    fail('orphaned ordinal completion differs', 'run');
+                }
+                savedSourceScope(paper, saved.identity, attempts);
+                paper.readerRevisionHistory = {
+                    contract: 'daily-reader-revision-history-v1',
+                    reason: 'stage-invalidated',
+                    completionProof: { path: file, sha256: checked.sha256 },
+                    previousArticleSha256: saved.articleSha256,
+                    previousPlanSha256: saved.planSha256,
+                    previousOrdinalPatchCompilations: structuredClone(saved.records || []),
+                    recordedAt: new Date().toISOString()
+                };
+                return true;
+            }
+        }
+        return adoptOrphanedOrdinalCompletion(paper);
+    }
     if (proof?.path && proof?.sha256) {
         const prov = paper?.freshRewriteProvenance;
         if (isFreshSourceProvenance(prov)) {

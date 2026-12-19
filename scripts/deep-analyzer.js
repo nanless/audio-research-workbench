@@ -9460,9 +9460,11 @@ function tryMigrateCoreSummaryV3LegacyCheckpoints(
 function supersedeOrdinalCompletionBeforeInvalidation(paper, manifest, recoveryStage) {
     if (recoveryStage !== 'apiReaderArticle') return false;
     const stage = manifest?.stages?.apiReaderArticle;
-    if (!stage?.ordinalCompletionProof?.path || !stage?.ordinalCompletionProof?.sha256) return false;
+    if (!stage) return false;
     // 与阶段重置共用同一重做历史：失败尝试已封印更新的完成文件但未挂到阶段时，
     // 要把最新文件登记为被接替历史，不能只记录旧阶段指针，否则下一轮被判 latest completion not selected。
+    // 旧 Reader 阶段可能没有 ordinalCompletionProof；模块内只会在历史指针仍指向旧的
+    // 真实完成文件且最新文件通过同源/论文核验时推进历史，不授予当前完成。
     return require('./lib/reader-target-ordinal-patch').supersedeOrdinalCompletionBeforeReset(paper);
 }
 
