@@ -55,6 +55,17 @@ const RETAINED_ENHANCED_EXTRACTOR_PROFILES = Object.freeze([
             'pdf_figure_table_extract.py': '9ac8020f84599216c6123c4a56110c3d012d5863bb872927fa7ca2a7c306ea76',
             'pdf_author_extract.py': '84debbbeaad603738d60c1b3788b32cec03f02118aac6333e86116e7e1fbc27d'
         })
+    }),
+    // Pre-76db2c10 enhanced layout extractor before MuPDF diagnostic output was silenced.
+    Object.freeze({
+        implementationSha256: '62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548',
+        dependencySha256s: Object.freeze({
+            'conference_layout_extractor.py': '6805c44ef604a8489ba00b85bfc3fec018eb7b9e6aee1f85e61a3076a99397b6',
+            'conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
+            'pdf_figure_table_extract.py': '7f68d4fc6bc5c1abe7722a422196db73dbd23bbc9037a84f3629fd3d00226338',
+            'pdf_author_extract.py': 'bc1c76a3f9e0fa34eded99ca683bc427e8144740ff626bd6ce2fda38ec266a81',
+            'figure_crop_quality_gate.py': '704cdc93466a770a4e145ed3caffeb3519cc0695ccceebf21db16a6abe0e37b5'
+        })
     })
 ]);
 function matchingRetainedEnhancedProfile(receipt) {

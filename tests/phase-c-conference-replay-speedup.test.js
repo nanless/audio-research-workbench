@@ -57,18 +57,27 @@ function loadRetainedReplayInternals() {
 }
 
 const oldAuthorSha = 'f3e91f2c5f718a48c8998dc88a631c3386ae087a257a0483c926db7d75443deb';
+const middleAuthorSha = 'bc1c76a3f9e0fa34eded99ca683bc427e8144740ff626bd6ce2fda38ec266a81';
+const currentAuthorSha = '499c20c27131db777eac31eb9fa8863280c4838dd24aaaee8d2559c7e1fa1274';
 const oldEnhancedSha = 'd8d413f0af932b31429c442f8023507c5486086cd604333415ab8cba801d04a4';
-const newEnhancedSha = '62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548';
+const middleEnhancedSha = '62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548';
+const newEnhancedSha = '9950264fc64e08ffb16bf75ef726f5e1621ad1e8f478599434de82d2cf572eca';
 const oldAuthor = () => require('../scripts/lib/git-file-bytes').readGitBlob(root,
     '6bcbd0d81499aba88620262736ac2e95462275db', oldAuthorSha);
+const middleAuthor = () => require('../scripts/lib/git-file-bytes').readGitBlob(root,
+    '735c553270d760773042a8f02c80ec05c9d8ee04', middleAuthorSha);
 
 test('pin both author revisions, the ordinary extractor, both enhanced profiles and the unchanged crop', () => {
     assert.equal(sha(oldAuthor()), oldAuthorSha);
+    assert.equal(sha(middleAuthor()), middleAuthorSha);
+    assert.equal(sha(fs.readFileSync(path.join(root, 'scripts/pdf_author_extract.py'))), currentAuthorSha);
     assert.equal(extraction.EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256, newEnhancedSha);
     assert.equal(stable({ ...extraction.EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S,
         'pdf_author_extract.py': oldAuthorSha }), oldEnhancedSha);
+    assert.equal(stable({ ...extraction.EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S,
+        'pdf_author_extract.py': middleAuthorSha }), middleEnhancedSha);
     const expected = {
-        'scripts/pdf_author_extract.py': 'bc1c76a3f9e0fa34eded99ca683bc427e8144740ff626bd6ce2fda38ec266a81',
+        'scripts/pdf_author_extract.py': currentAuthorSha,
         'scripts/conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
         'scripts/conference_publication_figure_crop.py': 'feface01c610b4172ed32ae9dd0e374034c1b87cd015c7c5f0cc7c36ed8fdd43'
     };
@@ -81,13 +90,17 @@ test('replay actual pre/post regex extraction bytes without relabelling either p
     const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'conference-author-replay-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const scripts = path.join(root, 'scripts');
-    const pinned = path.join(dir, 'pinned');
-    fs.mkdirSync(pinned);
+    const pinnedOld = path.join(dir, 'pinned-old');
+    const pinnedMiddle = path.join(dir, 'pinned-middle');
+    for (const pinned of [pinnedOld, pinnedMiddle]) fs.mkdirSync(pinned);
     for (const name of extraction.EXTRACTOR_ENHANCED_DEPENDENCY_FILES) {
-        fs.writeFileSync(path.join(pinned, name), name === 'pdf_author_extract.py'
+        fs.writeFileSync(path.join(pinnedOld, name), name === 'pdf_author_extract.py'
             ? oldAuthor() : fs.readFileSync(path.join(scripts, name)));
+        fs.writeFileSync(path.join(pinnedMiddle, name), name === 'pdf_author_extract.py'
+            ? middleAuthor() : fs.readFileSync(path.join(scripts, name)));
     }
-    for (const [revision, expected] of [[pinned, oldEnhancedSha], [scripts, newEnhancedSha]]) {
+    for (const [revision, expected] of [[pinnedOld, oldEnhancedSha],
+        [pinnedMiddle, middleEnhancedSha], [scripts, newEnhancedSha]]) {
         const generated = runProductionExtraction({ sourceRoot: dir, value: '902',
             pdfBytes: buildPdf('Conference author version fixture', 150), stamp: '2026-12-09T00:00:00.000Z',
             discoveryBinding: { catalogSha256: 'a'.repeat(64), metadataSnapshotSha256: 'b'.repeat(64),
@@ -120,7 +133,7 @@ test('replay actual pre/post regex extraction bytes without relabelling either p
         fs.writeFileSync(file, JSON.stringify({ ...receipt, receiptSha256: '0'.repeat(64) }));
         assert.throws(() => load(false), /凭证自身/);
         for (const mutate of [
-            ext => { ext.implementationSha256 = expected === oldEnhancedSha ? newEnhancedSha : oldEnhancedSha; },
+            ext => { ext.implementationSha256 = expected === oldEnhancedSha ? middleEnhancedSha : oldEnhancedSha; },
             ext => { ext.dependencySha256s['pdf_author_extract.py'] = expected === oldEnhancedSha
                 ? extraction.EXTRACTOR_ENHANCED_DEPENDENCY_SHA256S['pdf_author_extract.py'] : oldAuthorSha; },
             ext => {
@@ -202,6 +215,39 @@ test('pre-Phase-C (90d3ec5c) enhanced extractor profile is registered in BOTH au
     assert.equal(snapshot.verification.contract, extraction.VERIFICATION_ENHANCED_CONTRACT);
     assert.equal(snapshot.receipt.receiptSha256, receipt.receiptSha256);
     assert.equal(snapshot.text.provenance.implementationSha256, expectedImpl);
+});
+
+test('pre-76db2c10 stdout-quiet enhanced extractor profile is retained in both replay registries', () => {
+    const expectedImpl = middleEnhancedSha;
+    const expectedDeps = {
+        'conference_layout_extractor.py': '6805c44ef604a8489ba00b85bfc3fec018eb7b9e6aee1f85e61a3076a99397b6',
+        'conference_extractor.py': '36254b211c07e4070c6b1ed805764ce04b2b63572907ab581d9b21b75f03406b',
+        'pdf_figure_table_extract.py': '7f68d4fc6bc5c1abe7722a422196db73dbd23bbc9037a84f3629fd3d00226338',
+        'pdf_author_extract.py': middleAuthorSha,
+        'figure_crop_quality_gate.py': '704cdc93466a770a4e145ed3caffeb3519cc0695ccceebf21db16a6abe0e37b5'
+    };
+    assert.equal(stable(expectedDeps), expectedImpl);
+    const authorSource = loadAuthorSourceInternals();
+    const retainedReplay = loadRetainedReplayInternals();
+    for (const [label, internals] of [['author source', authorSource], ['retained replay', retainedReplay]]) {
+        const found = internals._phaseCTest.RETAINED_ENHANCED_EXTRACTOR_PROFILES.find(
+            profile => profile.implementationSha256 === expectedImpl
+        );
+        assert.ok(found, `missing 76db2c10 profile in ${label}`);
+        assert.deepEqual(found.dependencySha256s, expectedDeps);
+    }
+    const receipt = {
+        contract: extraction.RECEIPT_ENHANCED_CONTRACT,
+        extractor: {
+            contract: extraction.EXTRACTOR_ENHANCED_CONTRACT,
+            name: extraction.EXTRACTOR_ENHANCED_NAME,
+            implementationSha256: expectedImpl,
+            dependencySha256s: expectedDeps,
+            backend: { name: extraction.BACKEND_NAME, version: extraction.BACKEND_VERSION }
+        }
+    };
+    assert.equal(authorSource._phaseCTest.matchingRetainedEnhancedProfile(receipt).implementationSha256, expectedImpl);
+    assert.equal(retainedReplay._phaseCTest.matchingRetainedEnhancedProfile(receipt).implementationSha256, expectedImpl);
 });
 
 test('compatibleReplayImplementation accepts 90d3ec5c SHAs (cumulative & non-cumulative) and rejects forged retainedSourceReplaySha256', () => {

@@ -78,6 +78,15 @@ _PRE_AUTHOR_REGEX_BLOBS = {
     "pdf_author_extract.py": "6bcbd0d81499aba88620262736ac2e95462275db",
     "figure_crop_quality_gate.py": "edab770a5047ead5231fa42ed33e93a2805c7481",
 }
+_PRE_STDOUT_QUIET_SHA256 = "62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548"
+_PRE_STDOUT_QUIET_BLOBS = {
+    **_PRE_AUTHOR_REGEX_BLOBS,
+    "pdf_author_extract.py": "735c553270d760773042a8f02c80ec05c9d8ee04",
+}
+_PINNED_ENHANCED_REPLAYS = {
+    _PRE_AUTHOR_REGEX_SHA256: _PRE_AUTHOR_REGEX_BLOBS,
+    _PRE_STDOUT_QUIET_SHA256: _PRE_STDOUT_QUIET_BLOBS,
+}
 
 
 def _read_routing_receipt(manifest_name, source_root):
@@ -98,18 +107,20 @@ def _read_routing_receipt(manifest_name, source_root):
 def _verify_enhanced(name, receipt, *, source_root):
     root = Path(source_root or DEFAULT_STAGING_SOURCE_DIR)
     extractor = receipt.get("extractor")
-    if not isinstance(extractor, dict) or extractor.get("implementationSha256") != _PRE_AUTHOR_REGEX_SHA256:
+    implementation = extractor.get("implementationSha256") if isinstance(extractor, dict) else None
+    pinned_blobs = _PINNED_ENHANCED_REPLAYS.get(implementation)
+    if pinned_blobs is None:
         return verify_extraction_enhanced(name, source_root=root)
     deps = extractor.get("dependencySha256s")
     if (receipt.get("contract") != RECEIPT_ENHANCED_CONTRACT or not isinstance(deps, dict)
-            or deps.keys() != _PRE_AUTHOR_REGEX_BLOBS.keys() or _stable_hash(deps) != _PRE_AUTHOR_REGEX_SHA256):
+            or deps.keys() != pinned_blobs.keys() or _stable_hash(deps) != implementation):
         raise ConferenceExtractionError("旧版增强提取器依赖摘要不匹配")
     scripts = Path(__file__).resolve().parent
     # 独立解释器避免复用当前进程已导入的新版作者提取器。旧版核验仍逐字节复算全部产物。
     with tempfile.TemporaryDirectory(prefix="conference-pinned-replay-") as tmp:
         pinned = Path(tmp).resolve(strict=True)
         try:
-            for filename, oid in _PRE_AUTHOR_REGEX_BLOBS.items():
+            for filename, oid in pinned_blobs.items():
                 (pinned / filename).write_bytes(read_git_blob(scripts.parent, oid, deps[filename]))
         except ValueError as error:
             raise ConferenceExtractionError("旧版增强提取器 Git 证据缺失或不匹配") from error

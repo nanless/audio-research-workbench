@@ -1777,6 +1777,45 @@ function sourceUpgradeFixture(t, count = 3, original = null) {
     return { ...f, deps, sources, control, stagedByExecution, rememberOriginal };
 }
 
+test('来源升级计划忽略执行路由变化，来源、论文集合或历史抽取凭证差异仍拒', async t => {
+    const upgrade = require('../scripts/lib/conference-source-upgrade.js');
+    const h = require('./helpers/conference-upgrade-publication-fixture.cjs').bindUpgradePublicationFixture(sourceUpgradeFixture(t, 2));
+    const f = h;
+    const original = await processApi.runConferenceProcess({ apply: true, concurrency: 1 }, f.deps);
+    assert.equal(original.status, 'complete');
+    const options = { fromProcessId: original.processId, concurrency: 1 };
+    const newConfig = executionIdentity({ env: { PAPER_ANALYZER_MODEL: 'muse-ember-1.1' } });
+    assert.notEqual(newConfig.identitySha256, f.authority.deepExecutionConfig.identitySha256);
+    f.context.authority = { ...f.context.authority, deepExecutionConfig: newConfig };
+    f.runtimeAuthority.deepExecutionConfig = newConfig;
+    const plan = upgrade.planSourceUpgrade(options, f.deps);
+    assert.equal(plan.papers.length, 2);
+    assert.equal(plan.authority.deepExecutionConfig.identitySha256, newConfig.identitySha256);
+
+    const sourceFields = ['catalogSha256', 'filterPolicySha256', 'selectedMemberSetSha256'];
+    for (const field of sourceFields) {
+        const saved = f.context.authority[field];
+        f.context.authority = { ...f.context.authority, [field]: H(`changed-${field}`) };
+        assert.throws(() => upgrade.planSourceUpgrade(options, f.deps),
+            /来源、筛选、其余配置或论文集合与原进程不一致/);
+        f.context.authority = { ...f.context.authority, [field]: saved };
+    }
+    const savedMembers = f.context.members;
+    f.context.members = savedMembers.slice(1);
+    assert.throws(() => upgrade.planSourceUpgrade(options, f.deps),
+        /来源、筛选、其余配置或论文集合与原进程不一致/);
+    f.context.members = savedMembers;
+
+    const names = processApi.sourceNames(f.members[0].paperId, f.authority.implementationSha256);
+    const receiptFile = path.join(f.files.conferenceStagingSourceDir, names.receipt);
+    const receiptBytes = fs.readFileSync(receiptFile);
+    const receipt = JSON.parse(receiptBytes.toString('utf8'));
+    receipt.version = 3;
+    fs.writeFileSync(receiptFile, Buffer.from(JSON.stringify(receipt)), { mode: 0o600 });
+    assert.throws(() => upgrade.planSourceUpgrade(options, f.deps), /Historical source receipt integrity failed/);
+    fs.writeFileSync(receiptFile, receiptBytes, { mode: 0o600 });
+});
+
 test('来源升级完成保存瞬态失败也停止派发，不能转成单篇重试或覆盖原批次', async t => {
     for (const code of ['EMFILE', 'EDQUOT', null]) {
         await t.test(code || '普通保存 Error', async t => {
