@@ -3876,7 +3876,9 @@ def _api_reader_page_binding_issue(content, paper, *, hooks: Mapping | None = No
                 expected_tails.append(sanitize_markdown_for_publish('\n\n'.join(expected_tail_parts)).strip())
             if after_article.strip() not in expected_tails:
                 raise _H.PublishDataValidationError('页面深度解读章节末尾存在未经核验的额外内容或篡改元数据/尾注。')
-            page_proof = _H._validate_api_reader_source_bindings(paper, article=page_article)
+            # 表格/公式来源绑定属于 Reader 原文（display corrections 之前的保存稿）；
+            # 最终页与带显示修正的 payload['renderedArticle'] 已在上面逐字比对。
+            page_proof = _H._validate_api_reader_source_bindings(paper, article=payload['article'])
             if page_proof != proof:
                 raise _H.PublishDataValidationError('最终页面表格或公式的来源核验结果与保存记录不一致。')
         except _H.PublishDataValidationError as exc:

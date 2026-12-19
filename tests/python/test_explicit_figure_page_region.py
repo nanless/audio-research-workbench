@@ -383,6 +383,31 @@ class DisplayCorrectionTests(unittest.TestCase):
             self.assertEqual(text, self.old)
             self.assertEqual(proof, [])
 
+    def test_table_cell_display_correction_is_validated_on_saved_reader_article(self):
+        from test_publish_to_blog import llm_api_publication_fixture
+        self.manifest.write_text(json.dumps({
+            'contract': 'daily-publication-display-corrections-v1',
+            'batchDate': '2026-12-03',
+            'corrections': [{
+                'paperId': '2608.30002',
+                'oldText': '| Ours | 8.4 |',
+                'newText': '| Ours (corrected) | 8.4 |',
+                'reason': '测试表格显示修正。',
+                'evidence': {'kind': 'review-table-observation'},
+            }],
+        }, ensure_ascii=False))
+        self.manifest.chmod(0o600)
+        paper = llm_api_publication_fixture()
+        paper['fetchBatchDate'] = '2026-12-03'
+        with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                patch.dict('os.environ', {
+                    'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE': str(self.manifest)}):
+            page, _ = publish.generate_paper_page(paper, '2026-12-03')
+            self.assertIn('| Ours (corrected) | 8.4 |', page)
+            self.assertIsNone(publish._api_reader_page_binding_issue(page, paper))
+            tampered = page.replace('| Ours (corrected) | 8.4 |', '| Ours (tampered) | 9.9 |')
+            self.assertIsNotNone(publish._api_reader_page_binding_issue(tampered, paper))
+
 
 if __name__ == '__main__':
     unittest.main()
