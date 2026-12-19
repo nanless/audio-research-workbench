@@ -369,15 +369,39 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
     const resourceTypesIn = value => new Set(Object.entries(CONFERENCE_READER_RESOURCE_CLAIM_SPECS)
         .filter(([, pattern]) => pattern.test(value))
         .map(([type]) => type));
-    const resourceTypeMentions = value => {
+    const independentCodeTermRe = /(?:\b(?:source\s+code|code|scripts?)\b|源代码|开源代码|推理代码|训练代码|实现代码|评测代码|运行代码|代码仓库|仓库链接|脚本)/giu;
+    const independentCodeNegationRe = /(?:是否|能否|尚未|并未|暂未|未能|无法|不能|不可|并非|不是|不含|不包括|不提供|不开放|不开源|不公开|没有|不存在|无公开|待确认|尚待|未(?:公开|开源|发布|提供|确认|说明|知|见))/u;
+    const modelQualifiedRepositoryBeforeRe = /(?:\b(?:model|models|weights?|checkpoints?|checkpoint)\b|模型(?:权重)?|训练后权重|权重|检查点)(?:\s*的|\s+the)?\s*$/iu;
+    const repositoryOnlyTermRe = /^(?:仓库|repositor(?:y|ies)|repos?)$/iu;
+    const hasIndependentCodeClaim = clauseText => {
+        const text = String(clauseText || '');
+        for (const match of text.matchAll(independentCodeTermRe)) {
+            const before = text.slice(0, match.index).split(/[。！？!?；;，,]/u).at(-1) || '';
+            const after = text.slice(match.index + match[0].length)
+                .split(/[。！？!?；;，,]/u)[0] || '';
+            if (independentCodeNegationRe.test(`${before}${match[0]}${after}`)) continue;
+            return true;
+        }
+        return false;
+    };
+    const isModelQualifiedRepositoryMention = (segmentText, match, claimContext = segmentText) => {
+        if (!repositoryOnlyTermRe.test(String(match?.[0] || ''))) return false;
+        const before = String(segmentText || '').slice(Math.max(0, match.index - 32), match.index);
+        if (!modelQualifiedRepositoryBeforeRe.test(before)) return false;
+        return !hasIndependentCodeClaim(claimContext);
+    };
+    const resourceTypeMentions = (value, claimContext = value) => {
         const mentions = Object.entries(CONFERENCE_READER_RESOURCE_CLAIM_SPECS).flatMap(
             ([type, pattern]) => {
                 const matcher = new RegExp(pattern.source, `${pattern.flags.replace('g', '')}g`);
-                return [...value.matchAll(matcher)].map(match => ({
-                    type,
-                    index: match.index,
-                    end: match.index + match[0].length
-                }));
+                return [...value.matchAll(matcher)]
+                    .filter(match => !(type === 'code'
+                        && isModelQualifiedRepositoryMention(value, match, claimContext)))
+                    .map(match => ({
+                        type,
+                        index: match.index,
+                        end: match.index + match[0].length
+                    }));
             }
         );
         for (const occurrence of tokenOccurrences(value)) {
@@ -1824,7 +1848,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
             let segment = value.slice(segmentStart, commaAfter);
             let localMatchIndex = match.index - segmentStart;
             let localMatchEnd = localMatchIndex + match[0].length;
-            let mentions = resourceTypeMentions(segment);
+            let mentions = resourceTypeMentions(segment, value);
             // 「，当前可用」这种简短状态尾巴，只承接紧挨在它前面那个范围明确的资源位置
             // 短语。
             if (!mentions.length && commaBefore >= 0 && localMatchIndex <= 12
@@ -1841,7 +1865,7 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
                     segment = value.slice(segmentStart, commaAfter);
                     localMatchIndex = match.index - segmentStart;
                     localMatchEnd = localMatchIndex + match[0].length;
-                    mentions = resourceTypeMentions(segment);
+                    mentions = resourceTypeMentions(segment, value);
                 }
             }
             const mentionDistance = mention => localMatchIndex >= mention.end

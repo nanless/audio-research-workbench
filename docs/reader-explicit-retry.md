@@ -286,7 +286,23 @@ OpenAI Responses 的普通既有节点修复可使用 `reader-target-ordinal-pat
 npm run batch -- --reader-operator-corrections /absolute/path/operator-manifest.json --refresh-reader-diagnostics
 ```
 
-人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。
+人工修正若须继承已完成旧父反馈（主分析/Reader 证明）并只触发新的严格核心反馈，可在同一命令以 `--fact-feedback-file <旧父反馈>` 配合可重复的 `--core-summary-fact-feedback-file <新核心反馈>` 交付两个独立包；不接受把两者合并为单份反馈当作新的主分析反馈。非核心专用包、父反馈与已保存阶段证明不一致或缺少已保存父证明均拒绝，其他人工修正与反馈校验不变。若旧父反馈的原始分析快照已被后续失败挤出保留链，但形状、四份来源与逐字引文均通过校验，且 `feedbackSha256` 精确等于已保存 `primaryAnalysis.factReview`（无主分析证明时可退到 Reader 证明）且 fact-feedback 目录内文件与证明一致，可在该人工入口作为历史父反馈使用；新核心反馈仍须通过严格校验与核心作用域。
+
+Reader 显式纠错通常须有已保存的独立 Reader 父反馈包。若恢复后的固定上游里 `primaryAnalysis.factReview` 与 `apiReaderArticle.factReview` 是同一合法证明（常见于仅保留旧父证明且固定核心摘要另有 5cc 证明的恢复状态），且 Reader 阶段已完成、`completedReaderUpstream=true`、当前 `analysis`/`analysisCheckpoint` 一致并匹配新反馈的 `coreAnalysisSha256`/`coreSummarySha256`、四来源与引文通过、新反馈为严格 reader-only 时，可用 fact-feedback 目录中该同一证明的真实旧包作为 Reader 父上下文；旧 Reader 事实约束仍须由新反馈完整继承，不补造假父包、不改旧证明。父/Reader 证明不同却缺失、上游未完成、非 reader-only、来源/引文/身份/快照不符或证明被伪造仍拒绝。该严格同证明 Reader 作用域在完成 deferred 官方图收尾与 Reader 父阶段上游预检时，允许保留固定上游已签 primary/core factReview（scope proof 仍取已保存父证明）；对 `completedReaderUpstream` 核验通过的已固定上游文本阶段，按 core-only 恢复同样保护其已完成检查点，避免还原/滚动后的文本检查点使合法 `openSourceScan` 等上游被重新失效；来源、锁、证明、未完成上游或非该严格作用域仍拒绝。其他 reader-only 形态仍须无上游 factReview 或完整上游作用域。
+
+Reader 完成核验读取保存的多证明谱系时，若历史父包原 `coreAnalysisSha256` 对应正文已不在活动快照而普通 `validateFeedback` 报核心摘要绑定过期，仅当该父包精确匹配已保存的非 Reader 阶段 proof、原反馈文件存在且包形、来源四文件与逐字引文验证通过时，可按既有 `validateHistoricalSavedParentFeedback` 读取父上下文；Reader 子包与独立 core 包仍走普通 `validateFeedback`，缺文件、伪造 proof 或其它错误仍拒绝。
+
+Reader 完成核验读取保存的多证明谱系时，若主父证明保留在 `primaryAnalysis`、`coreSummaryRepair` 另有独立 proof、Reader 阶段为新 Reader-only 子 proof，仅允许 `coreSummaryRepair.factReview` 与该独立 `coreOnlyFeedback` 原包精确一致（原包文件存在、`validateFeedback` 与 completion 状态通过）；其余非 Reader 阶段仍须逐字等于主父证明，Reader 阶段须等于新子证明，父/Reader 继承与渲染约束不变。缺原核心包、非 core-only、其他阶段不同或伪造 proof 仍拒绝。
+
+Reader 兼容候选歧义时（同篇同 run/source/input 的多个真实 failed 草稿，仅实现字段不同），可在严格 `refreshReaderDiagnostics: true`、真实日更论文锁与封存四源作用域内显式指定候选：`reanalyzeSelected(ids, { readerCandidateShas: { PAPER_ID: SHA256 } , refreshReaderDiagnostics: true })` 或 CLI `npm run reanalyze:selected -- --refresh-reader-diagnostics --reader-candidate-sha PAPER_ID=SHA … PAPER_ID`。指定值必须是该篇同输入兼容候选集合中的文件 SHA，且目标为含 `draft`、有真实尝试计数的 failed 候选；所有兼容候选须同 input/source/run/paper/身份作用域，错篇、错源、错输入、无 `draft`、非歧义、缺锁/刷新或伪造 SHA 均拒绝。原候选文件字节、费用和其余候选全部保留，不按时间自动挑选。
+
+Reader 选择恢复候选时，同来源的零请求 blocked-before-transport 空占位（`status=failed`、`attempts=0`、`fullAttempts=0`、无 `draft`、`transportFailures=1`、`lastTransportError` 明确为“付费候选只读重放禁止发送新的模型请求。”、无 issues/恢复修订/显式轮等）不当作内容候选，也不覆盖原字节，允许进入下一正常候选或新轮；有 draft、计数非零、真实传输/模型失败、错误不符或来源/run 不同的候选不豁免。
+
+已暂存且仍可逐字节验证的旧核心完成快照可用 `npm run batch -- --restore-stale-snapshot <PAPER_ID>=<PAYLOAD_SHA256>` 恢复。入口只接受唯一匹配的核心摘要阶段失效快照，锁内校验快照结构/指纹、阶段完成、父/核心证明与已保存证明及事实反馈文件的精确血缘、来源计划绑定、评分输出 SHA 与核心拒绝原句消失；只恢复分析检查点、阶段与合同，保留全部旧快照、失败记录和费用历史，不接受其他参数混用。恢复时按已校验的分析检查点重新生成派生 `parsed` 评分视图（仅在解析出有效评分时同步 `scoringRubricVersion`），不改变分析正文或 score；若该恢复前状态遗留了旧派生视图，资源同步（以及 Reader 上游保护比较前）只允许在存在合法 `staleSnapshotRecoveryHistory`、评分阶段输出 SHA 绑定当前正文且最终分/文档类型与重新解析一致时重建该派生视图，无恢复史、凭证不符或评分不一致仍拒绝。Reader 完成稿若因历史源束保留了与固定核心开源摘要不一致的资源记录，可经正常 `refreshApiReader({ rebindReaderResourcesIdentitySha256 })` 零请求入口（`withModelRequestsForbidden`、真实论文锁、同日更来源）仅重绑为 `apiReaderFailedBundleHistory` 中已核验的同一失败资源束身份：要求该身份 SHA 唯一存在于同源失败束、资源分类/引文/Demo 链接与 `replayVerifiedReaderResourceIdentity` 通过、`applyApiReaderResourceAvailability` 对当前分析逐字不变、Reader 文章/计划/图的资源声明与三项资源束一致；仅更新 `apiReaderResources`、`openSourceScan.resourceEvidenceSha256` 与 Reader 阶段的 `resourceIdentitySha256`/`resourceCount`/身份协议派生字段，要求重绑后完整集成、成功资格、发布校验与事实完成/处置重放全部通过，正文、计划、图、固定核心、评分与事实证明逐字不变。输入非法、混用其它刷新模式/反馈/注入操作、缺核验束、摘要不符或任一允许派生字段之外变化均拒绝。
+
+恢复态若 `openSourceScan` 仍保存旧 `resourceEvidenceSha256`，仅在同一合法恢复史、阶段完成、当前 `apiReaderResources` 身份头/摘要合法且与阶段协议契约匹配时，允许在 Reader 保护比较前把该单一派生资源绑定字段对齐 finalize 的正常赋值；缺史、身份/契约不符或伪造仍拒绝，不改正文、阶段指纹、事实证明、评分或图证明。
+
+已保存 `imageDownload` pending 的延迟官方图收尾在复算下载指纹时，若当前封存来源 `imageInfos` 非空按其正常化候选；若为空，仅只读回退既有 `paper.imageManifest.candidates`/`allImageUrls` 等原前供候选来重建 expected fingerprint，并与 pending 指纹逐字精确比较。该回退只用于 pending 指纹复核，不发起下载、不替代来源图证明；候选篡改、错源、指纹不符或无有效 pending 仍拒绝。
 
 清单必须覆盖当前完整失败集合，不能拆分清单、隐藏失败项或包含已成功论文。名额按原封存入选集篇数 `N` 计算为 `min(15, max(10, floor(N / 10)))`：`N<110` 时固定 10 篇，`N≥110` 才随批次增大，绝不超过 15 篇。用户明确授权的批次可用 `PD_DAILY_CORRECTION_LIMIT`（1–15）把名额抬高，该变量只允许抬高、不能降低默认值，超出范围直接报错。
 

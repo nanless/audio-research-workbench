@@ -29,6 +29,8 @@ const USAGE = [
     '用法: npm run fact-feedback:new -- --paper <ARXIV_ID> --reader-feedback <TEXT>',
     '  --reject <CLAIM> [--reject <CLAIM> ...] --quote <SOURCE_QUOTE> [--quote <SOURCE_QUOTE> ...]',
     '  [--core-feedback <TEXT>] [--reject-core <CLAIM> ...]',
+    '  [--primary-feedback <TEXT> --reject-primary <CLAIM> ...]',
+    '  [--scoring-feedback <TEXT> --reject-scoring <CLAIM> ...]',
     '  [--from-review-failure [PATH]] [--out <PATH>] [--dry-run] [--json]'
 ].join('\n');
 
@@ -39,8 +41,12 @@ function parseArgs(argv = process.argv.slice(2)) {
         fromReviewFailureAuto: false,
         readerFeedback: '',
         coreFeedback: '',
+        primaryFeedback: '',
+        scoringFeedback: '',
         rejectedReaderClaims: [],
         rejectedCoreClaims: [],
+        rejectedPrimaryClaims: [],
+        rejectedScoringClaims: [],
         sourceQuotes: [],
         out: null,
         dryRun: false,
@@ -61,8 +67,12 @@ function parseArgs(argv = process.argv.slice(2)) {
         else if (value === '--paper') options.paper = requireValue('--paper', argv[++index]);
         else if (value === '--reader-feedback') options.readerFeedback = requireValue('--reader-feedback', argv[++index]).trim();
         else if (value === '--core-feedback') options.coreFeedback = requireValue('--core-feedback', argv[++index]).trim();
+        else if (value === '--primary-feedback') options.primaryFeedback = requireValue('--primary-feedback', argv[++index]).trim();
+        else if (value === '--scoring-feedback') options.scoringFeedback = requireValue('--scoring-feedback', argv[++index]).trim();
         else if (value === '--reject') options.rejectedReaderClaims.push(requireValue('--reject', argv[++index]));
         else if (value === '--reject-core') options.rejectedCoreClaims.push(requireValue('--reject-core', argv[++index]));
+        else if (value === '--reject-primary') options.rejectedPrimaryClaims.push(requireValue('--reject-primary', argv[++index]));
+        else if (value === '--reject-scoring') options.rejectedScoringClaims.push(requireValue('--reject-scoring', argv[++index]));
         else if (value === '--quote') options.sourceQuotes.push(requireValue('--quote', argv[++index]));
         else if (value === '--out') options.out = path.resolve(requireValue('--out', argv[++index]));
         else if (value === '--from-review-failure') {
@@ -267,6 +277,8 @@ function buildFactFeedback(options = {}) {
         readerFeedback = `修复博客审查发现的事实问题：${reviewContext.descriptions.join('；')}`.slice(0, 2000);
     }
     const coreFeedback = String(options.coreFeedback || '').trim();
+    const primaryFeedback = String(options.primaryFeedback || '').trim();
+    const scoringFeedback = String(options.scoringFeedback || '').trim();
 
     let rejectedReaderClaims = [...(options.rejectedReaderClaims || [])];
     if (!rejectedReaderClaims.length && reviewContext?.extractedClaims?.length) {
@@ -275,6 +287,8 @@ function buildFactFeedback(options = {}) {
             readerArticle ? readerArticle.includes(claim) : true);
     }
     const rejectedCoreClaims = [...(options.rejectedCoreClaims || [])];
+    const rejectedPrimaryClaims = [...(options.rejectedPrimaryClaims || [])];
+    const rejectedScoringClaims = [...(options.rejectedScoringClaims || [])];
 
     let sourceQuotes = [...(options.sourceQuotes || [])];
     if (!sourceQuotes.length && reviewContext?.extractedQuotes?.length) {
@@ -296,6 +310,8 @@ function buildFactFeedback(options = {}) {
         readerFeedback,
         rejectedCoreClaims,
         rejectedReaderClaims,
+        ...(primaryFeedback ? { primaryFeedback, rejectedPrimaryClaims } : {}),
+        ...(scoringFeedback ? { scoringFeedback, rejectedScoringClaims } : {}),
         sourceQuotes
     };
 

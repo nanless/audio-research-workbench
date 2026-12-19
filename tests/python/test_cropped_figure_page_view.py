@@ -23,6 +23,7 @@ from reader_cropped_figure_page_asset import (
     _page_matches,
     MANIFEST_CONTRACT,
     PDF_CROP_PAGE_CONTRACT,
+    derive_explicit_page_asset,
     derive_page_asset,
     derive_pdf_crop_page_asset,
     edge_crop_diagnostic,
@@ -1243,3 +1244,178 @@ class PageViewManifestAndPublisherTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ControlledExplicitPageTests(unittest.TestCase):
+    def test_28192_explicit_page_4_is_authorized_for_cropped_original(self):
+        clean = png_bytes(cropped=False)
+        caption = 'Figure 3: Synthetic transcription figure for explicit page 4.'
+        with fitz.open() as document:
+            for _ in range(3):
+                document.new_page(width=612, height=792)
+            page = document.new_page(width=612, height=792)
+            page.draw_rect(fitz.Rect(72, 100, 540, 280), color=(0, 0, 0), fill=(0.8, 0.8, 0.8))
+            page.insert_text((72, 320), caption)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.28192.pdf#pd-pdf-figure-3-{crop_sha[:16]}'
+        figure = {'ordinal': 3, 'label': 'Figure 3:', 'caption': caption, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.28192', 'figureOrdinal': 3, 'printedFigureNumber': 3,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': caption,
+                  'captionSha256': sha(caption.encode()),
+                  'sourceFiles': dict(sources),
+                  'cropObservation': '图像底部边缘存在裁切缺陷，按显式 PDF 第 4 页整页派生。',
+                  'explicitPdfPage': 4, 'explicitPdfPageReason': '复核整页后按第 4 页派生。'}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.28192', figure=figure, sealed_caption=caption, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 4)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+
+    def test_28904_explicit_page_3_is_authorized_for_cropped_original(self):
+        clean = png_bytes(cropped=False)
+        caption = 'Figure 1: Synthetic architecture figure for explicit page 3.'
+        with fitz.open() as document:
+            for _ in range(2):
+                document.new_page(width=612, height=792)
+            page = document.new_page(width=612, height=792)
+            page.draw_rect(fitz.Rect(72, 100, 540, 620), color=(0, 0, 0), fill=(0.8, 0.8, 0.8))
+            page.insert_text((72, 650), caption)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.28904.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {'ordinal': 1, 'label': 'Figure 1:', 'caption': caption, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.28904', 'figureOrdinal': 1, 'printedFigureNumber': 1,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': caption,
+                  'captionSha256': sha(caption.encode()),
+                  'sourceFiles': dict(sources),
+                  'cropObservation': '图像底部边缘存在裁切缺陷，按显式 PDF 第 3 页整页派生。',
+                  'explicitPdfPage': 3, 'explicitPdfPageReason': '复核整页后按第 3 页派生。'}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.28904', figure=figure, sealed_caption=caption, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 3)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+        wrong = {**target, 'explicitPdfPage': 2}
+        with self.assertRaisesRegex(ValueError, 'explicit_page|caption|figure'):
+            derive_explicit_page_asset(
+                paper_id='2612.28904', figure=figure, sealed_caption=caption, target=wrong,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+
+    def test_28948_explicit_page_2_is_authorized_for_cropped_original(self):
+        clean = png_bytes(cropped=False)
+        caption = 'Figure 1: Synthetic overview figure for explicit page 2.'
+        with fitz.open() as document:
+            document.new_page(width=612, height=792)
+            target_page = document.new_page(width=612, height=792)
+            target_page.draw_rect(fitz.Rect(72, 100, 540, 240), color=(0, 0, 0), fill=(0.8, 0.8, 0.8))
+            target_page.insert_text((72, 260), caption)
+            document.new_page(width=612, height=792)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.28948.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {'ordinal': 1, 'label': 'Figure 1:', 'caption': caption, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.28948', 'figureOrdinal': 1, 'printedFigureNumber': 1,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': caption,
+                  'captionSha256': sha(caption.encode()),
+                  'sourceFiles': dict(sources),
+                  'cropObservation': '图像顶部外框和圆角存在裁切缺陷，按显式 PDF 第 2 页整页派生。',
+                  'explicitPdfPage': 2, 'explicitPdfPageReason': '复核整页后按第 2 页派生。'}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.28948', figure=figure, sealed_caption=caption, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 2)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+        wrong = {**target, 'explicitPdfPage': 1}
+        with self.assertRaisesRegex(ValueError, 'explicit_page|caption|figure'):
+            derive_explicit_page_asset(
+                paper_id='2612.28948', figure=figure, sealed_caption=caption, target=wrong,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest={'file': '/private/page-view.json', 'sha256': 'f' * 64})
+
+    def test_26953_explicit_page_1_only_for_authorized_full_page(self):
+        clean = png_bytes(cropped=False)
+        caption = 'Figure 1: Worked example showing the complete eight-layer pipeline.'
+        with fitz.open() as document:
+            page = document.new_page(width=612, height=792)
+            page.insert_image(fitz.Rect(120, 160, 480, 360), stream=png_bytes(cropped=True))
+            page.insert_text((72, 400), caption)
+            raw_pdf = document.tobytes()
+        crop_sha = sha(clean)
+        url = f'https://arxiv.org/pdf/2612.26953.pdf#pd-pdf-figure-1-{crop_sha[:16]}'
+        figure = {'ordinal': 1, 'label': 'Figure 1:', 'caption': caption, 'url': url,
+                  'mediaType': 'image/png', 'sourceDomSha256': 'a' * 64,
+                  'assetSha256': crop_sha, 'pdfCropContract': 'reader-pdf-figure-crop-v1',
+                  'pdfCropSourceSha256': crop_sha}
+        sources = {name: 'b' * 64 for name in ('source.txt', 'source.pdf',
+                                               'source-runtime.json', 'source-manifest.json')}
+        sources['source.pdf'] = sha(raw_pdf)
+        target = {'paperId': '2612.26953', 'figureOrdinal': 1, 'printedFigureNumber': 1,
+                  'sourceUrl': url, 'sourceDomSha256': figure['sourceDomSha256'],
+                  'mediaType': 'image/png', 'originalReaderPixelSha256': crop_sha,
+                  'readerArticleSha256': 'c' * 64, 'readerPlanSha256': 'd' * 64,
+                  'readerFiguresSha256': 'e' * 64, 'caption': caption,
+                  'captionSha256': sha(caption.encode()),
+                  'pdfCropContract': 'reader-pdf-figure-crop-v1', 'pdfCropSourceSha256': crop_sha,
+                  'sourceFiles': dict(sources), 'cropObservation': '已保存审查：页眉残留且左缘裁切残缺。',
+                  'explicitPdfPage': 1, 'explicitPdfPageReason': '该页唯一包含 Figure 1 完整图注。'}
+        manifest = {'file': '/private/cropped-figure-page-view.json', 'sha256': 'f' * 64}
+        pixels, proof = derive_explicit_page_asset(
+            paper_id='2612.26953', figure=figure, sealed_caption=caption, target=target,
+            old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+            page_view_manifest=manifest)
+        self.assertTrue(pixels.startswith(b'\x89PNG'))
+        self.assertEqual(proof['page'], 1)
+        self.assertTrue(proof['cropDiagnostic']['forcedSourcePageView'])
+        self.assertEqual(proof['explicitPdfPage']['page'], 1)
+        wrong = {**target, 'explicitPdfPage': 2}
+        with self.assertRaisesRegex(ValueError, 'explicit_page|caption|figure'):
+            derive_explicit_page_asset(
+                paper_id='2612.26953', figure=figure, sealed_caption=caption, target=wrong,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest=manifest)
+        with self.assertRaisesRegex(ValueError, 'explicit_page_paper_not_authorized'):
+            derive_explicit_page_asset(
+                paper_id='2610.90001', figure={**figure, 'url': url}, sealed_caption=caption,
+                target={**target, 'paperId': '2610.90001'}, old_pixels=clean,
+                pdf_bytes=raw_pdf, source_files=sources, page_view_manifest=manifest)
+        no_contract = {k: v for k, v in figure.items() if k != 'pdfCropContract'}
+        with self.assertRaisesRegex(ValueError, 'explicit_page_original_is_not_edge_cropped'):
+            derive_explicit_page_asset(
+                paper_id='2612.26953', figure=no_contract, sealed_caption=caption, target=target,
+                old_pixels=clean, pdf_bytes=raw_pdf, source_files=sources,
+                page_view_manifest=manifest)

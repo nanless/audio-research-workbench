@@ -8,6 +8,11 @@ import itertools
 import re
 from pathlib import Path
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from reader_sealed_pdf_quote_evidence import extract_pdf_quote_document, quote_evidence, need, sha, stable, normalize_quote
 from reader_authenticated_pdf_hierarchical_table import (complete_glyphs, rows_of, TABLE_CAPTION, NEXT_CAPTION,
                                                        raw_header_items, assign_level, caption_metric_unit)

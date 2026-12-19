@@ -983,6 +983,7 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
             _ACCEPTED_MEDIA_TYPES,
             _FIGURE_ID_PATTERN,
             EXPLICIT_PAGE_CONTRACT,
+            EXPLICIT_FULL_PAGE_FORCED_TARGETS,
             EXPLICIT_PAGE_PAPERS,
             LAYOUT_REGION_TARGET_CONTRACT,
             MANIFEST_CONTRACT,
@@ -1021,16 +1022,24 @@ def _publication_figure_page_view_input(*, hooks: Mapping | None = None):
             region_target = isinstance(target, dict) and 'figureRegionContract' in target
             binding_target = isinstance(target, dict) and binding_key in target
             override_target = isinstance(target, dict) and target.get('pdfCropOverride') is True
-            expected_keys = (pdf_crop_keys if pdf_crop_target else
-                             region_keys if region_target else
-                             explicit_keys if explicit_target else keys)
+            expected_keys = set(keys)
+            if pdf_crop_target:
+                expected_keys |= {'pdfCropContract', 'pdfCropSourceSha256'}
+            if explicit_target:
+                expected_keys |= {'explicitPdfPage', 'explicitPdfPageReason'}
+            if region_target:
+                expected_keys |= {'figureRegionContract', 'figureRegionBBox'}
             if binding_target:
                 expected_keys = expected_keys | {binding_key}
             if override_target:
                 expected_keys = expected_keys | {'pdfCropOverride'}
+            forced_full_target = (pdf_crop_target and explicit_target and not region_target
+                and isinstance(target, dict)
+                and EXPLICIT_FULL_PAGE_FORCED_TARGETS.get(
+                    (target.get('paperId'), target.get('figureOrdinal'))) == target.get('explicitPdfPage'))
             if (not isinstance(target, dict)
                     or set(target) != expected_keys
-                    or (pdf_crop_target and explicit_target)
+                    or (pdf_crop_target and explicit_target and not forced_full_target)
                     or (region_target and not explicit_target)
                     or not re.fullmatch(r'\d{4}\.\d{4,5}', str(target['paperId']))
                     or type(target['figureOrdinal']) is not int or target['figureOrdinal'] < 1
@@ -1213,7 +1222,8 @@ def _reader_cropped_figure_pdf_page_asset(paper, figure, page_view, *, hooks: Ma
         sealed_label = re.sub(r'\s+', ' ', originals[0].get('label') or '').strip()
         reader_caption = re.sub(r'\s+', ' ', figure.get('caption') or '').strip()
         override = target.get('pdfCropOverride') is True
-        expected_kind = 'pdf_crop' if override else 'external_url'
+        expected_kind = ('pdf_crop' if override or _pdf_crop_page_view_target_identity(target)
+                         else 'external_url')
         inline_svg = (isinstance(images, list) and len(images) == 1
                       and isinstance(images[0], dict)
                       and images[0].get('kind') == 'inline_svg')
@@ -1338,7 +1348,7 @@ def _reader_pdf_crop_page_asset(paper, figure, page_view, *, hooks: Mapping | No
     """把已认证 PDF 裁切图出版为同页完整原页；原裁切资产与像素证明保留不改。"""
     with _hooks_scope(hooks):
         from pdf_figure_table_extract import pdf_crop_source_descriptor
-        from reader_cropped_figure_page_asset import derive_pdf_crop_page_asset
+        from reader_cropped_figure_page_asset import derive_explicit_page_asset, derive_pdf_crop_page_asset
         target = page_view['target']
         proof = paper['freshRewriteProvenance']
         paper_id = _H._daily_fresh_normalized_paper_id(paper)
@@ -1388,12 +1398,16 @@ def _reader_pdf_crop_page_asset(paper, figure, page_view, *, hooks: Mapping | No
         if hashlib.sha256(crop_pixels).hexdigest() != figure.get('assetSha256'):
             raise _H.PublishDataValidationError('PDF 裁切图重新裁切的像素与 Reader 实际输入不一致。')
         try:
+            manifest = {'file': page_view['file'], 'sha256': page_view['sha256']}
+            if target.get('explicitPdfPage'):
+                return derive_explicit_page_asset(
+                    paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
+                    target=target, old_pixels=crop_pixels, pdf_bytes=sources['source.pdf'],
+                    source_files=files, page_view_manifest=manifest)
             return derive_pdf_crop_page_asset(
                 paper_id=paper_id, figure=figure, sealed_caption=sealed_caption,
                 target=target, old_pixels=crop_pixels, pdf_bytes=sources['source.pdf'],
-                source_files=files,
-                page_view_manifest={'file': page_view['file'], 'sha256': page_view['sha256']},
-                crop_resource=resource)
+                source_files=files, page_view_manifest=manifest, crop_resource=resource)
         except (ValueError, RuntimeError) as exc:
             raise _H.PublishDataValidationError(
                 f'PDF 裁切图无法派生同页完整原页（{paper_id} 图 {figure.get("ordinal")}）：{exc}'
@@ -3862,7 +3876,9 @@ def _api_reader_page_binding_issue(content, paper, *, hooks: Mapping | None = No
                 expected_tails.append(sanitize_markdown_for_publish('\n\n'.join(expected_tail_parts)).strip())
             if after_article.strip() not in expected_tails:
                 raise _H.PublishDataValidationError('页面深度解读章节末尾存在未经核验的额外内容或篡改元数据/尾注。')
-            page_proof = _H._validate_api_reader_source_bindings(paper, article=page_article)
+            # 表格/公式来源绑定属于 Reader 原文（display corrections 之前的保存稿）；
+            # 最终页与带显示修正的 payload['renderedArticle'] 已在上面逐字比对。
+            page_proof = _H._validate_api_reader_source_bindings(paper, article=payload['article'])
             if page_proof != proof:
                 raise _H.PublishDataValidationError('最终页面表格或公式的来源核验结果与保存记录不一致。')
         except _H.PublishDataValidationError as exc:

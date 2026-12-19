@@ -4,6 +4,11 @@ if __name__ == '__main__':
     require_external_runtime('reader-sealed-pdf-column-units')
 import base64, hashlib, itertools, json, os, re, stat, sys, threading, unicodedata
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from reader_sealed_pdf_quote_evidence import extract_pdf_quote_document, quote_evidence
 try:
     from pdf_author_extract import PYMUPDF_LOCK

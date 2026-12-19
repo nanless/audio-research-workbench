@@ -3315,7 +3315,7 @@ function publicationMaintenanceRegistry({processDirectory,analysisRoot,state}) {
     }
     return {live,registryPresent,names,declared};
 }
-function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state},batchId,declared) {
+function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state},batchId,declared,options={}) {
     check(UUID.test(batchId),'unexpected maintenance registry entry');
     const batchNamespace='publication-maintenance-batch:'+path.resolve(processDirectory)+'\0'+batchId;
     return require('./analysis-stop-control').withModelRequestsForbidden(()=>
@@ -3324,7 +3324,10 @@ function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state}
             check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
             check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
             check(privateFileSha256(p.state)!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
-            const liveState=assertCurrentBatch(batch);check(state.status==='complete'&&liveState.value.stateSha256===state.stateSha256,'new complete process required');
+            const liveState=assertCurrentBatch(batch);
+            check(liveState.value.stateSha256===state.stateSha256
+                &&(state.status==='complete'||(options.allowRunningResume===true&&state.status==='running'
+                    &&!state.completionReceiptSha256)),'new complete process required');
             const receipt=validatedMetadataRecord(batch,'adoption',p.adoption,value=>self(value,'receiptSha256')).value;
             const membersByPaperId=new Map(batch.m.members.map(x=>[x.paperId,x]));
             const previousBatchScope=activePublicationBatchScope;
@@ -3340,9 +3343,17 @@ function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state}
             } finally {activePublicationBatchScope=previousBatchScope;}
         },batchNamespace));
 }
-function assertNoPendingReaderReviewMaintenance(input) {
+function assertNoPendingReaderReviewMaintenance(input,options={}) {
     const {names,declared}=publicationMaintenanceRegistry(input);
-    for(const batchId of names)assertPublicationMaintenanceBatch(input,batchId,declared.find(row=>row.batchId===batchId));
+    if(options&&options.allowRunningResume===true) {
+        check(input.state.status==='running'&&!input.state.completionReceiptSha256
+            &&declared.length>0
+            &&Object.values(input.state.items||{}).length>0
+            &&Object.values(input.state.items||{}).every(item=>item?.status==='complete'),
+            'running maintenance resume requires complete items and declared obligations');
+    }
+    for(const batchId of names)assertPublicationMaintenanceBatch(input,batchId,declared.find(row=>row.batchId===batchId),
+        {allowRunningResume:options?.allowRunningResume===true});
     return true;
 }
 // The canonical registry is independently read by every lane. Its raw state,

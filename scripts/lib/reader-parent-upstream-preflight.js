@@ -44,9 +44,12 @@ function inspectSavedReaderParentUpstream(paper, source) {
     const facts = require('./daily-fact-review'), engine = require('../analysis-engine');
     const active = facts.current(paper?.arxivId);
     // 只读上游核验允许 readerOnly 且无上游阶段事实回执的作用域（与 assert 侧的空
-    // scopeProof 规则一致）；上游阶段有真实回执时仍须完整上游作用域。
+    // scopeProof 规则一致）；上游阶段有真实回执时仍须完整上游作用域，唯一例外是
+    // 已由严格同证明 primary/Reader 父上下文建立的 Reader 作用域（读取的 scopeProof
+    // 仍是已保存父证明，不把新 Reader 包当作上游授权）。
+    const sameProofReaderParent = active?.readerOnly && active.sameProofReaderParent === true;
     if (!fresh.isDailyFreshSourceScope() || !engine.paperAnalysisLockHeld(paper)
-        || (active?.readerOnly && hasUpstreamFactReviews(paper)) || !source?.text) {
+        || (active?.readerOnly && hasUpstreamFactReviews(paper) && !sameProofReaderParent) || !source?.text) {
         throw new Error('Reader父阶段预检须在当前日更论文锁与真实上游反馈作用域中执行');
     }
     const actual = require('./model-text-sanitization').currentModelInputSource(paper);
@@ -69,7 +72,7 @@ function inspectSavedReaderParentUpstream(paper, source) {
     // Match normal core-only continuation: its strict completed checkpoint
     // qualification protects historical upstream stages on this private clone.
     // A failed qualification never grants a cold-read shortcut.
-    if (facts.current(paper.arxivId)?.coreOnly
+    if ((facts.current(paper.arxivId)?.coreOnly || sameProofReaderParent)
         && !deep.prepareCompletedCoreRecovery(clone, actual)) {
         return { current: false, invalidatedStages: [], prerequisiteCurrent: false, proof };
     }

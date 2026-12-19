@@ -71,3 +71,39 @@ class PublicationFacts(unittest.TestCase):
             (history/'00000003.json').write_text('{}')
             with self.assertRaises(blog.PublishDataValidationError):
                 blog._verify_push_fact_pins(date, {'factPins':pins})
+
+    def test_withdrawn_disposition_does_not_block_or_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.enterContext(patch.object(blog, 'DAILY_FRESH_SOURCE_RUNS_DIR', root))
+            pid, date, run = '2612.10874', '2026-12-09', '12345678-1234-4567-8888-000000000001'
+            history = root / run / 'fact-dispositions' / pid
+            history.mkdir(parents=True)
+            files = {name: digest(name) for name in ['source.txt','source.pdf','source-manifest.json','source-runtime.json']}
+            feedback = dict(runId=run, paperId=pid, batchDate=date, sourceFiles=files, readerFeedback='撤回的误建反馈')
+            original = root / run / 'fact-feedback' / (stable(feedback)+'.json')
+            original.parent.mkdir()
+            original.write_text(json.dumps(feedback))
+            article = '撤回后的正文'
+            paper = dict(arxivId=pid+'v1', sourceSha256=files['source.txt'], analysis='分析',
+                         apiReaderArticle=article, apiReaderPlanSha256=digest('plan'),
+                         freshRewriteProvenance=dict(runId=run, sourceManifestSha256=files['source-manifest.json']),
+                         analysisManifest={'stages':{'apiReaderArticle':{'status':'complete'}}})
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'publishedPapers':[paper]}))
+            self.enterContext(patch.object(blog, 'generation_manifest_path', return_value=manifest))
+            common = dict(contract='daily-fact-disposition-v1', runId=run, paperId=pid, batchDate=date,
+                          feedbackSha256=stable(feedback), sourceFiles=files, analysisSha256=digest('分析'),
+                          articleSha256=digest(article), planSha256=digest('plan'),
+                          parentArticleSha256=digest('原始稿'), claims=[])
+            first = {**common, 'kind':'registered', 'generation':1, 'previousSha256':None}
+            first_sha = stable(first)
+            second = {**common, 'kind':'withdrawn', 'generation':2, 'previousSha256':first_sha,
+                      'withdrawalRecordSha256':'a'*64,
+                      'withdrawalId':'22222222-2222-4222-8222-222222222222'}
+            (history/'00000001.json').write_text(json.dumps({**first, 'sha256':first_sha}))
+            (history/'00000002.json').write_text(json.dumps({**second, 'sha256':stable(second)}))
+            self.assertEqual(blog._daily_publication_fact_pins([paper], date), {})
+            blog._verify_push_fact_pins(date, {'factPins':{}})
+            with self.assertRaises(blog.PublishDataValidationError):
+                blog._daily_publication_fact_pins([{**paper, 'analysisFactReviewObligation':{}}], date)

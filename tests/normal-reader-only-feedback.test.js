@@ -2155,3 +2155,110 @@ test('显式旧反馈证明无法从全阶段归档重建时仍按原证明重�
         }, feedback)));
     assert.equal(calls, 1);
 });
+
+test('固定核心恢复谱系允许独立coreOnly证明仅存于核心摘要阶段，其余证明与缺包仍拒', async t => {
+    const sample = await createReviewedReaderSample(t), paper = sample.paper;
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const oldReaderText = '旧Reader反馈中的证据边界原句。';
+    const parentFeedback = {
+        ...sample.feedback,
+        primaryFeedback: '保留已经纠正主文的来源边界。',
+        rejectedPrimaryClaims: ['已经删除的旧主文断言'],
+        coreFeedback: '', rejectedCoreClaims: [],
+        readerFeedback: oldReaderText,
+        rejectedReaderClaims: ['旧Reader已删除错误句'],
+        sourceQuotes: [sample.source.text.slice(0, 100)]
+    };
+    const coreFeedback = {
+        ...sample.feedback,
+        primaryFeedback: '', rejectedPrimaryClaims: [],
+        coreFeedback: '只修正原核心摘要中的错误边界说明。',
+        rejectedCoreClaims: ['旧核心摘要错误句'],
+        readerFeedback: '', rejectedReaderClaims: [],
+        sourceQuotes: [sample.source.text.slice(100, 200)]
+    };
+    const childFeedback = {
+        ...parentFeedback,
+        primaryFeedback: '', rejectedPrimaryClaims: [],
+        readerFeedback: oldReaderText + '\n新增Reader事实约束。',
+        rejectedReaderClaims: [...parentFeedback.rejectedReaderClaims, '新Reader错误句']
+    };
+    const parent = facts.validateFeedback(parentFeedback, sample.plan, paper);
+    const core = facts.validateFeedback(coreFeedback, sample.plan, paper);
+    const child = facts.validateFeedback(childFeedback, sample.plan, paper);
+    facts.withFactReview(parent, () => undefined);
+    facts.withFactReview(core, () => undefined);
+    facts.withFactReview(child, () => undefined);
+    paper.analysisManifest.stages.primaryAnalysis = { ...(paper.analysisManifest.stages.primaryAnalysis || {}), status: 'complete', factReview: parent.proof };
+    paper.analysisManifest.stages.coreSummaryRepair = { ...(paper.analysisManifest.stages.coreSummaryRepair || {}), status: 'complete', factReview: core.proof };
+    paper.analysisManifest.stages.scoringAudit = { ...(paper.analysisManifest.stages.scoringAudit || {}), status: 'complete', factReview: parent.proof };
+    delete paper.analysisManifest.stages.apiReaderArticle.factReview;
+    delete paper.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256;
+    await engine.withPaperAnalysisLock(paper, () => facts.withFactReview(parent, () =>
+        facts.withReaderFactReview(child, paper, () => {
+            Object.assign(paper.analysisManifest.stages.apiReaderArticle, facts.fingerprintFields('apiReaderArticle'));
+            paper.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256 =
+                facts.sha(facts.reviewFeedback('apiReaderArticle', sample.id));
+        })));
+    paper.analysisFactReviewObligation = structuredClone(child.proof);
+    const recovered = saved.readSavedFeedback(paper, sample.plan);
+    assert.equal(recovered?.savedParentStage, 'primaryAnalysis');
+    assert.equal(facts.proofFor(recovered.feedback).feedbackSha256, parent.proof.feedbackSha256);
+    assert.equal(facts.proofFor(recovered.readerFeedback).feedbackSha256, child.proof.feedbackSha256);
+    assert.equal(pending.completed(paper, sample.plan), true);
+    assert.equal(require('../scripts/lib/completed-bound-fact-feedback')
+        .hasCompletedBoundFactFeedbackStages(paper, childFeedback, sample.plan), true);
+
+    for (const [label, mutate] of [
+        ['核心证明缺原包', p => {
+            const missingCore = { ...coreFeedback, coreFeedback: '另一条没有原包的核心修正。' };
+            p.analysisManifest.stages.coreSummaryRepair.factReview =
+                facts.validateFeedback(missingCore, sample.plan, p).proof;
+        }],
+        ['核心包不是coreOnly', p => {
+            const broader = { ...coreFeedback, coreFeedback: '核心修正同时夹带Reader要求。',
+                readerFeedback: '夹带的Reader约束', rejectedReaderClaims: ['夹带Reader错误'] };
+            const bound = facts.validateFeedback(broader, sample.plan, p);
+            facts.withFactReview(bound, () => undefined);
+            p.analysisManifest.stages.coreSummaryRepair.factReview = bound.proof;
+        }],
+        ['核心阶段未完成', p => { p.analysisManifest.stages.coreSummaryRepair.status = 'failed'; }],
+        ['其它阶段不同证明', p => { p.analysisManifest.stages.scoringAudit.factReview = core.proof; }],
+        ['伪造核心证明摘要', p => {
+            p.analysisManifest.stages.coreSummaryRepair.factReview = { ...core.proof, feedbackSha256: 'f'.repeat(64) };
+        }]
+    ]) {
+        const altered = structuredClone(paper);
+        mutate(altered);
+        assert.equal(saved.readSavedFeedback(altered, sample.plan), null, label);
+        assert.equal(require('../scripts/lib/completed-bound-fact-feedback')
+            .hasCompletedBoundFactFeedbackStages(altered, childFeedback, sample.plan), false, label);
+    }
+
+    // 历史父包原 coreAnalysis 不在活动快照中：只允许由已保存 primary stage proof、
+    // 原文件和完整包形/来源验证恢复父上下文；缺文件或伪造仍拒。
+    const staleParentFeedback = { ...parentFeedback, coreAnalysisSha256: '1'.repeat(64) };
+    const staleParentProof = facts.proofFor(staleParentFeedback);
+    const staleFile = path.join(daily.factFeedbackDirectory(sample.plan), staleParentProof.feedbackSha256 + '.json');
+    fs.writeFileSync(staleFile, JSON.stringify(staleParentFeedback), { mode: 0o600 });
+    const stalePaper = structuredClone(paper);
+    stalePaper.analysisManifest.stages.primaryAnalysis.factReview = staleParentProof;
+    stalePaper.analysisManifest.stages.scoringAudit.factReview = staleParentProof;
+    assert.equal(saved.readSavedFeedback(stalePaper, sample.plan)?.feedback.coreAnalysisSha256, '1'.repeat(64));
+    assert.equal(pending.completed(stalePaper, sample.plan), true);
+
+    const absentFeedback = { ...parentFeedback, coreAnalysisSha256: '2'.repeat(64) };
+    const absentPaper = structuredClone(stalePaper);
+    const absentProof = facts.proofFor(absentFeedback);
+    absentPaper.analysisManifest.stages.primaryAnalysis.factReview = absentProof;
+    absentPaper.analysisManifest.stages.scoringAudit.factReview = absentProof;
+    assert.equal(saved.readSavedFeedback(absentPaper, sample.plan), null);
+    assert.equal(pending.completed(absentPaper, sample.plan), false);
+
+    const forgedParent = structuredClone(stalePaper);
+    const forgedProof = { ...staleParentProof, feedbackSha256: 'f'.repeat(64) };
+    forgedParent.analysisManifest.stages.primaryAnalysis.factReview = forgedProof;
+    forgedParent.analysisManifest.stages.scoringAudit.factReview = forgedProof;
+    assert.equal(saved.readSavedFeedback(forgedParent, sample.plan), null);
+    assert.equal(pending.completed(forgedParent, sample.plan), false);
+});

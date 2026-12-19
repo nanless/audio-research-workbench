@@ -1796,8 +1796,7 @@ def _review_source_figure_semantics_note(paper, *, include_page_view_targets=Tru
             continue
         # 认证 PDF 裁切图走独立的整页证明；普通原图仍走裁切原图恢复。
         derived = (_reader_pdf_crop_page_asset(paper, figure, page_view)
-                   if (figure.get('pdfCropContract')
-                       and not page_view['target'].get('explicitPdfPage')) else
+                   if figure.get('pdfCropContract') else
                    _reader_cropped_figure_pdf_page_asset(paper, figure, page_view))
         note = _publication_page_note(derived[1])
         paper_id = normalize_publish_arxiv_id(paper.get('arxivId') or '')
@@ -2569,7 +2568,7 @@ def _validate_image_response(review, *, required, context):
     mini_inset_re = re.compile(r'微型|微缩|缩略|装饰|内嵌|嵌入|小图|示意子图|微文字|极小|细小|微小|子面板|工具栏')
     primary_subject_re = re.compile(r'主体|主图|整体|全图|整张|整幅|全部|主模块|核心模块|主要模块|流程文字|模块名称|箭头方向')
     negated_unreadable_re = re.compile(
-        r'(?:不存在|并非|没有|无|不构成|未出现|非).{0,6}(?:不可辨|无法辨|看不清|难以辨认|无法识别)'
+        r'(?:不存在|并非|没有|无|不构成|未出现|未见|未发现|非).{0,6}(?:不可辨|无法辨|看不清|难以辨认|无法识别)'
     )
     chart_type = observation['chartType']
     is_pure_schematic = bool(schematic_type_re.search(chart_type)) and not bool(quant_type_re.search(chart_type))
@@ -2579,7 +2578,8 @@ def _validate_image_response(review, *, required, context):
         + [('legendSeries', item) for item in legend]
         + [('errorBarsAndUnits', observation['errorBarsAndUnits'])]
     ):
-        if unreadable_re.search(text):
+        cleaned = negated_unreadable_re.sub('', text)
+        if unreadable_re.search(cleaned):
             blocking = (field_name, text)
             break
     if blocking is None:
@@ -9027,9 +9027,8 @@ def _api_reader_payload_uncached(paper):
                     raise PublishDataValidationError('同一张原图不能同时登记坏 PNG 恢复与裁切整页出版。')
                 explicit_page_view = (page_view is not None
                                       and page_view['target'].get('explicitPdfPage'))
-                pdf_crop_page_view = (page_view
-                                      if pdf_crop and not explicit_page_view else None)
-                if page_view is not None and (not pdf_crop or explicit_page_view):
+                pdf_crop_page_view = page_view if pdf_crop else None
+                if page_view is not None and not pdf_crop:
                     raw_asset, derived_proof = _reader_cropped_figure_pdf_page_asset(paper, item, page_view)
                     actual_sha = hashlib.sha256(raw_asset).hexdigest()
                     filename = f"figure-{item['ordinal']}-{actual_sha[:16]}.png"
@@ -10196,7 +10195,7 @@ def _daily_publication_fact_pins(papers, date):
         for paper, row in zip(group, rows):
             pid = _daily_fresh_normalized_paper_id(paper)
             if (not isinstance(row, dict) or row.get('paperId') != pid or row.get('runId') != directory.name
-                    or row.get('blocked') is not False or row.get('status') not in ('verified', 'unrecorded')):
+                    or row.get('blocked') is not False or row.get('status') not in ('verified', 'unrecorded', 'withdrawn')):
                 raise PublishDataValidationError(f'{pid} 事实处置尚未完成或与当前稿不一致')
             if row['status'] == 'verified':
                 pins[pid] = {k: row[k] for k in ('runId', 'generation', 'feedbackSha256', 'sha256')}
@@ -14165,8 +14164,8 @@ def _derived_figure_asset_bindings(papers, *, reader_payloads=None):
             PDF_CROP_PAGE_CONTRACT as _PDF_CROP_PAGE_CONTRACT,
         )
         for target in page_view['value']['targets']:
-            expected = (_PDF_CROP_PAGE_CONTRACT if 'pdfCropContract' in target
-                        else _EXPLICIT_PAGE_CONTRACT if target.get('explicitPdfPage')
+            expected = (_EXPLICIT_PAGE_CONTRACT if target.get('explicitPdfPage')
+                        else _PDF_CROP_PAGE_CONTRACT if 'pdfCropContract' in target
                         else _PAGE_VIEW_CONTRACT)
             matches = [item for item in result if item.get('contract') == expected
                        and item.get('paperId') == target['paperId']

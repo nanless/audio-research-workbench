@@ -12,6 +12,9 @@ const { saveFailedCandidate, loadFailedCandidate, hashDraft,
 const { READER_SECTION_KINDS, normalizeReaderDraftOrder } = require('../scripts/lib/reader-draft-order.js');
 const directContext = require('../scripts/lib/direct-rewrite-analysis-context.js');
 const conferenceContext = require('../scripts/lib/conference-analysis-context.js');
+const freshContext = require('../scripts/lib/fresh-analysis-context.js');
+const modelText = require('../scripts/lib/model-text-sanitization.js');
+const analysisEngine = require('../scripts/analysis-engine.js');
 const { saveSyntheticLegacyAllowance } = require('./helpers/synthetic-legacy-reader-allowance');
 const retainedDiagnosticKeys = ['attempts','fullAttempts','transportFailures','noProgress','failureSignature',
     'validationFailureStreak','validationFailureSignature'];
@@ -1067,4 +1070,51 @@ test('纯格式迁移只延续实际原未用许可，不消耗、不增发；�
         const changed = structuredClone(recovered); mutate(changed);
         assert.throws(() => f.enabled(() => repair.validateImplementationAllowance(changed, f.identity, f.directory)));
     }
+});
+
+
+test('显式同输入 Reader 候选只绑定歧义中的真实 failed 草稿，旧候选原字节与费用保留', t => {
+    const f = fixture(t);
+    const sourceText = 'sealed explicit reader source';
+    const sourceSha = crypto.createHash('sha256').update(sourceText).digest('hex');
+    f.context.sourceExpectations[f.identity.paperId].sourceSha256 = sourceSha;
+    const runFile = path.join(f.root, f.context.runId, 'run.json');
+    const runRecord = JSON.parse(fs.readFileSync(runFile, 'utf8'));
+    runRecord.sourceExpectations = f.context.sourceExpectations;
+    fs.writeFileSync(runFile, JSON.stringify(runRecord), { mode: 0o600 });
+    const oldA = { ...f.oldIdentity, sourceSha256: sourceSha,
+        freshAnalysis: { ...f.oldIdentity.freshAnalysis, sourceSha256: sourceSha } };
+    const oldB = { ...oldA, editorialImplementationSha256: '7'.repeat(64) };
+    const current = { ...f.identity, sourceSha256: sourceSha,
+        freshAnalysis: { ...f.identity.freshAnalysis, sourceSha256: sourceSha } };
+    const idA = hashDraft(oldA), idB = hashDraft(oldB);
+    const payloadA = { ...f.payload, attempts: 1, fullAttempts: 1, issues: [] };
+    const payloadB = { ...f.payload, attempts: 2, fullAttempts: 1, issues: [] };
+    const fileA = saveFailedCandidate(f.directory, oldA, payloadA);
+    const fileB = saveFailedCandidate(f.directory, oldB, payloadB);
+    const bytesA = fs.readFileSync(fileA), bytesB = fs.readFileSync(fileB);
+    let lockHeld = true, currentSourceText = sourceText;
+    t.mock.method(analysisEngine, 'paperAnalysisLockHeld', () => lockHeld);
+    t.mock.method(modelText, 'currentModelInputSourceForPaperId', () => ({ text: currentSourceText }));
+    t.mock.method(freshContext, 'freshAnalysisIdentity', () => current.freshAnalysis);
+    t.mock.method(freshContext, 'isDailyFreshSourceScope', () => true);
+    const load = options => f.enabled(() => loadReaderRecoveryRevision(f.directory, current, options));
+    assert.throws(() => load({}), /Ambiguous Reader diagnostic revision/);
+    assert.throws(() => load({ readerCandidateSha: 'f'.repeat(64) }), /显式 Reader 候选/);
+    assert.throws(() => load({ readerCandidateSha: `${idA}0` }), /显式 Reader 候选/);
+    lockHeld = false;
+    assert.throws(() => load({ readerCandidateSha: idA }), /显式 Reader 候选/);
+    lockHeld = true;
+    currentSourceText = 'other sealed source';
+    assert.throws(() => load({ readerCandidateSha: idA }), /显式 Reader 候选/);
+    currentSourceText = sourceText;
+    const selected = load({ readerCandidateSha: idA });
+    assert.equal(selected.attempts, 1);
+    assert.equal(selected.fullAttempts, 1);
+    assert.equal(selected.draft.readerTitle, payloadA.draft.readerTitle);
+    assert.ok(fs.readdirSync(f.directory).some(name => name.startsWith(`${idB}.json`)));
+    const retained = fs.readdirSync(f.directory).filter(name => name.endsWith('.json'))
+        .map(name => fs.readFileSync(path.join(f.directory, name)));
+    assert.ok(retained.some(bytes => bytes.equals(bytesA)));
+    assert.ok(retained.some(bytes => bytes.equals(bytesB)));
 });

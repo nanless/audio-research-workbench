@@ -112,6 +112,54 @@ function archiveStaleCompletionReceipt(directory, state) {
     return path.basename(archived);
 }
 
+function resumableInterruptedMigrationState(state, directory, currentImplementation) {
+    if (state?.status !== 'running' || state.completionReceiptSha256) return false;
+    if (!state.authority || state.authority.implementationSha256 === currentImplementation) return false;
+    if (!/^[a-f0-9]{64}$/.test(state.sourceImplementationSha256 || '')
+        || state.sourceImplementationSha256 === state.authority.implementationSha256) return false;
+    const items = Object.values(state.items || {});
+    if (!items.length || !items.every(item => item?.status === 'complete')) return false;
+    let source;
+    try {
+        source = recovery.sourceImplementation(state, directory, processApi);
+    } catch {
+        return false;
+    }
+    if (source !== state.sourceImplementationSha256) return false;
+    const ids = Object.keys(state.items).sort();
+    const codec = require('./lib/protocol-codec');
+    let names;
+    try {
+        names = fs.readdirSync(directory).filter(name => /^implementation-migration(?:-[a-f0-9]{12})?\.json$/.test(name));
+    } catch {
+        return false;
+    }
+    for (const name of names) {
+        let record;
+        try {
+            record = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
+        } catch {
+            continue;
+        }
+        if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+        const { receiptSha256, ...body } = record;
+        if (!codec.hasValidHeader(record, 'conference-process-implementation-migration')
+            || receiptSha256 !== processApi.stableHash(body)
+            || record.processId !== state.processId
+            || record.conferenceId !== state.authority.conferenceId
+            || record.fromImplementationSha256 !== state.sourceImplementationSha256
+            || record.toImplementationSha256 !== state.authority.implementationSha256
+            || record.migratedStateSha256 !== state.stateSha256
+            || !/^[a-f0-9]{64}$/.test(record.previousStateSha256 || '')
+            || record.previousStateSha256 === record.migratedStateSha256
+            || !Array.isArray(record.reusedCompletePaperIds)
+            || record.reusedCompletePaperIds.length !== ids.length
+            || record.reusedCompletePaperIds.some((id, index) => id !== ids[index])) continue;
+        return true;
+    }
+    return false;
+}
+
 // A paid child can have finished before its later page check failed. Recover
 // that saved result before scheduling eligibility: exhausted process attempts
 // must not hide a genuinely complete child or require another paid window.
@@ -327,7 +375,16 @@ function migrateAndRun(options, runtime = {}) {
                     && Object.values(state.items || {}).length > 0
                     && Object.values(state.items || {}).every(item => item.status === 'complete')
                     && Object.values(state.items || {}).some(item => Boolean(item.reviewReanalysisAdoption));
-                if (!resumableReviewReanalysis) throw error;
+                const resumableInterruptedMigration = !options.postprocessOnly
+                    && error?.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
+                    && error.message === 'Text maintenance: new complete process required'
+                    && resumableInterruptedMigrationState(state, directory, context.authority.implementationSha256);
+                if (!resumableReviewReanalysis && !resumableInterruptedMigration) throw error;
+                if (resumableInterruptedMigration) {
+                    require('./lib/conference-reader-review-maintenance').assertNoPendingReaderReviewMaintenance({
+                        processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state
+                    }, { allowRunningResume: true });
+                }
                 deferredMaintenanceCompleteCheck = true;
             }
         }
@@ -728,4 +785,4 @@ if (require.main === module) {
 }
 
 module.exports = { USAGE, parseArgs, withoutImplementation, withoutExecutionRoute,
-    sameAuthorityExceptImplementationAndRoute, migrateAndRun, main };
+    sameAuthorityExceptImplementationAndRoute, resumableInterruptedMigrationState, migrateAndRun, main };

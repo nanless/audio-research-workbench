@@ -3,6 +3,11 @@ if __name__ == '__main__':
  from runtime_guard import require_external_runtime
  require_external_runtime('reader-sealed-pdf-table-evidence')
 import json,re,unicodedata,fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from pathlib import Path
 import hashlib,base64,sys,os,stat,threading
 from reader_proof_format import grid_header, grid_profile

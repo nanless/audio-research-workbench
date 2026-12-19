@@ -229,7 +229,27 @@ test('synthetic orchestration preserves parents, settles whole round, retries on
     assert.equal(result.status,'adopted');assert.deepEqual(h.events,['synthetic-paper-0:1','synthetic-paper-1:1','synthetic-paper-0:2']);
     assert.equal(h.state().status,'running');assert.ok(Object.values(h.state().items).every(x=>x.status==='complete'));
     assert.deepEqual(h.input.manifest.members.map(m=>h.adapter.loadConferenceAnalysis({executionId:m.parentExecutionId}).analysisFileSha256),parentHashes);
-    assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance({processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state:h.state()}),/new complete process/);
+    const running={processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state:h.state()};
+    assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance(running),/new complete process/);
+    assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance(running,{allowRunningResume:'yes'}),/new complete process/);
+    assert.equal(h.module.assertNoPendingReaderReviewMaintenance(running,{allowRunningResume:true}),true);
+});
+test('allowRunningResume rejects noncomplete running items and mismatched adopted obligations',async t=>{
+    const h=setup(t);
+    await h.module.runReaderReviewMaintenanceBatch({manifestPath:h.manifestPath,directory:h.processDirectory,state:h.state(),shared:h.shared,options:{concurrency:1}},h.deps);
+    const partial=structuredClone(h.state());
+    partial.items[Object.keys(partial.items)[0]].status='analysis_partial';
+    seal(partial,'stateSha256');
+    h.write(path.join(h.processDirectory,'state.json'),partial);
+    assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance({processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state:partial},{allowRunningResume:true}),/running maintenance resume requires complete items/);
+
+    const h2=setup(t);
+    await h2.module.runReaderReviewMaintenanceBatch({manifestPath:h2.manifestPath,directory:h2.processDirectory,state:h2.state(),shared:h2.shared,options:{concurrency:1}},h2.deps);
+    const tampered=structuredClone(h2.state());
+    tampered.readerReviewMaintenanceObligations[0].manifestSha256='a'.repeat(64);
+    seal(tampered,'stateSha256');
+    h2.write(path.join(h2.processDirectory,'state.json'),tampered);
+    assert.throws(()=>h2.module.assertNoPendingReaderReviewMaintenance({processDirectory:h2.processDirectory,analysisRoot:h2.analysisRoot,state:tampered},{allowRunningResume:true}),/state\/manifest obligation bytes mismatch/);
 });
 test('unadopted complete baseline stays publication-blocked without model dispatch',t=>{
     const h=setup(t);assert.throws(()=>h.module.assertNoPendingReaderReviewMaintenance({processDirectory:h.processDirectory,analysisRoot:h.analysisRoot,state:h.state()}),/obligation set mismatch/);

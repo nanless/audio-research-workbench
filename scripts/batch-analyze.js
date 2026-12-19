@@ -51,12 +51,14 @@ function assertKnownBatchAnalyzeArguments(argv = process.argv.slice(2)) {
             '--retry-failed-readers', '--refresh-reader-diagnostics',
             '--reader-fact-local', '--reader-fact-local=auto'
         ],
-        valueFlags: ['--fact-feedback-file', '--reader-operator-corrections',
+        valueFlags: ['--fact-feedback-file', '--core-summary-fact-feedback-file',
+            '--restore-stale-snapshot', '--reader-operator-corrections',
             '--reader-signed-corrections', '--reader-retry-manifest'],
-        repeatableValueFlags: ['--fact-feedback-file'],
+        repeatableValueFlags: ['--fact-feedback-file', '--core-summary-fact-feedback-file',
+            '--restore-stale-snapshot'],
         usage: 'npm run batch -- [--retry-failed-readers --reader-retry-manifest FILE] '
             + '[--refresh-reader-diagnostics] [--fact-feedback-file FILE ...] '
-            + '[--core-summary-fact-feedback-file FILE ...] '
+            + '[--core-summary-fact-feedback-file FILE ...] [--restore-stale-snapshot PAPER_ID=PAYLOAD_SHA ...] '
             + '[--reader-fact-local | --reader-fact-local=auto] '
             + '[--reader-operator-corrections FILE] [--reader-signed-corrections FILE]'
     });
@@ -324,6 +326,52 @@ function parseFactFeedbackFiles(argv = process.argv.slice(2)) {
     return files;
 }
 
+function parseRestoreStaleSnapshotArgs(argv = process.argv.slice(2)) {
+    const specs = [];
+    for (let index = 0; index < argv.length; index++) {
+        if (argv[index] !== '--restore-stale-snapshot') continue;
+        const value = argv[++index];
+        const match = typeof value === 'string' && /^(\d{4}\.\d{4,5})=([a-f0-9]{64})$/.exec(value);
+        if (!match) throw new Error('--restore-stale-snapshot 须为 PAPER_ID=64位小写SHA，可重复提供。');
+        specs.push({ paperId: match[1], payloadSha256: match[2] });
+    }
+    if (new Set(specs.map(spec => spec.paperId)).size !== specs.length) {
+        throw new Error('同一论文不能重复指定旧快照恢复。');
+    }
+    return specs;
+}
+
+async function restoreStaleSnapshots(specs) {
+    if (!fs.existsSync(RESULT_FILE)) throw new Error('旧快照恢复需要已有日更分析结果及封存来源。');
+    const prepare = current => dailyFreshSources.prepareDailyFreshSourceRecoveryPayload(current,
+        readJsonFileStrict(Config.FILES.filteredPapers), { label: 'stale snapshot recovery' });
+    const data = prepare(readJsonFileStrict(RESULT_FILE));
+    const papers = Array.isArray(data) ? data : (data.papers || []);
+    const entryPlan = dailyFreshSources.requireDailyFreshSourceRecoveryPlan(data, {
+        papers, label: 'stale snapshot recovery'
+    });
+    const staleRestore = require('./lib/stale-analysis-snapshot-restore');
+    const restore = staleRestore.restorePaperFromStaleSnapshot;
+    for (const spec of specs) {
+        const paper = papers.find(item => normalizedId(item) === spec.paperId);
+        if (!paper) throw new Error(`旧快照恢复论文不在当前完整日更集合内：${spec.paperId}`);
+        await withPaperAnalysisLock(paper, () => updateJsonFileLocked(RESULT_FILE, current => {
+            const currentPapers = Array.isArray(current) ? current : (current.papers || []);
+            const target = currentPapers.find(item => normalizedId(item) === spec.paperId);
+            if (!target) throw new Error(`锁内旧快照恢复论文已离开当前完整日更集合：${spec.paperId}`);
+            const plan = dailyFreshSources.requireLockedDailyFreshSourceRecoveryPlan(current, {
+                entryPlan, paper: target, label: 'stale snapshot recovery'
+            });
+            const restored = restore(target, plan, spec.payloadSha256);
+            staleRestore.reconcileRestoredDisposition(restored, plan);
+            const nextPapers = currentPapers.map(item => normalizedId(item) === spec.paperId ? restored : item);
+            return Array.isArray(current) ? nextPapers : { ...current, papers: nextPapers };
+        }));
+        console.log(`已按旧快照恢复论文状态：${spec.paperId}（payload ${spec.payloadSha256.slice(0, 12)}）`);
+    }
+    return { status: 'complete', exitCode: 0, stats: { restored: specs.length }, remaining: 0 };
+}
+
 function parseCoreSummaryFactFeedbackFiles(argv = process.argv.slice(2)) {
     const files = [];
     for (let index = 0; index < argv.length; index++) {
@@ -376,7 +424,7 @@ function finalizeBatchZeroWorkState(resultPath, fallbackBatchDate, entryPlan = n
     });
 }
 
-async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks = new Map()) {
+async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks = new Map(), options = {}) {
     const initial = readJsonFileStrict(resultPath);
     const candidates = (Array.isArray(initial) ? initial : initial.papers || []).filter(paper =>
         paper.latestAnalysisAttemptError || paper.digestStatus?.latestAttemptStatus === 'analysis_failed'
@@ -392,7 +440,13 @@ async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks
                 entryPlan, paper, label: '锁内完成态规范化'
             });
             const feedback = feedbacks.get(normalizedId(paper));
-            if (feedback) factReview.validateFeedback(feedback, plan, paper);
+            if (feedback) {
+                if (options.allowHistoricalParent) {
+                    require('./lib/operator-fact-feedback').validateOperatorFeedbackForTail(feedback, plan, paper);
+                } else {
+                    factReview.validateFeedback(feedback, plan, paper);
+                }
+            }
             let proofReplayed = false;
             if (paper.analysisManifest?.stages?.apiReaderArticle?.status === 'complete'
                 && paper.apiReaderPlan?.tableBindings?.some(binding => binding.pdfCellConfirmation)) {
@@ -416,6 +470,13 @@ async function reconcileCompletedFailureMarkers(resultPath, entryPlan, feedbacks
 async function main(options = {}) {
     const cliArgs = process.argv.slice(2);
     assertKnownBatchAnalyzeArguments(cliArgs);
+    const restoreSpecs = parseRestoreStaleSnapshotArgs(cliArgs);
+    if (restoreSpecs.length) {
+        if (cliArgs.length !== restoreSpecs.length * 2) {
+            throw new Error('旧快照恢复模式不能与其他参数混用。');
+        }
+        return restoreStaleSnapshots(restoreSpecs);
+    }
     if (options.readerFactLocalRevision !== undefined && typeof options.readerFactLocalRevision !== 'boolean')
         throw new Error('Reader事实局部模式必须为布尔值');
     if (options.readerFactLocalAuto !== undefined && typeof options.readerFactLocalAuto !== 'boolean')
@@ -514,15 +575,21 @@ async function main(options = {}) {
     const dailySourcePlan = dailyFreshSources.requireDailyFreshSourceRecoveryPlan(data, {
         papers, label: 'batch recovery'
     });
+    const operatorFacts = require('./lib/operator-fact-feedback');
     for (const [id, feedback] of feedbacks) {
         const paper = papers.find(item => normalizedId(item) === id);
         if (!paper) throw new Error(`事实反馈论文不在当前完整日更集合内：${id}`);
-        factReview.validateFeedback(feedback, dailySourcePlan, paper);
+        if (operatorManifestPath !== undefined && coreFeedbacks.has(id)) {
+            operatorFacts.validateOperatorParentCoreFeedback(
+                paper, dailySourcePlan, feedback, coreFeedbacks.get(id));
+        } else {
+            factReview.validateFeedback(feedback, dailySourcePlan, paper);
+        }
     }
     for (const [id, feedback] of coreFeedbacks) {
         const paper = papers.find(item => normalizedId(item) === id);
         if (!paper) throw new Error(`核心事实反馈论文不在当前完整日更集合内：${id}`);
-        require('./lib/operator-fact-feedback').validateOperatorParentCoreFeedback(
+        operatorFacts.validateOperatorParentCoreFeedback(
             paper, dailySourcePlan, feedbacks.get(id), feedback);
     }
     const batchDate = inferAnalysisBatchDate(
@@ -599,7 +666,9 @@ async function main(options = {}) {
         );
     }
 
-    await reconcileCompletedFailureMarkers(RESULT_FILE, dailySourcePlan, feedbacks);
+    await reconcileCompletedFailureMarkers(RESULT_FILE, dailySourcePlan, feedbacks, {
+        allowHistoricalParent: operatorManifestPath !== undefined && coreFeedbacks.size > 0,
+    });
 
     if (notAnalyzed.length === 0) {
         const finalPayload = finalizeBatchZeroWorkState(RESULT_FILE, batchDate, dailySourcePlan, feedbacks);
@@ -716,7 +785,16 @@ async function main(options = {}) {
             const lockedPlan = dailyFreshSources.requireLockedDailyFreshSourceRecoveryPlan(current, {
                 entryPlan: dailySourcePlan, paper: latest || paper, label: '锁内批量分析恢复'
             });
-            if (feedback) factReview.validateFeedback(feedback, lockedPlan, latest);
+            if (feedback) {
+                if (operatorManifestPath !== undefined && coreFeedbacks.has(normalizedId(paper))) {
+                    require('./lib/operator-fact-feedback').validateOperatorParentCoreFeedback(
+                        latest || paper, lockedPlan, feedback, coreFeedbacks.get(normalizedId(paper)));
+                } else if (operatorManifestPath !== undefined) {
+                    require('./lib/operator-fact-feedback').validateOperatorFeedbackForTail(feedback, lockedPlan, latest || paper);
+                } else {
+                    factReview.validateFeedback(feedback, lockedPlan, latest);
+                }
+            }
             if (missingFactContext(latest || paper)) {
                 console.log(`⚠️ ${normalizedId(paper)} 缺少之前的纠错说明，保留未完成记录，本次跳过`);
                 return { paper: latest || paper, skip: true };
@@ -859,4 +937,4 @@ if (require.main === module) {
 
 module.exports = { reconcileCompletedFailureMarkers, hasCompletedBoundFactFeedback,
     getBatchAnalysisRunSummary, main, parseFactFeedbackFiles, finalizeBatchZeroWorkState,
-    assertKnownBatchAnalyzeArguments, evaluateReaderFactLocalAuto };
+    assertKnownBatchAnalyzeArguments, evaluateReaderFactLocalAuto, parseRestoreStaleSnapshotArgs };

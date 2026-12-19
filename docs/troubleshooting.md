@@ -256,6 +256,16 @@ npm run reader-retry:new -- --all-failed --mode auto --dry-run
 | 已签名日更稿仅剩**确定性少量错字、术语或已获准精确原句/表绑定尾修**，无需模型改写 | `npm run batch -- --reader-signed-corrections <MANIFEST> --fact-feedback-file <FILE>` | **零模型请求**；清单须覆盖当前完整未完成集合，受日更人工名额限制（`min(15, max(10, floor(N/10)))`），每篇 1–8 个既有节点，仍走完整解析与独立博客审查 |
 | Reader **处于未完成失败态**且原额度已耗尽（6 次内容响应、连续 2 次无进展/校验失败，或 2 次全文无可用草稿） | 先 `npm run reader-retry:new`，再 `npm run batch -- --retry-failed-readers --reader-retry-manifest <MANIFEST>`（已安装活跃轮续跑仅用 `npm run batch -- --refresh-reader-diagnostics`，不再重传首轮清单） | 依据[持续授权](../AGENTS.md#持续授权以效率和效果为准)开启受控付费窗口（首轮 3 次内容 / 1 次全文 / 6 次实际请求 / 输出预留 `80000` 或 `320000` tokens），保留原稿、旧次数与全部费用账本 |
 
+### 13.2.1 资源发布证据因瞬时连接失败被阻断时重探
+
+当 `scoringAudit` 报“资源发布证据需要复核：缺少同址文件证据或暂时不可达”且资源身份中仍是 `temporarily_unreachable` 时，先确认旧失败来自连接重置、超时或可重试 HTTP 状态，而非已记录的稳定 401/404/410。用显式官方选项对这篇论文重探：
+
+```bash
+npm run reanalyze:selected -- --refresh-resource-probes <ARXIV_ID>
+```
+
+该选项只对当前资源身份中 `availability: temporarily_unreachable` 的代码、模型权重或数据集资源重探真实官方 URL（走项目代理）；旧探针与失败记录原样保存在 `demoLinkScan.artifactProbeRefreshHistory`，只有新探针取得真实 HTTP 200 或稳定 401/404/410 时才更新当前探针。连接重置、超时、可重试状态、缺字段或地址/平台不符都不更新活跃探针，资源保持 temporarily_unreachable 并继续阻断评分；不伪造可达、不手改 probes/资源身份，也不放宽 Reader 的资源声明。重探保留原 pinned-IP CONNECT 优先：仅当原已验公网 hostname 的 HTTPS 请求被代理重置或超时后，才允许对同一已验证 hostname 经同一项目代理以 hostname 为目标重试一次，Host/SNI 与完整 TLS 校验不变，私网/未验 host/证书错误/重定向降级均拒绝；两次尝试记录在 `artifactProbeRefreshHistory` 的 `transportAudits` 中。恢复后仍须完成评分、Reader、生成与独立发布审查。
+
 ### 13.3 Python 审查抓图 `SSLEOFError`、arXiv 限流与并发调优
 
 `blog:review` 多模态图片审查经项目 HTTP CONNECT 代理并固定已验公网 IP 拉取外部原图（按 IPv4 优先逐地址尝试，每地址最多 4 次传输尝试，单图默认总截止 120 秒）。Python 侧 `scripts/pinned_http_transport.py` 已为所有 `*.arxiv.org` 启用共享 `OriginGate` 并发信号量与冷却机制：收到 `429` 或 `Retry-After` 时按响应头（或默认 8 秒，上限 120 秒）冷却；收到 `ssl.SSLEOFError`（`EOF occurred in violation of protocol`）、`ConnectionResetError`、`http.client.RemoteDisconnected` 或 HTTP `502`/`503`/`504` 时默认冷却 2 秒并叠加带随机抖动的指数退避（基础 1 秒、封顶 12 秒）；同一次审查运行内还会复用已验证图片 URL 的内存字节缓存。

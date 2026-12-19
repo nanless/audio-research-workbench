@@ -190,7 +190,7 @@ function replay(record, candidate) {
 function isCurrentFailedPaper(paper, plan, factFeedbacks = new Map()) {
     const feedback = factFeedbacks.get(id(paper));
     if (feedback) {
-        require('./daily-fact-review').validateFeedback(feedback, plan, paper);
+        require('./operator-fact-feedback').validateOperatorFeedbackForTail(feedback, plan, paper);
         // A retained, previously successful Reader is not the result of a
         // later failed correction. Use the same bound-feedback completion
         // check as normal batch recovery, and require the actual failure.
@@ -239,7 +239,7 @@ function inspectDailyOperatorTail(plan, papers, factFeedbacks = new Map()) {
     for (const [paperId, feedback] of factFeedbacks) {
         const paper = papers.find(p => id(p) === paperId);
         if (!paper || feedback?.paperId !== paperId) throw new Error('Operator fact feedback is outside the actual batch');
-        require('./daily-fact-review').validateFeedback(feedback,plan,paper);
+        require('./operator-fact-feedback').validateOperatorFeedbackForTail(feedback, plan, paper);
     }
     const failedIds = papers.filter(p => isCurrentFailedPaper(p, plan, factFeedbacks)).map(id).sort();
     const limit = failedIds.length > 10 ? largeBatchCorrectionLimit(plan, papers) : 10;

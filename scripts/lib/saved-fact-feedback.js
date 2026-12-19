@@ -3,6 +3,37 @@ const fs = require('node:fs');
 const path = require('node:path');
 const facts = require('./daily-fact-review');
 const daily = require('./daily-fresh-source-plan');
+// Explicit Reader feedback normally requires an already saved parent packet.
+// A completed fixed-core recovery can legitimately retain the same primary
+// and Reader proof (one parent) plus a separate core proof; in that exact
+// shape the saved same-proof stage receipt is the Reader parent identity and
+// no historical snapshot of another parent exists to read.
+function sameProofReaderParentAllowed(paper, plan, feedback) {
+    if (!readerOnlyFeedback(feedback)) return false;
+    const stages = paper?.analysisManifest?.stages || {};
+    const primary = stages.primaryAnalysis?.factReview;
+    const reader = stages.apiReaderArticle?.factReview;
+    if (stages.primaryAnalysis?.status !== 'complete' || stages.apiReaderArticle?.status !== 'complete'
+        || !primary || !reader) return false;
+    facts.validateProof(primary);
+    facts.validateProof(reader);
+    if (daily.stableHash(primary) !== daily.stableHash(reader)) return false;
+    for (const [name, stage] of Object.entries(stages)) {
+        if (name === 'coreSummaryRepair') continue;
+        for (const proof of [stage?.factReview, stage?.scoringFactReview].filter(Boolean)) {
+            facts.validateProof(proof);
+            if (daily.stableHash(proof) !== daily.stableHash(primary)) return false;
+        }
+    }
+    const core = stages.coreSummaryRepair?.factReview;
+    if (core) facts.validateProof(core);
+    if (typeof paper.analysis !== 'string' || typeof paper.analysisCheckpoint !== 'string'
+        || daily.stableHash(paper.analysis) !== daily.stableHash(paper.analysisCheckpoint)) return false;
+    if (!completedReaderUpstream(paper, plan)) return false;
+    facts.validateFeedback(feedback, plan, paper);
+    return true;
+}
+
 function hasSupersededPreReanalysisReaderProof(paper, proofs) {
     const stages = paper?.analysisManifest?.stages || {};
     const readerProof = stages.apiReaderArticle?.factReview;
@@ -61,19 +92,42 @@ function readSavedStageReaderFeedback(paper, plan, proofs) {
         ? stages.scoringAudit?.scoringFactReview : stages[parentStage]?.factReview;
     const readerProof = stages.apiReaderArticle?.factReview;
     if (!parentProof || !readerProof || parentProof.feedbackSha256 === readerProof.feedbackSha256) return null;
+    // A fixed-core recovery can retain the primary parent proof plus an
+    // independent core-only summary proof and a new Reader-only child proof.
+    // Allow only that one completed coreSummaryRepair proof when its actual
+    // core-only packet validates; every other non-Reader stage must still
+    // match the primary parent proof exactly.
+    let separateCoreProof = null;
+    if (parentStage === 'primaryAnalysis' && stages.coreSummaryRepair?.factReview
+        && daily.stableHash(stages.coreSummaryRepair.factReview) !== daily.stableHash(parentProof)) {
+        const coreProof = stages.coreSummaryRepair.factReview;
+        facts.validateProof(coreProof);
+        if (stages.coreSummaryRepair.status !== 'complete') return null;
+        const coreFile = path.join(daily.factFeedbackDirectory(plan), coreProof.feedbackSha256 + '.json');
+        if (!fs.existsSync(coreFile)) return null;
+        const corePacket = facts.readFeedback(coreFile);
+        const coreBound = facts.validateFeedback(corePacket, plan, paper);
+        if (daily.stableHash(coreBound.proof) !== daily.stableHash(coreProof) || !coreOnlyFeedback(corePacket)) return null;
+        separateCoreProof = coreProof;
+    }
     for (const [stage, value] of Object.entries(stages)) {
-        for (const proof of [value?.factReview, value?.scoringFactReview].filter(Boolean)) {
+        for (const [field, proof] of [['factReview', value?.factReview], ['scoringFactReview', value?.scoringFactReview]]) {
+            if (!proof) continue;
             facts.validateProof(proof);
+            const separateCore = stage === 'coreSummaryRepair' && field === 'factReview' && separateCoreProof
+                && daily.stableHash(proof) === daily.stableHash(separateCoreProof);
             const expected = ['apiReaderArticle', 'apiReaderTableAudit'].includes(stage) ? readerProof : parentProof;
-            if (daily.stableHash(proof) !== daily.stableHash(expected)) return null;
+            if (!separateCore && daily.stableHash(proof) !== daily.stableHash(expected)) return null;
         }
     }
-    if (proofs.some(proof => ![parentProof.feedbackSha256, readerProof.feedbackSha256].includes(proof.feedbackSha256))) return null;
+    const acceptedProofHashes = new Set([parentProof.feedbackSha256, readerProof.feedbackSha256,
+        ...(separateCoreProof ? [separateCoreProof.feedbackSha256] : [])]);
+    if (proofs.some(proof => !acceptedProofHashes.has(proof.feedbackSha256))) return null;
     const filenames = [parentProof, readerProof].map(proof => path.join(daily.factFeedbackDirectory(plan), proof.feedbackSha256 + '.json'));
     if (!fs.existsSync(filenames[0])) return null;
     const parent = facts.readFeedback(filenames[0]), reader = readReaderPacket(filenames[1], readerProof);
     if (!reader) return null;
-    const parentBound = facts.validateFeedback(parent, plan, paper);
+    const parentBound = facts.validateHistoricalSavedParentFeedback(parent, plan, paper, parentProof);
     const readerBound = facts.validateFeedback(reader, plan, paper);
     if (daily.stableHash(parentBound.proof) !== daily.stableHash(parentProof)
         || daily.stableHash(readerBound.proof) !== daily.stableHash(readerProof) || !readerOnlyFeedback(reader)) return null;
@@ -307,6 +361,8 @@ function prepareNormalReaderOrdinalSupersession(paper) {
 
 async function refreshProtectedReader(paper, options = {}, feedbackSha256 = null, parentUpstreamProof = null) {
     const target = structuredClone(paper);
+    require('./reader-resource-sync').normalizeRestoredDerivedParsed(target);
+    require('./reader-resource-sync').alignRestoredOpenSourceResourceBinding(target);
     const normalRecovery = feedbackSha256 === null && target.analysisManifest?.stages?.apiReaderArticle?.ordinalCompletionProof
         ? require('./reader-completed-source-recovery').prepare(target) : null;
     if (feedbackSha256 === null) prepareNormalReaderOrdinalSupersession(target);
@@ -357,6 +413,7 @@ async function refreshProtectedReader(paper, options = {}, feedbackSha256 = null
                 ...(recoveryReaderResources ? { recoveryReaderResources } : {}),
                 ...(normalRecovery ? { completedSourceReaderRecovery: normalRecovery, requireExistingSourceCandidate: true } : {}),
                 ...(local ? { readerFactLocalRevision: true } : { resumeSavedSourceReader: true }),
+                ...(options.readerCandidateSha ? { readerCandidateSha: options.readerCandidateSha } : {}),
                 ...(parentUpstreamProof ? { parentUpstreamProof } : {}),
                 naturalResourceProse: options.naturalResourceProse === true
             })));
@@ -609,7 +666,23 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
     const engine = require('../analysis-engine');
     if (!engine.paperAnalysisLockHeld(paper)) throw new Error('Reader纠错须持有当前论文锁');
     const parent = explicitFeedback ? readSavedFeedback(paper, plan) : original;
-    if (!parent && hasSavedProof(paper)) {
+    let sameProofParent = null;
+    if (!parent && explicitFeedback && hasSavedProof(paper) && sameProofReaderParentAllowed(paper, plan, feedback)) {
+        const primaryProof = facts.validateProof(paper.analysisManifest.stages.primaryAnalysis.factReview);
+        const filename = path.join(daily.factFeedbackDirectory(plan), primaryProof.feedbackSha256 + '.json');
+        const missing = () => {
+            const error = new Error('缺少之前的纠错说明，保留未完成记录');
+            error.code = 'READER_PARENT_FEEDBACK_MISSING'; error.retryable = false; throw error;
+        };
+        if (!fs.existsSync(filename)) missing();
+        const parentFeedback = facts.readFeedback(filename);
+        if (daily.stableHash(facts.proofFor(parentFeedback)) !== daily.stableHash(primaryProof)) {
+            const error = new Error('之前的纠错说明与保存的证明不一致');
+            error.retryable = false; throw error;
+        }
+        sameProofParent = facts.validateHistoricalSavedParentFeedback(parentFeedback, plan, paper, primaryProof);
+    }
+    if (!parent && !sameProofParent && hasSavedProof(paper)) {
         const error = new Error('缺少之前的纠错说明，保留未完成记录');
         error.code = 'READER_PARENT_FEEDBACK_MISSING'; error.retryable = false; throw error;
     }
@@ -623,11 +696,11 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
         if (require('./cancelled-reader-audit-recovery').reusableCancelledReaderAuditResult(paper)) return analyze();
         return refreshProtectedReader(paper, options, bound.proof.feedbackSha256, parentUpstreamPreflight);
     });
-    if (!parent) return refresh();
-    const parentBound = facts.validateFeedback(parent.feedback, plan, parent.paper);
+    if (!parent && !sameProofParent) return refresh();
+    const parentBound = sameProofParent || facts.validateFeedback(parent.feedback, plan, parent.paper);
     // 原摘要包已独立验证，本次只读取其已完成产物，不进入摘要修改作用域。
     return facts.withFactReview(parentBound, refresh);
 }
-module.exports = { recoverArchivedCompletedReader, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
+module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
     readerOnlyFeedback, completedReaderUpstream, analyzeWithRecoveredFeedback, protectedReaderUpstream,
     prepareNormalReaderOrdinalSupersession };

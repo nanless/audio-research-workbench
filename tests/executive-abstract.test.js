@@ -490,3 +490,93 @@ test('LaTeXML 千分位/控制序列/双写拼接、中文邻接模型名、百�
         summaryHeader: newHeader
     }), null);
 });
+
+test('封存来源双栏交错 % points 等价与 (%) 表头同名指标识别', () => {
+    const newHeader = coreSummaryFormat.currentHeader();
+    const groundedCheck = contract.validateCoreSummarySemanticContract.validateCoreSummarySourceGroundedClaims;
+    const interleavedSource = [
+        'As shown in Table 2, Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+        'per optimizer update. The learning rate increases linearly to points and ranking second in the single-model track.',
+        'System EMR (%) IFR (%) CR (%)'
+    ].join('\n');
+
+    assert.equal(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', interleavedSource), null);
+    assert.equal(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.13%。', interleavedSource), null);
+
+    const onlyPercent = [
+        'As shown in Table 2, Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+        'Next line has unrelated discussion without the unit word.'
+    ].join('\n');
+    assert.match(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', onlyPercent), /遗漏了原文的百分号/);
+    assert.match(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.13 点。', interleavedSource), /遗漏了原文的百分号/);
+    assert.match(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.12 个百分点。', interleavedSource), /未在原文中以相同精度出现/);
+
+    const blankLine = interleavedSource.replace('by 14.13%\n', 'by 14.13%\n\n');
+    assert.match(groundedCheck('挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', blankLine), /遗漏了原文的百分号/);
+
+    const tooFar = [
+        'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+        `${'x'.repeat(190)} points and ranking second.`
+    ].join('\n');
+    assert.match(groundedCheck('EMR 为 21.13%，较基线高 14.13 个百分点。', tooFar), /遗漏了原文的百分号/);
+
+    const footnoteLine = [
+        'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+        '[1] Footnote mentions points but is not source wording.'
+    ].join('\n');
+    assert.match(groundedCheck('EMR 为 21.13%，较基线高 14.13 个百分点。', footnoteLine), /遗漏了原文的百分号/);
+
+    const bracketedPoints = [
+        'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+        'The note [points are discussed] appears in a citation.'
+    ].join('\n');
+    assert.match(groundedCheck('EMR 为 21.13%，较基线高 14.13 个百分点。', bracketedPoints), /遗漏了原文的百分号/);
+
+    const directSource = 'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13% points.';
+    assert.equal(groundedCheck('EMR 为 21.13%，较基线高 14.13 个百分点。', directSource), null);
+
+    const nativeSummary = FOUR_PARAGRAPH_EXECUTIVE_SUMMARY
+        .replaceAll('WER', 'EMR')
+        .replaceAll('词错率', '精确匹配率')
+        .replaceAll('UTMOS', 'IFR')
+        .replaceAll('主观自然度预测分', '主观自然度预测值')
+        .replaceAll('SpkSim', 'CR')
+        .replaceAll('说话人余弦相似度', '说话人一致性数值')
+        .replaceAll('RTF', 'QRT')
+        .replaceAll('实时率', '运行速率')
+        .replaceAll('多指标对比', '多项对比')
+        .replaceAll('延迟', '滞后时间')
+        .replaceAll('蒸馏损失', '蒸馏目标');
+    assert.equal(contract.validateCoreSummarySemanticContract(withSummary(nativeSummary), {
+        sourceText: `${EXECUTIVE_SOURCE_TEXT} Table 1: EMR (%) IFR (%) CR (%).`,
+        summaryHeader: newHeader
+    }), null);
+    const missingNativeMetric = contract.validateCoreSummarySemanticContract(withSummary(nativeSummary), {
+        sourceText: EXECUTIVE_SOURCE_TEXT,
+        summaryHeader: newHeader
+    });
+    assert.ok(missingNativeMetric);
+    assert.match(missingNativeMetric, /已有证据包含关键定量结果|缺少完整关键定量结果|指标名称/);
+});
+
+test('PDF 栏间粘连的均值/比值对照结果表仍算可核定量来源', () => {
+    const source = [
+        'Table 2. AComparisonofSingletonvs.GeminateConsonantsforNative',
+        'Speakers',
+        'Singleton Geminate Ratio Pairs Mean Mean G_to_S',
+        'b vs bb 69.357 189.473 2.732',
+        'm vs mm 77.403 193.787 2.504',
+        'k vs kk 110.980 242.147 2.182'
+    ].join('\n');
+    assert.equal(contract.classifySourceQuantitativeEvidence(source), true);
+    const datasetStats = [
+        'Table 2. Dataset statistics for the corpus.',
+        'Split Samples Mean Ratio',
+        'Train 100 1.2 0.5',
+        'Dev 200 1.4 0.7',
+        'Test 300 1.6 0.8'
+    ].join('\n');
+    assert.equal(contract.classifySourceQuantitativeEvidence(datasetStats), false);
+    const plain = 'This paper studies consonant duration without quantitative evaluation.';
+    assert.equal(contract.classifySourceQuantitativeEvidence(plain), false);
+});

@@ -620,6 +620,19 @@ async function refreshApiReader(targetId, options = {}) {
     if (options.naturalResourceProse !== undefined && typeof options.naturalResourceProse !== 'boolean') {
         throw new Error('naturalResourceProse 必须为布尔值');
     }
+    if (options.rebindReaderResourcesIdentitySha256 !== undefined) {
+        if (typeof options.rebindReaderResourcesIdentitySha256 !== 'string'
+            || !/^[a-f0-9]{64}$/.test(options.rebindReaderResourcesIdentitySha256)) {
+            throw new Error('rebindReaderResourcesIdentitySha256 须为 64 位小写 SHA256');
+        }
+        if (options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly
+            || options.scoringAndReader || options.readerFactLocalRevision === true
+            || options.naturalResourceProse === true || options.reviewFeedback
+            || options.reviewFeedbackFile || (options.factFeedbackFiles && options.factFeedbackFiles.length)
+            || options.operations) {
+            throw new Error('Reader资源身份重绑不能混用其他刷新模式、反馈或注入操作');
+        }
+    }
     if (options.readerFactLocalRevision === true && (options.scoringAndReader
         || options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly)) {
         throw new Error('事实局部修订只能刷新Reader正文');
@@ -749,6 +762,13 @@ async function refreshApiReaderInternal(targetId, options = {}) {
     const runPreLockChecks = () => {
         if (!options.scoringAndReader && (scoringRefresh.hasCheckpoint(existing) || scoringRefresh.hasPreservedCheckpoint(existing)))
             scoringRefresh.assertNoPending(existing);
+        if (options.rebindReaderResourcesIdentitySha256 !== undefined) {
+            if (!existing || !isSuccessfulAnalysisRecord(existing)
+                || Object.hasOwn(existing, 'analysisFactReviewObligation') || existing.latestAnalysisAttemptError) {
+                throw new Error(`${requested} 不是完整成功且无待办的记录，不能重绑 Reader 资源身份。`);
+            }
+            return;
+        }
         if (existing) assertMayRefreshDailyReaderRecord(existing, initialDailySourcePlan, options);
         if (!existing || (!isSuccessfulAnalysisRecord(existing)
             && !(options.scoringAndReader && (canRepairScoringBinding(existing) || scoringRefresh.hasCheckpoint(existing)
@@ -777,13 +797,20 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         const runLockedRefresh = async () => {
         if (!options.scoringAndReader && (scoringRefresh.hasCheckpoint(storedAnalysisRecord) || scoringRefresh.hasPreservedCheckpoint(storedAnalysisRecord)))
             scoringRefresh.assertNoPending(storedAnalysisRecord);
-        if (storedAnalysisRecord) assertMayRefreshDailyReaderRecord(storedAnalysisRecord, lockedDailySourcePlan, options);
-        if (!storedAnalysisRecord || (!isSuccessfulAnalysisRecord(storedAnalysisRecord)
-            && !(options.scoringAndReader && (canRepairScoringBinding(storedAnalysisRecord) || scoringRefresh.hasCheckpoint(storedAnalysisRecord)
-                || scoringRefresh.hasPreservedCheckpoint(storedAnalysisRecord)))
-            && !(options.surfaceBindingsOnly && canRepairSurfaceBinding(storedAnalysisRecord))
-            && !canRepairCompletedPrimaryReader(storedAnalysisRecord, lockedDailySourcePlan, options))) {
-            throw new Error(`取得分析锁后，${requested} 的记录已不存在，或不再满足所选刷新模式的条件。`);
+        if (options.rebindReaderResourcesIdentitySha256 !== undefined) {
+            if (!storedAnalysisRecord || !isSuccessfulAnalysisRecord(storedAnalysisRecord)
+                || Object.hasOwn(storedAnalysisRecord, 'analysisFactReviewObligation') || storedAnalysisRecord.latestAnalysisAttemptError) {
+                throw new Error(`取得分析锁后，${requested} 不是完整成功且无待办的记录，不能重绑 Reader 资源身份。`);
+            }
+        } else {
+            if (storedAnalysisRecord) assertMayRefreshDailyReaderRecord(storedAnalysisRecord, lockedDailySourcePlan, options);
+            if (!storedAnalysisRecord || (!isSuccessfulAnalysisRecord(storedAnalysisRecord)
+                && !(options.scoringAndReader && (canRepairScoringBinding(storedAnalysisRecord) || scoringRefresh.hasCheckpoint(storedAnalysisRecord)
+                    || scoringRefresh.hasPreservedCheckpoint(storedAnalysisRecord)))
+                && !(options.surfaceBindingsOnly && canRepairSurfaceBinding(storedAnalysisRecord))
+                && !canRepairCompletedPrimaryReader(storedAnalysisRecord, lockedDailySourcePlan, options))) {
+                throw new Error(`取得分析锁后，${requested} 的记录已不存在，或不再满足所选刷新模式的条件。`);
+            }
         }
         if (!dailyFreshSources.isPaperBoundToPlan(storedAnalysisRecord, lockedDailySourcePlan)) {
             throw new Error(`${requested} 的分析结果与当前封存的日更来源不一致；请使用 npm run reanalyze 根据已封存来源重新分析。`);
@@ -877,7 +904,11 @@ async function refreshApiReaderInternal(targetId, options = {}) {
                 throw error;
             }
         };
-        const refreshFromDailySource = async sourceDetails => options.authorsOnly
+        const refreshFromDailySource = async sourceDetails => options.rebindReaderResourcesIdentitySha256 !== undefined
+            ? require('./lib/analysis-stop-control').withModelRequestsForbidden(() =>
+                require('./lib/reader-resource-sync').rebindReaderResourcesFromVerifiedBundle(
+                    storedAnalysisRecord, sourceDetails, options.rebindReaderResourcesIdentitySha256))
+            : options.authorsOnly
             ? (refreshOperations.authors || refreshApiReaderAuthorsFromSource)(storedAnalysisRecord, sourceDetails)
             : options.figuresOnly
                 ? await (refreshOperations.figures || refreshApiReaderFiguresFromSource)(storedAnalysisRecord, sourceDetails)
@@ -994,7 +1025,10 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             [savedRecord], Array.isArray(savedPayload) ? {} : savedPayload
         );
         const sync = persistRefresh(() => updateAnalysisDigestStatuses([savedRecord], { batchDate }));
-        console.log(options.surfaceBindingsOnly
+        console.log(options.rebindReaderResourcesIdentitySha256 !== undefined
+            ? `✅ Reader资源身份已重绑 | resource_sha=${savedRecord.apiReaderResources.identitySha256}`
+                + ` | count=${savedRecord.apiReaderResources.resources.length} | papers_sync=${sync.updated}`
+            : options.surfaceBindingsOnly
             ? `✅ 文章内容与计划记录已对应 | plan_sha=${savedRecord.apiReaderPlanSha256}`
                 + ` | papers_sync=${sync.updated}`
             : options.authorsOnly

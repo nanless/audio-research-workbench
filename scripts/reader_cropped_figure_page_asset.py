@@ -22,6 +22,11 @@ if __name__ == '__main__':
     raise SystemExit('This helper is called through the normal blog publisher.')
 
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from reader_pdf_page_asset import (
     DPI,
     MAX_OUTPUT_BYTES,
@@ -40,7 +45,18 @@ EDGE_GATE_CONTRACT = 'publication-figure-edge-crop-v1'
 EXPLICIT_PAGE_CONTRACT = 'reader-explicit-pdf-page-asset-v1'
 LAYOUT_REGION_CONTRACT = 'reader-pdf-layout-figure-region-v1'
 LAYOUT_REGION_TARGET_CONTRACT = 'reader-pdf-layout-figure-region-target-v1'
-EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429', '2612.08199'})
+EXPLICIT_PAGE_PAPERS = frozenset({'2612.03219', '2612.03900', '2612.05410', '2612.05554', '2612.05670', '2612.05689', '2612.05429', '2612.08199', '2612.26953', '2612.28192', '2612.27757', '2612.29415', '2612.29323', '2612.27501', '2612.28904', '2612.28948'})
+# 受控的完整页强制例外：仅该论文的该唯一 PDF 页，经已保存审查的页眉/裁切残缺证据授权整页派生。
+EXPLICIT_FULL_PAGE_FORCED_TARGETS = {
+    ('2612.26953', 1): 1,
+    ('2612.28192', 3): 4,
+    ('2612.27757', 2): 7,
+    ('2612.29415', 3): 9,
+    ('2612.29323', 1): 1,
+    ('2612.27501', 1): 4,
+    ('2612.28904', 1): 3,
+    ('2612.28948', 1): 2,
+}
 # The HTML omits a prior PDF figure. Bind the only authorized cross-number
 # display to the original analysis input, caption, URL and unmodified source.
 _AVANT_CROSS_NUMBER_TARGET = {
@@ -778,7 +794,10 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
     if diagnostic is None:
         forced = ('强制整页' in observation
                   and figure.get('pdfCropContract') == PDF_CROP_CONTRACT) \
-            or (paper_id == '2612.05554' and target.get('figureRegionBBox') is not None)
+            or (paper_id == '2612.05554' and target.get('figureRegionBBox') is not None) \
+            or (EXPLICIT_FULL_PAGE_FORCED_TARGETS.get((paper_id, figure['ordinal'])) == page_number
+                and target.get('figureRegionBBox') is None
+                and figure.get('pdfCropContract') == PDF_CROP_CONTRACT)
         need(forced, 'explicit_page_original_is_not_edge_cropped')
         diagnostic = {'contract': EDGE_GATE_CONTRACT, 'mediaType': target['mediaType'],
                       'recomputed': False,
@@ -801,6 +820,9 @@ def derive_explicit_page_asset(*, paper_id, figure, sealed_caption, target, old_
         bbox = target.get('figureRegionBBox')
         if _is_avant_cross_number_target(target):
             region = None  # Whole page by contract. No separate crop rectangle is authorized.
+        elif (EXPLICIT_FULL_PAGE_FORCED_TARGETS.get((paper_id, figure['ordinal'])) == page_number
+              and bbox is None):
+            region = None  # Controlled full page; no figure-region crop is requested.
         elif paper_id in {'2612.05429', '2612.05554'} and bbox is not None:
             region = {'bbox': [float(v) for v in bbox]}
         else:

@@ -473,6 +473,7 @@ const {
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     parseValidZenodoRecordUrl,
     isBoundedSourceTokenAt,
     normalizeArtifactProbeUrl,
@@ -4689,7 +4690,10 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             throw new Error('已保存首轮签名请求的只读输入证明只接受最多一张认证原图，无候选或重试窗口');
         }
     }
-    const priorCandidate = inputProofOnly ? null : operatorCorrection?.payload || repair.loadFailedCandidate(candidateDirectory, identity);
+    const loadedPriorCandidate = inputProofOnly ? null : operatorCorrection?.payload || repair.loadFailedCandidate(candidateDirectory, identity);
+    const priorCandidate = loadedPriorCandidate
+        && require('./lib/reader-unsent-empty-candidate').isBlockedEmptyPlaceholder(identity, loadedPriorCandidate, identity)
+        ? null : loadedPriorCandidate;
     if (priorCandidate) {
         const retryApi = require('./lib/explicit-reader-retry-round');
         const oldCandidate = candidate; const oldIssues = currentIssues;
@@ -4794,6 +4798,7 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
             sourceText: options.sourceText,
             structuredArtifacts: options.structuredArtifacts,
             ...(options.resolvedReaderCandidate !== undefined ? { resolvedReaderCandidate:options.resolvedReaderCandidate, paper:options.resolvedReaderCandidateParent || paper } : {}),
+            ...(options.readerCandidateSha !== undefined ? { readerCandidateSha: options.readerCandidateSha } : {}),
             ...(options.paidReaderResponseReplay !== undefined
                 ? { paidReaderResponseReplay: options.paidReaderResponseReplay } : {}) }
     );
@@ -6062,7 +6067,8 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
             analysis,
             sourceText,
             manifest?.stages?.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     const naturalResourceProse = require('./lib/reader-resource-prose').enabled(
         options, manifest?.stages?.apiReaderArticle
@@ -6170,6 +6176,7 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
             ...(options.readerReviewParentSeedHandle ? { readerReviewParentSeedHandle: options.readerReviewParentSeedHandle } : {}),
             ...(options.paidReaderResponseReplay !== undefined
                 ? { paidReaderResponseReplay: options.paidReaderResponseReplay } : {}),
+            ...(options.readerCandidateSha !== undefined ? { readerCandidateSha: options.readerCandidateSha } : {}),
             readerResources,
             ...(revisionSeed ? {
                 initialDraft: revisionSeed.initialDraft,
@@ -6737,7 +6744,8 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
         || reusableExistingReaderResources
         || await buildApiReaderResourceIdentity(
             analysis, sourceText, manifest.stages.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     enforceReaderResourceClaims(readerResourceClaimDraftFromArticle(readerResult.plan, readerResult.article),
         readerResources, sourceText);
@@ -6987,7 +6995,8 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
                 reviewFeedback: requestedReviewFeedback, revisionSeed: options.revisionSeed })
         : await buildApiReaderResourceIdentity(
             analysis, sourceText, manifest?.stages?.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     if (scoringFactReview.current(getPaperArxivId(paper))?.scoringOnly
         && (!existingReaderReusable || readerResources.identitySha256 !== existingReaderResourceSha256)) {
@@ -7144,6 +7153,7 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
             resourceLocalRevision: options.resourceLocalRevision === true,
             revisionSeed: readerRevisionSeed,
             reviewFeedback: requestedReviewFeedback,
+            ...(options.readerCandidateSha ? { readerCandidateSha: options.readerCandidateSha } : {}),
             ...(options.readerReviewParentSeedHandle ? {
                 readerReviewParentSeedHandle: options.readerReviewParentSeedHandle,
                 preserveScientificUpstream: true } : {})
@@ -7396,7 +7406,10 @@ function finalizeDeferredDailyReaderImages(paper, sourceDetails) {
     // Check resource/scoring/Reader consistency without accepting any rewrite.
     require('./lib/reader-resource-sync').synchronizeReaderResourceAvailability(
         paper, sourceDetails, { preserveUpstream: true });
-    const candidates = selectImageCandidates(normalizeImageInfos(sourceDetails.imageInfos), IMAGE_CANDIDATE_MAX);
+    const sourceImageInfos = Array.isArray(sourceDetails.imageInfos) ? sourceDetails.imageInfos : [];
+    const pendingCandidates = sourceImageInfos.length ? sourceImageInfos
+        : getPreProvidedImageUrls(paper, { allowDirectContext: true });
+    const candidates = selectImageCandidates(normalizeImageInfos(pendingCandidates), IMAGE_CANDIDATE_MAX);
     if (!paper.apiReaderFigures.length) {
         const reader = manifest.stages.apiReaderArticle;
         if (!Array.isArray(sourceDetails.structuredArtifacts?.figures)
@@ -8007,7 +8020,20 @@ const CORE_PROTECTED_STAGES = new Set(['primaryAnalysis', 'demoLinkScan', 'openS
     'revision', 'tableRepair', 'methodRepair', 'structureRepair', 'tagSelection', 'taxonomySeal']);
 function prepareCompletedCoreRecovery(paper, source) {
     const facts = require('./lib/daily-fact-review'), active = facts.current(getPaperArxivId(paper));
-    if (!active?.coreOnly || !source?.text) return false;
+    const sameProofReaderParent = active?.readerOnly && active.sameProofReaderParent === true;
+    if ((!active?.coreOnly && !sameProofReaderParent) || !source?.text) return false;
+    if (sameProofReaderParent) {
+        // The strict same-proof Reader scope already validated the saved
+        // primary/Reader proofs and its completed fixed upstream. Preserve
+        // those upstream stages exactly as core-only recovery preserves its
+        // completed checkpoint instead of re-invalidating them from a
+        // restored/rolled-over text checkpoint.
+        if (!require('./lib/completed-reader-upstream').completedReaderUpstream(paper, source)) return false;
+        completedCoreRecovery.set(paper, { sourceSha256: crypto.createHash('sha256').update(source.text).digest('hex'),
+            stages: structuredClone(paper.analysisManifest.stages) });
+        if (!paper.analysisCheckpoint) paper.analysisCheckpoint = paper.analysis;
+        return true;
+    }
     const expected = active.coreBound.proof.coreAnalysisSha256;
     const candidates = [paper, ...(paper.analysisStaleSnapshots || []).flatMap(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
@@ -8054,8 +8080,9 @@ function prepareCompletedCoreRecovery(paper, source) {
     return true;
 }
 function protectedCompletedCoreStage(paper, manifest, stage, sourceText) {
-    const record = completedCoreRecovery.get(paper);
-    return Boolean(record && require('./lib/daily-fact-review').current(getPaperArxivId(paper))?.coreOnly
+    const record = completedCoreRecovery.get(paper), active = require('./lib/daily-fact-review').current(getPaperArxivId(paper));
+    const protectedScope = active?.coreOnly || (active?.readerOnly && active.sameProofReaderParent === true);
+    return Boolean(record && protectedScope
         && CORE_PROTECTED_STAGES.has(stage)
         && crypto.createHash('sha256').update(sourceText).digest('hex') === record.sourceSha256
         && isRecoveryStageComplete(manifest, stage)
@@ -9443,9 +9470,11 @@ function tryMigrateCoreSummaryV3LegacyCheckpoints(
 function supersedeOrdinalCompletionBeforeInvalidation(paper, manifest, recoveryStage) {
     if (recoveryStage !== 'apiReaderArticle') return false;
     const stage = manifest?.stages?.apiReaderArticle;
-    if (!stage?.ordinalCompletionProof?.path || !stage?.ordinalCompletionProof?.sha256) return false;
+    if (!stage) return false;
     // 与阶段重置共用同一重做历史：失败尝试已封印更新的完成文件但未挂到阶段时，
     // 要把最新文件登记为被接替历史，不能只记录旧阶段指针，否则下一轮被判 latest completion not selected。
+    // 旧 Reader 阶段可能没有 ordinalCompletionProof；模块内只会在历史指针仍指向旧的
+    // 真实完成文件且最新文件通过同源/论文核验时推进历史，不授予当前完成。
     return require('./lib/reader-target-ordinal-patch').supersedeOrdinalCompletionBeforeReset(paper);
 }
 
@@ -9843,10 +9872,12 @@ function checkpointImageSupplementFailure(paper, analysis, manifest, imageManife
     }
 }
 
-function getPreProvidedImageUrls(paper) {
+function getPreProvidedImageUrls(paper, options = {}) {
     // 直接来源作用域由每日核验来源包或历史直接运行器提供。调用方手里的恢复 URL 可能来自
     // 更早的分析或 current 缓存，所以这次运行只允许用当前来源的图片元数据。
-    if (require('./lib/direct-rewrite-analysis-context.js').getDirectRewriteAnalysisContext()) return [];
+    // 延迟图片收尾只拿该列表与既有 pending 精确指纹复核，不发起下载或多项信任。
+    if (!options.allowDirectContext
+        && require('./lib/direct-rewrite-analysis-context.js').getDirectRewriteAnalysisContext()) return [];
     let restored = normalizeImageInfos((paper?.analysisRecoveryImageManifest || paper?.imageManifest)?.candidates);
     for (const value of [paper?.allImageUrls, paper?.imageUrls]) {
         restored = mergeImageInfoMetadata(restored, value);
@@ -12953,7 +12984,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
 
             const branchResources = await buildApiReaderResourceIdentity(
                 ossSeedAnalysis, rawTextForAnalysis, branchBDemoStage,
-                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts }
+                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
             );
             branchBVerifiedResources = branchResources;
             branchBResourceSeedSection = extractSectionByTitle(ossSeedAnalysis, '开源详情') || ossSeedAnalysis;
@@ -13067,7 +13099,37 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     const savedScoringCandidate = savedScoringRecovery.readSavedScoringAudit(
         options.savedScoringAudit, paper, rawTextForAnalysis, structuralAnalysis);
     const previousReaderResources = savedScoringCandidate?.paper.apiReaderResources || paper.apiReaderResources;
-    const canReuseBranchBResources = typeof branchBVerifiedResources !== 'undefined'
+    let resourceProbesRefreshed = false;
+    if (options.refreshResourceProbes === true && !savedScoringCandidate
+        && !isRecoveryStageComplete(analysisManifest, 'scoringAudit')) {
+        const previousResources = Array.isArray(previousReaderResources?.resources)
+            ? previousReaderResources.resources : [];
+        if (previousResources.some(resource => resource?.availability === 'temporarily_unreachable')) {
+            const existingProbes = Array.isArray(analysisManifest.stages?.demoLinkScan?.artifactProbes)
+                ? analysisManifest.stages.demoLinkScan.artifactProbes : [];
+            const refreshed = await refreshTemporarilyUnreachableResourceProbes(
+                { resources: previousResources }, existingProbes, options.artifactProbeOptions || {}
+            );
+            if (refreshed.history.length > 0) {
+                if (!analysisManifest.stages) analysisManifest.stages = {};
+                if (!analysisManifest.stages.demoLinkScan || typeof analysisManifest.stages.demoLinkScan !== 'object') {
+                    analysisManifest.stages.demoLinkScan = { status: 'complete' };
+                }
+                const demoStage = analysisManifest.stages.demoLinkScan;
+                if (refreshed.refreshed > 0) {
+                    demoStage.artifactProbes = refreshed.probes;
+                    resourceProbesRefreshed = true;
+                }
+                demoStage.artifactProbeRefreshHistory = [
+                    ...(Array.isArray(demoStage.artifactProbeRefreshHistory)
+                        ? demoStage.artifactProbeRefreshHistory : []),
+                    ...refreshed.history
+                ];
+                saveAnalysisCheckpoint(paper, structuralAnalysis, analysisManifest, imageManifest);
+            }
+        }
+    }
+    const canReuseBranchBResources = !resourceProbesRefreshed && typeof branchBVerifiedResources !== 'undefined'
         && Boolean(branchBVerifiedResources)
         && (
             (typeof branchBResourceSeedSection === 'string'
@@ -13084,7 +13146,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         ? branchBVerifiedResources
         : await buildApiReaderResourceIdentity(
             structuralAnalysis, rawTextForAnalysis, analysisManifest.stages.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     paper.apiReaderResources = verifiedReaderResources;
     if (!isRecoveryStageComplete(analysisManifest, 'scoringAudit') && !savedScoringCandidate) {
@@ -14691,6 +14754,7 @@ module.exports = {
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     extractArtifactProbeCandidateUrls,
     formatArtifactProbeEvidenceBlock,
     extractHuggingFaceSpaceUrls,

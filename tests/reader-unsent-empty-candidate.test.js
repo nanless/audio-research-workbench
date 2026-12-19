@@ -108,3 +108,44 @@ test('空失败早于全部after-paid未发送见证时仍拒绝且原档不变'
     await assert.rejects(f.run(()=>revision.loadReaderRecoveryRevision(f.plan.readerAttemptsDir,f.identity,f.options)),/predates unsent/);
     assert.deepEqual(fs.readFileSync(f.emptyFile),before);assert.equal(fs.readdirSync(f.plan.readerAttemptsDir).some(name=>name.includes('.unsent-')),false);
 });
+
+test('零请求 blocked 空占位按严格同源条件跳过且保留原字节，真实内容/计数/错误不符仍不豁免', async t => {
+    const f = await fixture(t);
+    fs.unlinkSync(f.paidFile);
+    fs.unlinkSync(f.emptyFile);
+    const oldIdentity = { ...f.identity, parserImplementationSha256: 'd'.repeat(64) };
+    const placeholder = {
+        status: 'failed', draft: null, rawDraft: JSON.stringify({ contract: 'reader-draft', sections: [] }),
+        issues: [], attempts: 0, fullAttempts: 0, transportFailures: 1, noProgress: 0,
+        failureSignature: '', validationFailureStreak: 0, validationFailureSignature: '',
+        lastTransportError: '付费候选只读重放禁止发送新的模型请求。',
+        readerRecoveryRevisions: [], implementationRepairAllowanceProof: null,
+        imageEvidence: [], ephemeralImageEvidence: { imageEvidence: [], directSupplementaryEvidence: [] },
+    };
+    const file = repair.saveFailedCandidate(f.plan.readerAttemptsDir, oldIdentity, placeholder);
+    const bytes = fs.readFileSync(file);
+    assert.equal(helper.isBlockedEmptyPlaceholder(oldIdentity, placeholder, f.identity), true);
+    const result = await f.run(() => revision.loadReaderRecoveryRevision(f.plan.readerAttemptsDir, f.identity, f.options));
+    assert.equal(result, null);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    const checks = [
+        [oldIdentity, { ...placeholder, draft: { sections: [] } }],
+        [oldIdentity, { ...placeholder, attempts: 1 }],
+        [oldIdentity, { ...placeholder, fullAttempts: 1 }],
+        [oldIdentity, { ...placeholder, transportFailures: 2 }],
+        [oldIdentity, { ...placeholder, transportFailures: 0 }],
+        [oldIdentity, { ...placeholder, lastTransportError: 'network_error' }],
+        [oldIdentity, { ...placeholder, lastTransportError: '' }],
+        [oldIdentity, { ...placeholder, issues: [{ path: null, message: 'real failure' }] }],
+        [oldIdentity, { ...placeholder, readerRecoveryRevisions: [{ contract: 'x' }] }],
+        [oldIdentity, { ...placeholder, explicitReaderRetryRound: { id: 1 } }],
+        [{ ...oldIdentity, sourceSha256: 'f'.repeat(64) }, placeholder],
+        [{ ...oldIdentity, freshAnalysis: { ...oldIdentity.freshAnalysis, runId: '00000000-0000-4000-8000-000000000000' } }, placeholder],
+    ];
+    for (const [candidateIdentity, payload] of checks) {
+        assert.equal(helper.isBlockedEmptyPlaceholder(candidateIdentity, payload, f.identity), false,
+            JSON.stringify({ draft: Boolean(payload.draft), attempts: payload.attempts,
+                full: payload.fullAttempts, transport: payload.transportFailures,
+                error: payload.lastTransportError, run: candidateIdentity.freshAnalysis?.runId }));
+    }
+});

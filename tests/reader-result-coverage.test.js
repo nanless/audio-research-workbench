@@ -133,3 +133,19 @@ test('结果变化格式不免除逐字来源检查', () => {
         sourceText:'Only unrelated source text is present.',structuredArtifacts:artifacts
     }), /不是全文中的 exact sourceQuote/);
 });
+
+test('结果数字后紧跟升降箭头及同格差值计为实测结果，普通不完整表仍拒绝', () => {
+    const artifacts = sourceTables('Table III: Comparison between the evaluation results obtained using only SP-MSR and those obtained when SP-MSR was incorporated into training');
+    const positive = '| Method | clean instrument scenario | separated instrument scenario |\n'
+        + '| --- | --- | --- |\n'
+        + '| SP-MSR | 69.36 | 62.63↓6.73 |\n'
+        + '| ML-Based Method | 71.84 | 72.14↑0.30 |';
+    assert.equal(validateReaderResultTableCoverage([{ kind: 'result', body: positive }], artifacts).numericResultTables, 1);
+    const arrowsWithoutDelta = positive.replace('62.63↓6.73', '62.63↓').replace('72.14↑0.30', '72.14↑');
+    assert.equal(validateReaderResultTableCoverage([{ kind: 'result', body: arrowsWithoutDelta }], artifacts).numericResultTables, 1);
+    const incomplete = positive.replace('62.63↓6.73', '—').replace('72.14↑0.30', '—');
+    assert.throws(() => validateReaderResultTableCoverage([{ kind: 'result', body: incomplete }], artifacts), /主结果表覆盖不足/);
+    const configWithYears = '| 配置 | 年份变化 | 编号变化 |\n| --- | --- | --- |\n'
+        + '| A | 2024↑2025 | 编号1↑编号2 |\n| B | 2025↑2026 | 编号2↑编号3 |';
+    assert.throws(() => validateReaderResultTableCoverage([{ kind: 'result', body: configWithYears }], artifacts), /主结果表覆盖不足/);
+});

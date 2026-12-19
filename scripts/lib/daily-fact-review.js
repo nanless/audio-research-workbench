@@ -138,6 +138,37 @@ function validateFeedback(feedback, plan, paper) {
     validatedContexts.set(bound, { plan, paper, bytes: originalBytes.get(feedback) });
     return bound;
 }
+function validateHistoricalSavedParentFeedback(feedback, plan, paper, expectedProof) {
+    const expected = proofFor(feedback);
+    const saved = validateProof(expectedProof);
+    if (daily.stableHash(saved) !== daily.stableHash(expected)) fail('历史父反馈与已保存证明不同');
+    try {
+        return validateFeedback(feedback, plan, paper);
+    } catch (error) {
+        if (!(error?.code === 'DAILY_FACT_REVIEW_INTEGRITY'
+            && error.message === '事实反馈绑定检查未通过：当前核心摘要正文绑定已过期，不能套用旧反馈')) throw error;
+    }
+    const stageProofs = ['primaryAnalysis', 'coreSummaryRepair', 'apiReaderArticle', 'tagSelection']
+        .map(stage => paper.analysisManifest?.stages?.[stage]?.factReview).filter(Boolean);
+    if (!stageProofs.some(proof => daily.stableHash(validateProof(proof)) === daily.stableHash(expected))) {
+        fail('历史父反馈没有已保存阶段证明');
+    }
+    const file = require('node:path').join(daily.factFeedbackDirectory(plan), expected.feedbackSha256 + '.json');
+    if (!fs.existsSync(file)) fail('历史父反馈文件缺失');
+    const stored = readFeedback(file);
+    if (daily.stableHash(stored) !== expected.feedbackSha256) fail('历史父反馈文件内容不同');
+    // Shape, identity, sealed four-source files and quoted evidence have all
+    // passed above; only the old analysis snapshot binding was evicted. The
+    // caller has already matched this exact feedback proof to a saved stage.
+    const freeze = value => {
+        if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+        return value;
+    };
+    const bound = freeze({ feedback: structuredClone(feedback), proof: expected });
+    accepted.add(bound);
+    validatedContexts.set(bound, { plan, paper, bytes: originalBytes.get(feedback) });
+    return bound;
+}
 function withReadOnlySavedFactReview(bound, callback) {
     if (!accepted.has(bound)) fail('原反馈未核验');
     const context = validatedContexts.get(bound);
@@ -320,7 +351,8 @@ function withReadOnlyReaderCompletion(readerBound, paper, callback) {
     if (recovered?.readerFeedback) {
         if (daily.stableHash(proofFor(recovered.readerFeedback)) !== daily.stableHash(readerBound.proof))
             fail('Reader完成核验的原子包不一致');
-        parent = validateFeedback(recovered.feedback, context.plan, recovered.paper);
+        parent = validateHistoricalSavedParentFeedback(recovered.feedback, context.plan,
+            recovered.paper, proofFor(recovered.feedback));
     } else if (recovered && daily.stableHash(proofFor(recovered.feedback)) !== daily.stableHash(readerBound.proof)) {
         fail('Reader完成核验缺少对应父子反馈');
     } else if (Object.entries(paper.analysisManifest?.stages || {}).some(([name, value]) =>
@@ -382,16 +414,29 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
             || parent.sourceQuotes.some(quote => !reader.sourceQuotes.includes(quote)))) fail('新Reader反馈遗漏旧Reader事实约束');
     }
     const savedReader = paper.analysisManifest.stages.apiReaderArticle?.factReview;
+    const sameProofReaderParent = Boolean(!restoringSaved && previous && savedPrimary !== undefined
+        && savedReader !== undefined
+        && daily.stableHash(previous.proof) === daily.stableHash(savedPrimary)
+        && daily.stableHash(savedPrimary) === daily.stableHash(savedReader));
     if (savedReader !== undefined && daily.stableHash(validateProof(savedReader)) !== daily.stableHash(freshBound.proof)
         && (!previous || daily.stableHash(savedReader) !== daily.stableHash(previous.proof))) {
         // A new Reader correction may follow an already verified parent/child
         // pair. Recover both actual packets; the new child never impersonates
         // either old proof and must retain every old child constraint.
-        const recovered = require('./saved-fact-feedback').readSavedFeedback(paper, context.plan);
-        if (restoringSaved || !previous || !recovered?.readerFeedback
-            || daily.stableHash(previous.proof) !== daily.stableHash(proofFor(recovered.feedback)))
-            fail('Reader纠错缺少原Reader事实反馈包');
-        const oldReader = validateFeedback(recovered.readerFeedback, context.plan, paper);
+        let oldReader;
+        if (sameProofReaderParent) {
+            if (!String(previous.feedback.readerFeedback || '').trim()) fail('Reader纠错缺少原Reader事实反馈包');
+            oldReader = { proof: previous.proof, feedback: previous.feedback };
+            parentStage = 'sameProofReaderParent';
+        } else {
+            const recovered = require('./saved-fact-feedback').readSavedFeedback(paper, context.plan);
+            if (restoringSaved || !previous || !recovered?.readerFeedback
+                || daily.stableHash(previous.proof) !== daily.stableHash(proofFor(recovered.feedback)))
+                fail('Reader纠错缺少原Reader事实反馈包');
+            const validated = validateFeedback(recovered.readerFeedback, context.plan, paper);
+            oldReader = { proof: validated.proof, feedback: validated.feedback };
+            parentStage = recovered.savedParentStage || 'fullStageReanalysis';
+        }
         if (daily.stableHash(oldReader.proof) !== daily.stableHash(savedReader)
             || !require('./saved-fact-feedback').completedReaderUpstream(paper, context.plan))
             fail('Reader纠错缺少原Reader事实反馈包');
@@ -399,12 +444,12 @@ function readerFactReviewScope(readerBound, paper, callback, restoringSaved, par
             || oldReader.feedback.rejectedReaderClaims.some(claim => !reader.rejectedReaderClaims.includes(claim))
             || oldReader.feedback.sourceQuotes.some(quote => !reader.sourceQuotes.includes(quote)))
             fail('新Reader反馈遗漏旧Reader事实约束');
-        parentStage = recovered.savedParentStage || 'fullStageReanalysis';
     }
     const readerText = renderReaderFactReviewText(reader, previous?.feedback, restoringSaved, parentStage);
     const maximumRenderedChars = restoringSaved ? 8000 : 4000;
     if (readerText.length > maximumRenderedChars) fail(`Reader双反馈与来源引文合计超过${maximumRenderedChars}字符（实际${readerText.length}字符）`);
     return require('./reader-fact-table-claim-location').withVerified(paper, context.plan, () => scope.run(Object.freeze({ ...(previous || { feedback: reader, proof: null }), readerBound: freshBound, readerOnly: true, readerText,
+        ...(sameProofReaderParent ? { sameProofReaderParent: true } : {}),
         ...(readOnly === READ_ONLY_READER_COMPLETION ? { readOnlyCompletion: true } : {}),
         ...(restoringSaved ? { restoredUpstreamFacts: Object.fromEntries(Object.entries(paper.analysisManifest?.stages || {})
             .filter(([name]) => !['apiReaderArticle', 'apiReaderTableAudit'].includes(name))
@@ -549,4 +594,4 @@ function validateRepairedClaims(stage, text, paperId) {
     if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => checkedText.includes(claim))) fail('模型输出仍包含已证实错误的原句');
 }
 module.exports = { CONTRACT, READER_SCOPE_MODEL_REJECTED, READER_PRIMARY_REQUIRED, sha, readFeedback, validateShape, validateFeedback, validateProof, proofFor,
-    withReadOnlySavedFactReview, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };
+    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };

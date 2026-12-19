@@ -1781,11 +1781,14 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
             ].join(' ').slice(0, 480);
             const tableDenied = /\b(?:hypothetical(?:ly)?|illustrative|planned|expected|predicted|future|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|(?:not|never)\s+(?:observed|measured|reported|evaluated))\b/i;
             if (!tableDenied.test(`${tableLeadContext} ${tableCaptionProbe}`)
-                && (/\b(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|kappa|Spearman|Pearson|accuracy)\b/i.test(tableCaptionProbe)
+                // PDF 两栏标题常把 "A Comparison of" 抽成 "AComparisonof"，不能靠词边界漏掉真实的均值/比值结果表。
+                && (/(?:results?|performance|comparison|evaluation|scores?|metrics?|statistics|ablation|listening[- ]study|perceptual|kappa|Spearman|Pearson|accuracy)/i.test(tableCaptionProbe)
                     || /\b(?:FAD|FMD|FID|WER|CER|MOS|PESQ|STOI|EER|ICC|BLEU|SI-SDR|mAP|MAP|F1)\b/.test(tableCaptionProbe))) {
                 const tableBlock = values.slice(Math.max(0, index - 30), Math.min(values.length, index + 30)).join('\n');
                 const hasMetricHeader = /\b(?:FAD|FMD|FID|WER|CER|MOS|SMOS|CMOS|DMOS|PESQ|STOI|SI-SDR|SDR|EER|ICC|UAR|F1|BLEU|ROUGE|CLAP|MCD|PSNR|SSIM|AUROC|AUC|mAP|MAP|RMSE|MAE|SNR)\s*[↑↓]?(?![A-Za-z0-9_])/.test(tableBlock)
-                    || /\b(?:kappa|Spearman|Pearson|Accuracy|f1[- ]score)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock);
+                    || /\b(?:kappa|Spearman|Pearson|Accuracy|f1[- ]score)\s*[↑↓]?(?![A-Za-z0-9_])/i.test(tableBlock)
+                    // 均值/比值结果表（如 Mean Duration、Ratio G_to_S）没有模型指标缩写，但列头与成对数值已给出可核结果。
+                    || (/\bMean\b/i.test(tableBlock) && /\bRatio\b/i.test(tableBlock));
                 const decimalMatches = tableBlock.match(/(?<![A-Za-z0-9._])[+-]?\d+\.\d+%?(?![A-Za-z0-9._])/g) || [];
                 const pValueMatches = tableBlock.match(/(?<![A-Za-z0-9_])p\s*(?:=|<|≤)\s*(?:0?\.\d+|10\s*[−–-]\s*\d+|\d+(?:\.\d+)?\s*[×x]\s*10\s*[−–-]\s*\d+)/giu) || [];
                 const hasPerceptualOrStatisticalTrials = /\b\d+\s*\/\s*\d+\s*(?:trials?|ratings?|correct|non-tied)?\s*\(\s*\d+(?:\.\d+)?%/iu.test(tableBlock)
@@ -1831,6 +1834,26 @@ function stripDuplicatedLineFootnoteMarkers(text) {
     );
 }
 
+function sourceNativeMetricAcronyms(sourceText) {
+    const found = [];
+    const raw = String(sourceText || '');
+    const pattern = /(?<![A-Za-z0-9_])([A-Z][A-Z0-9]{1,9})\s*[↑↓]?\s*\(\s*\\?%\s*\)/gu;
+    for (const match of raw.matchAll(pattern)) {
+        if (!found.includes(match[1])) found.push(match[1]);
+    }
+    return found;
+}
+
+function matchesSourceNativeMetricAcronyms(text, sourceText) {
+    const surface = String(text || '');
+    if (!surface) return false;
+    for (const acronym of sourceNativeMetricAcronyms(sourceText)) {
+        const escaped = acronym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_.-]|[ \\t]*(?:(?:的|为|是|作为|用作)[ \\t]*)?${CORE_SUMMARY_ADDITIONAL_MODEL_SUFFIX})`, 'u').test(surface)) return true;
+    }
+    return false;
+}
+
 function coreSummaryQuantitativeResultState(text, sourceText = null, definedAcronyms = []) {
     const correctionRates = sourceBoundCorrectionRateObservations(text, sourceText);
     const sourceCoderMeasures = CODER_ROLE.test(String(text || '')) && sourceText
@@ -1865,6 +1888,7 @@ function coreSummaryQuantitativeResultState(text, sourceText = null, definedAcro
                 /(?<![A-Za-z0-9_.-])DNSMOS(?:[ \t]+P\.835)?(?:[ \t]+(?:SIG|BAK|OVL)(?:\/(?:SIG|BAK|OVL))*)?(?![A-Za-z0-9_.-])(?:[ \t]*(?:指标|分数|得分))?/giu, ' '))
             || CORE_SUMMARY_ADDITIONAL_METRIC_PATTERN.test(admittedMetricText)
             || matchesDefinedMetricAcronyms(admittedMetricText, definedAcronyms)
+            || matchesSourceNativeMetricAcronyms(admittedMetricText, sourceText)
             || hasSourceDefinedDnsMos(sourceText) && hasAffirmativeDnsMosStatement(
                 rawSentence, CORE_SUMMARY_DNSMOS_PATTERN,
                 rawSentences[sentenceIndex - 1] || '', rawSentences[sentenceIndex + 1] || '')
@@ -2112,6 +2136,7 @@ function sentenceHasExecutiveMetric(rawSentence, sourceText, definedAcronyms = [
         || CORE_SUMMARY_CONFERENCE_METRIC_PATTERN.test(withoutGeneric)
         || CORE_SUMMARY_VERTEX_GESTURE_METRIC_PATTERN.test(withoutGeneric)
         || matchesDefinedMetricAcronyms(withoutGeneric, definedAcronyms)
+        || matchesSourceNativeMetricAcronyms(withoutGeneric, sourceText)
         || hasSourceDefinedDnsMos(sourceText) && CORE_SUMMARY_DNSMOS_PATTERN.test(rawSentence)
         || hasCoreSummaryStatisticalResult(withoutModelLabels)
         || hasSourceBoundHitCountMetric(cleaned, sourceText);
@@ -2229,6 +2254,7 @@ function validateCoreSummarySourceGroundedClaims(summary, sourceText) {
     const percentTokens = new Set();
     const nonPercentTokens = new Set();
     const nonCitationTokens = new Set();
+    const percentPointsTokens = new Set();
     const tokenRegex = /(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))(\s*\\?%)?(?![0-9]|\.\d)/gu;
     const percentRangeRegex = /(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*(?:to|and|or|[–—-])\s*[+-]?(?:\d+\.\d+|\.\d+|\d+)\s*\\?%(?![0-9]|\.\d)/giu;
     for (const surface of buildSurfaces(srcRaw)) {
@@ -2243,6 +2269,47 @@ function validateCoreSummarySourceGroundedClaims(summary, sourceText) {
         for (const match of surface.matchAll(percentRangeRegex)) {
             const unsigned = match[1].replace(/^[+-]/u, '');
             percentTokens.add(unsigned.startsWith('.') ? `0${unsigned}` : unsigned);
+        }
+    }
+    const sourcePercentPointsRe = /(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*\\?%\s*(?:percentage\s+points?|points?)(?![A-Za-z0-9_])/giu;
+    const percentPointsSource = normalizeThousands(srcRaw);
+    const addPercentPointsToken = rawNumber => {
+        const unsigned = rawNumber.replace(/^[+-]/u, '');
+        const normalizedValue = unsigned.startsWith('.') ? `0${unsigned}` : unsigned;
+        percentPointsTokens.add(normalizedValue);
+        percentPointsTokens.add(unsigned);
+    };
+    for (const match of percentPointsSource.matchAll(sourcePercentPointsRe)) {
+        addPercentPointsToken(match[1]);
+    }
+    // 封存 PDF 双栏抽取会把相邻两栏合到同一物理行：允许在 <数值>% 位于行尾时，
+    // 同一物理下一行、无空行、距 % 不超过 180 字符处出现独立 points/percentage points；
+    // 引用 [...] 内、脚注/参考文献行与括号内 token 不作依据。
+    const isInsideSquareCitation = (lineText, index) => {
+        let depth = 0;
+        for (const ch of String(lineText || '').slice(0, index)) {
+            if (ch === '[') depth += 1;
+            else if (ch === ']' && depth > 0) depth -= 1;
+        }
+        return depth > 0;
+    };
+    const sourceLines = percentPointsSource.split(/\r?\n/);
+    const lineEndPercentPointsRe = /(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*\\?%[ \t]*$/u;
+    const standalonePointsRe = /(?<![A-Za-z0-9_])(?:percentage\s+points?|points?)(?![A-Za-z0-9_])/giu;
+    for (let lineIndex = 0; lineIndex < sourceLines.length; lineIndex += 1) {
+        const line = sourceLines[lineIndex];
+        const marker = lineEndPercentPointsRe.exec(line);
+        if (!marker || isInsideSquareCitation(line, marker.index)) continue;
+        const nextLine = sourceLines[lineIndex + 1];
+        if (nextLine === undefined || /^[ \t]*$/u.test(nextLine)) continue;
+        if (/^[ \t]*(?:\[|\*|†|‡|§|https?:\/\/|doi:|\d+[.)]\s)/iu.test(nextLine)) continue;
+        const markerEnd = marker.index + marker[0].length;
+        const gapBase = line.length - markerEnd + 1;
+        for (const token of nextLine.matchAll(standalonePointsRe)) {
+            if (gapBase + token.index > 180) break;
+            if (isInsideSquareCitation(nextLine, token.index)) continue;
+            addPercentPointsToken(marker[1]);
+            break;
         }
     }
     const citationStrippedSrc = srcRaw.replace(/\[\s*\d+(?:\s*[,;–—-]\s*\d+)*\s*\]/gu, ' ');
@@ -2452,7 +2519,9 @@ function validateCoreSummarySourceGroundedClaims(summary, sourceText) {
                 return `核心摘要数值“${full}”添加了原文不存在的百分号`;
             }
         }
-        if (!hasPercent && isDecimal && percentTokens.has(num) && !nonPercentTokens.has(num)) {
+        const pointsEquivalent = !hasPercent && isDecimal
+            && percentPointsTokens.has(num) && /^\s*(?:个百分点|百分点)/u.test(afterText);
+        if (!hasPercent && isDecimal && percentTokens.has(num) && !nonPercentTokens.has(num) && !pointsEquivalent) {
             return `核心摘要数值“${full}”遗漏了原文的百分号`;
         }
     }

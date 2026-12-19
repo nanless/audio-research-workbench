@@ -754,6 +754,7 @@ def _validate_core_summary_source_grounded_claims(summary, source_text):
     percent_tokens = set()
     non_percent_tokens = set()
     non_citation_tokens = set()
+    percent_points_tokens = set()
     token_re = re.compile(r'(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))(\s*(?:%|\\%))?(?![0-9]|\.\d)')
     pct_range_re = re.compile(
         r'(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*(?:to|and|or|[–—-])\s*[+-]?(?:\d+\.\d+|\.\d+|\d+)\s*\\?%(?![0-9]|\.\d)',
@@ -772,6 +773,57 @@ def _validate_core_summary_source_grounded_claims(summary, source_text):
         for match in pct_range_re.finditer(surface):
             unsigned = re.sub(r'^[+-]', '', match.group(1))
             percent_tokens.add(f'0{unsigned}' if unsigned.startswith('.') else unsigned)
+    source_percent_points_re = re.compile(
+        r'(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*\\?%\s*(?:percentage\s+points?|points?)(?![A-Za-z0-9_])',
+        re.IGNORECASE,
+    )
+    def _add_percent_points_token(raw_number):
+        unsigned = re.sub(r'^[+-]', '', raw_number)
+        norm = f'0{unsigned}' if unsigned.startswith('.') else unsigned
+        percent_points_tokens.add(norm)
+        percent_points_tokens.add(unsigned)
+
+    percent_points_source = _normalize_thousands(src_raw)
+    for match in source_percent_points_re.finditer(percent_points_source):
+        _add_percent_points_token(match.group(1))
+
+    def _is_inside_square_citation(line_text, index):
+        depth = 0
+        for ch in str(line_text or '')[:index]:
+            if ch == '[':
+                depth += 1
+            elif ch == ']' and depth > 0:
+                depth -= 1
+        return depth > 0
+
+    source_lines = re.split(r'\r?\n', percent_points_source)
+    line_end_percent_points_re = re.compile(
+        r'(?<![A-Za-z0-9])(?<![A-Za-z0-9]\.)([+-]?(?:\d+\.\d+|\.\d+|\d+))\s*\\?%[ \t]*$'
+    )
+    standalone_points_re = re.compile(
+        r'(?<![A-Za-z0-9_])(?:percentage\s+points?|points?)(?![A-Za-z0-9_])', re.IGNORECASE
+    )
+    footnote_or_reference_line_re = re.compile(
+        r'^[ \t]*(?:\[|\*|†|‡|§|https?://|doi:|\d+[.)]\s)', re.IGNORECASE
+    )
+    for line_index, line in enumerate(source_lines):
+        marker = line_end_percent_points_re.search(line)
+        if not marker or _is_inside_square_citation(line, marker.start()):
+            continue
+        if line_index + 1 >= len(source_lines):
+            continue
+        next_line = source_lines[line_index + 1]
+        if re.fullmatch(r'[ \t]*', next_line) or footnote_or_reference_line_re.search(next_line):
+            continue
+        marker_end = marker.end()
+        gap_base = len(line) - marker_end + 1
+        for token in standalone_points_re.finditer(next_line):
+            if gap_base + token.start() > 180:
+                break
+            if _is_inside_square_citation(next_line, token.start()):
+                continue
+            _add_percent_points_token(marker.group(1))
+            break
     citation_stripped = re.sub(r'\[\s*\d+(?:\s*[,;–—-]\s*\d+)*\s*\]', ' ', src_raw)
     for surface in _build_surfaces(citation_stripped):
         for match in token_re.finditer(surface):
@@ -894,7 +946,11 @@ def _validate_core_summary_source_grounded_claims(summary, source_text):
             )
             if not source_has_percent_table_context or num not in non_citation_tokens or scaled_from_unit_decimal:
                 return f'核心摘要数值“{full}”添加了原文不存在的百分号'
-        if not has_pct and is_decimal and num in percent_tokens and num not in non_percent_tokens:
+        points_equivalent = (
+            not has_pct and is_decimal and num in percent_points_tokens
+            and bool(re.match(r'^\s*(?:个百分点|百分点)', cleaned[match.end():]))
+        )
+        if not has_pct and is_decimal and num in percent_tokens and num not in non_percent_tokens and not points_equivalent:
             return f'核心摘要数值“{full}”遗漏了原文的百分号'
     return None
 
@@ -1168,6 +1224,23 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
                 return True
         return False
 
+    source_native_metric_acronyms = []
+    for acronym in re.findall(
+        r'(?<![A-Za-z0-9_])([A-Z][A-Z0-9]{1,9})\s*[↑↓]?\s*\(\s*\\?%\s*\)',
+        str(source_text or ''),
+    ):
+        if acronym not in source_native_metric_acronyms:
+            source_native_metric_acronyms.append(acronym)
+
+    def _matches_source_native_metric_acronyms(surface_text):
+        for acronym in source_native_metric_acronyms:
+            if re.search(
+                rf'(?<![A-Za-z0-9_]){re.escape(acronym)}(?![A-Za-z0-9_.-]|[ \t]*(?:(?:的|为|是|作为|用作)[ \t]*)?{model_suffix_pattern})',
+                surface_text,
+            ):
+                return True
+        return False
+
     def _admitted_metric_surface(result_sentence):
         metric_sentence = re.sub(
             r'(?:\bCLAP\s*(?:基线|模型|(?:baseline|model)(?![A-Za-z0-9_]))|\bNLL\s*(?:基线|模型|方法|(?:baseline|model|method)(?![A-Za-z0-9_]))|(?<![A-Za-z0-9_])(?:TNR|TPR|LSD|ILD[ -]+error|Human[ ]+S)\s*(?:基线|模型|方法|(?:baseline|model|method)(?![A-Za-z0-9_])))',
@@ -1220,6 +1293,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             or conference_metric.search(admitted_metric_text)
             or (not vertex_gesture_denied_re.search(result_sentence) and vertex_gesture_metric.search(result_sentence))
             or _matches_defined_metric_acronyms(admitted_metric_text, defined_acronyms)
+            or _matches_source_native_metric_acronyms(admitted_metric_text)
             or (source_defined_dnsmos and _has_affirmative_dnsmos_statement(sentence, dnsmos_metric, preceding, following))
             or _has_statistical_result(metric_sentence)
             or _has_source_bound_hit_count_metric(result_sentence)
@@ -1277,6 +1351,7 @@ def _detailed_core_summary_semantic_issue(summary, *, summary_header=None, sourc
             or conference_metric.search(without_generic)
             or (not vertex_gesture_denied_re.search(cleaned_s) and vertex_gesture_metric.search(cleaned_s))
             or _matches_defined_metric_acronyms(without_generic, defined_acronyms)
+            or _matches_source_native_metric_acronyms(without_generic)
             or (source_defined_dnsmos and _has_affirmative_dnsmos_statement(raw_sentence, dnsmos_metric, preceding, following))
             or _has_statistical_result(without_models)
             or _has_source_bound_hit_count_metric(cleaned_s)

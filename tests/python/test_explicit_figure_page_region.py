@@ -267,6 +267,66 @@ class ExplicitManifestBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bbox'):
             builder.build(self.DATE, root=self.root, explicit_pages=wrong)
 
+    def test_explicit_page_on_pdf_crop_figure_omits_crop_fields_for_publication(self):
+        generation_path = (self.root / f'data/current/blog-generation-manifest-{self.DATE}.json')
+        generation = json.loads(generation_path.read_text())
+        figure = generation['publishedPapers'][0]['apiReaderFigures'][0]
+        figure['pdfCropContract'] = 'reader-pdf-figure-crop-v1'
+        figure['pdfCropSourceSha256'] = 'f' * 64
+        generation_path.write_text(json.dumps(generation))
+        spec = {('2612.03219', 1): {'paperId': '2612.03219', 'figureOrdinal': 1,
+                                    'page': 1, 'reason': '显式页测试'}}
+        value = builder.build(self.DATE, root=self.root, explicit_pages=spec)
+        target = value['targets'][0]
+        self.assertEqual(target['explicitPdfPage'], 1)
+        self.assertNotIn('pdfCropContract', target)
+        self.assertNotIn('pdfCropSourceSha256', target)
+        view_root = self.root / 'data/runtime'
+        view_root.mkdir(parents=True, exist_ok=True)
+        manifest = view_root / 'page-view.json'
+        manifest.write_text(json.dumps(value))
+        manifest.chmod(0o600)
+        with patch.object(publish, 'CURRENT_DIR', self.root / 'data/current'), \
+                patch.dict('os.environ', {
+                    'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE': str(manifest)}):
+            parsed = publish._publication_figure_page_view_input()
+        self.assertEqual(parsed['value']['targets'], [target])
+
+    def test_explicit_pages_allow_reviewed_targets_but_not_unknown(self):
+        spec = {
+            'contract': 'daily-publication-explicit-figure-pages-v1',
+            'targets': [
+                {'paperId': '2612.28192', 'figureOrdinal': 3, 'page': 4,
+                 'reason': '核验 PDF 第 4 页 Figure 3 底部裁切。'},
+                {'paperId': '2612.27757', 'figureOrdinal': 2, 'page': 7,
+                 'reason': '核验 PDF 第 7 页 Figure 3 左缘裁切。'},
+                {'paperId': '2612.29415', 'figureOrdinal': 3, 'page': 9,
+                 'reason': '核验 PDF 第 9 页 Figure 3 底部裁切。'},
+                {'paperId': '2612.29323', 'figureOrdinal': 1, 'page': 1,
+                 'reason': '核验 PDF 第 1 页 Figure 1 底部裁切。'},
+                {'paperId': '2612.27501', 'figureOrdinal': 1, 'page': 4,
+                 'reason': '核验 PDF 第 4 页 Figure 2 顶部裁切。'},
+            ],
+        }
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
+            json.dump(spec, handle)
+            path = handle.name
+        try:
+            loaded = builder.load_explicit_pages(path)
+            self.assertEqual(set(loaded), {('2612.28192', 3), ('2612.27757', 2),
+                                           ('2612.29415', 3), ('2612.29323', 1),
+                                           ('2612.27501', 1)})
+            bad = {'contract': spec['contract'], 'targets': [
+                {**spec['targets'][0], 'paperId': '2612.99999'}]}
+            bad_path = path + '.bad'
+            with open(bad_path, 'w') as handle:
+                json.dump(bad, handle)
+            with self.assertRaisesRegex(ValueError, '不在允许显式页的论文清单内'):
+                builder.load_explicit_pages(bad_path)
+        finally:
+            Path(path).unlink(missing_ok=True)
+            Path(path + '.bad').unlink(missing_ok=True)
+
 
 if __name__ == '__main__':
     unittest.main()
@@ -322,6 +382,31 @@ class DisplayCorrectionTests(unittest.TestCase):
                 self.old, {**self.paper, 'fetchBatchDate': '2026-12-02'})
             self.assertEqual(text, self.old)
             self.assertEqual(proof, [])
+
+    def test_table_cell_display_correction_is_validated_on_saved_reader_article(self):
+        from test_publish_to_blog import llm_api_publication_fixture
+        self.manifest.write_text(json.dumps({
+            'contract': 'daily-publication-display-corrections-v1',
+            'batchDate': '2026-12-03',
+            'corrections': [{
+                'paperId': '2608.30002',
+                'oldText': '| Ours | 8.4 |',
+                'newText': '| Ours (corrected) | 8.4 |',
+                'reason': '测试表格显示修正。',
+                'evidence': {'kind': 'review-table-observation'},
+            }],
+        }, ensure_ascii=False))
+        self.manifest.chmod(0o600)
+        paper = llm_api_publication_fixture()
+        paper['fetchBatchDate'] = '2026-12-03'
+        with patch.object(publish, 'CURRENT_DIR', self.root / 'current'), \
+                patch.dict('os.environ', {
+                    'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE': str(self.manifest)}):
+            page, _ = publish.generate_paper_page(paper, '2026-12-03')
+            self.assertIn('| Ours (corrected) | 8.4 |', page)
+            self.assertIsNone(publish._api_reader_page_binding_issue(page, paper))
+            tampered = page.replace('| Ours (corrected) | 8.4 |', '| Ours (tampered) | 9.9 |')
+            self.assertIsNotNone(publish._api_reader_page_binding_issue(tampered, paper))
 
 
 if __name__ == '__main__':

@@ -302,103 +302,139 @@ async function requestPinnedPublicHttps(rawUrl, options = {}, dependencies = {})
         throw error;
     }
     const port = Number.parseInt(parsedUrl.port, 10) || 443;
-    const agent = createAgentImpl(
-        proxyUrl,
-        parsedUrl.validatedAddress,
-        port,
-        parsedUrl.validatedHostname
-    );
-
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        let total = 0;
-        let deadline = null;
-        const chunks = [];
-        let request;
-        const finish = (handler, value, responseToCancel = null) => {
-            if (settled) return;
-            settled = true;
-            if (deadline) clearTimeout(deadline);
-            if (responseToCancel && !responseToCancel.destroyed) responseToCancel.destroy();
-            if (responseToCancel && request && !request.destroyed) request.destroy();
-            agent.destroy();
-            handler(value);
-        };
-        request = requestImpl({
-            hostname: parsedUrl.validatedHostname,
+    const attemptOnce = targetHost => {
+        const agent = createAgentImpl(
+            proxyUrl,
+            targetHost,
             port,
-            path: `${parsedUrl.pathname}${parsedUrl.search}`,
-            method,
-            headers: {
-                ...headers,
-                Host: parsedUrl.host
-            },
-            agent
-        }, response => {
-            response.on('error', error => finish(reject, error));
-            if (responseBodyMode === 'headers_only') {
-                const bodyUnavailable = async () => {
-                    const error = new Error('headers_only 响应不提供正文');
-                    error.code = 'RESPONSE_BODY_NOT_AVAILABLE';
-                    throw error;
-                };
-                finish(resolve, {
-                    status: response.statusCode || 0,
-                    ok: response.statusCode >= 200 && response.statusCode < 300,
-                    headers: nodeHeadersView(response.headers),
-                    body: null,
-                    arrayBuffer: bodyUnavailable
-                }, response);
-                return;
-            }
-            let endedCleanly = false;
-            response.on('data', chunk => {
-                total += chunk.length;
-                if (maxBytes > 0 && total > maxBytes) {
-                    const error = new Error(`response body ${(total / 1024 / 1024).toFixed(1)}MB exceeds limit`);
-                    error.code = 'RESPONSE_TOO_LARGE';
-                    response.destroy(error);
-                    request.destroy(error);
-                    finish(reject, error);
+            parsedUrl.validatedHostname
+        );
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let total = 0;
+            let deadline = null;
+            const chunks = [];
+            let request;
+            const finish = (handler, value, responseToCancel = null) => {
+                if (settled) return;
+                settled = true;
+                if (deadline) clearTimeout(deadline);
+                if (responseToCancel && !responseToCancel.destroyed) responseToCancel.destroy();
+                if (responseToCancel && request && !request.destroyed) request.destroy();
+                agent.destroy();
+                handler(value);
+            };
+            request = requestImpl({
+                hostname: parsedUrl.validatedHostname,
+                port,
+                path: `${parsedUrl.pathname}${parsedUrl.search}`,
+                method,
+                headers: {
+                    ...headers,
+                    Host: parsedUrl.host
+                },
+                agent
+            }, response => {
+                response.on('error', error => finish(reject, error));
+                if (responseBodyMode === 'headers_only') {
+                    const bodyUnavailable = async () => {
+                        const error = new Error('headers_only 响应不提供正文');
+                        error.code = 'RESPONSE_BODY_NOT_AVAILABLE';
+                        throw error;
+                    };
+                    finish(resolve, {
+                        status: response.statusCode || 0,
+                        ok: response.statusCode >= 200 && response.statusCode < 300,
+                        headers: nodeHeadersView(response.headers),
+                        body: null,
+                        arrayBuffer: bodyUnavailable
+                    }, response);
                     return;
                 }
-                chunks.push(chunk);
-            });
-            response.on('end', () => {
-                endedCleanly = true;
-                const buffer = Buffer.concat(chunks);
-                finish(resolve, {
-                    status: response.statusCode || 0,
-                    ok: response.statusCode >= 200 && response.statusCode < 300,
-                    headers: nodeHeadersView(response.headers),
-                    body: null,
-                    arrayBuffer: async () => buffer
+                let endedCleanly = false;
+                response.on('data', chunk => {
+                    total += chunk.length;
+                    if (maxBytes > 0 && total > maxBytes) {
+                        const error = new Error(`response body ${(total / 1024 / 1024).toFixed(1)}MB exceeds limit`);
+                        error.code = 'RESPONSE_TOO_LARGE';
+                        response.destroy(error);
+                        request.destroy(error);
+                        finish(reject, error);
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
+                response.on('end', () => {
+                    endedCleanly = true;
+                    const buffer = Buffer.concat(chunks);
+                    finish(resolve, {
+                        status: response.statusCode || 0,
+                        ok: response.statusCode >= 200 && response.statusCode < 300,
+                        headers: nodeHeadersView(response.headers),
+                        body: null,
+                        arrayBuffer: async () => buffer
+                    });
+                });
+                response.on('close', () => {
+                    if (!endedCleanly) {
+                        const error = new Error('公网资源响应在完整结束前被远端断开');
+                        error.code = 'ECONNRESET';
+                        finish(reject, error);
+                    }
                 });
             });
-            response.on('close', () => {
-                if (!endedCleanly) {
-                    const error = new Error('公网资源响应在完整结束前被远端断开');
-                    error.code = 'ECONNRESET';
-                    finish(reject, error);
-                }
+            deadline = setTimeout(() => {
+                const error = new Error(`公网资源请求超过绝对截止时间 ${timeoutMs}ms`);
+                error.code = 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED';
+                request.destroy(error);
+                finish(reject, error);
+            }, timeoutMs);
+            deadline.unref?.();
+            request.setTimeout(timeoutMs, () => {
+                const error = new Error(`公网资源连接空闲超时 ${timeoutMs}ms`);
+                error.code = 'PUBLIC_RESOURCE_SOCKET_TIMEOUT';
+                request.destroy(error);
+                finish(reject, error);
             });
+            request.on('error', error => finish(reject, error));
+            request.end();
         });
-        deadline = setTimeout(() => {
-            const error = new Error(`公网资源请求超过绝对截止时间 ${timeoutMs}ms`);
-            error.code = 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED';
-            request.destroy(error);
-            finish(reject, error);
-        }, timeoutMs);
-        deadline.unref?.();
-        request.setTimeout(timeoutMs, () => {
-            const error = new Error(`公网资源连接空闲超时 ${timeoutMs}ms`);
-            error.code = 'PUBLIC_RESOURCE_SOCKET_TIMEOUT';
-            request.destroy(error);
-            finish(reject, error);
-        });
-        request.on('error', error => finish(reject, error));
-        request.end();
-    });
+    };
+    const audit = typeof options.onHostnameConnectFallbackAudit === 'function'
+        ? options.onHostnameConnectFallbackAudit : null;
+    const fallbackCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED',
+        'PUBLIC_RESOURCE_SOCKET_TIMEOUT', 'PROXY_CONNECT_TIMEOUT', 'PROXY_CONNECT_CLOSED']);
+    const validatedHostname = String(parsedUrl.validatedHostname || '');
+    const originalHostname = String(parsedUrl.hostname || '').toLowerCase().replace(/\.$/, '');
+    const fallbackEligible = options.allowHostnameConnectFallback === true
+        && Boolean(validatedHostname) && !net.isIP(validatedHostname)
+        && !isPublicPolicyIpLiteral(validatedHostname)
+        && validatedHostname.toLowerCase() === originalHostname
+        && port === 443 && !parsedUrl.username && !parsedUrl.password;
+    const emitAudit = entry => {
+        if (!audit) return;
+        try { audit(entry); } catch (_) {}
+    };
+    try {
+        return await attemptOnce(parsedUrl.validatedAddress);
+    } catch (firstError) {
+        const firstCode = String(firstError?.code || '').slice(0, 100);
+        if (!fallbackEligible || !fallbackCodes.has(firstCode)) throw firstError;
+        emitAudit({ stage: 'pinned_ip_failed', attempt: 'pinned_ip', url: rawUrl,
+            targetHost: parsedUrl.validatedAddress, errorCode: firstCode });
+        try {
+            const result = await attemptOnce(validatedHostname);
+            emitAudit({ stage: 'hostname_connect_succeeded', attempt: 'hostname', url: rawUrl,
+                targetHost: validatedHostname, status: result?.status ?? null });
+            return result;
+        } catch (secondError) {
+            const secondCode = String(secondError?.code || '').slice(0, 100);
+            emitAudit({ stage: 'hostname_connect_failed', attempt: 'hostname', url: rawUrl,
+                targetHost: validatedHostname, errorCode: secondCode });
+            if (secondError && typeof secondError === 'object') secondError.pinnedIpFailureCode = firstCode;
+            throw secondError;
+        }
+    }
 }
 
 async function fetchPublicImageResponse(imageUrl, maxRedirects = 5, requestImpl = requestPinnedPublicHttps, options = {}) {
@@ -3206,6 +3242,143 @@ async function supplementMissingArtifactProbes(verifiedReaderResources, existing
     return { probes: merged, supplemented, probedUrls };
 }
 
+const REFRESH_STABLE_UNAVAILABLE_HTTP = new Set([401, 404, 410]);
+
+function validateRefreshedArtifactProbe(entry, fresh) {
+    if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
+        return { accepted: false, outcome: 'invalid', reason: 'missing_probe' };
+    }
+    if (!ALLOWED_ARTIFACT_PLATFORMS.has(fresh.platform)) {
+        return { accepted: false, outcome: 'invalid', reason: 'unsupported_platform' };
+    }
+    if (fresh.platform !== entry.platform) {
+        return { accepted: false, outcome: 'invalid', reason: 'platform_mismatch' };
+    }
+    if (typeof fresh.ok !== 'boolean') {
+        return { accepted: false, outcome: 'invalid', reason: 'missing_ok' };
+    }
+    const rawUrl = String(fresh.canonicalUrl || fresh.url || '').trim();
+    if (!rawUrl || normalizeArtifactProbeUrl(rawUrl) !== entry.canonicalKey) {
+        return { accepted: false, outcome: 'invalid', reason: 'url_mismatch' };
+    }
+    if (fresh.ok) {
+        if (!Number.isInteger(fresh.status)) {
+            return { accepted: false, outcome: 'invalid', reason: 'missing_status' };
+        }
+        if (fresh.status !== 200) {
+            return { accepted: false, outcome: 'invalid', reason: 'not_http_200' };
+        }
+        return { accepted: true, outcome: 'reachable_200' };
+    }
+    if (fresh.retryable === true) {
+        return { accepted: false, outcome: 'transient', reason: 'probe_retryable' };
+    }
+    if (!Number.isInteger(fresh.status)) {
+        return { accepted: false, outcome: 'transient', reason: 'missing_status' };
+    }
+    if (!REFRESH_STABLE_UNAVAILABLE_HTTP.has(fresh.status)) {
+        return { accepted: false, outcome: 'transient', reason: 'status_not_confirmed' };
+    }
+    return { accepted: true, outcome: 'stable_unavailable' };
+}
+
+async function refreshTemporarilyUnreachableResourceProbes(resourcesOrIdentity, existingProbes = [], options = {}) {
+    const resources = Array.isArray(resourcesOrIdentity)
+        ? resourcesOrIdentity
+        : (Array.isArray(resourcesOrIdentity?.resources) ? resourcesOrIdentity.resources : []);
+    const baseProbes = Array.isArray(existingProbes)
+        ? existingProbes.map(probe => probe && typeof probe === 'object' ? structuredClone(probe) : probe)
+        : [];
+    const requested = new Map();
+    for (const resource of resources) {
+        if (!resource || resource.availability !== 'temporarily_unreachable') continue;
+        if (!['code', 'model', 'dataset'].includes(resource.type)) continue;
+        const candidates = [resource.originalUrl, resource.finalUrl].filter(Boolean);
+        for (const raw of candidates) {
+            const github = parseValidGitHubRepoUrl(raw);
+            const hf = parseValidHuggingFaceResourceUrl(raw);
+            const zenodo = parseValidZenodoRecordUrl(raw);
+            const parsed = github || hf || zenodo;
+            if (!parsed) continue;
+            const url = raw;
+            const platform = github ? 'github' : hf ? 'huggingface' : 'zenodo';
+            const key = normalizeArtifactProbeUrl(url);
+            let entry = requested.get(key);
+            if (!entry) {
+                entry = { url, canonicalKey: key, platform, requestedTypes: new Set() };
+                requested.set(key, entry);
+            }
+            entry.requestedTypes.add(resource.type);
+            break;
+        }
+    }
+    const merged = baseProbes.slice();
+    const probeArtifact = options.probeRepositoryArtifactsDetailed || probeRepositoryArtifactsDetailed;
+    const { probeRepositoryArtifactsDetailed: _omitProbeFn, refreshedAt, ...probeOptions } = options;
+    const at = typeof refreshedAt === 'string' && refreshedAt.trim()
+        ? refreshedAt.trim() : new Date().toISOString();
+    const history = [];
+    const probedUrls = [];
+    let refreshed = 0;
+    for (const entry of requested.values()) {
+        const indices = [];
+        for (let i = 0; i < merged.length; i += 1) {
+            const probe = merged[i];
+            if (!probe || typeof probe !== 'object') continue;
+            const key = normalizeArtifactProbeUrl(probe.canonicalUrl || probe.url || probe.originalUrl || probe.finalUrl || '');
+            if (key === entry.canonicalKey) indices.push(i);
+        }
+        const previousProbes = indices.map(i => structuredClone(merged[i]));
+        let freshProbe = null;
+        let error = null;
+        const transportAudits = [];
+        const probeRequestImpl = (url, requestOptions, deps) => requestPinnedPublicHttps(url, {
+            ...requestOptions,
+            allowHostnameConnectFallback: true,
+            onHostnameConnectFallbackAudit: entry => transportAudits.push(entry)
+        }, deps);
+        try {
+            freshProbe = await probeArtifact(entry.url, {
+                ...probeOptions,
+                requestImpl: probeOptions.requestImpl || probeRequestImpl,
+                requestedTypes: [...entry.requestedTypes],
+                probeReadmeLinkedArtifacts: entry.requestedTypes.has('model') || entry.requestedTypes.has('dataset')
+            });
+        } catch (caught) {
+            error = String(caught?.code || caught?.message || caught || 'probe_failed').slice(0, 200);
+        }
+        const verdict = error
+            ? { accepted: false, outcome: 'transient', reason: error }
+            : validateRefreshedArtifactProbe(entry, freshProbe);
+        let applied = false;
+        if (verdict.accepted) {
+            const replacement = structuredClone(freshProbe);
+            if (indices.length > 0) {
+                merged[indices[0]] = replacement;
+                for (let j = indices.length - 1; j >= 1; j -= 1) merged[indices[j]] = null;
+            } else {
+                merged.push(replacement);
+            }
+            refreshed += 1;
+            applied = true;
+            probedUrls.push(entry.url);
+        }
+        history.push({
+            url: entry.url,
+            canonicalUrl: entry.canonicalKey,
+            refreshedAt: at,
+            requestedTypes: [...entry.requestedTypes],
+            previousProbes,
+            freshProbe: freshProbe && typeof freshProbe === 'object' ? structuredClone(freshProbe) : null,
+            transportAudits,
+            accepted: applied,
+            outcome: verdict.outcome,
+            ...(verdict.reason ? { reason: verdict.reason } : {})
+        });
+    }
+    return { probes: merged.filter(Boolean), refreshed, history, probedUrls };
+}
+
 function formatArtifactProbeEvidenceBlock(artifactProbes) {
     if (!Array.isArray(artifactProbes) || artifactProbes.length === 0) return '';
     const lines = [];
@@ -4359,7 +4532,11 @@ function isAntiBot403Response(response) {
 async function verifyApiReaderResourceUrl(rawUrl, options = {}) {
     require('./conference-reader-operator-correction').assertMayAccessNetwork();
     require('./conference-source-resource-correction').assertMayAccessNetwork();
-    const requestImpl = options.requestImpl || requestPinnedPublicHttps;
+    const requestImpl = options.requestImpl || ((url, requestOptions, deps) => requestPinnedPublicHttps(url, {
+        ...requestOptions,
+        allowHostnameConnectFallback: options.allowHostnameConnectFallback === true,
+        onHostnameConnectFallbackAudit: options.onHostnameConnectFallbackAudit
+    }, deps));
     const validateUrlImpl = options.validateUrlImpl || validatePublicHttpUrl;
     const detectProxyImpl = options.detectProxyImpl || resolveHttpConnectProxyUrl;
     const sleepImpl = options.sleepImpl || (ms => new Promise(resolve => setTimeout(resolve, ms)));
@@ -5387,6 +5564,7 @@ module.exports = {
     probeRepositoryArtifactsDetailed,
     MAX_SUPPLEMENTED_ARTIFACT_PROBES,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     parseValidGitHubRepoUrl,
     parseValidHuggingFaceResourceUrl,
     parseValidZenodoRecordUrl,

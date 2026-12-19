@@ -20,6 +20,11 @@ if __name__ == '__main__':
     raise SystemExit('This helper is called through the normal blog publisher.')
 
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 from reader_inline_svg import ACCEPTED_CONTRACTS, source_descriptor, validate_svg, has_unsaved_latexml_static_layout
 
 CONTRACT = 'reader-sealed-pdf-page-asset-v1'

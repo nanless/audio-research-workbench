@@ -28,6 +28,11 @@ import unicodedata
 from pathlib import Path
 
 import fitz
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:
+    pass
 
 from runtime_guard import require_external_runtime
 
