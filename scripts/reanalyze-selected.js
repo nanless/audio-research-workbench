@@ -42,6 +42,7 @@ const RESULT_FILE = Config.FILES.deepAnalysisResult;
 
 const KNOWN_SELECTED_REANALYZE_OPTION_KEYS = new Set([
     'naturalResourceProse',
+    'refreshResourceProbes',
     'refreshReaderDiagnostics',
     'coreSummaryDiagnosticIds',
     'fullStageReanalysis',
@@ -97,6 +98,8 @@ async function reanalyzeSelected(ids, options = {}) {
         throw new Error('naturalResourceProse 必须为布尔值');
     if (options.refreshReaderDiagnostics !== undefined && typeof options.refreshReaderDiagnostics !== 'boolean')
         throw new Error('refreshReaderDiagnostics 必须为布尔值');
+    if (options.refreshResourceProbes !== undefined && typeof options.refreshResourceProbes !== 'boolean')
+        throw new Error('refreshResourceProbes 必须为布尔值');
     if (options.analyzeBatch !== undefined && typeof options.analyzeBatch !== 'function')
         throw new Error('analyzeBatch 必须是函数');
     if (options.coreSummaryDiagnosticIds !== undefined) {
@@ -333,7 +336,7 @@ async function reanalyzeSelected(ids, options = {}) {
         const aid = normalizedId(p);
         if (idSet.has(aid)) {
             const cleanPaper = dailyFreshSources.prepareDailyPaper(
-                fullStageOptions || options.resolvedReaderCandidates?.[aid] || options.coreSummaryDiagnosticIds?.[aid] || coreFeedbacks.has(aid) || readerFeedbacks.has(aid) || combinedReaderFacts(aid) ? p : resetReaderForSelectedReanalysis(p), dailySourcePlan
+                fullStageOptions || options.refreshResourceProbes === true || options.resolvedReaderCandidates?.[aid] || options.coreSummaryDiagnosticIds?.[aid] || coreFeedbacks.has(aid) || readerFeedbacks.has(aid) || combinedReaderFacts(aid) ? p : resetReaderForSelectedReanalysis(p), dailySourcePlan
             );
             toReanalyze.push(cleanPaper);
         }
@@ -463,6 +466,7 @@ async function reanalyzeSelected(ids, options = {}) {
             const analyze = () => dailyFreshSources.createDailyAnalyzeFn(dailySourcePlan, { coreSummaryDiagnosticIds: options.coreSummaryDiagnosticIds,
                 paidCoreLiteralCorrectionHandles: Object.fromEntries(paidCoreLiteralHandles),
                 resolvedReaderCandidates: options.resolvedReaderCandidates, readerCandidateShas: options.readerCandidateShas,
+                refreshResourceProbes: options.refreshResourceProbes === true,
                 naturalResourceProse: options.naturalResourceProse === true })(paper);
             const bound = boundFeedbacks.get(normalizedId(paper));
             const core = readCoreLocked(paper);
@@ -612,6 +616,8 @@ function parseSelectedReanalyzeCliArgs(argv) {
         const arg = argv[i];
         if (arg === '--natural-resource-prose') {
             options.naturalResourceProse = true;
+        } else if (arg === '--refresh-resource-probes') {
+            options.refreshResourceProbes = true;
         } else if (arg === '--refresh-reader-diagnostics') {
             options.refreshReaderDiagnostics = true;
         } else if (arg === '--fact-feedback-file') {
@@ -655,7 +661,7 @@ if (require.main === module) {
         process.exit(1);
     }
     if (parsed.ids.length === 0) {
-        console.error('❌ 用法: node scripts/reanalyze-selected.js [--natural-resource-prose] [--fact-feedback-file <path>] [--reader-fact-feedback-file <path>] [--core-summary-fact-feedback-file <path>] [--reader-candidate-sha PAPER_ID=SHA] [--refresh-reader-diagnostics] <arxivId1> [arxivId2] ...');
+        console.error('❌ 用法: node scripts/reanalyze-selected.js [--natural-resource-prose] [--refresh-resource-probes] [--fact-feedback-file <path>] [--reader-fact-feedback-file <path>] [--core-summary-fact-feedback-file <path>] [--reader-candidate-sha PAPER_ID=SHA] [--refresh-reader-diagnostics] <arxivId1> [arxivId2] ...');
         process.exit(1);
     }
 

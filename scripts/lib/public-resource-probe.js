@@ -3070,6 +3070,135 @@ async function supplementMissingArtifactProbes(verifiedReaderResources, existing
     return { probes: merged, supplemented, probedUrls };
 }
 
+const REFRESH_STABLE_UNAVAILABLE_HTTP = new Set([401, 404, 410]);
+
+function validateRefreshedArtifactProbe(entry, fresh) {
+    if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
+        return { accepted: false, outcome: 'invalid', reason: 'missing_probe' };
+    }
+    if (!ALLOWED_ARTIFACT_PLATFORMS.has(fresh.platform)) {
+        return { accepted: false, outcome: 'invalid', reason: 'unsupported_platform' };
+    }
+    if (fresh.platform !== entry.platform) {
+        return { accepted: false, outcome: 'invalid', reason: 'platform_mismatch' };
+    }
+    if (typeof fresh.ok !== 'boolean') {
+        return { accepted: false, outcome: 'invalid', reason: 'missing_ok' };
+    }
+    const rawUrl = String(fresh.canonicalUrl || fresh.url || '').trim();
+    if (!rawUrl || normalizeArtifactProbeUrl(rawUrl) !== entry.canonicalKey) {
+        return { accepted: false, outcome: 'invalid', reason: 'url_mismatch' };
+    }
+    if (fresh.ok) {
+        if (!Number.isInteger(fresh.status)) {
+            return { accepted: false, outcome: 'invalid', reason: 'missing_status' };
+        }
+        if (fresh.status !== 200) {
+            return { accepted: false, outcome: 'invalid', reason: 'not_http_200' };
+        }
+        return { accepted: true, outcome: 'reachable_200' };
+    }
+    if (fresh.retryable === true) {
+        return { accepted: false, outcome: 'transient', reason: 'probe_retryable' };
+    }
+    if (!Number.isInteger(fresh.status)) {
+        return { accepted: false, outcome: 'transient', reason: 'missing_status' };
+    }
+    if (!REFRESH_STABLE_UNAVAILABLE_HTTP.has(fresh.status)) {
+        return { accepted: false, outcome: 'transient', reason: 'status_not_confirmed' };
+    }
+    return { accepted: true, outcome: 'stable_unavailable' };
+}
+
+async function refreshTemporarilyUnreachableResourceProbes(resourcesOrIdentity, existingProbes = [], options = {}) {
+    const resources = Array.isArray(resourcesOrIdentity)
+        ? resourcesOrIdentity
+        : (Array.isArray(resourcesOrIdentity?.resources) ? resourcesOrIdentity.resources : []);
+    const baseProbes = Array.isArray(existingProbes)
+        ? existingProbes.map(probe => probe && typeof probe === 'object' ? structuredClone(probe) : probe)
+        : [];
+    const requested = new Map();
+    for (const resource of resources) {
+        if (!resource || resource.availability !== 'temporarily_unreachable') continue;
+        if (!['code', 'model', 'dataset'].includes(resource.type)) continue;
+        const candidates = [resource.originalUrl, resource.finalUrl].filter(Boolean);
+        for (const raw of candidates) {
+            const github = parseValidGitHubRepoUrl(raw);
+            const hf = parseValidHuggingFaceResourceUrl(raw);
+            const zenodo = parseValidZenodoRecordUrl(raw);
+            const parsed = github || hf || zenodo;
+            if (!parsed) continue;
+            const url = raw;
+            const platform = github ? 'github' : hf ? 'huggingface' : 'zenodo';
+            const key = normalizeArtifactProbeUrl(url);
+            let entry = requested.get(key);
+            if (!entry) {
+                entry = { url, canonicalKey: key, platform, requestedTypes: new Set() };
+                requested.set(key, entry);
+            }
+            entry.requestedTypes.add(resource.type);
+            break;
+        }
+    }
+    const merged = baseProbes.slice();
+    const probeArtifact = options.probeRepositoryArtifactsDetailed || probeRepositoryArtifactsDetailed;
+    const { probeRepositoryArtifactsDetailed: _omitProbeFn, refreshedAt, ...probeOptions } = options;
+    const at = typeof refreshedAt === 'string' && refreshedAt.trim()
+        ? refreshedAt.trim() : new Date().toISOString();
+    const history = [];
+    const probedUrls = [];
+    let refreshed = 0;
+    for (const entry of requested.values()) {
+        const indices = [];
+        for (let i = 0; i < merged.length; i += 1) {
+            const probe = merged[i];
+            if (!probe || typeof probe !== 'object') continue;
+            const key = normalizeArtifactProbeUrl(probe.canonicalUrl || probe.url || probe.originalUrl || probe.finalUrl || '');
+            if (key === entry.canonicalKey) indices.push(i);
+        }
+        const previousProbes = indices.map(i => structuredClone(merged[i]));
+        let freshProbe = null;
+        let error = null;
+        try {
+            freshProbe = await probeArtifact(entry.url, {
+                ...probeOptions,
+                requestedTypes: [...entry.requestedTypes],
+                probeReadmeLinkedArtifacts: entry.requestedTypes.has('model') || entry.requestedTypes.has('dataset')
+            });
+        } catch (caught) {
+            error = String(caught?.code || caught?.message || caught || 'probe_failed').slice(0, 200);
+        }
+        const verdict = error
+            ? { accepted: false, outcome: 'transient', reason: error }
+            : validateRefreshedArtifactProbe(entry, freshProbe);
+        let applied = false;
+        if (verdict.accepted) {
+            const replacement = structuredClone(freshProbe);
+            if (indices.length > 0) {
+                merged[indices[0]] = replacement;
+                for (let j = indices.length - 1; j >= 1; j -= 1) merged[indices[j]] = null;
+            } else {
+                merged.push(replacement);
+            }
+            refreshed += 1;
+            applied = true;
+            probedUrls.push(entry.url);
+        }
+        history.push({
+            url: entry.url,
+            canonicalUrl: entry.canonicalKey,
+            refreshedAt: at,
+            requestedTypes: [...entry.requestedTypes],
+            previousProbes,
+            freshProbe: freshProbe && typeof freshProbe === 'object' ? structuredClone(freshProbe) : null,
+            accepted: applied,
+            outcome: verdict.outcome,
+            ...(verdict.reason ? { reason: verdict.reason } : {})
+        });
+    }
+    return { probes: merged.filter(Boolean), refreshed, history, probedUrls };
+}
+
 function formatArtifactProbeEvidenceBlock(artifactProbes) {
     if (!Array.isArray(artifactProbes) || artifactProbes.length === 0) return '';
     const lines = [];
@@ -5251,6 +5380,7 @@ module.exports = {
     probeRepositoryArtifactsDetailed,
     MAX_SUPPLEMENTED_ARTIFACT_PROBES,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     parseValidGitHubRepoUrl,
     parseValidHuggingFaceResourceUrl,
     parseValidZenodoRecordUrl,

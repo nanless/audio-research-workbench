@@ -914,6 +914,9 @@ function createDailyAnalyzeFn(plan, options = {}) {
     if (options.naturalResourceProse !== undefined && typeof options.naturalResourceProse !== 'boolean') {
         fail('naturalResourceProse 必须为布尔值');
     }
+    if (options.refreshResourceProbes !== undefined && typeof options.refreshResourceProbes !== 'boolean') {
+        fail('refreshResourceProbes 必须为布尔值');
+    }
     const analyze = options.analyze || require('../deep-analyzer.js').analyzePaperDeep;
     if (typeof analyze !== 'function') fail('需要每日分析器');
     return async paper => {
@@ -925,6 +928,7 @@ function createDailyAnalyzeFn(plan, options = {}) {
             resolvedReaderCandidate: options.resolvedReaderCandidates?.[normalizedId(paper)],
             readerCandidateSha: options.readerCandidateShas?.[normalizedId(paper)],
             naturalResourceProse: options.naturalResourceProse === true,
+            refreshResourceProbes: options.refreshResourceProbes === true,
             readerFactLocalRevision: options.readerFactLocalRevision === true });
         }, options);
         // 来源上下文会在引擎保存输出之前去掉图片字节和路径字段，避免分析器改动后，

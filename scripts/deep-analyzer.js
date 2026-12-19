@@ -473,6 +473,7 @@ const {
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     parseValidZenodoRecordUrl,
     isBoundedSourceTokenAt,
     normalizeArtifactProbeUrl,
@@ -13082,7 +13083,37 @@ async function analyzePaperDeepInternal(paper, options = {}) {
     const savedScoringCandidate = savedScoringRecovery.readSavedScoringAudit(
         options.savedScoringAudit, paper, rawTextForAnalysis, structuralAnalysis);
     const previousReaderResources = savedScoringCandidate?.paper.apiReaderResources || paper.apiReaderResources;
-    const canReuseBranchBResources = typeof branchBVerifiedResources !== 'undefined'
+    let resourceProbesRefreshed = false;
+    if (options.refreshResourceProbes === true && !savedScoringCandidate
+        && !isRecoveryStageComplete(analysisManifest, 'scoringAudit')) {
+        const previousResources = Array.isArray(previousReaderResources?.resources)
+            ? previousReaderResources.resources : [];
+        if (previousResources.some(resource => resource?.availability === 'temporarily_unreachable')) {
+            const existingProbes = Array.isArray(analysisManifest.stages?.demoLinkScan?.artifactProbes)
+                ? analysisManifest.stages.demoLinkScan.artifactProbes : [];
+            const refreshed = await refreshTemporarilyUnreachableResourceProbes(
+                { resources: previousResources }, existingProbes, options.artifactProbeOptions || {}
+            );
+            if (refreshed.history.length > 0) {
+                if (!analysisManifest.stages) analysisManifest.stages = {};
+                if (!analysisManifest.stages.demoLinkScan || typeof analysisManifest.stages.demoLinkScan !== 'object') {
+                    analysisManifest.stages.demoLinkScan = { status: 'complete' };
+                }
+                const demoStage = analysisManifest.stages.demoLinkScan;
+                if (refreshed.refreshed > 0) {
+                    demoStage.artifactProbes = refreshed.probes;
+                    resourceProbesRefreshed = true;
+                }
+                demoStage.artifactProbeRefreshHistory = [
+                    ...(Array.isArray(demoStage.artifactProbeRefreshHistory)
+                        ? demoStage.artifactProbeRefreshHistory : []),
+                    ...refreshed.history
+                ];
+                saveAnalysisCheckpoint(paper, structuralAnalysis, analysisManifest, imageManifest);
+            }
+        }
+    }
+    const canReuseBranchBResources = !resourceProbesRefreshed && typeof branchBVerifiedResources !== 'undefined'
         && Boolean(branchBVerifiedResources)
         && (
             (typeof branchBResourceSeedSection === 'string'
@@ -14696,6 +14727,7 @@ module.exports = {
     probeZenodoRecordMetadata,
     probeRepositoryArtifactsDetailed,
     supplementMissingArtifactProbes,
+    refreshTemporarilyUnreachableResourceProbes,
     extractArtifactProbeCandidateUrls,
     formatArtifactProbeEvidenceBlock,
     extractHuggingFaceSpaceUrls,
