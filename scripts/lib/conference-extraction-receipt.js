@@ -48,6 +48,8 @@ const EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256 = crypto.createHash('sha256')
     ))).digest('hex');
 // ca3888a3 的完整五文件摘要。仅用于重放，不能让旧回执通过 isCurrentExtractorReceipt。
 const PRE_AUTHOR_REGEX_SHA256 = 'd8d413f0af932b31429c442f8023507c5486086cd604333415ab8cba801d04a4';
+// 76db2c10 仅关闭 MuPDF 原生诊断输出前的完整五文件摘要；仅用于旧增强凭证重放。
+const PRE_STDOUT_QUIET_SHA256 = '62cc122590dcba549b538542010601993a7eb18ec093c28e36454bc0142b2548';
 const BACKEND_NAME = 'pymupdf';
 const BACKEND_VERSION = '1.27.2.3';
 const OPTIONS = Object.freeze({ minimumTextCharacters: 5000,
@@ -541,7 +543,8 @@ function normalizeReceipt(value) {
         if (!depKeysMatch
             || value.extractor.contract !== EXTRACTOR_ENHANCED_CONTRACT
             || value.extractor.name !== EXTRACTOR_ENHANCED_NAME
-            || ![EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256, PRE_AUTHOR_REGEX_SHA256].includes(value.extractor.implementationSha256)
+            || ![EXTRACTOR_ENHANCED_IMPLEMENTATION_SHA256, PRE_AUTHOR_REGEX_SHA256, PRE_STDOUT_QUIET_SHA256]
+                .includes(value.extractor.implementationSha256)
             || stableHash(value.extractor.dependencySha256s) !== value.extractor.implementationSha256
             || value.extractor.backend.name !== BACKEND_NAME
             || value.extractor.backend.version !== BACKEND_VERSION) {

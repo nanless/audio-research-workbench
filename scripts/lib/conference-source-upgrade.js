@@ -50,6 +50,8 @@ const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const withoutImplementation = (authority, format = 'tag-catalog') => {
     const copy = api.authorityWithoutTagCatalog(authority, format);
     delete copy.implementationSha256;
+    // 执行路由随全局 .env 模型下线而更新，不属于来源/筛选身份；仅在来源升级比较时对称忽略。
+    delete copy.deepExecutionConfig;
     return copy;
 };
 

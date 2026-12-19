@@ -459,6 +459,8 @@ process 的当前实现指纹由固定入口清单及本地传递依赖闭包派
 
 来源核验那一组是 `conference-source-ledger.js`、`conference-importer.js`、`conference-extraction-receipt.js`、`conference-pdf-source.js` 和 `conference-source-context.js`；它们只进当前指纹，不写进初代冻结清单，所以旧记录仍按当时那份清单复算。
 
+增强 PDF 抽取器若只修正诊断输出等不影响抽取产物的实现，旧增强凭证按精确的旧五文件依赖摘要与固定 Git blob 重放核验，不把旧凭证改标为当前实现；当前抽取凭证仍只认当前实现摘要，对未知或篡改摘要继续拒绝。
+
 当前 process 与页面后处理的 Node 闭包，还会在实际读取 `reader_grouped_vector_column_units.py` 时纳入它动态读取的 `lib/validation-rules.json` 原字节；缺失或不安全文件不能被静默略过。规则文件未被该闭包消费时，不因遍历目录而一并纳入。
 
 闭包收集器自身也是当前依赖，因此修复收集逻辑会影响其它使用它的历史页面与审查当前指纹。旧版清单、原回执与费用不补写；需要使用新实现时按正常迁移重核，不因指纹变化自动重分析。
