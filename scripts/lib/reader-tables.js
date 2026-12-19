@@ -731,7 +731,7 @@ function validateReaderResultTableCoverage(sections, artifacts) {
             + '|×|x(?![A-Za-z0-9]))';
         const transition = new RegExp(`^(?:从|由)\\s*${number}\\s*%?\\s*(?:到|至|升至|降至|提高到|降低到)\\s*${number}(?=$|[%，,;；。]|\\s*(?:%|对照|相比|相对|，|,|;|；|。|$)|${unit})`, 'u');
         if (transition.test(text)) return true;
-        return new RegExp(`^(?:[($（]\\s*)?[≈~<>≤≥]?\\s*${number}(?=$|[\\s%±(),，）;:/]|[–—-]\\s*\\d|${unit})`, 'i').test(text);
+        return new RegExp(`^(?:[($（]\\s*)?[≈~<>≤≥]?\\s*${number}(?=$|[\\s%±(),，）;:/]|[↑↓](?:\\s*${number})?(?=$|[\\s%±(),，）;:/]|[–—-]\\s*\\d|${unit})|[–—-]\\s*\\d|${unit})`, 'i').test(text);
     };
     const numericResultTables = results.flatMap(section => extractMarkdownTables(String(section.body || '')))
         .filter(table => {
