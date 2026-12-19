@@ -298,103 +298,139 @@ async function requestPinnedPublicHttps(rawUrl, options = {}, dependencies = {})
         throw error;
     }
     const port = Number.parseInt(parsedUrl.port, 10) || 443;
-    const agent = createAgentImpl(
-        proxyUrl,
-        parsedUrl.validatedAddress,
-        port,
-        parsedUrl.validatedHostname
-    );
-
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        let total = 0;
-        let deadline = null;
-        const chunks = [];
-        let request;
-        const finish = (handler, value, responseToCancel = null) => {
-            if (settled) return;
-            settled = true;
-            if (deadline) clearTimeout(deadline);
-            if (responseToCancel && !responseToCancel.destroyed) responseToCancel.destroy();
-            if (responseToCancel && request && !request.destroyed) request.destroy();
-            agent.destroy();
-            handler(value);
-        };
-        request = requestImpl({
-            hostname: parsedUrl.validatedHostname,
+    const attemptOnce = targetHost => {
+        const agent = createAgentImpl(
+            proxyUrl,
+            targetHost,
             port,
-            path: `${parsedUrl.pathname}${parsedUrl.search}`,
-            method,
-            headers: {
-                ...headers,
-                Host: parsedUrl.host
-            },
-            agent
-        }, response => {
-            response.on('error', error => finish(reject, error));
-            if (responseBodyMode === 'headers_only') {
-                const bodyUnavailable = async () => {
-                    const error = new Error('headers_only 响应不提供正文');
-                    error.code = 'RESPONSE_BODY_NOT_AVAILABLE';
-                    throw error;
-                };
-                finish(resolve, {
-                    status: response.statusCode || 0,
-                    ok: response.statusCode >= 200 && response.statusCode < 300,
-                    headers: nodeHeadersView(response.headers),
-                    body: null,
-                    arrayBuffer: bodyUnavailable
-                }, response);
-                return;
-            }
-            let endedCleanly = false;
-            response.on('data', chunk => {
-                total += chunk.length;
-                if (maxBytes > 0 && total > maxBytes) {
-                    const error = new Error(`response body ${(total / 1024 / 1024).toFixed(1)}MB exceeds limit`);
-                    error.code = 'RESPONSE_TOO_LARGE';
-                    response.destroy(error);
-                    request.destroy(error);
-                    finish(reject, error);
+            parsedUrl.validatedHostname
+        );
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let total = 0;
+            let deadline = null;
+            const chunks = [];
+            let request;
+            const finish = (handler, value, responseToCancel = null) => {
+                if (settled) return;
+                settled = true;
+                if (deadline) clearTimeout(deadline);
+                if (responseToCancel && !responseToCancel.destroyed) responseToCancel.destroy();
+                if (responseToCancel && request && !request.destroyed) request.destroy();
+                agent.destroy();
+                handler(value);
+            };
+            request = requestImpl({
+                hostname: parsedUrl.validatedHostname,
+                port,
+                path: `${parsedUrl.pathname}${parsedUrl.search}`,
+                method,
+                headers: {
+                    ...headers,
+                    Host: parsedUrl.host
+                },
+                agent
+            }, response => {
+                response.on('error', error => finish(reject, error));
+                if (responseBodyMode === 'headers_only') {
+                    const bodyUnavailable = async () => {
+                        const error = new Error('headers_only 响应不提供正文');
+                        error.code = 'RESPONSE_BODY_NOT_AVAILABLE';
+                        throw error;
+                    };
+                    finish(resolve, {
+                        status: response.statusCode || 0,
+                        ok: response.statusCode >= 200 && response.statusCode < 300,
+                        headers: nodeHeadersView(response.headers),
+                        body: null,
+                        arrayBuffer: bodyUnavailable
+                    }, response);
                     return;
                 }
-                chunks.push(chunk);
-            });
-            response.on('end', () => {
-                endedCleanly = true;
-                const buffer = Buffer.concat(chunks);
-                finish(resolve, {
-                    status: response.statusCode || 0,
-                    ok: response.statusCode >= 200 && response.statusCode < 300,
-                    headers: nodeHeadersView(response.headers),
-                    body: null,
-                    arrayBuffer: async () => buffer
+                let endedCleanly = false;
+                response.on('data', chunk => {
+                    total += chunk.length;
+                    if (maxBytes > 0 && total > maxBytes) {
+                        const error = new Error(`response body ${(total / 1024 / 1024).toFixed(1)}MB exceeds limit`);
+                        error.code = 'RESPONSE_TOO_LARGE';
+                        response.destroy(error);
+                        request.destroy(error);
+                        finish(reject, error);
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
+                response.on('end', () => {
+                    endedCleanly = true;
+                    const buffer = Buffer.concat(chunks);
+                    finish(resolve, {
+                        status: response.statusCode || 0,
+                        ok: response.statusCode >= 200 && response.statusCode < 300,
+                        headers: nodeHeadersView(response.headers),
+                        body: null,
+                        arrayBuffer: async () => buffer
+                    });
+                });
+                response.on('close', () => {
+                    if (!endedCleanly) {
+                        const error = new Error('公网资源响应在完整结束前被远端断开');
+                        error.code = 'ECONNRESET';
+                        finish(reject, error);
+                    }
                 });
             });
-            response.on('close', () => {
-                if (!endedCleanly) {
-                    const error = new Error('公网资源响应在完整结束前被远端断开');
-                    error.code = 'ECONNRESET';
-                    finish(reject, error);
-                }
+            deadline = setTimeout(() => {
+                const error = new Error(`公网资源请求超过绝对截止时间 ${timeoutMs}ms`);
+                error.code = 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED';
+                request.destroy(error);
+                finish(reject, error);
+            }, timeoutMs);
+            deadline.unref?.();
+            request.setTimeout(timeoutMs, () => {
+                const error = new Error(`公网资源连接空闲超时 ${timeoutMs}ms`);
+                error.code = 'PUBLIC_RESOURCE_SOCKET_TIMEOUT';
+                request.destroy(error);
+                finish(reject, error);
             });
+            request.on('error', error => finish(reject, error));
+            request.end();
         });
-        deadline = setTimeout(() => {
-            const error = new Error(`公网资源请求超过绝对截止时间 ${timeoutMs}ms`);
-            error.code = 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED';
-            request.destroy(error);
-            finish(reject, error);
-        }, timeoutMs);
-        deadline.unref?.();
-        request.setTimeout(timeoutMs, () => {
-            const error = new Error(`公网资源连接空闲超时 ${timeoutMs}ms`);
-            error.code = 'PUBLIC_RESOURCE_SOCKET_TIMEOUT';
-            request.destroy(error);
-            finish(reject, error);
-        });
-        request.on('error', error => finish(reject, error));
-        request.end();
-    });
+    };
+    const audit = typeof options.onHostnameConnectFallbackAudit === 'function'
+        ? options.onHostnameConnectFallbackAudit : null;
+    const fallbackCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'PUBLIC_RESOURCE_DEADLINE_EXCEEDED',
+        'PUBLIC_RESOURCE_SOCKET_TIMEOUT', 'PROXY_CONNECT_TIMEOUT', 'PROXY_CONNECT_CLOSED']);
+    const validatedHostname = String(parsedUrl.validatedHostname || '');
+    const originalHostname = String(parsedUrl.hostname || '').toLowerCase().replace(/\.$/, '');
+    const fallbackEligible = options.allowHostnameConnectFallback === true
+        && Boolean(validatedHostname) && !net.isIP(validatedHostname)
+        && !isPublicPolicyIpLiteral(validatedHostname)
+        && validatedHostname.toLowerCase() === originalHostname
+        && port === 443 && !parsedUrl.username && !parsedUrl.password;
+    const emitAudit = entry => {
+        if (!audit) return;
+        try { audit(entry); } catch (_) {}
+    };
+    try {
+        return await attemptOnce(parsedUrl.validatedAddress);
+    } catch (firstError) {
+        const firstCode = String(firstError?.code || '').slice(0, 100);
+        if (!fallbackEligible || !fallbackCodes.has(firstCode)) throw firstError;
+        emitAudit({ stage: 'pinned_ip_failed', attempt: 'pinned_ip', url: rawUrl,
+            targetHost: parsedUrl.validatedAddress, errorCode: firstCode });
+        try {
+            const result = await attemptOnce(validatedHostname);
+            emitAudit({ stage: 'hostname_connect_succeeded', attempt: 'hostname', url: rawUrl,
+                targetHost: validatedHostname, status: result?.status ?? null });
+            return result;
+        } catch (secondError) {
+            const secondCode = String(secondError?.code || '').slice(0, 100);
+            emitAudit({ stage: 'hostname_connect_failed', attempt: 'hostname', url: rawUrl,
+                targetHost: validatedHostname, errorCode: secondCode });
+            if (secondError && typeof secondError === 'object') secondError.pinnedIpFailureCode = firstCode;
+            throw secondError;
+        }
+    }
 }
 
 async function fetchPublicImageResponse(imageUrl, maxRedirects = 5, requestImpl = requestPinnedPublicHttps, options = {}) {
@@ -3159,9 +3195,16 @@ async function refreshTemporarilyUnreachableResourceProbes(resourcesOrIdentity, 
         const previousProbes = indices.map(i => structuredClone(merged[i]));
         let freshProbe = null;
         let error = null;
+        const transportAudits = [];
+        const probeRequestImpl = (url, requestOptions, deps) => requestPinnedPublicHttps(url, {
+            ...requestOptions,
+            allowHostnameConnectFallback: true,
+            onHostnameConnectFallbackAudit: entry => transportAudits.push(entry)
+        }, deps);
         try {
             freshProbe = await probeArtifact(entry.url, {
                 ...probeOptions,
+                requestImpl: probeOptions.requestImpl || probeRequestImpl,
                 requestedTypes: [...entry.requestedTypes],
                 probeReadmeLinkedArtifacts: entry.requestedTypes.has('model') || entry.requestedTypes.has('dataset')
             });
@@ -3191,6 +3234,7 @@ async function refreshTemporarilyUnreachableResourceProbes(resourcesOrIdentity, 
             requestedTypes: [...entry.requestedTypes],
             previousProbes,
             freshProbe: freshProbe && typeof freshProbe === 'object' ? structuredClone(freshProbe) : null,
+            transportAudits,
             accepted: applied,
             outcome: verdict.outcome,
             ...(verdict.reason ? { reason: verdict.reason } : {})
@@ -4352,7 +4396,11 @@ function isAntiBot403Response(response) {
 async function verifyApiReaderResourceUrl(rawUrl, options = {}) {
     require('./conference-reader-operator-correction').assertMayAccessNetwork();
     require('./conference-source-resource-correction').assertMayAccessNetwork();
-    const requestImpl = options.requestImpl || requestPinnedPublicHttps;
+    const requestImpl = options.requestImpl || ((url, requestOptions, deps) => requestPinnedPublicHttps(url, {
+        ...requestOptions,
+        allowHostnameConnectFallback: options.allowHostnameConnectFallback === true,
+        onHostnameConnectFallbackAudit: options.onHostnameConnectFallbackAudit
+    }, deps));
     const validateUrlImpl = options.validateUrlImpl || validatePublicHttpUrl;
     const detectProxyImpl = options.detectProxyImpl || resolveHttpConnectProxyUrl;
     const sleepImpl = options.sleepImpl || (ms => new Promise(resolve => setTimeout(resolve, ms)));

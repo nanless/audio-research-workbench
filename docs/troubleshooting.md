@@ -264,7 +264,7 @@ npm run reader-retry:new -- --all-failed --mode auto --dry-run
 npm run reanalyze:selected -- --refresh-resource-probes <ARXIV_ID>
 ```
 
-该选项只对当前资源身份中 `availability: temporarily_unreachable` 的代码、模型权重或数据集资源重探真实官方 URL（走项目代理）；旧探针与失败记录原样保存在 `demoLinkScan.artifactProbeRefreshHistory`，只有新探针取得真实 HTTP 200 或稳定 401/404/410 时才更新当前探针。连接重置、超时、可重试状态、缺字段或地址/平台不符都不更新活跃探针，资源保持 temporarily_unreachable 并继续阻断评分；不伪造可达、不手改 probes/资源身份，也不放宽 Reader 的资源声明。恢复后仍须完成评分、Reader、生成与独立发布审查。
+该选项只对当前资源身份中 `availability: temporarily_unreachable` 的代码、模型权重或数据集资源重探真实官方 URL（走项目代理）；旧探针与失败记录原样保存在 `demoLinkScan.artifactProbeRefreshHistory`，只有新探针取得真实 HTTP 200 或稳定 401/404/410 时才更新当前探针。连接重置、超时、可重试状态、缺字段或地址/平台不符都不更新活跃探针，资源保持 temporarily_unreachable 并继续阻断评分；不伪造可达、不手改 probes/资源身份，也不放宽 Reader 的资源声明。重探保留原 pinned-IP CONNECT 优先：仅当原已验公网 hostname 的 HTTPS 请求被代理重置或超时后，才允许对同一已验证 hostname 经同一项目代理以 hostname 为目标重试一次，Host/SNI 与完整 TLS 校验不变，私网/未验 host/证书错误/重定向降级均拒绝；两次尝试记录在 `artifactProbeRefreshHistory` 的 `transportAudits` 中。恢复后仍须完成评分、Reader、生成与独立发布审查。
 
 ### 13.3 Python 审查抓图 `SSLEOFError`、arXiv 限流与并发调优
 

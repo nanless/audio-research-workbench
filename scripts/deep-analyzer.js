@@ -6057,7 +6057,8 @@ async function refreshApiReaderArticleFromSource(paper, sourceDetails, options =
             analysis,
             sourceText,
             manifest?.stages?.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     const naturalResourceProse = require('./lib/reader-resource-prose').enabled(
         options, manifest?.stages?.apiReaderArticle
@@ -6733,7 +6734,8 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
         || reusableExistingReaderResources
         || await buildApiReaderResourceIdentity(
             analysis, sourceText, manifest.stages.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     enforceReaderResourceClaims(readerResourceClaimDraftFromArticle(readerResult.plan, readerResult.article),
         readerResources, sourceText);
@@ -6983,7 +6985,8 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
                 reviewFeedback: requestedReviewFeedback, revisionSeed: options.revisionSeed })
         : await buildApiReaderResourceIdentity(
             analysis, sourceText, manifest?.stages?.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     if (scoringFactReview.current(getPaperArxivId(paper))?.scoringOnly
         && (!existingReaderReusable || readerResources.identitySha256 !== existingReaderResourceSha256)) {
@@ -12969,7 +12972,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
 
             const branchResources = await buildApiReaderResourceIdentity(
                 ossSeedAnalysis, rawTextForAnalysis, branchBDemoStage,
-                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts }
+                { paper: readerPaper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
             );
             branchBVerifiedResources = branchResources;
             branchBResourceSeedSection = extractSectionByTitle(ossSeedAnalysis, '开源详情') || ossSeedAnalysis;
@@ -13130,7 +13134,8 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         ? branchBVerifiedResources
         : await buildApiReaderResourceIdentity(
             structuralAnalysis, rawTextForAnalysis, analysisManifest.stages.demoLinkScan,
-            { paper, structuredArtifacts: sourceDetails.structuredArtifacts }
+            { paper, structuredArtifacts: sourceDetails.structuredArtifacts,
+                ...(options.refreshResourceProbes === true ? { allowHostnameConnectFallback: true } : {}) }
         );
     paper.apiReaderResources = verifiedReaderResources;
     if (!isRecoveryStageComplete(analysisManifest, 'scoringAudit') && !savedScoringCandidate) {
