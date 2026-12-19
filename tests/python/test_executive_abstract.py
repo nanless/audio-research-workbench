@@ -479,5 +479,80 @@ class ExecutiveAbstractV4Test(unittest.TestCase):
         ))
 
 
+class PercentPointsAndNativeMetricTest(unittest.TestCase):
+    def test_interleaved_source_percent_points_and_header_metric_names(self):
+        new_header = csf.current_header()
+        source = '\n'.join([
+            'As shown in Table 2, Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+            'per optimizer update. The learning rate increases linearly to points and ranking second in the single-model track.',
+            'System EMR (%) IFR (%) CR (%)',
+        ])
+        self.assertIsNone(publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', source,
+        ))
+        self.assertIsNone(publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.13%。', source,
+        ))
+        only_percent = '\n'.join([
+            'As shown in Table 2, Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+            'Next line has unrelated discussion without the unit word.',
+        ])
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', only_percent,
+        ))
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.13 点。', source,
+        ))
+        self.assertIn('未在原文中以相同精度出现', publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.12 个百分点。', source,
+        ))
+        blank_line = source.replace('by 14.13%\n', 'by 14.13%\n\n')
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            '挑战集 EMR 为 21.13%，较基线高 14.13 个百分点。', blank_line,
+        ))
+        too_far = '\n'.join([
+            'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+            'x' * 190 + ' points and ranking second.',
+        ])
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            'EMR 为 21.13%，较基线高 14.13 个百分点。', too_far,
+        ))
+        footnote = '\n'.join([
+            'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+            '[1] Footnote mentions points but is not source wording.',
+        ])
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            'EMR 为 21.13%，较基线高 14.13 个百分点。', footnote,
+        ))
+        bracketed = '\n'.join([
+            'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13%',
+            'The note [points are discussed] appears in a citation.',
+        ])
+        self.assertIn('遗漏了原文的百分号', publisher._validate_core_summary_source_grounded_claims(
+            'EMR 为 21.13%，较基线高 14.13 个百分点。', bracketed,
+        ))
+        direct = 'Muguet achieved an EMR of 21.13%, outperforming the baseline by 14.13% points.'
+        self.assertIsNone(publisher._validate_core_summary_source_grounded_claims(
+            'EMR 为 21.13%，较基线高 14.13 个百分点。', direct,
+        ))
+
+        native_summary = (FOUR_PARAGRAPH_EXECUTIVE_SUMMARY
+            .replace('WER', 'EMR').replace('词错率', '精确匹配率')
+            .replace('UTMOS', 'IFR').replace('主观自然度预测分', '主观自然度预测值')
+            .replace('SpkSim', 'CR').replace('说话人余弦相似度', '说话人一致性数值')
+            .replace('RTF', 'QRT').replace('实时率', '运行速率')
+            .replace('多指标对比', '多项对比')
+            .replace('延迟', '滞后时间').replace('蒸馏损失', '蒸馏目标'))
+        self.assertIsNone(publisher._detailed_core_summary_semantic_issue(
+            native_summary, summary_header=new_header,
+            source_text=EXECUTIVE_SOURCE_TEXT + ' Table 1: EMR (%) IFR (%) CR (%).',
+        ))
+        missing = publisher._detailed_core_summary_semantic_issue(
+            native_summary, summary_header=new_header, source_text=EXECUTIVE_SOURCE_TEXT,
+        )
+        self.assertIsNotNone(missing)
+        self.assertRegex(missing, r'已有证据包含关键定量结果|缺少完整关键定量结果|指标名称')
+
+
 if __name__ == '__main__':
     unittest.main()
