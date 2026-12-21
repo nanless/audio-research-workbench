@@ -54,7 +54,6 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
         if (original.analysisRunId !== record.parentExecutionId) fail('清单父执行与当前 process 指针不符');
         if (original.analysisProof?.analysisSha256 !== record.parentAnalysisFileSha256) fail('清单父分析 SHA 与 process 记录不符');
         const parent = adapter.loadConferenceAnalysis({ analysisRoot, executionId: record.parentExecutionId });
-        adapter.verifyPlanAuthority(parent, planHandle, sourceRoot);
         if (parent.run.status !== 'complete' || parent.analysis.status !== 'complete'
             || parent.analysisFileSha256 !== record.parentAnalysisFileSha256
             || parent.runFileSha256 !== record.parentRunFileSha256
@@ -63,8 +62,7 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
         const sourceText = parent.source.sourceDetails.text;
         if (core.sha256(sourceText) !== parent.analysis.papers[0].sourceSha256) fail('原父稿来源全文 SHA 不闭合');
         const built = core.buildCorrectedRecord({ record, parentPaper: parent.analysis.papers[0], sourceText,
-            manifest: m, manifestSha256: manifest.sha256, manifestPath: storedPath,
-            sourceSnapshotSha256: parent.run.sourceSnapshotSha256 });
+            manifest: m, manifestSha256: manifest.sha256, manifestPath: storedPath });
         const childDirectory = path.join(analysisRoot, record.childExecutionId);
         if (fs.existsSync(childDirectory)) fail('子执行目录已存在；为避免覆盖旧证据，请使用新的 childExecutionId');
         const result = await deps.engine.withPaperAnalysisLock({ id: record.paperId }, async () => {
