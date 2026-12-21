@@ -371,6 +371,11 @@ function aggregateSnapshot({ aggregateRoot, plan, expectedTaskKeys = [], publica
                     if (archived.get(filename) !== loaded.fileSha256) fail('旧日汇总在状态检查期间发生变化');
                     continue;
                 }
+                // 更早登记表代次的汇总只作历史证据保留，不计入当前批次候选；
+                // 当前代次（或缺少有效登记表 SHA）的同 key 冲突仍按原规则报错。
+                if (SHA_RE.test(String(execution?.registrySha256 || ''))
+                    && SHA_RE.test(String(value.source?.registrySha256 || ''))
+                    && value.source.registrySha256 !== execution.registrySha256) continue;
                 // 旧清单留下的缺页日不计为当期完整汇总，仍须先检查实物和摘要。
                 if (value.scope === 'daily' && incomplete.has(value.key)) continue;
                 const key = `${value.scope}:${value.key}`; const prior = found.get(key);

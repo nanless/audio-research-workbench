@@ -266,8 +266,9 @@ function archivedDailyAggregates({ publicationRoot, aggregateRoot, plan, executi
     return archived;
 }
 
-function scanDirectAggregates(aggregateRoot, plan, supplement = null, archived = new Map()) {
+function scanDirectAggregates(aggregateRoot, plan, supplement = null, archived = new Map(), currentRegistrySha256 = null) {
     const root = safeRoot(aggregateRoot, '直接重写汇总根目录'); const found = new Map();
+    const currentRegistry = SHA_RE.test(String(currentRegistrySha256 || '')) ? currentRegistrySha256 : null;
     for (const dirent of fs.readdirSync(root, { withFileTypes: true })) {
         if (dirent.isSymbolicLink() || !dirent.isDirectory() || !UUID_RE.test(dirent.name)) continue;
         const runRoot = safeRoot(path.join(root, dirent.name), '直接重写汇总运行目录');
@@ -288,6 +289,11 @@ function scanDirectAggregates(aggregateRoot, plan, supplement = null, archived =
                 if (archived.get(path.join(runRoot, entry.name)) !== loaded.fileSha256) fail('旧日汇总在扫描期间发生变化');
                 continue;
             }
+            // 重暂存会生成新的登记表并重算受影响汇总；更早登记表代次的完整汇总记录
+            // 只作为历史证据保留，不能参与当前批次的候选选择。缺少有效登记表 SHA
+            // 或属于当前代次的记录仍须通过下面的同 key 冲突检查。
+            if (currentRegistry && SHA_RE.test(String(value.source?.registrySha256 || ''))
+                && value.source.registrySha256 !== currentRegistry) continue;
             const key = aggregateKey(value); const current = found.get(key);
             if (current && current.value.manifestSha256 !== value.manifestSha256) fail(`同一汇总范围存在 SHA 不同的记录：${key}`);
             found.set(key, { value, fileSha256: loaded.fileSha256, runId: dirent.name });
@@ -875,7 +881,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
             pageSha256: expected.outputPage.contentSha256 });
     };
     if (joined) {
-        const stored = scanDirectAggregates(aggregateRoot, plan, joined.proof);
+        const stored = scanDirectAggregates(aggregateRoot, plan, joined.proof, new Map(), registry.registrySha256);
         for (const day of joined.cohorts) {
             const [expected] = aggregateApi.buildDirectAggregates({ inputs: joinedInputs, daily: day.key });
             absorbExpectedAggregate(expected, stored);
@@ -883,7 +889,8 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
     } else if (!sample) {
         const inputs = aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile, stagingRoot, executionRoot,
             freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
-        const rebuilt = aggregateApi.buildDirectAggregates({ inputs }); const stored = scanDirectAggregates(aggregateRoot, plan);
+        const rebuilt = aggregateApi.buildDirectAggregates({ inputs });
+        const stored = scanDirectAggregates(aggregateRoot, plan, null, new Map(), registry.registrySha256);
         if (stored.size !== rebuilt.length) fail(`直接重写汇总记录不完整：${stored.size}/${rebuilt.length}`);
         for (const expected of rebuilt) absorbExpectedAggregate(expected, stored);
     } else {
@@ -894,7 +901,7 @@ function loadDirectAuthority({ planFile, registryFile, projectionFile, visualDis
         ));
         if (completeDailyCohorts.length > 0) {
             const archived = archivedDailyAggregates({ publicationRoot, aggregateRoot, plan, execution: registry });
-            const stored = scanDirectAggregates(aggregateRoot, plan, null, archived);
+            const stored = scanDirectAggregates(aggregateRoot, plan, null, archived, registry.registrySha256);
             const inputs = aggregateApi.loadDirectAggregateInputs({ planFile, registryFile, projectionFile,
                 stagingRoot, executionRoot, freshArxivSourceRoot, publicationMetadataRoot, readPublicationMetadata });
             if (inputs.registry.registrySha256 !== registry.registrySha256 || inputs.registryFileSha256 !== registryLoaded.fileSha256

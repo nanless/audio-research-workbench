@@ -971,6 +971,36 @@ test('G12: 按日期完整重写样本（selectedPaperIds 覆盖完整日批次�
     assert.notEqual(freshAuthority.proof.aggregates[0].runId, old.plan.authorityProof.aggregates[0].runId);
     assert.equal(api.loadGeneration(old).fileSha256, oldReceipt.fileSha256);
     assert.deepEqual(fs.readFileSync(args.registryFile), previousBytes);
+    // 更早登记表代次的汇总（重暂存中间产物，无对应旧发布计划）只读跳过，不能删旧证或与当前代次混用。
+    const superseded = structuredClone(previous);
+    superseded.entries.find(e => e.paperId !== args.selectedPaperIds[0]).updatedAt = '2026-11-10T00:00:00.000Z';
+    delete superseded.registrySha256;
+    superseded.registrySha256 = api.stableHash(superseded);
+    assert.notEqual(superseded.registrySha256, previous.registrySha256);
+    assert.notEqual(superseded.registrySha256, current.registrySha256);
+    const supersededFile = path.join(root, 'superseded-registry.json');
+    writeFile(supersededFile, JSON.stringify(superseded, null, 2) + '\n');
+    const supersededArgs = { ...args, registryFile: supersededFile };
+    const supersededInputs = aggregateApi.loadDirectAggregateInputs({ ...supersededArgs,
+        currentRendererImplementationSha256: rendererSha256 });
+    const supersededBuilt = aggregateApi.buildDirectAggregates({ inputs: supersededInputs, daily: DATE1 });
+    const supersededRunId = aggregateApi.aggregateRunIdFor(supersededBuilt);
+    aggregateApi.writeDirectAggregates({ outputRoot: aggregateRoot,
+        aggregateRunId: supersededRunId, aggregates: supersededBuilt });
+    const supersededPath = path.join(aggregateRoot, supersededRunId, 'daily-' + DATE1 + '.json');
+    const supersededBytes = fs.readFileSync(supersededPath);
+    assert.equal(snapshot(current).complete.daily, 1);
+    assert.deepEqual(snapshot(current).errors, []);
+    const afterSuperseded = api.loadDirectAuthority(currentArgs);
+    assert.equal(afterSuperseded.proof.aggregates.length, 1);
+    assert.equal(afterSuperseded.proof.aggregates[0].fileSha256, fresh.fileSha256);
+    assert.deepEqual(fs.readFileSync(supersededPath), supersededBytes, '被取代的旧代汇总只读保留，不得删除或改写');
+    // 被取代的旧代记录自身损坏仍须报错，不能因跳过候选而放过摘要校验。
+    try {
+        fs.writeFileSync(supersededPath, supersededBytes.toString('utf8').replace('"scope": "daily"', '"scope": "dailyX"'));
+        assert.throws(() => api.loadDirectAuthority(currentArgs), /自身 SHA/);
+    } finally { fs.writeFileSync(supersededPath, supersededBytes); }
+    assert.equal(api.loadDirectAuthority(currentArgs).proof.aggregates[0].fileSha256, fresh.fileSha256);
     const oldRef = old.plan.authorityProof.aggregates[0];
     const oldDir = path.join(aggregateRoot, oldRef.runId);
     for (const file of [path.join(oldDir, 'daily-' + DATE1 + '.json'),
