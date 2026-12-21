@@ -3027,6 +3027,8 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     const manifest = paper?.analysisManifest;
     const stage = manifest?.stages?.coreSummaryRepair;
     if (stage?.status === MANUAL_COMPLETE_STATUS) return null;
+    const explicitSourceText = typeof options === 'string' ? options
+        : (typeof options.sourceText === 'string' ? options.sourceText : null);
     const summary = extractSection(String(paper?.analysis || ''), '核心摘要');
     const summarySha256 = crypto.createHash('sha256').update(String(summary || '')).digest('hex');
     if (!isRecoveryStageTerminal('coreSummaryRepair', stage?.status)) return '核心摘要阶段记录缺失，或状态不是 complete 或 not_needed。';
@@ -3063,8 +3065,7 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     if (stage.summarySha256 !== summarySha256) return '核心摘要正文的哈希与阶段记录不一致。';
     // A local core is an independently authenticated source correction, not an
     // API model response. Even skipSemantic cannot authorize its private proof.
-    if (stage.sourceCoreCorrection !== undefined
-        || (stage.executionKind === 'operator' && stage.model === 'operator-local')) {
+    if (stage.sourceCoreCorrection !== undefined) {
         try {
             const local = require('./lib/conference-source-resource-correction');
             // The shared validator is also called directly by cold publication
@@ -3074,6 +3075,16 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
                 return '核心本地修正未通过真实来源与原句冷重放。';
             }
         } catch (error) { return `核心本地修正未通过真实来源与原句冷重放：${error.message}`; }
+    } else if (stage.conferenceCoreSummaryCorrection !== undefined
+        || (stage.executionKind === 'operator' && stage.model === 'operator-local')) {
+        // Operator-authored multi-sentence core corrections carry their own
+        // sealed-source evidence and are replayed here (also from Python's real
+        // Node stage replay). No receipt/handle can be passed as JSON.
+        try {
+            const issue = require('./lib/conference-core-summary-correction')
+                .verifyStage(paper, stage, { sourceText: explicitSourceText });
+            if (issue) return `核心摘要受控修正重放未通过：${issue}`;
+        } catch (error) { return `核心摘要受控修正重放未通过：${error.message}`; }
     }
     // 已付响应的人工短语变更必须独立重放来源、原付费字节和 operator 证明。
     // 即使调用方跳过语义检查，也不能把该变更当成模型原始输出。

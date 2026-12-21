@@ -4914,6 +4914,50 @@ def repair_merged_markdown_table_rows(article):
     return '\n'.join(out) + ('\n' if article.endswith('\n') else '')
 
 
+def align_markdown_table_separators(article):
+    """使 GFM 表头与紧随其后的分隔行严格等宽（只修分隔行，不改表头或数据）。
+
+    生成链前段的多轮展示修补只处理单元格内容，理论上可能留下与表头列数
+    不一致的分隔行；Hugo/Goldmark 会因此不识别整张表。本函数只在真实存在
+    不一致时重写该分隔行：列数取表头列数，已有列的对齐冒号保留，缺列用
+    `---`，多余列删除。普通正文、围栏代码块与已正确的表完全不动。
+    """
+    if not isinstance(article, str) or '|' not in article:
+        return article
+    lines = article.splitlines()
+    separator = re.compile(r'^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$')
+    fence = None
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            token = stripped[:3]
+            fence = None if fence == token else (fence or token)
+            continue
+        if fence is not None:
+            continue
+        if not stripped.startswith('|') or index + 1 >= len(lines) \
+                or not separator.match(lines[index + 1]):
+            continue
+        header = stripped.strip()
+        if header.endswith('|'):
+            header = header[:-1]
+        header_cells = header[1:].split('|') if header.startswith('|') else header.split('|')
+        sep_raw = lines[index + 1].strip()
+        sep_body = sep_raw[:-1] if sep_raw.endswith('|') else sep_raw
+        sep_body = sep_body[1:] if sep_body.startswith('|') else sep_body
+        tokens = [token.strip() for token in sep_body.split('|')]
+        if len(tokens) == len(header_cells):
+            continue
+        fixed = []
+        for column in range(len(header_cells)):
+            token = tokens[column] if column < len(tokens) else ''
+            if not re.fullmatch(r':?-+:?', token or ''):
+                token = '---'
+            fixed.append(token)
+        lines[index + 1] = '| ' + ' | '.join(fixed) + ' |'
+    return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
+
+
 def merge_pdf_wrapped_table_hyphens(article):
     """Display-only repair for PDF-wrapped hyphenated continuation rows in Markdown tables.
 
@@ -5068,6 +5112,7 @@ def render_packet(packet):
     article = normalize_conference_inline_math(article)
     article = heal_pdf_accent_math(article)
     article = repair_merged_markdown_table_rows(article)
+    article = align_markdown_table_separators(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):
         asset_by_url = {}
