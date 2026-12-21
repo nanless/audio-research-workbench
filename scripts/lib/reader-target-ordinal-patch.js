@@ -420,6 +420,13 @@ function replay({paper,identity,directory,requestId,pins,applyOptions={}}) {
     validateSeal(seal.value,{identity,requestId,requestSha256:q.sha256,responseSha256:r.sha256,compilationSha256:c.sha256,raw:r.value.rawResponse,request:q.value,directory:dir});
     return {...result,verifiedOriginalRequestResponse:true,normalParserRequired:true};
 }
+// 正常费用链的传输尝试上限：Reader 传输尝试 2 次，加上 deep-analyzer 的
+// MAX_PRE_TLS_RETRIES=2 次握手前重试（不消耗 transportAttempt），最多 4 段请求。
+const NORMAL_FEE_TRANSPORT_STARTS_MAX = 4;
+function normalFeeTransportChainShapeValid(starts, ends, dispositions) {
+    return starts.length >= 1 && starts.length <= NORMAL_FEE_TRANSPORT_STARTS_MAX
+        && ends.length === starts.length && dispositions.length === 1;
+}
 function validateSealRecords(seal,expected) {
     if(!format.isRecord(seal,expected.request.readerTargetOrdinalRequest)||seal.id!==expected.requestId||seal.identitySha256!==repair.hashDraft(expected.identity)
         ||seal.requestSha256!==expected.requestSha256||seal.responseSha256!==expected.responseSha256||seal.compilationSha256!==expected.compilationSha256
@@ -445,8 +452,7 @@ function validateSealRecords(seal,expected) {
         inputs.push(w.providerInputSha256);
     }
     const starts=events.filter(e=>e.kind==='request_started'),ends=events.filter(e=>e.kind==='request'),dispositions=events.filter(e=>e.kind==='disposition');
-    if(events.length!==starts.length+ends.length+dispositions.length||starts.length<1||starts.length>2
-        ||ends.length!==starts.length||dispositions.length!==1
+    if(events.length!==starts.length+ends.length+dispositions.length||!normalFeeTransportChainShapeValid(starts,ends,dispositions)
         ||usageFiles.size!==events.length
         ||events.some(e=>!isUsageEventFormat(e)||e.runId!==expected.identity.freshAnalysis.runId
             ||e.paperId!==expected.identity.paperId||e.stage!=='apiReaderRepair'||e.unitId!==sha(expected.requestId)
@@ -1291,4 +1297,4 @@ module.exports={isCombinedReaderFinalRejection,clearSupersededCompletionMarker,r
     // completion is indexed; all stage/source/patch/usage replay remains intact.
     authenticateHistoricalCompletion:paper=>Boolean(readVerifiedCompletion(paper,false,false,true)),
     verifiedSupersededCompletionPointer,supersedeOrdinalCompletionBeforeReset,retireSurfaceRepairOrdinalCompletion,adoptOrphanedOrdinalCompletion,hasArchivedOrdinaryCompletion:paper=>readVerifiedCompletion(paper)?.archivedOrdinary===true,compile,seal,replay,attachOrigin,attachSavedOrigin,sealCompletion,validateCompletion,
-    recordSupersededOrdinalChain,SUPERSEDED_ORDINAL_CHAIN_REASON};
+    recordSupersededOrdinalChain,SUPERSEDED_ORDINAL_CHAIN_REASON,normalFeeTransportChainShapeValid};
