@@ -1280,3 +1280,63 @@ test('历史父反馈仅在精确已保存证明且快照绑定过期时放行�
     const illegalPrimary = { ...structuredClone(core), primaryFeedback: '夹带主文改动', rejectedPrimaryClaims: ['旧主文句'] };
     assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, parent, illegalPrimary), /严格核心专用/);
 });
+
+test('旧快照恢复接受无主文父证明的 core-only 完成快照，仍核对证明血缘', async t => {
+    const f = await fixture(t);
+    const saved = require('../scripts/lib/stale-analysis-snapshot-restore');
+    const core = {
+        ...structuredClone(f.feedback),
+        coreFeedback: '只修正核心摘要中的错误断言。',
+        rejectedCoreClaims: ['旧核心摘要断言'],
+        readerFeedback: '', rejectedReaderClaims: [], rejectedPrimaryClaims: [],
+        primaryFeedback: '', tagFeedback: '', scoringFeedback: '',
+        rejectedTagClaims: [], rejectedScoringClaims: [],
+        sourceQuotes: [quote],
+    };
+    const coreProof = review.proofFor(core);
+    const feedbackDir = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true });
+    fs.writeFileSync(path.join(feedbackDir, coreProof.feedbackSha256 + '.json'), JSON.stringify(core), { mode: 0o600 });
+    const stages = {
+        primaryAnalysis: { status: 'complete' },
+        openSourceScan: { status: 'complete' },
+        revision: { status: 'complete' },
+        tableRepair: { status: 'not_needed' },
+        methodRepair: { status: 'not_needed' },
+        structureRepair: { status: 'not_needed' },
+        tagSelection: { status: 'not_needed' },
+        coreSummaryRepair: { status: 'complete', factReview: coreProof },
+        scoringAudit: { status: 'complete' },
+        apiReaderArticle: { status: 'complete' },
+    };
+    const payload = {
+        analysisCheckpoint: original,
+        analysisStageCheckpoints: { primaryAnalysis: original, coreSummaryRepair: original, scoringAudit: original },
+        stages, contracts: {},
+    };
+    const snapshot = {
+        contract: 'stale-analysis-snapshot-v1',
+        invalidatedStage: 'coreSummaryRepair',
+        // 后续新核心反馈使旧成功阶段失效时，替代指纹可以不是旧快照的核心证明。
+        replacementFingerprint: 'f'.repeat(64),
+        payloadSha256: daily.stableHash(payload),
+        payload,
+        capturedAt: '2026-12-21T20:58:03.466+08:00',
+    };
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages = structuredClone(stages);
+    paper.analysisManifest.stages.coreSummaryRepair.status = 'contract_rejected';
+    paper.analysisStaleSnapshots = [structuredClone(snapshot)];
+    paper.analysisCheckpoint = original; paper.analysis = original;
+    paper.analysisFactReviewObligation = coreProof;
+    const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-21T21:40:00.000+08:00' });
+    assert.deepEqual(restored.analysisManifest.stages, stages);
+    assert.equal(restored.analysis, original);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, coreProof.feedbackSha256);
+    const forged = structuredClone(paper);
+    const forgedPayload = structuredClone(payload);
+    forgedPayload.stages.scoringAudit.factReview = coreProof;
+    const forgedSnapshot = { ...snapshot, payload: forgedPayload, payloadSha256: daily.stableHash(forgedPayload) };
+    forged.analysisStaleSnapshots = [forgedSnapshot];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(forged, f.plan, forgedSnapshot.payloadSha256), /血缘不一致/);
+});

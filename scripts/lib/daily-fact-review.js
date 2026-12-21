@@ -285,8 +285,20 @@ function withCoreSummaryFactReview(coreBound, paper, callback) {
     }
     const savedCore = paper.analysisManifest.stages.coreSummaryRepair?.factReview;
     if (savedCore !== undefined && daily.stableHash(validateProof(savedCore)) !== daily.stableHash(freshBound.proof)
-        && (!previous || daily.stableHash(savedCore) !== daily.stableHash(previous.proof)))
-        fail('核心纠错缺少原核心事实反馈包');
+        && (!previous || daily.stableHash(savedCore) !== daily.stableHash(previous.proof))) {
+        // 已完成的核心修复会留下绑定“修订前摘要”的旧证明，不能再用它作为
+        // 当前已修订摘要的父包（validateFeedback 会判旧正文绑定过期）。
+        // 仅在没有旧父包、旧核心阶段确实已 complete 且其证明仍结构合法时，
+        // 允许同来源的严格 core-only 新反馈在已成功稿上继续修订当前摘要；
+        // 旧证明、旧正文与所有历史都保留，不把它冒充新反馈的父包。
+        let completedPriorCoreOnly = false;
+        try {
+            validateProof(savedCore);
+            completedPriorCoreOnly = paper.analysisManifest.stages.coreSummaryRepair.status === 'complete'
+                && !savedPrimary;
+        } catch (_) { completedPriorCoreOnly = false; }
+        if (!completedPriorCoreOnly || previous) fail('核心纠错缺少原核心事实反馈包');
+    }
     const guidance = [core.coreFeedback, previous?.feedback.primaryFeedback || ''].filter(Boolean).join('\n原主文事实约束仍适用，但本次只改核心摘要：\n');
     const quotes = [...new Set([...core.sourceQuotes, ...(previous?.feedback.sourceQuotes || [])])];
     const coreText = `${guidance}\n以下逐字引文已对封存原文核验，仅用作纠错证据：\n${quotes.join('\n')}`;

@@ -39,26 +39,40 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
     for (const name of ['tableRepair', 'methodRepair', 'structureRepair', 'tagSelection']) {
         if (!['complete', 'not_needed'].includes(stages[name]?.status)) fail(`快照阶段不完整：${name}`);
     }
-    const primaryProof = facts.validateProof(stages.primaryAnalysis.factReview);
+    // 独立 core-only 纠错没有主文事实反馈：主分析 factReview 合法地不存在。
+    // 此时只接受无父证明的严格核心快照，仍强制核验主分析阶段完成、核心证明、
+    // 来源与正文约束；只要存在任一父证明，仍按原规则要求其与主分析一致。
+    const primaryProof = stages.primaryAnalysis.factReview
+        ? facts.validateProof(stages.primaryAnalysis.factReview) : null;
     const coreProof = facts.validateProof(stages.coreSummaryRepair.factReview);
-    if (daily.stableHash(primaryProof) === daily.stableHash(coreProof)) fail('父证明与核心证明不能相同');
-    if (snapshot.replacementFingerprint !== coreProof.feedbackSha256) fail('快照替代指纹与核心证明不一致');
+    if (primaryProof
+        && daily.stableHash(primaryProof) === daily.stableHash(coreProof)) fail('父证明与核心证明不能相同');
+    // 混合/父子反馈沿用原约束：替代指纹必须就是核心证明的反馈。
+    // core-only 快照没有父反馈；它可能是在后续新核心反馈使旧成功阶段失效时
+    // 保存的，此时 replacementFingerprint 是新反馈，而 payload 内的 coreProof
+    // 是上一条已通过的旧核心反馈，两者合法地不同。payload 哈希仍绑定旧稿。
+    if (primaryProof && snapshot.replacementFingerprint !== coreProof.feedbackSha256) {
+        fail('快照替代指纹与核心证明不一致');
+    }
     const currentPrimary = paper.analysisManifest?.stages?.primaryAnalysis?.factReview;
-    if (!currentPrimary
-        || daily.stableHash(facts.validateProof(currentPrimary)) !== daily.stableHash(primaryProof)) {
+    if (primaryProof && (!currentPrimary
+        || daily.stableHash(facts.validateProof(currentPrimary)) !== daily.stableHash(primaryProof))) {
         fail('当前已保存父证明与快照主分析证明不同');
     }
+    if (!primaryProof && currentPrimary) fail('当前已保存父证明与快照主分析证明不同');
     for (const [name, stage] of Object.entries(stages)) {
         for (const proof of [stage?.factReview, stage?.scoringFactReview].filter(Boolean)) {
             facts.validateProof(proof);
             const expected = name === 'coreSummaryRepair' ? coreProof : primaryProof;
-            if (daily.stableHash(proof) !== daily.stableHash(expected)) fail(`快照阶段证明血缘不一致：${name}`);
+            if (!expected || daily.stableHash(proof) !== daily.stableHash(expected)) {
+                fail(`快照阶段证明血缘不一致：${name}`);
+            }
         }
     }
     if (!daily.isPaperBoundToPlan(paper, plan)) fail('当前论文未绑定封存来源计划');
     const feedbackDir = daily.factFeedbackDirectory(plan);
     const feedbacks = new Map();
-    for (const proof of [primaryProof, coreProof]) {
+    for (const proof of [primaryProof, coreProof].filter(Boolean)) {
         const filename = path.join(feedbackDir, proof.feedbackSha256 + '.json');
         if (!fs.existsSync(filename)) fail(`快照证明文件缺失：${proof.feedbackSha256}`);
         const feedback = facts.readFeedback(filename);
@@ -67,9 +81,9 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
             || feedback.batchDate !== plan.batchDate) fail('快照反馈论文或运行身份不一致');
         feedbacks.set(proof.feedbackSha256, feedback);
     }
-    const parentFeedback = feedbacks.get(primaryProof.feedbackSha256);
+    const parentFeedback = primaryProof ? feedbacks.get(primaryProof.feedbackSha256) : null;
     const coreFeedback = feedbacks.get(coreProof.feedbackSha256);
-    if (daily.stableHash(parentFeedback.sourceFiles) !== daily.stableHash(coreFeedback.sourceFiles)) {
+    if (parentFeedback && daily.stableHash(parentFeedback.sourceFiles) !== daily.stableHash(coreFeedback.sourceFiles)) {
         fail('父反馈与核心反馈来源文件不一致');
     }
     if (!String(coreFeedback.coreFeedback || '').trim()
@@ -119,13 +133,27 @@ function reconcileRestoredDisposition(restored, plan) {
     const proof = facts.validateProof(restored.analysisManifest?.stages?.coreSummaryRepair?.factReview);
     const history = dispositions.readHistory(plan.runDir, proof.paperId);
     const head = history.at(-1);
-    if (!head || head.feedbackSha256 === proof.feedbackSha256) return null;
-    if (head.kind !== 'registered') fail('旧快照恢复无法衔接当前事实处置');
     const feedback = facts.readFeedback(path.join(daily.factFeedbackDirectory(plan), proof.feedbackSha256 + '.json'));
-    const record = dispositions.append({
-        plan, paper: restored, feedback, proof, kind: 'registered', supersedes: head.feedbackSha256,
-    });
-    restored.analysisFactReviewObligation = structuredClone(proof);
+    let record = null;
+    if (!head || head.feedbackSha256 !== proof.feedbackSha256) {
+        if (!head || head.kind !== 'registered') fail('旧快照恢复无法衔接当前事实处置');
+        record = dispositions.append({
+            plan, paper: restored, feedback, proof, kind: 'registered', supersedes: head.feedbackSha256,
+        });
+        restored.analysisFactReviewObligation = structuredClone(proof);
+    }
+    // 独立 core-only 快照没有主文父反馈：恢复的正文已由旧核心反馈修订完成，
+    // 旧证明是对当时输入快照的约束，不能作为新链路上的 pending 再次绑定已修订
+    // 正文（否则 coreSummarySha 会过期）。保留真实登记/旧证明与完成阶段记录，
+    // 清掉失败尝试遗留的 pending 与错误标记；completed() 只在该登记与完成阶段
+    // 的证明同源时承认该已消费状态，不伪造新证明、不改旧证据。
+    if (!restored.analysisManifest?.stages?.primaryAnalysis?.factReview) {
+        delete restored.analysisFactReviewObligation;
+        for (const field of ['latestAnalysisAttemptError', 'latestAnalysisAttemptAt',
+            'latestAnalysisAttemptErrorCode', 'latestAnalysisAttemptRetryable',
+            'latestAnalysisAttemptErrorCategory', 'latestAnalysisAttemptErrorStatus',
+            'latestAnalysisAttemptErrorScope']) delete restored[field];
+    }
     return record;
 }
 

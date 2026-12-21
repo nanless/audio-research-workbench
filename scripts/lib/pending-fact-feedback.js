@@ -34,7 +34,15 @@ function read(paper, plan) {
 }
 function completed(paper, plan) {
     if (!Object.hasOwn(paper || {}, FIELD)) {
-        try { return dispositionHead(paper, plan)?.kind !== 'registered'; }
+        try {
+            const head = dispositionHead(paper, plan);
+            if (head?.kind !== 'registered') return true;
+            // 受控旧快照恢复可能把已实际完成的核心反馈重新写回头部登记；
+            // 只有同反馈、同指纹的 coreSummaryRepair 已完成阶段才能证明它已消费。
+            const core = paper?.analysisManifest?.stages?.coreSummaryRepair;
+            return Boolean(core?.status === 'complete'
+                && core?.factReview?.feedbackSha256 === head.feedbackSha256);
+        }
         catch (_) { return false; }
     }
     try {
@@ -130,6 +138,12 @@ function register(paper, plan, feedback) {
         // 未完成义务仍只能按上面的截断表格补全路径替换。
         const previous = read(paper, plan);
         supersedes = previous?.proof.feedbackSha256 || null;
+    }
+    if (!Object.hasOwn(paper, FIELD) && completed(paper, plan)) {
+        // 旧快照恢复后，成功阶段证明对应的登记可能仍在处置链尾部；该登记已被
+        // 同反馈的 complete 阶段证明实际消费，新严格反馈可正常接替它登记。
+        const head = dispositionHead(paper, plan);
+        if (head?.kind === 'registered') supersedes = head.feedbackSha256;
     }
     // Stores the actual packet through its existing verified mechanism first.
     try {
