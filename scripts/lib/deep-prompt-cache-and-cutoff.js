@@ -5,6 +5,7 @@
 // and scoring-consensus trigger policy extracted from scripts/deep-analyzer.js.
 
 const crypto = require('node:crypto');
+const { reasoningEffortsFor, normalizeReasoningEffort } = require('../utils.js');
 
 const EXTRACTION_REPAIR_STAGES = new Set([
     'openSourceScan', 'tagSelection', 'tagSelectionRetry', 'tableRepair', 'structureRepair',
@@ -53,7 +54,7 @@ const CROSS_PAPER_FIRST_CALL_STAGES = Object.freeze(new Set([
     'apiReaderArticle'
 ]));
 
-const REASONING_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+const REASONING_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const CUTOFF_EFFORT_DOWNGRADE = Object.freeze({
     xhigh: 'high',
     high: 'medium',
@@ -77,6 +78,29 @@ function capReasoningEffort(baseEffort, capEffort) {
     const capIdx = REASONING_EFFORT_ORDER.indexOf(cap);
     if (baseIdx < 0 || capIdx < 0) return base;
     return capIdx < baseIdx ? cap : base;
+}
+
+// 300s 截断后的降档目标必须仍是该模型支持的合法档位，且严格低于当前档。
+// CUTOFF_EFFORT_DOWNGRADE 表面向 muse-spark 的 xhigh/high/medium 阶梯；
+// deepseek-v4.1-flash 只接受 low/high/max，primaryAnalysis 与 apiReaderArticle
+// 的上限是 max（查旧表为空→每次重试仍以 max 发送并再次撞 300s），
+// high 查表得到的 medium 也会被白名单丢弃而停在 high。这里优先使用显式
+// 映射，映射缺失（max）或映射档不合法（high→medium）时退到最近一个合法低档。
+function nextCutoffReasoningEffort(currentEffort, model) {
+    const allowed = reasoningEffortsFor(model);
+    const raw = String(currentEffort || '').trim().toLowerCase();
+    if (!raw) return '';
+    const current = allowed.includes(raw) ? raw : normalizeReasoningEffort(raw, model);
+    if (!current) return '';
+    const mapped = CUTOFF_EFFORT_DOWNGRADE[current];
+    if (mapped) {
+        const normalized = normalizeReasoningEffort(mapped, model);
+        if (normalized && allowed.indexOf(normalized) < allowed.indexOf(current)) return normalized;
+    } else if (current !== 'max') {
+        return '';
+    }
+    const index = allowed.indexOf(current);
+    return index > 0 ? allowed[index - 1] : '';
 }
 
 function resolveRawPaperAffinityId(config) {
@@ -201,6 +225,7 @@ module.exports = {
     CUTOFF_EFFORT_DOWNGRADE,
     CUTOFF_DOWNGRADE_STAGES,
     capReasoningEffort,
+    nextCutoffReasoningEffort,
     resolveRawPaperAffinityId,
     resolvePromptCachePaperId,
     buildStagePromptCacheKey,

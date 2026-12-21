@@ -421,6 +421,12 @@ STAGE_REASONING_EFFORT_TIERS = {
     'revision': 'high',
 }
 
+CUTOFF_EFFORT_DOWNGRADE = {
+    'xhigh': 'high',
+    'high': 'medium',
+    'medium': 'low',
+}
+
 
 def resolve_stage_reasoning_effort(value, model=None, *, stage=None):
     base = _H.normalize_reasoning_effort(value, model)
@@ -444,6 +450,26 @@ def resolve_stage_reasoning_effort(value, model=None, *, stage=None):
     if base not in allowed or mapped_tier not in allowed:
         return base
     return allowed[min(allowed.index(base), allowed.index(mapped_tier))]
+
+
+def next_cutoff_reasoning_effort(current_effort, model=None):
+    """300s 截断后下一次重试的合法低一档推理强度。"""
+    allowed = REASONING_EFFORTS if model is None else _H.reasoning_efforts_for(model)
+    raw = str(current_effort or '').strip().lower()
+    if not raw:
+        return ''
+    current = raw if raw in allowed else normalize_reasoning_effort(raw, model)
+    if not current:
+        return ''
+    mapped = CUTOFF_EFFORT_DOWNGRADE.get(current)
+    if mapped:
+        normalized = normalize_reasoning_effort(mapped, model)
+        if normalized and allowed.index(normalized) < allowed.index(current):
+            return normalized
+    elif current != 'max':
+        return ''
+    index = allowed.index(current)
+    return allowed[index - 1] if index > 0 else ''
 
 
 class _ResponseClock:
@@ -1221,7 +1247,6 @@ def call_publish_llm_api(
     request_prompt = prompt
     structured_recovery_used = False
     reasoning_effort_override = None
-    cutoff_downgrade_ladder = {'xhigh': 'high', 'high': 'medium', 'medium': 'low'}
     usage_context = {'logicalRequestId': str(uuid.uuid4()), **(usage_context or {})}
     for attempt in range(max_retries):
         started_at = _H.time.monotonic()
@@ -1472,7 +1497,7 @@ def call_publish_llm_api(
                         )
                     )
                 )
-                next_effort = cutoff_downgrade_ladder.get(str(current_payload_effort or '').lower())
+                next_effort = next_cutoff_reasoning_effort(current_payload_effort, model)
                 if is_long_cutoff and next_effort:
                     reasoning_effort_override = next_effort
                     print(

@@ -10126,6 +10126,7 @@ const {
     CUTOFF_EFFORT_DOWNGRADE,
     CUTOFF_DOWNGRADE_STAGES,
     capReasoningEffort,
+    nextCutoffReasoningEffort,
     resolveRawPaperAffinityId,
     resolvePromptCachePaperId,
     buildStagePromptCacheKey,
@@ -10259,7 +10260,7 @@ async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RET
                     stageName
                 );
                 const currentResolvedEffort = capReasoningEffort(stageBaseEffort, reasoningEffortOverride);
-                const nextDowngradedEffort = CUTOFF_EFFORT_DOWNGRADE[currentResolvedEffort] || '';
+                const nextDowngradedEffort = nextCutoffReasoningEffort(currentResolvedEffort, cfg.model);
                 if (apiType === 'openai_responses'
                     && CUTOFF_DOWNGRADE_STAGES.has(stageName)
                     && (isStream300sCutoff || (isLongGatewayDrop && attemptElapsedMs >= 240_000))
@@ -15006,6 +15007,7 @@ module.exports = {
     CUTOFF_EFFORT_DOWNGRADE,
     CUTOFF_DOWNGRADE_STAGES,
     capReasoningEffort,
+    nextCutoffReasoningEffort,
     findTrailingReferencesRange,
     isParallelReaderBranchEnabled,
     isPrimaryStreamCutoffRetry,

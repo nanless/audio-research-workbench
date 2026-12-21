@@ -4400,6 +4400,7 @@ reasoning_efforts_for = _publish_llm_client.reasoning_efforts_for
 normalize_reasoning_effort = _bind_llm_client('normalize_reasoning_effort')
 STAGE_REASONING_EFFORT_TIERS = _publish_llm_client.STAGE_REASONING_EFFORT_TIERS
 resolve_stage_reasoning_effort = _bind_llm_client('resolve_stage_reasoning_effort')
+next_cutoff_reasoning_effort = _bind_llm_client('next_cutoff_reasoning_effort')
 PublishSseTerminalEventMissingError = _publish_llm_client.PublishSseTerminalEventMissingError
 parse_publish_sse_response = _bind_llm_client('parse_publish_sse_response')
 _publish_opencode_session_id = _bind_llm_client('_publish_opencode_session_id')

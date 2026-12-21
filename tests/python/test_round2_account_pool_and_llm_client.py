@@ -345,6 +345,52 @@ class Round2AccountPoolAndLlmClientTests(unittest.TestCase):
         self.assertIn('"passed":true', result)
         self.assertEqual(captured_efforts, ['medium', 'low'], 'publish.figure must downgrade medium -> low after STREAM_300S_CUTOFF')
 
+    def test_next_cutoff_reasoning_effort_uses_model_legal_lower_tier(self):
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('max', 'deepseek-v4.1-flash'), 'high')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('high', 'deepseek-v4.1-flash'), 'low')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('low', 'deepseek-v4.1-flash'), '')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('medium', 'deepseek-v4.1-flash'), '')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('xhigh', 'muse-spark-1.3-contributor'), 'high')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('high', 'muse-spark-1.3-contributor'), 'medium')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('medium', 'muse-spark-1.3-contributor'), 'low')
+        self.assertEqual(publish_llm_client.next_cutoff_reasoning_effort('low', 'muse-spark-1.3-contributor'), '')
+
+    def test_python_call_publish_llm_api_deepseek_max_downgrades_to_high_then_low_on_cutoff(self):
+        captured_efforts = []
+
+        def fake_open(*, payload, **kwargs):
+            captured_efforts.append((payload.get('reasoning') or {}).get('effort'))
+            if len(captured_efforts) <= 2:
+                err = TimeoutError('gateway 300s cutoff')
+                err.code = 'STREAM_300S_CUTOFF'
+                raise err
+            return 200, {
+                'status': 'completed',
+                'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': '{"passed":true,"issues":[]}'}]}],
+            }
+
+        with mock.patch.dict(os.environ, {
+            'PAPER_ANALYZER_API_KEY': 'sk-test-single',
+            'PAPER_ANALYZER_ENDPOINT': 'https://opencode.ai/zen/go/v1',
+            'PAPER_ANALYZER_MODEL': 'deepseek-v4.1-flash',
+            'PAPER_ANALYZER_FALLBACK_API_KEYS': '',
+            'PD_OPENAI_RESPONSES_REASONING_EFFORT': 'max',
+            'PD_TIERED_REASONING_EFFORT': '1',
+            'PD_LLM_ACCOUNT_POOL_LIVE_SYNC': '0',
+            'HTTPS_PROXY': 'http://127.0.0.1:7897',
+        }, clear=False), \
+             mock.patch.object(publish_llm_client, '_open_publish_json_with_account_pool', side_effect=fake_open), \
+             mock.patch.object(publish_common, '_open_publish_json_with_account_pool', side_effect=fake_open), \
+             mock.patch.object(publish_common.time, 'sleep', return_value=None):
+            result = publish_common.call_publish_llm_api(
+                'max-effort stage without a tier override',
+                max_retries=3,
+                usage_context={'stage': 'publish.testMaxStage'},
+            )
+        self.assertIn('"passed":true', result)
+        self.assertEqual(captured_efforts, ['max', 'high', 'low'],
+                         'deepseek max effort must downgrade max -> high -> low after STREAM_300S_CUTOFF')
+
 
 if __name__ == '__main__':
     unittest.main()
