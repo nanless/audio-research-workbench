@@ -130,3 +130,20 @@ test('完成证明仍与当前稿一致或密封文件不可信时不归档', t 
         assert.ok(stage.ordinalCompletionProof, '不可信证明不得被清理或放行');
     }
 });
+
+test('进程在封签后保存前中断：未完成阶段且无正文时把孤儿完成文件登记为被接替历史', t => {
+    const { paper, files } = fixture(t);
+    delete paper.readerRevisionHistory;
+    paper.apiReaderArticle = undefined;
+    delete paper.apiReaderArticle;
+    paper.analysisManifest.stages.apiReaderArticle = { status: 'invalid_output', error: 'interrupted' };
+    // 尚未登记被接替历史前，planning 校验仍会拒绝孤儿完成文件。
+    assert.throws(() => ordinal.hasActiveCompletion(paper), /completion index\/marker removed/);
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(paper), true);
+    assert.equal(paper.readerRevisionHistory.reason, 'stage-invalidated');
+    assert.equal(paper.readerRevisionHistory.completionProof.path, files[2]);
+    assert.equal(paper.readerRevisionHistory.completionProof.sha256,
+        sha(fs.readFileSync(files[2])));
+    // 登记为历史后可继续作为普通全文基线，不再被 planning 校验拒绝。
+    assert.equal(ordinal.hasActiveCompletion(paper), false);
+});
