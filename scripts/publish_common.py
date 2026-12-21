@@ -6643,6 +6643,8 @@ _KATEX_UNICODE_MATH_COMMANDS = (
     ('♯', r'\sharp'),
     ('♭', r'\flat'),
     ('♮', r'\natural'),
+    ('†', r'\dagger'),
+    ('‡', r'\ddagger'),
 )
 _KATEX_UNICODE_MATH_CHARS = ''.join(ch for ch, _cmd in _KATEX_UNICODE_MATH_COMMANDS)
 _KATEX_FULLWIDTH_MATH_CHARS = '［］（），＜＞＝＋－：；'
