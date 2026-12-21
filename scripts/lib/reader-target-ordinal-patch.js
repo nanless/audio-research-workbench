@@ -1254,12 +1254,12 @@ function retireSurfaceRepairOrdinalCompletion(paper, manifest, { articleSha256, 
 
 function adoptOrphanedOrdinalCompletion(paper) {
     const manifest = paper?.analysisManifest, stage = manifest?.stages?.apiReaderArticle;
-    if (!stage || stage.status === 'complete' || paper.apiReaderArticle) return false;
+    if (!manifest || paper.apiReaderArticle || stage?.status === 'complete') return false;
     if (paper.readerRevisionHistory?.completionProof) return false;
     const marked = manifest?.contracts?.readerTargetOrdinalPatch !== undefined
-        || stage.ordinalPatchContract !== undefined || stage.ordinalPatchSchemaFingerprint !== undefined
-        || stage.ordinalPatchCompilations !== undefined || stage.ordinalCompletionProof !== undefined
-        || stage.ordinalPatchHistory !== undefined;
+        || stage?.ordinalPatchContract !== undefined || stage?.ordinalPatchSchemaFingerprint !== undefined
+        || stage?.ordinalPatchCompilations !== undefined || stage?.ordinalCompletionProof !== undefined
+        || stage?.ordinalPatchHistory !== undefined;
     if (marked) return false;
     const prov = paper?.freshRewriteProvenance;
     if (!isFreshSourceProvenance(prov)) return false;

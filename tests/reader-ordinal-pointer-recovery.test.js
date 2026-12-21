@@ -147,3 +147,20 @@ test('进程在封签后保存前中断：未完成阶段且无正文时把孤�
     // 登记为历史后可继续作为普通全文基线，不再被 planning 校验拒绝。
     assert.equal(ordinal.hasActiveCompletion(paper), false);
 });
+
+test('阶段记录整体缺失（仅完成文件在盘上）时也可核验收养为被接替历史', t => {
+    const { paper, files } = fixture(t);
+    delete paper.readerRevisionHistory;
+    delete paper.apiReaderArticle;
+    delete paper.analysisManifest.stages.apiReaderArticle;
+    assert.throws(() => ordinal.hasActiveCompletion(paper), /completion index\/marker removed/);
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(paper), true);
+    assert.equal(paper.readerRevisionHistory.completionProof.path, files[2]);
+    assert.equal(paper.readerRevisionHistory.previousArticleSha256, 'a'.repeat(64));
+    assert.equal(ordinal.hasActiveCompletion(paper), false);
+    const withArticle = fixture(t);
+    delete withArticle.paper.readerRevisionHistory;
+    delete withArticle.paper.analysisManifest.stages.apiReaderArticle;
+    withArticle.paper.apiReaderArticle = 'existing';
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(withArticle.paper), false);
+});

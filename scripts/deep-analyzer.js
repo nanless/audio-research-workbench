@@ -5268,9 +5268,9 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         // 上一进程若在封签完成文件后、论文记录落盘前被杀，本记录只剩未完成阶段而无
         // 正文/完成标记；先按原证明文件核验并登记为被接替历史，再走正常重新生成，
         // 否则 planning 读取完成目录会误判「completion index/marker removed」。
+        const readerStageForAdoption = paper.analysisManifest?.stages?.apiReaderArticle;
         if (!repairContext
-            && paper.analysisManifest?.stages?.apiReaderArticle
-            && paper.analysisManifest.stages.apiReaderArticle.status !== 'complete'
+            && (!readerStageForAdoption || readerStageForAdoption.status !== 'complete')
             && !String(paper.apiReaderArticle || '').trim()
             && ordinaryOrdinal.adoptOrphanedOrdinalCompletion(paper)) {
             console.log('    [deep] ℹ️  已核验并登记上次中断留下的 Reader 完成文件为被接替历史，按正常全文重新生成');
