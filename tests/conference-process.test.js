@@ -1816,6 +1816,43 @@ test('来源升级计划忽略执行路由变化，来源、论文集合或历�
     fs.writeFileSync(receiptFile, receiptBytes, { mode: 0o600 });
 });
 
+test('来源升级提升后的任务在全局执行路由更新后仍可解析原实现，来源字段变化仍被拒绝', async t => {
+    const upgrade = require('../scripts/lib/conference-source-upgrade.js');
+    const recovery = require('../scripts/lib/conference-process-recovery.js');
+    const h = require('./helpers/conference-upgrade-publication-fixture.cjs').bindUpgradePublicationFixture(sourceUpgradeFixture(t, 2));
+    const f = h;
+    const original = await processApi.runConferenceProcess({ apply: true, concurrency: 1 }, f.deps);
+    assert.equal(original.status, 'complete');
+    // 全局模型切换使新进程 authority 的 deepExecutionConfig 与旧任务不同。
+    const newConfig = executionIdentity({ env: { PAPER_ANALYZER_MODEL: 'muse-ember-1.1' } });
+    assert.notEqual(newConfig.identitySha256, f.authority.deepExecutionConfig.identitySha256);
+    f.context.authority = { ...f.context.authority, deepExecutionConfig: newConfig };
+    f.runtimeAuthority.deepExecutionConfig = newConfig;
+    const options = { fromProcessId: original.processId, concurrency: 1 };
+    const plan = upgrade.planSourceUpgrade(options, f.deps);
+    f.control.creatingNewGeneration = true;
+    await upgrade.applySourceUpgrade({ ...options, authorizeNewAnalysis: true, planSha256: plan.planSha256,
+        paperIds: f.members.map(item => item.paperId) }, f.deps);
+    const promoted = await upgrade.promoteSourceUpgrade({ ...options, planSha256: plan.planSha256 }, f.deps);
+    const directory = path.join(f.files.conferenceProcessDir, promoted.processId);
+    const state = JSON.parse(fs.readFileSync(path.join(directory, 'state.json'), 'utf8'));
+    assert.equal(state.sourceUpgradePromotion.originalProcessId, original.processId);
+    // 正例：仅执行路由不同不阻断提升后任务的迁移/重放解析。
+    assert.equal(recovery.sourceImplementation(state, directory, processApi), plan.sourceImplementationSha256);
+    // 反例：篡改计划中的来源身份字段（未更新原 SHA）仍必须拒绝。
+    const planPath = path.join(directory, 'source-upgrade-plan.json');
+    const savedPlan = fs.readFileSync(planPath);
+    try {
+        const tampered = JSON.parse(savedPlan.toString('utf8'));
+        tampered.authority = { ...tampered.authority, catalogSha256: H('changed-catalog') };
+        fs.writeFileSync(planPath, JSON.stringify(tampered), { mode: 0o600 });
+        assert.throws(() => recovery.sourceImplementation(state, directory, processApi),
+            /来源升级计划的原内容摘要不一致|来源升级计划与任务记录的字段或 SHA 未通过完整性检查/);
+    } finally {
+        fs.writeFileSync(planPath, savedPlan, { mode: 0o600 });
+    }
+});
+
 test('来源升级完成保存瞬态失败也停止派发，不能转成单篇重试或覆盖原批次', async t => {
     for (const code of ['EMFILE', 'EDQUOT', null]) {
         await t.test(code || '普通保存 Error', async t => {
