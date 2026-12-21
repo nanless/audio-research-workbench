@@ -1205,6 +1205,53 @@ function supersedeOrdinalCompletionBeforeReset(paper) {
     // 封存来源/论文一致后，才把它记成被接替历史；不授予完成、不替代生成校验。
     return adoptOrphanedOrdinalCompletion(paper);
 }
+
+// 确定性表面修复改写已封存的 Reader 正文后，旧序号完成证明只对旧稿成立。
+// 仅当指针文件仍是本论文、本日更来源、SHA 相符且为目录内最新一笔
+// normal-final-completion 时，按密封文件自身记录的旧稿 SHA 与补丁记录把它
+// 归档到 readerRevisionHistory，并从当前阶段移除已失效的完成标记。
+// 这里不授予新的完成证明；任何不一致都返回 false，由原有冷核校验继续阻断。
+function retireSurfaceRepairOrdinalCompletion(paper, manifest, { articleSha256, planSha256 } = {}) {
+    const stage = manifest?.stages?.apiReaderArticle;
+    const proof = stage?.ordinalCompletionProof;
+    if (!stage || !proof?.path || !SHA.test(String(proof.sha256 || ''))
+        || typeof articleSha256 !== 'string' || typeof planSha256 !== 'string') return false;
+    const prov = paper?.freshRewriteProvenance;
+    if (!isFreshSourceProvenance(prov)) return false;
+    let saved;
+    try {
+        const checked = read(proof.path, proof.sha256);
+        saved = checked?.value;
+        if (!format.isCompilation(saved) || saved.kind !== 'normal-final-completion'
+            || saved.paperId !== canonical(paper)
+            || !isDeepStrictEqual(saved.freshRewriteProvenance, prov)
+            || typeof saved.articleSha256 !== 'string' || typeof saved.planSha256 !== 'string'
+            || !Array.isArray(saved.records)) return false;
+        const attempts = path.join(require('../config').FILES.dailyFreshSourceRunsDir, prov.runId, 'reader-attempts');
+        const dir = completionDirectory(attempts), files = completionFiles(dir, paper);
+        const selected = files.find(name => matchesRelocatedRepoPath(proof.path, path.join(dir, name)));
+        if (!selected || files.at(-1) !== selected) return false;
+        savedSourceScope(paper, saved.identity, attempts);
+    } catch (_) {
+        return false;
+    }
+    // 完成证明本身仍与修复后的当前稿一致：没有失效，不需要归档。
+    if (saved.articleSha256 === articleSha256 && saved.planSha256 === planSha256) return false;
+    paper.readerRevisionHistory = {
+        contract: 'daily-reader-revision-history-v1',
+        reason: 'stage-invalidated',
+        completionProof: { path: proof.path, sha256: proof.sha256 },
+        previousArticleSha256: saved.articleSha256,
+        previousPlanSha256: saved.planSha256,
+        previousOrdinalPatchCompilations: structuredClone(saved.records),
+        recordedAt: new Date().toISOString()
+    };
+    for (const key of ['ordinalCompletionProof', 'ordinalPatchContract',
+        'ordinalPatchSchemaFingerprint', 'ordinalPatchCompilations']) delete stage[key];
+    if (manifest.contracts) delete manifest.contracts.readerTargetOrdinalPatch;
+    return true;
+}
+
 function adoptOrphanedOrdinalCompletion(paper) {
     const manifest = paper?.analysisManifest, stage = manifest?.stages?.apiReaderArticle;
     if (!stage || stage.status === 'complete' || paper.apiReaderArticle) return false;
@@ -1243,5 +1290,5 @@ module.exports={isCombinedReaderFinalRejection,clearSupersededCompletionMarker,r
     // request. It keeps an immutable paid parent readable after a later normal
     // completion is indexed; all stage/source/patch/usage replay remains intact.
     authenticateHistoricalCompletion:paper=>Boolean(readVerifiedCompletion(paper,false,false,true)),
-    verifiedSupersededCompletionPointer,supersedeOrdinalCompletionBeforeReset,adoptOrphanedOrdinalCompletion,hasArchivedOrdinaryCompletion:paper=>readVerifiedCompletion(paper)?.archivedOrdinary===true,compile,seal,replay,attachOrigin,attachSavedOrigin,sealCompletion,validateCompletion,
+    verifiedSupersededCompletionPointer,supersedeOrdinalCompletionBeforeReset,retireSurfaceRepairOrdinalCompletion,adoptOrphanedOrdinalCompletion,hasArchivedOrdinaryCompletion:paper=>readVerifiedCompletion(paper)?.archivedOrdinary===true,compile,seal,replay,attachOrigin,attachSavedOrigin,sealCompletion,validateCompletion,
     recordSupersededOrdinalChain,SUPERSEDED_ORDINAL_CHAIN_REASON};

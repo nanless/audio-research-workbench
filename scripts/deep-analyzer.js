@@ -3248,6 +3248,21 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
     const newFiguresSha = Array.isArray(repairedFigures)
         ? stableFingerprint(repairedFigures)
         : null;
+    // 确定性修复可能改写正文标题/货币写法或图序；已封存的序号完成证明与
+    // 长度证据只对旧字节成立，必须在更新当前阶段前按密封文件哈希归档旧证明
+    // 并重算 lengthEvidence，否则后续冷核会把修复后的合法稿判为不一致。
+    const ordinalProofRetired = require('./lib/reader-target-ordinal-patch')
+        .retireSurfaceRepairOrdinalCompletion(paper, analysisManifest, {
+            articleSha256: articleSha, planSha256: newSha
+        });
+    const measuredLength = stage.lengthEvidence
+        ? require('./lib/reader-contract').validateNewReaderLength(article, repairedPlan.sections.length)
+        : null;
+    const lengthEvidenceStale = Boolean(measuredLength && (
+        measuredLength.total !== stage.lengthEvidence.total
+        || measuredLength.prose !== stage.lengthEvidence.prose
+        || measuredLength.sections !== stage.lengthEvidence.sections
+    ));
     if (oldSha === newSha && paper.apiReaderPlanSha256 === newSha
         && stage.planSha256 === newSha
         && originalArticle === article
@@ -3256,7 +3271,8 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
         && oldFiguresSha === newFiguresSha
         && (!Array.isArray(repairedFigures)
             || (stage.figureCount === repairedFigures.length
-                && stage.figuresSha256 === newFiguresSha))) {
+                && stage.figuresSha256 === newFiguresSha))
+        && !lengthEvidenceStale && !ordinalProofRetired) {
         return rollbackLegacyImageSupplementForModernReader(paper, analysisManifest);
     }
     const qualityView = restoreApiReaderInjectionMarkers(article, repairedPlan, repairedFigures || []);
@@ -3299,6 +3315,13 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
     };
     if (repairedPlan.sourceBindingsSha256) {
         stage.sourceBindingsSha256 = repairedPlan.sourceBindingsSha256;
+    }
+    if (measuredLength && stage.lengthEvidence) {
+        stage.lengthEvidence = {
+            ...stage.lengthEvidence,
+            ...measuredLength,
+            sourceChars: stage.lengthEvidence.sourceChars
+        };
     }
     if (Array.isArray(repairedFigures)) {
         paper.apiReaderFigures = repairedFigures;
