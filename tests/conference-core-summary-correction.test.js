@@ -1,7 +1,13 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
 const core = require('../scripts/lib/conference-core-summary-correction');
+const apply = require('../scripts/lib/conference-core-summary-correction-apply');
+const operator = require('../scripts/lib/conference-reader-operator-correction');
 
 const source = 'Abstract. The best configuration achieved sensitivity of 0.72 and specificity of 0.81. The ratio is 4.02 for all 58 ears.';
 const quoteA = 'sensitivity of 0.72 and specificity of 0.81';
@@ -61,4 +67,65 @@ test('清单合同：合法清单接受；重复论文、错版本、非 UUID、
     assert.throws(() => core.validateManifest({ ...ok, records: [{ ...ok.records[0], childExecutionId: ok.records[0].parentExecutionId }] }, '9'.repeat(64)), /父\/子/);
     assert.throws(() => core.validateManifest({ ...ok, extra: true }, '9'.repeat(64)), /字段不合法/);
     assert.throws(() => core.validateManifest({ ...ok, records: [] }, '9'.repeat(64)), /1–15/);
+});
+
+test('受控核心阶段不被当作人工 Reader 子稿；真实 operator Reader/其它 operator 阶段仍要求真实凭证', () => {
+    const base = { id: 'conference:eusipco:2026:conference-paper-id:0000001', source: 'conference' };
+    const local = { status: 'complete', executionKind: 'operator', model: 'operator-local',
+        protocol: 'local_operator', newApiRequests: 0,
+        conferenceCoreSummaryCorrection: { contract: 'conference-core-summary-correction-v1' } };
+    assert.equal(operator.withSavedPaper({ ...base, analysisManifest: { stages: { coreSummaryRepair: local } } },
+        () => 'ordinary-callback'), 'ordinary-callback');
+    // Same operator-local core stage without our sealed-source marker is NOT exempt.
+    const unmarked = { ...local };
+    delete unmarked.conferenceCoreSummaryCorrection;
+    assert.throws(() => operator.withSavedPaper({ ...base, analysisManifest: { stages: { coreSummaryRepair: unmarked } } },
+        () => true), /人工标记缺少真实会议凭证/);
+    // An actual operator Reader child stage still demands the registered receipt.
+    assert.throws(() => operator.withSavedPaper({ ...base,
+        analysisManifest: { stages: { apiReaderArticle: { status: 'complete', executionKind: 'operator',
+            model: 'operator-local', protocol: 'local_operator' } } } }, () => true), /人工标记缺少真实会议凭证/);
+    // An operator-marked non-core stage alongside our core marker still demands it.
+    assert.throws(() => operator.withSavedPaper({ ...base,
+        analysisManifest: { stages: { coreSummaryRepair: local, scoringAudit: { executionKind: 'operator' } } } },
+        () => true), /人工标记缺少真实会议凭证/);
+});
+
+test('受控核心子执行逐图复制 reader-assets 精确字节并只重绑 cachePath；篡改路径/SHA/已有不同字节均拒绝', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'core-figure-carry-'));
+    const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+    try {
+        const parentDir = path.join(tmp, 'parent');
+        const parentAssets = path.join(parentDir, 'reader-assets');
+        fs.mkdirSync(parentAssets, { recursive: true, mode: 0o700 });
+        const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8]);
+        const filename = 'figure-1-' + 'a'.repeat(16) + '.png';
+        fs.writeFileSync(path.join(parentAssets, filename), bytes, { mode: 0o600 });
+        const makeFigure = () => ({ assetFilename: filename, cachePath: path.join(parentAssets, filename),
+            assetSha256: sha256(bytes), assetBytes: bytes.length, url: 'https://example.invalid/fig.png' });
+        const childDir = path.join(tmp, 'child');
+        const figure = makeFigure();
+        apply.carryReaderFigureAssets({ parentDirectory: parentDir, childDirectory: childDir,
+            figures: [figure], sha256 });
+        const copied = path.join(childDir, 'reader-assets', filename);
+        assert.equal(figure.cachePath, copied);
+        assert.equal(figure.assetSha256, sha256(bytes));
+        assert.deepEqual(fs.readFileSync(copied), bytes);
+        assert.deepEqual(fs.readFileSync(path.join(parentAssets, filename)), bytes);
+        // Negative: any byte/SHA/size mismatch rejects before copying.
+        fs.rmSync(childDir, { recursive: true, force: true });
+        for (const mutate of [f => { f.assetSha256 = '0'.repeat(64); }, f => { f.assetBytes += 1; },
+            f => { f.cachePath = path.join(parentDir, 'other', filename); }]) {
+            const bad = makeFigure(); mutate(bad);
+            assert.throws(() => apply.carryReaderFigureAssets({ parentDirectory: parentDir,
+                childDirectory: childDir, figures: [bad], sha256 }), /缓存路径不合法|缓存字节与记录不符/);
+            assert.equal(fs.existsSync(path.join(childDir, 'reader-assets', filename)), false);
+        }
+        // Negative: a pre-existing different file at the target is never overwritten.
+        fs.mkdirSync(path.join(childDir, 'reader-assets'), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(childDir, 'reader-assets', filename), Buffer.from('different'), { mode: 0o600 });
+        assert.throws(() => apply.carryReaderFigureAssets({ parentDirectory: parentDir,
+            childDirectory: childDir, figures: [makeFigure()], sha256 }), /已存在且字节不同/);
+        assert.deepEqual(fs.readFileSync(path.join(childDir, 'reader-assets', filename)), Buffer.from('different'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

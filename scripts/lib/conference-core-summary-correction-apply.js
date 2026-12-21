@@ -71,31 +71,8 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
             const pending = adapter.loadConferenceAnalysis({ analysisRoot, executionId: record.childExecutionId });
             if (pending.analysis.status === 'complete' || pending.run.status !== 'source_ready') fail('新子运行初始状态不合法');
             if (core.sha256(pending.source.sourceDetails.text) !== core.sha256(sourceText)) fail('新子运行来源全文与原父稿不同');
-            // The renderer reads sealed Reader figure bytes from the current
-            // execution's own reader-assets directory. Carry those exact cached
-            // bytes forward and rebind only cachePath; article/figure/asset SHAs
-            // and every other paper field stay byte-identical.
-            const figures = built.paper.apiReaderFigures || [];
-            if (figures.length) {
-                const parentAssets = path.join(parent.directory, 'reader-assets');
-                const childAssets = path.join(pending.directory, 'reader-assets');
-                fs.mkdirSync(childAssets, { recursive: true, mode: 0o700 });
-                const stat = fs.lstatSync(childAssets);
-                if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o700) fail('子运行 reader-assets 目录不合法');
-                for (const figure of figures) {
-                    const filename = String(figure.assetFilename || '');
-                    if (!/^figure-\d+-[a-f0-9]{16}\.png$/.test(filename)
-                        || figure.cachePath !== path.join(parentAssets, filename)) fail('原父稿 Figure 缓存路径不合法');
-                    const sourceFile = path.join(parentAssets, filename);
-                    const targetFile = path.join(childAssets, filename);
-                    const bytes = fs.readFileSync(sourceFile);
-                    if (bytes.length !== figure.assetBytes || core.sha256(bytes) !== figure.assetSha256) fail('原父稿 Figure 缓存字节与记录不符');
-                    if (fs.existsSync(targetFile)) {
-                        if (!fs.readFileSync(targetFile).equals(bytes)) fail('子运行 Figure 缓存已存在且字节不同');
-                    } else fs.writeFileSync(targetFile, bytes, { flag: 'wx', mode: 0o600 });
-                    figure.cachePath = targetFile;
-                }
-            }
+            carryReaderFigureAssets({ parentDirectory: parent.directory,
+                childDirectory: pending.directory, figures: built.paper.apiReaderFigures || [], sha256: core.sha256 });
             const analysisBody = { ...pending.analysis, status: 'complete', completedAt: record.appliedAt,
                 generation: pending.analysis.generation + 1, papers: [built.paper],
                 stats: { ...(pending.analysis.stats && !Array.isArray(pending.analysis.stats) ? pending.analysis.stats : {}),
@@ -151,9 +128,34 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
     return next;
 }
 
+// The renderer reads sealed Reader figure bytes from the current execution's
+// own reader-assets directory. Carry those exact cached bytes forward and
+// rebind only cachePath; article/figure/asset SHAs and every other paper field
+// stay byte-identical.
+function carryReaderFigureAssets({ parentDirectory, childDirectory, figures, sha256 }) {
+    if (!figures.length) return;
+    const parentAssets = path.join(parentDirectory, 'reader-assets');
+    const childAssets = path.join(childDirectory, 'reader-assets');
+    fs.mkdirSync(childAssets, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(childAssets);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o700) fail('子运行 reader-assets 目录不合法');
+    for (const figure of figures) {
+        const filename = String(figure.assetFilename || '');
+        if (!/^figure-\d+-[a-f0-9]{16}\.png$/.test(filename)
+            || figure.cachePath !== path.join(parentAssets, filename)) fail('原父稿 Figure 缓存路径不合法');
+        const bytes = fs.readFileSync(path.join(parentAssets, filename));
+        if (bytes.length !== figure.assetBytes || sha256(bytes) !== figure.assetSha256) fail('原父稿 Figure 缓存字节与记录不符');
+        const targetFile = path.join(childAssets, filename);
+        if (fs.existsSync(targetFile)) {
+            if (!fs.readFileSync(targetFile).equals(bytes)) fail('子运行 Figure 缓存已存在且字节不同');
+        } else fs.writeFileSync(targetFile, bytes, { flag: 'wx', mode: 0o600 });
+        figure.cachePath = targetFile;
+    }
+}
+
 function withSortedPaperLocks(ids, engine, callback) {
     return ids.reduceRight((next, id) => () => engine.withPaperAnalysisLock({ id }, next,
         { recoveryPolicy: engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY }), callback)();
 }
 
-module.exports = { applyAndStageBatch, storeManifest };
+module.exports = { applyAndStageBatch, storeManifest, carryReaderFigureAssets };
