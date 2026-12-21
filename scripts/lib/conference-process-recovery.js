@@ -172,6 +172,9 @@ function sourceImplementation(state, directory, api, ancestry = new Set()) {
         const sourceAuthority = (value, version) => {
             const copy = api.authorityWithoutTagCatalog(value, version);
             delete copy.implementationSha256;
+            // 执行路由随全局 .env 模型下线而更新，不属于来源/筛选身份；与
+            // conference-source-upgrade 的 withoutImplementation 对称忽略。
+            delete copy.deepExecutionConfig;
             return copy;
         };
         if (parentSource !== plan.sourceImplementationSha256

@@ -7081,7 +7081,7 @@ def sanitize_markdown_for_publish(text):
             _pieces = re.split(r'(`[^`\n]*`|\\\([^\n]*?\\\)|\\\[[^\n]*?\\\]|\$\$[^\n]*?\$\$)', _line)
             _star_lines.append(''.join(
                 _p if (_p.startswith('`') or _p.startswith(r'\(') or _p.startswith(r'\[') or _p.startswith('$$'))
-                else re.sub(r'(?<=[ \t（(「“‘])\*\*\*(?=[ \t])', '∗∗∗', _p)
+                else re.sub(r'(?<=[ \t（(「“‘])\*\*\*(?=[ \t，。；：、！？）】」』,.;:!?)\]])', '∗∗∗', _p)
                 for _p in _pieces
             ))
         latex_body = ''.join(_star_lines)
@@ -7305,4 +7305,3 @@ def build_paper_meta(parsed_analysis, aurl=''):
         bits.append(f'[arxiv]({aurl})')
 
     return ' | '.join(bits)
-

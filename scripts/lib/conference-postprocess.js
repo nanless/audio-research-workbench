@@ -1090,9 +1090,9 @@ function repairCurrencyDollars(markdown) {
             if (nextDollar !== -1) {
                 const inside = rest.slice(0, nextDollar);
                 if (inside.length > 0 && !/^\s/.test(inside) && !/\s$/.test(inside)
-                    && (/[\\^_/{}=<>×±]/.test(inside) || /^[+-]?\d+(?:\.\d+)?$/.test(inside))) {
-                    return match;
-                }
+                    && (/[\\^_/{}=<>×±+*A-Za-z]/.test(inside) || /^[+-]?\d+(?:\.\d+)?$/.test(inside))) {
+                        return match;
+                    }
             }
             return '\\$';
         }

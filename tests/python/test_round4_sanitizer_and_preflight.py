@@ -72,6 +72,31 @@ class Round4SanitizerAndPreflightTests(unittest.TestCase):
         self.assertIn(r'\*\*kern 编码与 \*\*kern 衍生格式', out)
         self.assertIn('**关键结论**', out)
 
+    def test_sanitize_markdown_projects_bounded_triple_star_annotations_before_cjk_punctuation(self):
+        from markdown_hugo_gate import validate_markdown_format_gate
+
+        sample = (
+            '---\n'
+            'title: "t"\n'
+            'date: 2026-12-19\n'
+            '---\n\n'
+            '每对上方横线均标注 ***，图注对应配对 \\(t\\) 检验的 \\(p\\lt 0.01\\)。\n'
+            '括号（***）、句末 ***。与逗号 ***, 后继续。\n'
+            '行内代码 `***，` 保持原样，真实未闭合加粗 **不能放行。\n'
+        )
+        out = publish_common.sanitize_markdown_for_publish(sample)
+        self.assertIn('均标注 ∗∗∗，图注', out)
+        self.assertIn('括号（∗∗∗）', out)
+        self.assertIn('句末 ∗∗∗。', out)
+        self.assertIn('逗号 ∗∗∗, 后继续', out)
+        self.assertIn('`***，`', out)
+        # 反例：真实未闭合加粗仍被门禁拦截，不因星号投影而放行。
+        issues = validate_markdown_format_gate('t.md', {'title': 't', 'date': '2026-12-19'}, out)
+        self.assertTrue(any('未配对' in item for item in issues), issues)
+        good = publish_common.sanitize_markdown_for_publish('均标注 ***，其余 \\(t\\)。')
+        self.assertEqual(
+            validate_markdown_format_gate('t.md', {'title': 't', 'date': '2026-12-19'}, good), [])
+
     def test_sanitize_katex_unsupported_commands_preserves_frontmatter_and_code_blocks(self):
         sample = (
             '---\n'

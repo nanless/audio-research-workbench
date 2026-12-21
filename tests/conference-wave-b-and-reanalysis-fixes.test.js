@@ -124,6 +124,25 @@ test('conference-postprocess repairDollarMath converts inline $$...$$ before $..
     if (out !== null) assert.equal(out, fixed);
 });
 
+test('conference-postprocess aggregate math repair keeps numeric-start formulas and later inline math intact', () => {
+    const { repairCurrencyDollars, repairDollarMath, repairFormulaDelimiters } = postprocess;
+    const repair = value => repairFormulaDelimiters(repairDollarMath(repairCurrencyDollars(value)));
+    const raw = '由归一化实虚部组成的 $2M+1$ 维输入；拼接为 $x=[x_a,x_v]$。'
+        + '权重 $w$ 与 $v$，成本 $10 与 $20 美元，公式 $x + y = z$。';
+    const fixed = repair(raw);
+    // 正例：$2M+1$ 是数学不是货币；修复后不得串位后续公式，也不得留下裸 $。
+    assert.match(fixed, /\\\(2M\+1\\\) 维输入/);
+    assert.match(fixed, /\\\(x=\[x_a,x_v\]\\\)/);
+    assert.match(fixed, /\\\(w\\\) 与 \\\(v\\\)/);
+    assert.match(fixed, /公式 \\\(x \+ y = z\\\)/);
+    // 负例：真实货币金额仍转义，且幂等。
+    assert.match(fixed, /成本 \\\$10 与 \\\$20 美元/);
+    assert.equal(/(?<!\\)\$/.test(fixed), false);
+    assert.equal(repair(fixed), fixed);
+    // 负例：未成对的货币美元仍按字面转义，不被误当公式。
+    assert.equal(repairCurrencyDollars('预算 $5 与 $1,000 以上'), '预算 \\$5 与 \\$1,000 以上');
+});
+
 test('assertSavedScientificDomBindings allows verbatim conference PDF x10 cells while keeping daily guard strict', () => {
     const tableMd = '| Layer | p-value |\n| --- | --- |\n| L1 | 1 × 10−13 |\n';
     const basePaper = {
@@ -1074,6 +1093,5 @@ test('conference-review-reanalysis atomically adopts completed subset on partial
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
-
 
 
