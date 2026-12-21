@@ -73,6 +73,14 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
             if (core.sha256(pending.source.sourceDetails.text) !== core.sha256(sourceText)) fail('新子运行来源全文与原父稿不同');
             carryReaderFigureAssets({ parentDirectory: parent.directory,
                 childDirectory: pending.directory, figures: built.paper.apiReaderFigures || [], sha256: core.sha256 });
+            // apiReaderFigures are covered by the Reader stage's own figuresSha256.
+            // Only cachePath changed (bytes/SHA stay exact), so rebind that stage
+            // digest to the child's new cache paths; count/article/plan unchanged.
+            if ((built.paper.apiReaderFigures || []).length) {
+                const readerStage = built.paper.analysisManifest?.stages?.apiReaderArticle;
+                if (!readerStage || readerStage.figureCount !== built.paper.apiReaderFigures.length) fail('Reader 阶段图数与 apiReaderFigures 不符');
+                readerStage.figuresSha256 = core.stableSha256(built.paper.apiReaderFigures);
+            }
             const analysisBody = { ...pending.analysis, status: 'complete', completedAt: record.appliedAt,
                 generation: pending.analysis.generation + 1, papers: [built.paper],
                 stats: { ...(pending.analysis.stats && !Array.isArray(pending.analysis.stats) ? pending.analysis.stats : {}),
