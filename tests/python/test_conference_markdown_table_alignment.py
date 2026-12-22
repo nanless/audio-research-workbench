@@ -31,6 +31,19 @@ class MarkdownTableSeparatorAlignmentTest(unittest.TestCase):
         text = '普通说明 | 不是表格\n| 也不是分隔行\n'
         self.assertEqual(MODULE.align_markdown_table_separators(text), text)
 
+    def test_escaped_pipes_in_header_are_cell_content_not_columns(self):
+        correct = ('| Scenario | Success | Avg δ | Avg \\|∆P\\| | Avg \\|∆D\\| |\n'
+                   '| --- | --- | --- | --- | --- |\n'
+                   '| Low/Short → High/Long | 96.1% | 3.03 | 28.6 ST | 12.8 T |\n')
+        self.assertEqual(MODULE.align_markdown_table_separators(correct), correct)
+
+    def test_mismatched_separator_with_escaped_header_uses_logical_columns(self):
+        article = ('| Scenario | Avg \\|∆P\\| | Avg \\|∆D\\| |\n'
+                   '| --- | ---: | --- | --- | --- | --- | --- | --- | --- |\n'
+                   '| A | 1 | 2 |\n')
+        fixed = MODULE.align_markdown_table_separators(article)
+        self.assertEqual(fixed, '| Scenario | Avg \\|∆P\\| | Avg \\|∆D\\| |\n| --- | ---: | --- |\n| A | 1 | 2 |\n')
+
 
 if __name__ == '__main__':
     unittest.main()

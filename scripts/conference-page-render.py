@@ -4938,10 +4938,7 @@ def align_markdown_table_separators(article):
         if not stripped.startswith('|') or index + 1 >= len(lines) \
                 or not separator.match(lines[index + 1]):
             continue
-        header = stripped.strip()
-        if header.endswith('|'):
-            header = header[:-1]
-        header_cells = header[1:].split('|') if header.startswith('|') else header.split('|')
+        header_cells = _split_markdown_table_header_cells(stripped)
         sep_raw = lines[index + 1].strip()
         sep_body = sep_raw[:-1] if sep_raw.endswith('|') else sep_raw
         sep_body = sep_body[1:] if sep_body.startswith('|') else sep_body
@@ -4956,6 +4953,34 @@ def align_markdown_table_separators(article):
             fixed.append(token)
         lines[index + 1] = '| ' + ' | '.join(fixed) + ' |'
     return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
+
+
+def _split_markdown_table_header_cells(line):
+    """按 GFM 行内转义规则切分表头；`\\|` 属于单元格内容而非列分隔符。"""
+    text = line.strip()
+    if text.startswith('|'):
+        text = text[1:]
+    cells = []
+    current = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '\\' and index + 1 < len(text):
+            current.append(char)
+            current.append(text[index + 1])
+            index += 2
+            continue
+        if char == '|':
+            if text[index + 1:].strip() == '':
+                break
+            cells.append(''.join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    cells.append(''.join(current))
+    return cells
 
 
 def merge_pdf_wrapped_table_hyphens(article):
