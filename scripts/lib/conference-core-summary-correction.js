@@ -150,9 +150,19 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
     const coreSummaryFormat = require('./core-summary-format');
     const beforeCore = deep.extractSectionByTitle(parentPaper.analysis, '核心摘要');
     const oldStage = parentPaper.analysisManifest?.stages?.coreSummaryRepair;
-    if (!oldStage || !['complete', 'not_needed'].includes(oldStage.status) || oldStage.executionKind === 'operator'
-        || oldStage.sourceCoreCorrection !== undefined || parentPaper.conferenceSourceCorrection !== undefined) {
+    const oldOrdinary = oldStage && ['complete', 'not_needed'].includes(oldStage.status)
+        && oldStage.executionKind !== 'operator' && oldStage.sourceCoreCorrection === undefined;
+    const oldControlled = oldStage && oldStage.status === 'complete' && oldStage.executionKind === 'operator'
+        && oldStage.model === 'operator-local' && oldStage.protocol === 'local_operator'
+        && oldStage.newApiRequests === 0 && oldStage.conferenceCoreSummaryCorrection?.contract === PROVENANCE_CONTRACT
+        && oldStage.sourceCoreCorrection === undefined && oldStage.operatorProvenance === undefined
+        && oldStage.operatorHistory === undefined;
+    if (!oldOrdinary && !oldControlled) {
         fail('原核心阶段不是可受控修正的普通已完成阶段');
+    }
+    if (oldControlled) {
+        const previousIssue = verifyStage(parentPaper, oldStage, { sourceText });
+        if (previousIssue) fail('前一轮受控核心修正阶段已不能重放：' + previousIssue);
     }
     if (sha256(beforeCore) !== record.beforeSummarySha256) fail('修正前核心摘要 SHA 与清单不符');
     const afterCore = applyCoreEdits(beforeCore, record.edits);
@@ -176,7 +186,13 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
     if (!oldScore || oldScore.status !== 'complete' || oldScore.auditSha256 !== stableSha256(oldScore.audit)) {
         fail('原评分审计缺失或其 SHA 不成立');
     }
-    const evidenceCtx = deep.buildStageEvidenceContext('scoringAudit', parentPaper.analysis, sourceText);
+    // Normal scoring sees the sealed public-resource probe block as part of its
+    // evidence ledger (e.g. [A_ARTIFACT_PROBE]). Revalidation of an unchanged
+    // audit needs that identical ledger; it never adds IDs from anywhere else.
+    const scoringEvidenceOpts = Array.isArray(parentPaper.analysisManifest?.stages?.demoLinkScan?.artifactProbes)
+        && parentPaper.analysisManifest.stages.demoLinkScan.artifactProbes.length > 0
+        ? { artifactProbes: parentPaper.analysisManifest.stages.demoLinkScan.artifactProbes } : {};
+    const evidenceCtx = deep.buildStageEvidenceContext('scoringAudit', parentPaper.analysis, sourceText, scoringEvidenceOpts);
     const ids = new Set([...evidenceCtx.matchAll(/^\[([A-Z][A-Z0-9_/-]*)\]/gm)].map(match => match[1]));
     const restoreCaps = (strict, original) => ({ ...strict,
         ...(Array.isArray(original.capsApplied) ? { capsApplied: structuredClone(original.capsApplied) } : {}) });
@@ -186,7 +202,7 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
         const canonical = analysis => {
             const normalized = deep.validateScoringAuditAgainstAnalysis(analysis,
                 structuredClone(oldScore.audit), parentPaper.apiReaderResources, sourceText);
-            const context = deep.buildStageEvidenceContext('scoringAudit', analysis, sourceText);
+            const context = deep.buildStageEvidenceContext('scoringAudit', analysis, sourceText, scoringEvidenceOpts);
             const contextIds = new Set([...context.matchAll(/^\[([A-Z][A-Z0-9_/-]*)\]/gm)].map(match => match[1]));
             return restoreCaps(deep.revalidateScoringAudit(normalized, contextIds), normalized);
         };
@@ -228,8 +244,13 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
         },
         newApiRequests: 0, appliedAt: record.appliedAt
     };
+    // A chained operator correction keeps the original tag upstream for the
+    // structural projection, but its own input summary is the previous
+    // controlled correction's output summary (beforeCore).
+    if (oldControlled) body.inputSummarySha256 = sha256(beforeCore);
     const coreStage = { status: 'complete', executionKind: 'operator', model: 'operator-local',
-        protocol: 'local_operator', newApiRequests: 0, ...body, bindingSha256: stableSha256(body),
+        protocol: 'local_operator', newApiRequests: 0, ...body,
+        bindingSha256: contract.manualSha256(body),
         fingerprint: stableSha256(provenance), conferenceCoreSummaryCorrection: provenance,
         originApiStage: structuredClone(oldStage), updatedAt: record.appliedAt };
     const paper = structuredClone(parentPaper);
