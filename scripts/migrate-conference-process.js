@@ -392,7 +392,7 @@ function migrateAndRun(options, runtime = {}) {
                     && error.message === 'Text maintenance: new complete process required'
                     && resumableInterruptedMigrationState(state, directory, context.authority.implementationSha256);
                 if (!resumableReviewReanalysis && !resumableInterruptedMigration) throw error;
-                if (resumableInterruptedMigration) {
+                if (resumableInterruptedMigration || resumableReviewReanalysis) {
                     require('./lib/conference-reader-review-maintenance').assertNoPendingReaderReviewMaintenance({
                         processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state
                     }, { allowRunningResume: true });
