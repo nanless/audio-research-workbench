@@ -108,6 +108,49 @@ function sourceIdentityReaderRevision(executionId, deps) {
 }
 function completionItemProjections(item, deps, sourceAncestors = new Set(), directory = null, originalDirectory = null) {
     const result = [completionItem(item)];
+    if (item.coreSummaryCorrectionAdoption) {
+        // Operator-authored core-summary correction: the current complete child
+        // is a verified scientific descendant of its old complete parent. The
+        // archived completion receipts only cover the parent, so project this
+        // adoption back through the old parent item (including any preserved
+        // Reader/reanalysis bindings) before matching those receipts.
+        const adoption = item.coreSummaryCorrectionAdoption;
+        if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
+            throw new Error('受控核心修正原完成凭证投影循环或超过16层。');
+        }
+        if (!adoption || typeof adoption !== 'object' || Array.isArray(adoption)
+            || adoption.newApiRequests !== 0 || typeof adoption.previousExecutionId !== 'string'
+            || !SHA_RE.test(String(adoption.parentAnalysisFileSha256 || ''))
+            || !SHA_RE.test(String(adoption.manifestSha256 || ''))) {
+            throw new Error('受控核心修正采纳记录不合法。');
+        }
+        const childLoaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: deps.files.conferenceAnalysisDir,
+            executionId: item.analysisRunId });
+        if (childLoaded.analysisFileSha256 !== item.analysisProof?.analysisSha256
+            || childLoaded.run.executionId !== item.analysisRunId) {
+            throw new Error('受控核心修正子执行与当前成员分析凭证不一致。');
+        }
+        const parentLoaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: deps.files.conferenceAnalysisDir,
+            executionId: adoption.previousExecutionId });
+        if (parentLoaded.run.status !== 'complete' || parentLoaded.analysis.status !== 'complete'
+            || parentLoaded.analysisFileSha256 !== adoption.parentAnalysisFileSha256
+            || parentLoaded.run.paperId !== item.paperId) {
+            throw new Error('受控核心修正原父执行完成凭证不闭合。');
+        }
+        const prior = adoption.previousBindings && typeof adoption.previousBindings === 'object'
+            && !Array.isArray(adoption.previousBindings) ? adoption.previousBindings : {};
+        const parentItem = { ...item, analysisRunId: adoption.previousExecutionId,
+            analysisProof: { analysisSha256: parentLoaded.analysisFileSha256,
+                completionReceiptSha256: parentLoaded.run.completionReceipt?.receiptSha256,
+                sourceSnapshotSha256: parentLoaded.run.sourceSnapshotSha256 } };
+        for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'readerRevision',
+            'textMaintenanceAdoption', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
+        for (const key of ['readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) {
+            if (prior[key] !== undefined) parentItem[key] = prior[key];
+        }
+        const next = new Set(sourceAncestors); next.add(item.analysisRunId);
+        return [...result, ...completionItemProjections(parentItem, deps, next, directory, originalDirectory)];
+    }
     if (item.sourceResourceCorrectionAdoption) {
         if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
             throw new Error('来源纠正原完成凭证投影循环或超过16层。');
