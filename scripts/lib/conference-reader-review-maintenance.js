@@ -1688,10 +1688,33 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
             'core summary operator manifest changed');
         const prior = coreAdoption.previousBindings && typeof coreAdoption.previousBindings === 'object'
             ? coreAdoption.previousBindings : {};
+        let priorCore = prior.coreSummaryCorrectionAdoption;
+        if (!priorCore) {
+            // Earlier round-two adoption metadata may not yet have carried the
+            // nested prior operator adoption. Reconstruct that immutable link
+            // from the already sealed parent analysis' own provenance; every
+            // field is revalidated by the recursive call below.
+            const priorLoaded = adapter().loadConferenceAnalysis({ analysisRoot: batch.analysisRoot,
+                executionId: coreAdoption.previousExecutionId });
+            const priorStage = priorLoaded.analysis?.papers?.[0]?.analysisManifest?.stages?.coreSummaryRepair;
+            const priorProof = priorStage?.conferenceCoreSummaryCorrection;
+            if (priorStage?.status === 'complete' && priorStage?.executionKind === 'operator'
+                && priorProof?.contract === 'conference-core-summary-correction-v1'
+                && priorProof?.executionId === coreAdoption.previousExecutionId) {
+                priorCore = { newApiRequests: 0, previousExecutionId: priorProof.parentExecutionId,
+                    parentAnalysisFileSha256: priorProof.parentAnalysisFileSha256,
+                    manifestSha256: priorProof.manifestSha256, manifestFile: priorProof.manifestPath,
+                    previousItemSha256: priorProof.parentAnalysisFileSha256,
+                    previousStateSha256: priorProof.manifestSha256,
+                    beforeSummarySha256: priorProof.beforeSummarySha256,
+                    afterSummarySha256: priorProof.afterSummarySha256, previousBindings: {} };
+            }
+        }
         const parentItem = { ...item, analysisRunId: coreAdoption.previousExecutionId,
             analysisProof: { ...(item.analysisProof || {}), analysisSha256: coreAdoption.parentAnalysisFileSha256 } };
         for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'textMaintenanceAdoption',
             'readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
+        if (priorCore) parentItem.coreSummaryCorrectionAdoption = priorCore;
         if (prior.reviewReanalysisAdoption) parentItem.reviewReanalysisAdoption = prior.reviewReanalysisAdoption;
         return isCurrentOrVerifiedDescendant(batch, parentItem, adopted);
     }

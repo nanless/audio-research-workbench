@@ -120,7 +120,7 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
             // of falsely claiming the new child is still that Reader revision.
             const previousBindings = {};
             for (const key of ['textMaintenanceAdoption', 'reviewReanalysisAdoption',
-                'sourceResourceCorrectionAdoption', 'readerRevision']) {
+                'sourceResourceCorrectionAdoption', 'readerRevision', 'coreSummaryCorrectionAdoption']) {
                 if (previous[key] !== undefined) previousBindings[key] = structuredClone(previous[key]);
             }
             const item = { ...previous, status: 'complete', analysisRunId: record.childExecutionId,
@@ -137,7 +137,7 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
                     newApiRequests: 0, appliedAt: record.appliedAt },
                 lastError: null, lastFailure: null, retryNotBefore: null, reviewRequired: null, updatedAt: record.appliedAt };
             for (const key of ['readerRevision', 'textMaintenanceAdoption', 'reviewReanalysisAdoption',
-                'sourceResourceCorrectionAdoption', 'readerRefreshRequired']) delete item[key];
+                'sourceResourceCorrectionAdoption', 'coreSummaryCorrectionAdoption', 'readerRefreshRequired']) delete item[key];
             value.items[record.paperId] = item;
         }
         value.status = 'running'; value.aggregate = null; value.completionReceiptSha256 = null;

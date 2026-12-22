@@ -139,12 +139,25 @@ function completionItemProjections(item, deps, sourceAncestors = new Set(), dire
         }
         const prior = adoption.previousBindings && typeof adoption.previousBindings === 'object'
             && !Array.isArray(adoption.previousBindings) ? adoption.previousBindings : {};
+        let priorCore = prior.coreSummaryCorrectionAdoption;
+        if (!priorCore) {
+            const priorStage = parentLoaded.analysis?.papers?.[0]?.analysisManifest?.stages?.coreSummaryRepair;
+            const priorProof = priorStage?.conferenceCoreSummaryCorrection;
+            if (priorStage?.status === 'complete' && priorStage?.executionKind === 'operator'
+                && priorProof?.contract === 'conference-core-summary-correction-v1'
+                && priorProof?.executionId === adoption.previousExecutionId) {
+                priorCore = { newApiRequests: 0, previousExecutionId: priorProof.parentExecutionId,
+                    parentAnalysisFileSha256: priorProof.parentAnalysisFileSha256,
+                    manifestSha256: priorProof.manifestSha256, previousBindings: {} };
+            }
+        }
         const parentItem = { ...item, analysisRunId: adoption.previousExecutionId,
             analysisProof: { analysisSha256: parentLoaded.analysisFileSha256,
                 completionReceiptSha256: parentLoaded.run.completionReceipt?.receiptSha256,
                 sourceSnapshotSha256: parentLoaded.run.sourceSnapshotSha256 } };
         for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'readerRevision',
             'textMaintenanceAdoption', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
+        if (priorCore) parentItem.coreSummaryCorrectionAdoption = priorCore;
         for (const key of ['readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) {
             if (prior[key] !== undefined) parentItem[key] = prior[key];
         }
