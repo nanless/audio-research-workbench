@@ -721,6 +721,9 @@ function validateReaderResultTableCoverage(sections, artifacts) {
     const measurementValue = value => {
         const text = String(value || '').normalize('NFKC').replace(/[*`∗†‡]/g, '').trim()
             .replace(/^约\s*(?=[+−-]?(?:\d|\.\d))/, '');
+        // 原文常把定位失败按“失败序列数/总序列数”报告；这是定量结果，
+        // 不能因为数字前有 fails 就被当成无数值的说明文字。
+        if (/^fails?\s+\d+\s*\/\s*\d+$/i.test(text)) return true;
         // 同格明确报告两个结果值的升降，不把远处的方法型号或日期借作结果。
         const number = '[+−-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+−-]?\\d+)?';
         // 中文正文里的测量单位要和英文单位同权：`14.51秒`、`25.5倍` 是实测值，

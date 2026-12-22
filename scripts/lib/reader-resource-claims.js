@@ -805,6 +805,16 @@ function readerResourceClaimIssues(draft, identity, sourceText, options = {}) {
         }[type];
         if (!noun || !new RegExp(noun, 'i').test(text)) return false;
         if (type === 'model' && isExternalModelUsageAttribution(text, type)) return true;
+        // 列出多个开放状态后统一标为待确认/未确认，是在说明尚未核实，
+        // 不是逐项宣称已公开；若随后出现转折肯定或撤回限定，仍交给下面的
+        // 肯定匹配器处理。
+        const pendingState = /(?:状态|条件|情况|事项)[^。！？!?；;，,]{0,12}(?:均|都|尚|仍|还)?(?:待确认|未确认|尚未确认|有待确认|待核实|尚待确认)/i;
+        const pendingMatch = pendingState.exec(text);
+        if (pendingMatch) {
+            const afterPending = text.slice(pendingMatch.index + pendingMatch[0].length);
+            if (!/(?:但|然而|不过|事实上|却)[^。！？!?；;]{0,40}(?:已|现已|当前)?(?:开源|公开|开放|可用|可下载|可获取)/.test(afterPending)
+                && !/(?:说法|判断|限定|声明)[^。！？!?；;]{0,12}(?:不成立|错误|不属实|已被撤销|被撤销)/.test(text)) return true;
+        }
         const selfOwnedPositive = new RegExp(
             `(?:本文|本论文|本研究|本工作|作者团队|项目团队)[^。！？!?；;，,]{0,48}`
             + `${noun}[^。！？!?；;，,]{0,28}`

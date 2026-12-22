@@ -30,6 +30,16 @@ test('结果表中的约数仍是测量值，配置和不足四格的数字不�
     assert.throws(() => validateReaderResultTableCoverage([{ kind: 'experiment_setup', body }], artifacts), /主结果表覆盖不足/);
 });
 
+test('结果表里按失败序列数与总数报告的定量结果计入测量值', () => {
+    const artifacts = sourceTables();
+    const body = '| Method | Family | Year | EuRoC ATE↓ | TUM fr1 ATE↓ |\n|---|---|---|---|---|\n'
+        + '| ORB-SLAM [82] | Feature-based SLAM | 2015 | fails 2 / 11 | fails 6 / 9 |\n'
+        + '| DSO [719] | Direct sparse odometry | 2017 | 0.601 | – |\n'
+        + '| ORB-SLAM3 [736] | Feature-based SLAM | 2021 | fails 1 / 11 | fails 5 / 9 |\n'
+        + '| DROID-SLAM [86] | Differentiable dense BA | 2021 | 0.022 | 0.038 |';
+    assert.equal(validateReaderResultTableCoverage([{ kind: 'result', body }], artifacts).numericResultTables, 1);
+});
+
 test('只有明确的量化来源结果表题才触发额外的结果表要求', () => {
     assert.equal(readerResultTableRequirement(sourceTables()).minimumResultTables, 1);
     for (const caption of ['', 'Authors and affiliations', 'Training configuration results', 'Dataset statistics comparison']) {
