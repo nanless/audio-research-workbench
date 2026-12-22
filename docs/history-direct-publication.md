@@ -184,6 +184,18 @@ npm run history:review:recover -- apply "${args[@]}" --routing "$ROUTING" --mani
 
 5. 成功只代表单篇重新暂存。仍须按更新后的登记表重新生成汇总、规划发布、审查和验收。
 
+#### 已耗尽、中断或放弃的未结恢复义务如何撤回
+
+当历史拒稿恢复的未结义务已无法继续（轮次耗尽、派发中断或由操作者明确放弃）时，可用 `history:review:withdraw` 做受控撤回，让汇总与后续审查回到该篇恢复前已暂存的基线页面。撤回不是通过、不是恢复成功，也不会把旧失败候选变成新稿；原基线的真实审查仍会照常进行，内容仍会被拒绝。
+
+```bash
+npm run history:review:withdraw -- withdraw \
+  --plan-file "$PLAN" --registry-file "$REG" --generation "$GEN" \
+  --paper-id arxiv:2611.26000 --reason '恢复轮已耗尽，保留旧证并撤回未结义务' --dry-run
+```
+
+先去掉 `--dry-run` 预览，核对无误后再执行。`--registry-file` 必须是该计划的现行登记表文件；工具只接受仍处于 `staged` 且分析文件摘要与未结义务记录一致的恢复前基线。它拒绝已采纳结果、已存在 `ready.json` 可采纳候选、父稿已被替换或不是现行登记表的输入，不改登记表字节。执行时在计划锁内先写出带摘要的 `withdrawal.json` 与旧义务、旧派发副本（另附旧候选、失败、恢复记录及费用事件的路径与摘要引用），再移走原位置的 `review-obligation.json` 与直接 `dispatch.json`；旧费用账本、旧失败与旧候选均保留。撤回后登记表与页面不视为新签或 recovered，汇总只看到恢复前的原暂存页，后续审查仍须真实通过才能发布。
+
 #### 作者报告值与显示精度不一致时如何附上证据
 
 仅向 `reader` 或 `upstream` 指定的原始错误附加 `evidence`。此字段只允许 `issueSha256`（原始错误完整对象摘要）、`targetSha256`（不含引文的原目标，包含其全部错误、旧签、原来源及次数）和 `fragments`。两个摘要按历史执行器的 `stableHash` 重算。单篇支持 1 至 8 个片段。每个片段只接受以下字段。

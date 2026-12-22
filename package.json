@@ -87,6 +87,7 @@
     "history:review:recover": "node scripts/workspace-role.js exec history -- node scripts/historical-review-recover.js",
     "history:review:renew": "node scripts/workspace-role.js exec history -- node scripts/historical-review-renew.js",
     "history:review:retry-failed": "node scripts/workspace-role.js exec history -- node scripts/historical-review-retry.js",
+    "history:review:withdraw": "node scripts/workspace-role.js exec history -- node scripts/historical-review-withdraw.js",
     "history:recover-locks": "node scripts/workspace-role.js exec history -- node scripts/recover-paper-analysis-locks.js",
     "history:review:reuse": "node scripts/workspace-role.js exec history -- node scripts/historical-review-reuse.js",
     "history:run": "node scripts/workspace-role.js exec history -- node scripts/historical-direct-rewrite-run.js",
