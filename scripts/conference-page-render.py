@@ -5325,7 +5325,7 @@ def render_packet(packet):
     raw_track = str(publication.get('track') or paper.get('conferenceTrack') or paper.get('track') or '').strip()
     valid_track = raw_track if raw_track and len(raw_track) <= 500 and not re.search(r'[\x00-\x1f\x7f]', raw_track) else ''
     plain_title = publisher.plain_title_for_publish(title)
-    plain_one_sentence = publisher.plain_title_for_publish(one_sentence)
+    plain_one_sentence = display_frontmatter_description(publisher.plain_title_for_publish(one_sentence))
     is_arxiv_preprint_pdf = is_versioned_arxiv_pdf_url(pdf_url)
     pdf_link_label = 'arXiv 预印本 PDF' if is_arxiv_preprint_pdf else '官方 PDF'
     source_link_line = f'会议来源：[官方记录]({record_url}) · [{pdf_link_label}]({pdf_url})'
@@ -5502,6 +5502,17 @@ def packet_bytes():
         return b''.join(chunks)
     finally:
         os.close(fd)
+
+
+
+def display_frontmatter_description(text):
+    """Plain display text for the YAML frontmatter description.
+
+    Alpha LaTeX commands such as \\sigma are not YAML double-quote escapes.
+    Page bodies keep their LaTeX; only this display scalar spells the Greek
+    letter as Unicode so the quoted description contains no backslash escape.
+    """
+    return str(text).replace('\\sigma', 'σ').replace('\\Sigma', 'Σ')
 
 
 def main():
