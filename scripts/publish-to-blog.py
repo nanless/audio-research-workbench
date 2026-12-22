@@ -10933,9 +10933,11 @@ def _run_reader_author_source_replay(payload, paper_ids):
                   if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
     replay_runner = globals().get('_run_node_replay_cli')
     if replay_runner is not None:
+        # 本地作者重放最多合并 8 篇；满载时逐篇冷读 PDF 可能超过 30 秒。
+        # 这是无模型请求的纯本地校验，给批处理留足时间，输出上限不变。
         result = replay_runner(
             cli, payload, node=node, cwd=str(SHARED_SCRIPTS_DIR.parent),
-            env=replay_env, timeout_seconds=30, max_output_bytes=1024 * 1024,
+            env=replay_env, timeout_seconds=120, max_output_bytes=1024 * 1024,
         )
     else:
         with tempfile.TemporaryFile() as source_file:
@@ -10946,7 +10948,7 @@ def _run_reader_author_source_replay(payload, paper_ids):
                 [node, str(cli), str(source_file.fileno())],
                 cwd=str(SHARED_SCRIPTS_DIR.parent),
                 env=replay_env,
-                timeout_seconds=30, max_output_bytes=1024 * 1024,
+                timeout_seconds=120, max_output_bytes=1024 * 1024,
                 pass_fds=(source_file.fileno(),),
             )
     if result.returncode != 0 or result.timed_out or result.output_truncated \
