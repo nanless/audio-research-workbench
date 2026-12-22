@@ -267,7 +267,8 @@ def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed
     no publication eligibility and never replace saved evidence.
     """
     resource_block = publisher.render_verified_reader_resources(resources, paper=paper)
-    resource_block = resource_block.replace('- 第三方资源：', '- 论文所列链接：')
+    # 第三方文献/项目资源不是本文作者提供的资源，保留渲染器的「第三方资源」
+    # 标签，避免在「开源与复现资源」中把它们误标为论文所列作者资源。
     scoring_block = publisher.render_verified_reader_scoring_notes(paper, parsed=parsed)
     summary = (publisher._validated_detailed_core_summary(paper, parsed, source_text=source_text)
                if source_text is not None else publisher._validated_detailed_core_summary(paper, parsed))

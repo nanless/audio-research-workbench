@@ -27,7 +27,7 @@ CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'}
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
-CROP_ISSUES = ('裁切残缺', '裁切残留', '拦腰切断', '边缘切断', '边缘残缺')
+CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '边缘切断', '边缘残缺')
 # 审查同时会明确写出“无裁切残缺/非边缘裁切”等否定观察；这些不是待替换的
 # 裁切目标，不能因为同句出现关键词就把页面/论文误登记为整页替换。
 NEGATED_CROP_PHRASES = ('无裁切残缺', '非边缘裁切', '不构成裁切残缺', '不判为裁切残缺',
@@ -194,8 +194,37 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
             # 资产记录本身没有论文编号时无法映射到 Reader 图，跳过；
             # 真正的页面级裁切会在 content/posts 记录上命中。
             continue
-        page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description))
-    for paper_id, description in page_issues:
+        page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description, record_path))
+    # 模型可能只描述「图片底部被裁切」而没有写图号或资产路径。同一轮审查
+    # 检查点保存了每个失败图片在页面中的位置；当该页所有无图号的裁切描述
+    # 与失败图片位置一一对应时，可按页面实际图片顺序定位目标。存在缺失、
+    # 多余或歧义时不推断，继续走原有严格图号/唯一裁切图规则。
+    unlabeled_by_paper = {}
+    for paper_id, description, record_path in page_issues:
+        if not re.search(r'(?:图片\s*\d+|Figure\s*\d+)', description):
+            unlabeled_by_paper.setdefault((paper_id, record_path), []).append(description)
+    review_position_hints = {}
+    for (paper_id, record_path), descriptions in unlabeled_by_paper.items():
+        failed_positions = []
+        checkpoint_dir = root / f'data/current/blog-review-checkpoints/{date}'
+        for checkpoint in sorted(checkpoint_dir.glob('*.json')):
+            try:
+                record = json.loads(checkpoint.read_text())
+            except (OSError, ValueError):
+                continue
+            if record.get('path') != record_path:
+                continue
+            for unit in (record.get('result', {}).get('reviewEvidence') or {}).get('units', []):
+                position = (unit.get('evidence') or {}).get('pagePosition')
+                if unit.get('kind') == 'image' and unit.get('passed') is False and isinstance(position, int):
+                    failed_positions.append(position)
+            break
+        failed_positions = sorted(set(failed_positions))
+        if len(descriptions) == len(failed_positions) and failed_positions:
+            for description, position in zip(descriptions, failed_positions):
+                review_position_hints[(paper_id, description)] = position
+
+    for paper_id, description, record_path in page_issues:
         paper = by_id.get(paper_id)
         need(paper is not None, f'裁切失败页面不在当日论文中: {paper_id}')
         figures = [figure for figure in paper.get('apiReaderFigures') or []
@@ -214,7 +243,10 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                  f'{paper_id} Figure {number} 目标不唯一: {[figure.get("label") for figure in figures]}')
             target = matches[0]
         else:
-            if len(figures) == 1:
+            position_hint = review_position_hints.get((paper_id, description))
+            if position_hint is not None and 1 <= position_hint <= len(figures):
+                target = figures[position_hint - 1]
+            elif len(figures) == 1:
                 target = figures[0]
             else:
                 explicit_matches = [

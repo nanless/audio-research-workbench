@@ -76,6 +76,19 @@ class SharedReaderDecisionDisplayTests(unittest.TestCase):
         paper['parsed'] = before['parsed']
         self.assertEqual(paper, before)
 
+    def test_third_party_resource_is_not_relabelled_as_paper_authors_resource(self):
+        fake = mock.Mock()
+        fake.render_verified_reader_resources.return_value = (
+            '- 第三方资源：<https://arxiv.org/abs/2407.14971> — 链接可访问（HTTP 200）\n\n'
+            '- 验证声明：以上不是本文作者开放资源的证据。')
+        fake.render_verified_reader_scoring_notes.return_value = ''
+        fake._validated_detailed_core_summary.return_value = '摘要'
+        displayed = presentation.resolve_reader_decision_display(
+            fake, {'arxivId': '2612.32518v1', 'fetchBatchDate': '2026-12-22'},
+            plan={}, resources=[], parsed={})
+        self.assertIn('- 第三方资源：', displayed['resourceBlock'])
+        self.assertNotIn('- 论文所列链接：', displayed['resourceBlock'])
+
     def test_shared_projection_changes_propagate_through_three_actual_page_renderers(self):
         daily = llm_api_publication_fixture()
         conference = conference_tests.ConferencePageRenderTest().packet()
