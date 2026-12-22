@@ -6777,7 +6777,7 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
 
 ✅ 筛选入选 {total} 篇 → 🔬 深度分析完成
 
-{'每篇论文保留完整分层分类；热门方向按主任务的最上级方向统计，每篇仅计入所属主方向。排行榜也显示最上级任务。' if tag_metadata else ''}
+{'每篇论文保留完整分层分类；热门方向按主任务的最上级方向统计，每篇仅计入所属主方向。排行榜也显示最上级任务。任务归类按论文的核心研究对象判定：以 ASR-WER 等识别指标评估文本到语音（TTS）合成配置的研究，核心研究对象仍是语音合成，归入语音合成而非语音识别（示例见[原论文摘要](https://arxiv.org/abs/2612.32234)）。' if tag_metadata else ''}
 
 """
     md += _render_daily_thematic_brief(scored, unscored, date_str, paper_slugs, tag_metadata)
