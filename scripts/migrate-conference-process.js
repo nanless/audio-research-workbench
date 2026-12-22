@@ -369,6 +369,10 @@ function migrateAndRun(options, runtime = {}) {
     const runLocked = async () => {
         let state = processApi.assertState(cli.readSafeJson(stateFile));
         const guidance = require('./lib/conference-reader-retry-guidance');
+        if (state.status === 'running') {
+            state = require('./lib/conference-review-reanalysis')
+                .clearStaleCoreSummaryAdoptionMarkers({ stateFile, state, deps });
+        }
         if (guidance.activeReleaseSha(state) && !options.readerRetryGuidance) {
             throw new Error('会议普通 Reader 重试尚在进行，须使用原 --reader-retry-guidance 清单继续');
         }
