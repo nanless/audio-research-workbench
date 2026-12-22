@@ -85,9 +85,13 @@ class SharedReaderDecisionDisplayTests(unittest.TestCase):
         fake._validated_detailed_core_summary.return_value = '摘要'
         displayed = presentation.resolve_reader_decision_display(
             fake, {'arxivId': '2612.32518v1', 'fetchBatchDate': '2026-12-22'},
-            plan={}, resources=[], parsed={})
+            plan={}, resources=[], parsed={}, preserve_third_party_label=True)
         self.assertIn('- 第三方资源：', displayed['resourceBlock'])
         self.assertNotIn('- 论文所列链接：', displayed['resourceBlock'])
+        conference_view = presentation.resolve_reader_decision_display(
+            fake, {'arxivId': '2612.32518v1', 'fetchBatchDate': '2026-12-22'},
+            plan={}, resources=[], parsed={})
+        self.assertIn('- 论文所列链接：', conference_view['resourceBlock'])
 
     def test_shared_projection_changes_propagate_through_three_actual_page_renderers(self):
         daily = llm_api_publication_fixture()

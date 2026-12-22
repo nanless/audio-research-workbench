@@ -6099,9 +6099,10 @@ def _build_api_reader_display_fields(paper, payload=None, *, source_text=None):
     decision = resolve_reader_decision_display(
         SimpleNamespace(render_verified_reader_resources=render_verified_reader_resources,
                         render_verified_reader_scoring_notes=render_verified_reader_scoring_notes,
-                        _validated_detailed_core_summary=_validated_detailed_core_summary),
+        _validated_detailed_core_summary=_validated_detailed_core_summary),
         paper, plan=payload['plan'],
         resources=payload['resourceIdentityProof']['resources'], parsed=parsed, source_text=source_text,
+        preserve_third_party_label=True,
     )
     return {
         'summary': decision['summary'],
