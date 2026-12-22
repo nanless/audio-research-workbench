@@ -325,6 +325,10 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
                 delete updatedItem.readerRevision;
                 delete updatedItem.textMaintenanceAdoption;
                 delete updatedItem.sourceResourceCorrectionAdoption;
+                // A full reanalysis replaces the old analysis subtree, so a
+                // prior operator core-summary adoption bound to that subtree
+                // cannot remain attached to the new execution.
+                delete updatedItem.coreSummaryCorrectionAdoption;
                 next.items[entry.paperId] = updatedItem;
             }
             next.status = 'running';
@@ -345,6 +349,36 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
                 }
             }
         }
+    }
+
+    // Recovery for a review-reanalysis that was interrupted after its new
+    // execution was adopted but before the surrounding migration finalized.
+    // Older adoption records kept the previous core-summary marker even
+    // though the new execution never contained that operator descendant.
+    const staleCoreAdoptions = Object.entries(nextState.items || {}).filter(([, item]) => (
+        item?.reviewReanalysisAdoption?.manifestSha256 === loaded.sha256
+        && item.coreSummaryCorrectionAdoption !== undefined));
+    if (staleCoreAdoptions.length > 0) {
+        nextState = deps.engine.updateJsonFileLocked(stateFile, current => {
+            const checked = processApi.assertState(current);
+            if (checked.stateSha256 !== nextState.stateSha256) {
+                fail('审查重分析清理解除旧核心采纳前进程 CAS 发生变化');
+            }
+            const next = structuredClone(checked);
+            for (const [paperId, item] of staleCoreAdoptions) {
+                const currentItem = next.items[paperId];
+                if (!currentItem || currentItem.analysisRunId !== item.analysisRunId
+                    || currentItem.reviewReanalysisAdoption?.manifestSha256 !== loaded.sha256) {
+                    fail(`审查重分析清理前论文状态发生变化：${paperId}`);
+                }
+                delete currentItem.coreSummaryCorrectionAdoption;
+                currentItem.updatedAt = deps.now();
+            }
+            next.generation = checked.generation + 1;
+            next.updatedAt = deps.now();
+            next.stateSha256 = processApi.stateDigest(next);
+            return processApi.assertState(next);
+        });
     }
 
     const adoptedSummary = adoptions.map(entry => ({
