@@ -298,6 +298,12 @@ function createRetainedSourceReplay(context, deps) {
             allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption
                 || item.coreSummaryCorrectionAdoption?.previousBindings?.reviewReanalysisAdoption)
                 && typeof options.nativePlanReceiptSha256 === 'string'
+                && binding?.planReceiptSha256 === options.nativePlanReceiptSha256,
+            // Our operator core correction prepared a fresh child on the native
+            // retained plan; the archived parent proof may have been issued on a
+            // promoted plan over the exact same PDF/text/artifacts bytes.
+            allowCorePromotedPlan: Boolean(item.coreSummaryCorrectionAdoption)
+                && typeof options.nativePlanReceiptSha256 === 'string'
                 && binding?.planReceiptSha256 === options.nativePlanReceiptSha256
         });
         const source = loaded.source.sourceSnapshotBinding?.sourceBinding;
@@ -442,7 +448,13 @@ function verifyRetainedExtraction(item, bound, deps, options = {}) {
         && proof.pdfSha256 === item.sourceProof.pdfSha256
         && proof.textSha256 === item.sourceProof.textSha256
         && proof.artifactsSha256 === item.sourceProof.artifactsSha256;
-    if ((!exactSourceProof && !sameBytesPromotedReanalysis)
+    const sameBytesCorePromotedPlan = options.allowCorePromotedPlan === true
+        && Boolean(item.coreSummaryCorrectionAdoption)
+        && Boolean(item.sourceProof)
+        && proof.pdfSha256 === item.sourceProof.pdfSha256
+        && proof.textSha256 === item.sourceProof.textSha256
+        && proof.artifactsSha256 === item.sourceProof.artifactsSha256;
+    if ((!exactSourceProof && !sameBytesPromotedReanalysis && !sameBytesCorePromotedPlan)
         || proof.verificationSha256 !== bound.extractionVerificationSha256
         || snapshot.metadata.sha256 !== bound.metadataSha256) {
         throw new Error('原会议抽取文件与原成员、暂存凭证的逐项 SHA 不一致。');
