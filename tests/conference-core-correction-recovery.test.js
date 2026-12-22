@@ -178,3 +178,83 @@ test('Reader维护后代校验：带来源证明的core child为已验证后代�
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('Reader维护后代校验：core child之上叠两层Reader维护子稿仍逐层剥Reader边再验core来源', () => {
+    const maintenance = loadInternal('scripts/lib/conference-reader-review-maintenance.js', ['isCurrentOrVerifiedDescendant']);
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'core-descendant-nested-')));
+    const adapterPath = require.resolve('../scripts/lib/conference-analysis-adapter');
+    const savedCache = require.cache[adapterPath];
+    try {
+        fs.chmodSync(tmp, 0o700);
+        const manifestFile = path.join(tmp, 'manifest.json');
+        fs.writeFileSync(manifestFile, Buffer.from('{"contract":"fixture"}\n'), { mode: 0o600 });
+        const manifestSha = sha(fs.readFileSync(manifestFile));
+        const newReaderId = crypto.randomUUID(), midReaderId = crypto.randomUUID();
+        const coreChildId = crypto.randomUUID(), priorId = crypto.randomUUID();
+        const paperId = 'conference:eusipco:2026:conference-paper-id:0000271';
+        const shaOf = c => c.repeat(64);
+        const newSha = shaOf('a'), midSha = shaOf('b'), coreSha = shaOf('c'), priorSha = shaOf('d');
+        const dirOf = id => path.join(tmp, id);
+        for (const id of [newReaderId, midReaderId, coreChildId, priorId]) fs.mkdirSync(dirOf(id), { mode: 0o700 });
+        const revNew = { contract: 'conference-reader-source-revision', executionId: newReaderId,
+            parentExecutionId: midReaderId, parentAnalysisFileSha256: midSha };
+        const revMid = { contract: 'conference-reader-source-revision', executionId: midReaderId,
+            parentExecutionId: coreChildId, parentAnalysisFileSha256: coreSha };
+        fs.writeFileSync(path.join(dirOf(midReaderId), 'reader-revision.json'), JSON.stringify(revMid), { mode: 0o600 });
+        const corePaper = { id: paperId, analysisManifest: { stages: { coreSummaryRepair: {
+            status: 'complete', executionKind: 'operator', model: 'operator-local', protocol: 'local_operator',
+            newApiRequests: 0, conferenceCoreSummaryCorrection: { executionId: coreChildId,
+                parentExecutionId: priorId, parentAnalysisFileSha256: priorSha, manifestSha256: manifestSha,
+                beforeSummarySha256: shaOf('e'), afterSummarySha256: shaOf('f') } } } } };
+        const fixtures = {
+            [coreChildId]: { directory: dirOf(coreChildId), analysisFileSha256: coreSha,
+                runFileSha256: shaOf('1'), sourceFileSha256: shaOf('2'),
+                run: { executionId: coreChildId, paperId, status: 'complete' },
+                analysis: { status: 'complete', papers: [corePaper] } },
+            [priorId]: { directory: dirOf(priorId), analysisFileSha256: priorSha,
+                runFileSha256: shaOf('3'), sourceFileSha256: shaOf('4'),
+                run: { executionId: priorId, paperId, status: 'complete' },
+                analysis: { status: 'complete', papers: [] } }
+        };
+        const readerIdentity = ({ executionId }) => executionId === newReaderId
+            ? { revision: revNew, parent: fixtures[midReaderId], run: { status: 'complete' },
+                analysis: { status: 'complete' }, analysisFileSha256: newSha }
+            : { revision: revMid, parent: fixtures[coreChildId], run: { status: 'complete' },
+                analysis: { status: 'complete' }, analysisFileSha256: midSha };
+        fixtures[midReaderId] = { directory: dirOf(midReaderId), analysisFileSha256: midSha,
+            runFileSha256: shaOf('5'), sourceFileSha256: shaOf('6'),
+            run: { executionId: midReaderId, paperId, status: 'complete' },
+            analysis: { status: 'complete', papers: [] } };
+        fixtures[newReaderId] = { directory: dirOf(newReaderId), analysisFileSha256: newSha,
+            runFileSha256: shaOf('7'), sourceFileSha256: shaOf('8'),
+            run: { executionId: newReaderId, paperId, status: 'complete' },
+            analysis: { status: 'complete', papers: [] } };
+        require.cache[adapterPath] = { id: adapterPath, filename: adapterPath, loaded: true,
+            exports: { loadConferenceAnalysis: ({ executionId }) => fixtures[executionId],
+                loadConferenceReaderRevisionIdentity: readerIdentity,
+                readJsonRecord: filename => { const bytes = fs.readFileSync(filename);
+                    return { value: JSON.parse(bytes.toString()), sha256: sha(bytes) }; } } };
+        const adopted = { executionId: priorId, analysisFileSha256: priorSha,
+            runFileSha256: shaOf('3'), sourceFileSha256: shaOf('4') };
+        const makeItem = () => ({ paperId, analysisRunId: newReaderId,
+            analysisProof: { analysisSha256: newSha }, readerRevision: revNew,
+            textMaintenanceAdoption: { previousExecutionId: midReaderId },
+            coreSummaryCorrectionAdoption: { newApiRequests: 0, previousExecutionId: priorId,
+                parentAnalysisFileSha256: priorSha, manifestSha256: manifestSha,
+                previousItemSha256: shaOf('9'), previousStateSha256: shaOf('0'),
+                manifestFile, beforeSummarySha256: shaOf('e'), afterSummarySha256: shaOf('f'),
+                previousBindings: {} } });
+        assert.equal(maintenance.isCurrentOrVerifiedDescendant({ analysisRoot: '/unused' }, makeItem(), adopted), true);
+        // Negative: self-declared inherited core provenance must still name the real operator child.
+        const badCore = makeItem();
+        badCore.analysisRunId = midReaderId;
+        badCore.analysisProof = { analysisSha256: midSha };
+        badCore.readerRevision = revMid;
+        fs.writeFileSync(path.join(dirOf(coreChildId), 'reader-revision.json'), JSON.stringify(revMid), { mode: 0o600 });
+        assert.throws(() => maintenance.isCurrentOrVerifiedDescendant({ analysisRoot: '/unused' }, badCore, adopted),
+            /latest maintenance child revision\/analysis CAS/);
+    } finally {
+        if (savedCache) require.cache[adapterPath] = savedCache; else delete require.cache[adapterPath];
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

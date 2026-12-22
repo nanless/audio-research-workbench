@@ -1681,7 +1681,13 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
             analysisProof: { ...item.analysisProof, analysisSha256: parent.analysisFileSha256,
                 completionReceiptSha256: parent.run.completionReceipt?.receiptSha256,
                 sourceSnapshotSha256: parent.run.sourceSnapshotSha256 } };
-        delete parentItem.readerRevision; delete parentItem.textMaintenanceAdoption; delete parentItem.readerRefreshRequired;
+        delete parentItem.readerRefreshRequired;
+        const parentRevisionFile = path.join(parent.directory, 'reader-revision.json');
+        if (fs.existsSync(parentRevisionFile)) {
+            parentItem.readerRevision = read(parentRevisionFile).value;
+        } else {
+            delete parentItem.readerRevision; delete parentItem.textMaintenanceAdoption;
+        }
         return isCurrentOrVerifiedDescendant(batch, parentItem, adopted);
     }
     if (coreAdoption && !item.readerRevision && typeof coreAdoption === 'object' && !Array.isArray(coreAdoption)) {
