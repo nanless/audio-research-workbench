@@ -244,10 +244,9 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
         },
         newApiRequests: 0, appliedAt: record.appliedAt
     };
-    // A chained operator correction keeps the original tag upstream for the
-    // structural projection, but its own input summary is the previous
-    // controlled correction's output summary (beforeCore).
-    if (oldControlled) body.inputSummarySha256 = sha256(beforeCore);
+    // The stage binding keeps the tag-stage upstream input identity (as the
+    // current core contract requires); provenance.beforeSummarySha256 records
+    // the immediate previous controlled correction's output that was edited.
     const coreStage = { status: 'complete', executionKind: 'operator', model: 'operator-local',
         protocol: 'local_operator', newApiRequests: 0, ...body,
         bindingSha256: contract.manualSha256(body),
