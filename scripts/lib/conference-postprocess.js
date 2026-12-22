@@ -1,5 +1,13 @@
 'use strict';
 
+// Aggregate leaderboard only: present the fixed rubric score bands by their
+// actual total-score intervals instead of percentile-sounding legacy labels.
+// Underlying score, rank and rankBucket data remain unchanged.
+function aggregateScoreBandDisplay(bucket) {
+    const ranges = { '前10%': '≥8.5', '前25%': '7.5–<8.5', '前50%': '6.0–<7.5', '后50%': '<6.0' };
+    return Object.prototype.hasOwnProperty.call(ranges, bucket) ? ranges[bucket] : bucket;
+}
+
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -1838,13 +1846,13 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels, countUnit, primaryById));
     lines.push('', hasRepeatedPdf ? '## 📊 论文评分排行榜（按会议记录）' : '## 📊 论文评分排行榜', '',
         '本批按总分排序，同分按论文编号展示。固定评分档不表示样本百分位。阅读分级另按 7 分和 8 分划分。', '',
-        '| 排名 | 论文 | 中文导览 | 总分 | 分档 | 文档类型 | 主任务 | 资源 |',
+        '| 排名 | 论文 | 中文导览 | 总分 | 固定评分档（分数段） | 文档类型 | 主任务 | 资源 |',
         '|---|---|---|---:|---|---|---|---|');
     for (const item of members) {
         const concept = taskConceptByLabel.get(item.primaryTask);
         const taskLink = concept ? `[#${md(item.primaryTask)}](${conceptHref(concept.id)})` : `#${md(item.primaryTask)}`;
         const badges = badgesByPaperId.get(item.paperId).text;
-        lines.push(`| ${formatMedal(item.rank)} | [${md(item.title)}](${item.url}) | [${md(item.readerTitle)}](${item.url}) | ${formatScore(item.score)} | ${md(item.rankBucket)} | ${md(item.documentType)} | ${taskLink} | ${badges} |`);
+        lines.push(`| ${formatMedal(item.rank)} | [${md(item.title)}](${item.url}) | [${md(item.readerTitle)}](${item.url}) | ${formatScore(item.score)} | ${md(aggregateScoreBandDisplay(item.rankBucket))} | ${md(item.documentType)} | ${taskLink} | ${badges} |`);
     }
     lines.push('', '---', '', '## 📋 论文列表', '');
     if (hasRepeatedPdf) {
@@ -1912,7 +1920,7 @@ function writeAggregateArtifacts(aggregateRoot, manifest) {
     pageApi.writeExact(path.join(directory, 'manifest.json'), canonicalBytes(manifest));
 }
 
-module.exports = { CONTRACT, AGGREGATE_CONTRACT, ASSIGNMENT_CONTRACT, PROJECTION_CONTRACT, HIERARCHY_CONTRACT,
+module.exports = { aggregateScoreBandDisplay, CONTRACT, AGGREGATE_CONTRACT, ASSIGNMENT_CONTRACT, PROJECTION_CONTRACT, HIERARCHY_CONTRACT,
     stableHash, planProof, readOriginalTagProof,
     loadCompleted, getConsistentPublicationFields, buildAssignment, safeStem, render, implementationFingerprint, fingerprint, buildFormulaEvidenceRecord,
     repairFormulaDelimiters, repairCurrencyDollars, repairTechnicalNotationAsterisks,
