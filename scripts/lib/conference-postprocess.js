@@ -1837,6 +1837,7 @@ function buildAggregateArtifacts({ analysisRoot, aggregateRoot, apply = false, a
     const primaryById = new Map(directions.map(([label, count]) => [taskConceptByLabel.get(label).id, count]));
     lines.push('', ...hierarchyLines(hierarchy, presentations.facetDisplayLabels, countUnit, primaryById));
     lines.push('', hasRepeatedPdf ? '## 📊 论文评分排行榜（按会议记录）' : '## 📊 论文评分排行榜', '',
+        '本批按总分排序，同分按论文编号展示。固定评分档不表示样本百分位。阅读分级另按 7 分和 8 分划分。', '',
         '| 排名 | 论文 | 中文导览 | 总分 | 分档 | 文档类型 | 主任务 | 资源 |',
         '|---|---|---|---:|---|---|---|---|');
     for (const item of members) {
