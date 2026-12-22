@@ -1654,6 +1654,47 @@ function assertRegisteredWindowRevision(batch,revision) {
         {file:failedFile,sha256:failed.sha256},{file:registrationFile,sha256:registrationRecord.sha256}];
 }
 function isCurrentOrVerifiedDescendant(batch,item,adopted) {
+    // A later operator-authored core-summary correction is a verified one-step
+    // descendant of the adopted Reader-maintenance child it was prepared from.
+    // It changes no Reader field; the adoption stores the old Reader/reanalysis
+    // bindings verbatim under previousBindings so the original chain can still
+    // be replayed below.
+    const coreAdoption = item?.coreSummaryCorrectionAdoption;
+    if (coreAdoption && typeof coreAdoption === 'object' && !Array.isArray(coreAdoption)) {
+        check(coreAdoption.newApiRequests === 0
+            && typeof coreAdoption.previousExecutionId === 'string' && UUID.test(coreAdoption.previousExecutionId)
+            && /^[a-f0-9]{64}$/.test(String(coreAdoption.parentAnalysisFileSha256 || ''))
+            && /^[a-f0-9]{64}$/.test(String(coreAdoption.manifestSha256 || ''))
+            && /^[a-f0-9]{64}$/.test(String(coreAdoption.previousItemSha256 || ''))
+            && /^[a-f0-9]{64}$/.test(String(coreAdoption.previousStateSha256 || ''))
+            && typeof coreAdoption.manifestFile === 'string'
+            && typeof item.analysisRunId === 'string' && UUID.test(item.analysisRunId)
+            && item.analysisRunId !== coreAdoption.previousExecutionId, 'core summary operator adoption locator');
+        const coreChild = adapter().loadConferenceAnalysis({ analysisRoot: batch.analysisRoot, executionId: item.analysisRunId });
+        check(coreChild.analysisFileSha256 === item.analysisProof?.analysisSha256
+            && coreChild.run.paperId === item.paperId, 'core summary operator child CAS');
+        const coreStage = coreChild.analysis.papers[0]?.analysisManifest?.stages?.coreSummaryRepair;
+        const coreProof = coreStage?.conferenceCoreSummaryCorrection;
+        check(coreStage?.status === 'complete' && coreStage?.executionKind === 'operator'
+            && coreStage?.model === 'operator-local' && coreStage?.protocol === 'local_operator'
+            && coreStage?.newApiRequests === 0 && coreProof?.executionId === coreChild.run.executionId
+            && coreProof?.parentExecutionId === coreAdoption.previousExecutionId
+            && coreProof?.parentAnalysisFileSha256 === coreAdoption.parentAnalysisFileSha256
+            && coreProof?.manifestSha256 === coreAdoption.manifestSha256
+            && coreProof?.beforeSummarySha256 === coreAdoption.beforeSummarySha256
+            && coreProof?.afterSummarySha256 === coreAdoption.afterSummarySha256,
+            'core summary operator descendant provenance');
+        check(privateFileSha256(coreAdoption.manifestFile) === coreAdoption.manifestSha256,
+            'core summary operator manifest changed');
+        const prior = coreAdoption.previousBindings && typeof coreAdoption.previousBindings === 'object'
+            ? coreAdoption.previousBindings : {};
+        const parentItem = { ...item, analysisRunId: coreAdoption.previousExecutionId,
+            analysisProof: { ...(item.analysisProof || {}), analysisSha256: coreAdoption.parentAnalysisFileSha256 } };
+        for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'textMaintenanceAdoption',
+            'readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
+        if (prior.reviewReanalysisAdoption) parentItem.reviewReanalysisAdoption = prior.reviewReanalysisAdoption;
+        return isCurrentOrVerifiedDescendant(batch, parentItem, adopted);
+    }
     const direct=item?.analysisRunId===adopted.executionId;
     const identity=stable({executionId:adopted.executionId,analysis:adopted.analysisFileSha256,
         run:adopted.runFileSha256,source:adopted.sourceFileSha256});
