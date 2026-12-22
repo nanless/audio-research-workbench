@@ -113,6 +113,16 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
         for (const { record, original, child, page } of completed) {
             const previous = value.items[record.paperId];
             if (core.stableSha256(previous) !== core.stableSha256(original)) fail('原成员记录在采纳前发生变化');
+            // Previous Reader/reanalysis adoption markers are bound to the old
+            // analysisRunId and its readerRevision. The corrected child is a new
+            // scientific lineage, so those live markers move verbatim into this
+            // adoption record (old state bytes also remain in history) instead
+            // of falsely claiming the new child is still that Reader revision.
+            const previousBindings = {};
+            for (const key of ['textMaintenanceAdoption', 'reviewReanalysisAdoption',
+                'sourceResourceCorrectionAdoption', 'readerRevision']) {
+                if (previous[key] !== undefined) previousBindings[key] = structuredClone(previous[key]);
+            }
             const item = { ...previous, status: 'complete', analysisRunId: record.childExecutionId,
                 analysisProof: { ...(previous.analysisProof || {}), analysisSha256: child.analysisFileSha256,
                     completionReceiptSha256: child.run.completionReceipt.receiptSha256,
@@ -123,9 +133,11 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
                     previousStateSha256: checked.stateSha256, previousItemSha256: core.stableSha256(previous),
                     previousExecutionId: record.parentExecutionId, parentAnalysisFileSha256: record.parentAnalysisFileSha256,
                     beforeSummarySha256: record.beforeSummarySha256, afterSummarySha256: record.afterSummarySha256,
+                    previousBindings,
                     newApiRequests: 0, appliedAt: record.appliedAt },
                 lastError: null, lastFailure: null, retryNotBefore: null, reviewRequired: null, updatedAt: record.appliedAt };
-            delete item.readerRevision;
+            for (const key of ['readerRevision', 'textMaintenanceAdoption', 'reviewReanalysisAdoption',
+                'sourceResourceCorrectionAdoption', 'readerRefreshRequired']) delete item[key];
             value.items[record.paperId] = item;
         }
         value.status = 'running'; value.aggregate = null; value.completionReceiptSha256 = null;
