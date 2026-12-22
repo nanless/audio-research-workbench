@@ -108,7 +108,7 @@ function sourceIdentityReaderRevision(executionId, deps) {
 }
 function completionItemProjections(item, deps, sourceAncestors = new Set(), directory = null, originalDirectory = null) {
     const result = [completionItem(item)];
-    if (item.coreSummaryCorrectionAdoption) {
+    if (item.coreSummaryCorrectionAdoption && !item.readerRevision) {
         // Operator-authored core-summary correction: the current complete child
         // is a verified scientific descendant of its old complete parent. The
         // archived completion receipts only cover the parent, so project this
@@ -173,7 +173,7 @@ function completionItemProjections(item, deps, sourceAncestors = new Set(), dire
             .readPreviousSourceIdentityItem(item);
         return [...result, ...completionItemProjections(original, deps, next, directory, originalDirectory)];
     }
-    if (item.reviewReanalysisAdoption && directory) {
+    if (item.reviewReanalysisAdoption && directory && !item.textMaintenanceAdoption) {
         if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
             throw new Error('审查重分析原完成凭证投影循环或超过16层。');
         }
