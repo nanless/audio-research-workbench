@@ -137,7 +137,7 @@ async function applyAndStageBatch({ manifestPath, directory, state, shared }, de
                     newApiRequests: 0, appliedAt: record.appliedAt },
                 lastError: null, lastFailure: null, retryNotBefore: null, reviewRequired: null, updatedAt: record.appliedAt };
             for (const key of ['readerRevision', 'textMaintenanceAdoption', 'reviewReanalysisAdoption',
-                'sourceResourceCorrectionAdoption', 'coreSummaryCorrectionAdoption', 'readerRefreshRequired']) delete item[key];
+                'sourceResourceCorrectionAdoption', 'readerRefreshRequired']) delete item[key];
             value.items[record.paperId] = item;
         }
         value.status = 'running'; value.aggregate = null; value.completionReceiptSha256 = null;

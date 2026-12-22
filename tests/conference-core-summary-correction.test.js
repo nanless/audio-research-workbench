@@ -129,3 +129,22 @@ test('受控核心子执行逐图复制 reader-assets 精确字节并只重绑 c
         assert.deepEqual(fs.readFileSync(path.join(childDir, 'reader-assets', filename)), Buffer.from('different'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+test('受控核心子稿采纳：新写入的 coreSummaryCorrectionAdoption 不被后继清理删掉，旧绑定先完整移入 previousBindings', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../scripts/lib/conference-core-summary-correction-apply.js'), 'utf8');
+    // The adoption item writes the new operator provenance together with all
+    // previous Reader/reanalysis/core bindings that must remain replayable.
+    assert.match(source, /coreSummaryCorrectionAdoption: \{ manifestFile: storedPath/);
+    assert.match(source, /previousBindings,\s*\n\s*newApiRequests: 0/);
+    assert.match(source, /for \(const key of \['textMaintenanceAdoption', 'reviewReanalysisAdoption',\s*\n\s*'sourceResourceCorrectionAdoption', 'readerRevision', 'coreSummaryCorrectionAdoption'\]\)/);
+    // The post-construction cleanup may clear old live markers, but must never
+    // delete the newly written coreSummaryCorrectionAdoption itself.
+    const start = source.indexOf('for (const key of [\'readerRevision\', \'textMaintenanceAdoption\', \'reviewReanalysisAdoption\',');
+    assert.ok(start > source.indexOf('coreSummaryCorrectionAdoption: { manifestFile: storedPath'));
+    const end = source.indexOf('delete item[key]', start);
+    assert.ok(end > start);
+    const cleanup = source.slice(start, end);
+    assert.ok(!cleanup.includes("'coreSummaryCorrectionAdoption'"));
+    // Previous core bindings survive verbatim in the new adoption record.
+    assert.ok(source.indexOf("'coreSummaryCorrectionAdoption']") > source.indexOf('for (const key of [\'textMaintenanceAdoption\''));
+});
