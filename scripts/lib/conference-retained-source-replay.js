@@ -295,7 +295,8 @@ function createRetainedSourceReplay(context, deps) {
         }
         deps.adapter.verifyPlanAuthority(loaded, shared.planHandle, shared.sourceRoot);
         verifyRetainedExtraction(item, shared.sourceMembers.get(item.paperId), deps, {
-            allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption)
+            allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption
+                || item.coreSummaryCorrectionAdoption?.previousBindings?.reviewReanalysisAdoption)
                 && typeof options.nativePlanReceiptSha256 === 'string'
                 && binding?.planReceiptSha256 === options.nativePlanReceiptSha256
         });
