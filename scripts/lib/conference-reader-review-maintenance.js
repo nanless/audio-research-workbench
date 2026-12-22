@@ -1744,7 +1744,14 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
             analysisProof: { ...(item.analysisProof || {}), analysisSha256: coreAdoption.parentAnalysisFileSha256 } };
         for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'textMaintenanceAdoption',
             'readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
-        if (priorCore) parentItem.coreSummaryCorrectionAdoption = priorCore;
+        if (priorCore) {
+            parentItem.coreSummaryCorrectionAdoption = priorCore;
+            // The parent may itself be a later Reader-maintenance descendant
+            // carrying the earlier operator core stage. Reattach its Reader
+            // revision so the mixed-branch above strips those Reader edges
+            // back to the real operator core child before validating provenance.
+            if (prior.readerRevision) parentItem.readerRevision = prior.readerRevision;
+        }
         if (prior.reviewReanalysisAdoption) parentItem.reviewReanalysisAdoption = prior.reviewReanalysisAdoption;
         return isCurrentOrVerifiedDescendant(batch, parentItem, adopted);
     }
