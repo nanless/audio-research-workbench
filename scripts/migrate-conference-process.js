@@ -381,7 +381,9 @@ function migrateAndRun(options, runtime = {}) {
                     processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state });
             } catch (error) {
                 const resumableReviewReanalysis = error?.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
-                    && error.message === 'Text maintenance: new complete process required'
+                    && (error.message === 'Text maintenance: new complete process required'
+                        || (error.message === 'Text maintenance: core summary operator descendant provenance'
+                            && Object.values(state.items || {}).some(item => Boolean(item.reviewReanalysisAdoption))))
                     && !options.postprocessOnly
                     && state.status === 'running'
                     && Object.values(state.items || {}).length > 0
