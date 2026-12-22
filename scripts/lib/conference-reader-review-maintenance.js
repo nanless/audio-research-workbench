@@ -1850,6 +1850,18 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
             check(prev.run.status==='complete'&&prev.analysis.status==='complete'
                 &&prev.analysisFileSha256===rr.previousAnalysisFileSha256
                 &&prev.sourceFileSha256===current.sourceFileSha256,'review reanalysis previous CAS');
+            const previousItem=receipt.previousItem;
+            if(previousItem && (previousItem.coreSummaryCorrectionAdoption || previousItem.readerRevision)) {
+                // The superseded item may itself carry a verified operator
+                // core-summary descendant and/or a later Reader maintenance
+                // revision. Hand that wrapped item back to the top-level
+                // verifier so its existing mixed-core/Reader stripping rules
+                // can walk to the originally adopted Reader child.
+                check(previousItem.analysisRunId===rr.previousExecutionId
+                    &&previousItem.analysisProof?.analysisSha256===rr.previousAnalysisFileSha256,
+                    'review reanalysis previous item locator');
+                return isCurrentOrVerifiedDescendant(batch,previousItem,adopted);
+            }
             current=prev;
             currentReviewReanalysis=receipt.previousItem?.reviewReanalysisAdoption||null;
             continue;
