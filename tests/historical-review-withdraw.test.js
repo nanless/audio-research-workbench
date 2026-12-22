@@ -211,6 +211,51 @@ test('已有 ready.json 可采纳候选时拒绝撤回并保持原样', async t 
     assert.equal(fs.existsSync(f.markerFile), true);
 });
 
+test('历史已采纳轮的旧 ready.json 不阻止当前未结义务撤回且旧证保留', async t => {
+    const f = setup(t);
+    const priorManifest = sha('prior-accepted-manifest');
+    const priorTransaction = path.join(path.dirname(f.transaction), priorManifest);
+    fs.mkdirSync(priorTransaction, { recursive: true });
+    const priorReady = path.join(priorTransaction, 'ready.json');
+    fs.writeFileSync(priorReady, bytes({ ready: true, priorRound: true }));
+    const priorReadyBefore = fs.readFileSync(priorReady);
+    const priorDispatch = path.join(priorTransaction, 'dispatch.json');
+    fs.writeFileSync(priorDispatch, bytes({ priorRound: true }));
+    const priorDispatchBefore = fs.readFileSync(priorDispatch);
+    const priorAccepted = {
+        contract: 'historical-direct-review-obligation-v1', status: 'accepted', runId: f.entry.runId,
+        paperId: f.options.paperId, generation: 1, manifestSha256: priorManifest,
+        dispatchId: crypto.randomUUID(), sourceRunIdentitySha256: f.scope,
+        priorBudgetFileSha256: sha('prior-budget'), acceptedEntrySha256: sha('accepted-entry'),
+        receiptSha256: sha('accepted-receipt'), parentFileSha256: f.baseline,
+        acceptedFileSha256: f.baseline, sourceSnapshotSha256: f.snapshot,
+        acceptedAt: '2026-12-21T05:30:00.000Z', fulfilledTargetSha256: sha('prior-target')
+    };
+    const priorStateBytes = bytes({ ...priorAccepted, stateSha256: runner.stableHash(priorAccepted) });
+    fs.writeFileSync(path.join(f.transaction, 'prior-state.json'), priorStateBytes);
+    const pendingMarker = JSON.parse(fs.readFileSync(f.markerFile, 'utf8'));
+    delete pendingMarker.stateSha256;
+    pendingMarker.generation = 2;
+    fs.writeFileSync(f.markerFile, bytes({ ...pendingMarker, stateSha256: runner.stableHash(pendingMarker) }));
+    const registryBefore = fs.readFileSync(f.registryFile);
+    const result = await withdrawal.run(f.options, f.dependencies);
+    assert.equal(result.status, 'withdrawn');
+    assert.equal(result.restoresPriorAccepted, true);
+    assert.equal(fs.existsSync(f.markerFile), true);
+    assert.deepEqual(fs.readFileSync(f.markerFile), priorStateBytes);
+    assert.equal(fs.existsSync(path.join(f.transaction, 'ready.json')), false);
+    assert.deepEqual(fs.readFileSync(priorReady), priorReadyBefore);
+    assert.deepEqual(fs.readFileSync(priorDispatch), priorDispatchBefore);
+    assert.deepEqual(fs.readFileSync(f.registryFile), registryBefore);
+    assert.deepEqual(fs.readFileSync(f.markerFile), priorStateBytes);
+    const record = JSON.parse(fs.readFileSync(result.withdrawalFile, 'utf8'));
+    assert.equal(record.priorAcceptedState.restored, true);
+    assert.equal(record.priorAcceptedState.file, path.join(f.transaction, 'prior-state.json'));
+    assert.equal(record.priorAcceptedState.sha256, sha(priorStateBytes));
+    assert.equal(record.dispatches.length, 1);
+    assert.equal(record.dispatches[0].manifestSha256, f.manifestSha);
+});
+
 test('没有 pending 义务（标记不存在）时拒绝撤回', async t => {
     const f = setup(t, { missingMarker: true });
     const before = treeSnapshot(f.root);

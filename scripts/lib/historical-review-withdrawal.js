@@ -134,28 +134,38 @@ function inspectPending(options, files) {
         for (const manifestSha of manifests) {
             const transaction = path.join(corrections, manifestSha);
             const readyFile = path.join(transaction, 'ready.json');
-            if (fs.existsSync(readyFile)) throw new Error('已存在 ready.json 可采纳候选，请走原 apply 入口，不能撤回');
+            // Only this pending obligation's candidate blocks withdrawal. A prior
+            // manifest's ready.json belongs to an adopted parent round and is kept
+            // as historical evidence; it cannot be committed for the current obligation.
+            if (manifestSha === state.manifestSha256 && fs.existsSync(readyFile)) {
+                throw new Error('本义务已存在 ready.json 可采纳候选，请走原 apply 入口，不能撤回');
+            }
             const dispatchFile = path.join(transaction, 'dispatch.json');
             if (fs.existsSync(dispatchFile)) {
                 const loaded = regularFile(dispatchFile, '旧派发记录');
                 let dispatch;
                 try { dispatch = JSON.parse(loaded.bytes.toString('utf8')); }
                 catch { throw new Error(`旧派发记录不是合法 JSON：${dispatchFile}`); }
-                if (manifestSha === state.manifestSha256
-                    && (dispatch.runId !== state.dispatchId || dispatch.paperId !== state.paperId
-                        || dispatch.createdAt !== state.startedAt || dispatch.manifestSha256 !== manifestSha)) {
-                    throw new Error('当前未结义务与原派发记录不一致，拒绝撤回');
+                if (manifestSha === state.manifestSha256) {
+                    if (dispatch.runId !== state.dispatchId || dispatch.paperId !== state.paperId
+                        || dispatch.createdAt !== state.startedAt || dispatch.manifestSha256 !== manifestSha) {
+                        throw new Error('当前未结义务与原派发记录不一致，拒绝撤回');
+                    }
+                    dispatches.push({
+                        manifestSha256: manifestSha, scopeSha256: scope, originalPath: dispatchFile,
+                        bytes: loaded.bytes, sha256: loaded.sha256, dispatchId: dispatch.runId
+                    });
                 }
-                dispatches.push({
-                    manifestSha256: manifestSha, scopeSha256: scope, originalPath: dispatchFile,
-                    bytes: loaded.bytes, sha256: loaded.sha256, dispatchId: dispatch.runId
-                });
             }
             const filesInTransaction = [];
             walkFiles(transaction, runDir, filesInTransaction);
             for (const item of filesInTransaction) {
                 const relativeInTransaction = path.relative(transaction, item.path).split(path.sep).join('/');
-                if (relativeInTransaction === 'dispatch.json' || relativeInTransaction === 'ready.json') continue;
+                // Prior accepted rounds keep their original ready/dispatch proofs in
+                // place. Only the current pending obligation's own dispatch and ready
+                // participate in the withdrawal transaction.
+                if (relativeInTransaction === 'ready.json') continue;
+                if (relativeInTransaction === 'dispatch.json' && manifestSha === state.manifestSha256) continue;
                 evidence.push(item);
             }
         }
@@ -187,12 +197,15 @@ async function run(options, dependencies = {}) {
     const first = inspectPending(options, files);
     const withdrawalId = crypto.randomUUID();
     const archiveDir = path.join(first.runDir, ARCHIVE_DIRNAME, first.state.dispatchId);
+    const priorStateFile = path.join(first.runDir, first.state.sourceRunIdentitySha256,
+        'review-corrections', first.state.manifestSha256, 'prior-state.json');
+    const restoresPriorAccepted = fs.existsSync(priorStateFile);
     const summary = {
         action: 'withdraw', status: 'withdrawn', dryRun: Boolean(options.dryRun),
         withdrawalId, paperId: options.paperId, runId: first.entry.runId, generation: options.generation,
         dispatchId: first.state.dispatchId, baselineAnalysisFileSha256: first.baselineAnalysisFileSha256,
         archiveDir, dispatches: first.dispatches.length, evidenceFiles: first.evidence.length,
-        usageEvents: first.usage.events.length
+        usageEvents: first.usage.events.length, restoresPriorAccepted
     };
     if (options.dryRun) return { ...summary, wouldWithdraw: true };
 
@@ -203,9 +216,44 @@ async function run(options, dependencies = {}) {
             throw new Error('撤回期间登记表或未结义务发生变化，拒绝继续');
         }
         if (fs.existsSync(archiveDir)) throw new Error(`撤回归档目录已存在，拒绝覆盖：${archiveDir}`);
+        const priorAccepted = restoresPriorAccepted ? (() => {
+            const loaded = regularFile(priorStateFile, '恢复前已采纳状态');
+            let value;
+            try { value = JSON.parse(loaded.bytes.toString('utf8')); }
+            catch { throw new Error('恢复前已采纳状态不是合法 JSON'); }
+            const { stateSha256, ...body } = value || {};
+            if (stateSha256 !== stableHash(body) || body.contract !== 'historical-direct-review-obligation-v1'
+                || body.status !== 'accepted' || body.runId !== current.entry.runId
+                || body.paperId !== options.paperId || body.generation !== current.state.generation - 1
+                || body.sourceRunIdentitySha256 !== current.entry.source.sourceRunIdentitySha256
+                || body.sourceSnapshotSha256 !== current.entry.source.sourceSnapshotSha256
+                || body.acceptedFileSha256 !== current.baselineAnalysisFileSha256) {
+                throw new Error('恢复前已采纳状态与当前父稿或来源不一致，拒绝撤回');
+            }
+            return { file: priorStateFile, loaded, stateSha256 };
+        })() : null;
+        if (!priorAccepted) {
+            for (const scopeName of fs.readdirSync(current.runDir, { withFileTypes: true })
+                .filter(entry => entry.isDirectory() && SHA.test(entry.name)).map(entry => entry.name)) {
+                const corrections = path.join(current.runDir, scopeName, 'review-corrections');
+                if (!fs.existsSync(corrections)) continue;
+                for (const manifestSha of fs.readdirSync(corrections).filter(name => SHA.test(name))) {
+                    if (manifestSha === current.state.manifestSha256) continue;
+                    const directory = path.join(corrections, manifestSha);
+                    if (['dispatch.json', 'ready.json'].some(name => fs.existsSync(path.join(directory, name)))) {
+                        throw new Error('存在其它历史轮的派发/候选证据但缺少 prior-state.json，撤回后无法保持 guard 状态');
+                    }
+                }
+            }
+        }
         fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
         const obligationArchive = path.join(archiveDir, 'review-obligation.withdrawn.json');
         primitives.writeExact(obligationArchive, current.markerLoaded.bytes);
+        let priorArchive = null;
+        if (priorAccepted) {
+            priorArchive = path.join(archiveDir, 'prior-accepted-state.json');
+            primitives.writeExact(priorArchive, priorAccepted.loaded.bytes);
+        }
         const archivedDispatches = [];
         for (const dispatch of current.dispatches) {
             const archivedPath = path.join(archiveDir, `${dispatch.manifestSha256}.dispatch.json`);
@@ -240,6 +288,10 @@ async function run(options, dependencies = {}) {
                 sha256: current.marker.sha,
                 state: current.state
             },
+            priorAcceptedState: priorAccepted ? {
+                file: priorAccepted.file, archivedPath: priorArchive, sha256: priorAccepted.loaded.sha256,
+                stateSha256: priorAccepted.stateSha256, restored: true
+            } : null,
             dispatches: archivedDispatches,
             evidence: current.evidence,
             usage: current.usage
@@ -260,14 +312,19 @@ async function run(options, dependencies = {}) {
         }
         for (const dispatch of current.dispatches) fs.unlinkSync(dispatch.originalPath);
         fs.unlinkSync(current.markerFile);
-        if (guard.marker(current.executionRoot, current.entry.runId) !== null) {
+        if (priorAccepted) {
+            primitives.writeExact(current.markerFile, priorAccepted.loaded.bytes);
+            if (regularFile(current.markerFile, '恢复后的此前已采纳状态').sha256 !== priorAccepted.loaded.sha256) {
+                throw new Error('撤回后未能原样恢复此前已采纳状态，停止');
+            }
+        } else if (guard.marker(current.executionRoot, current.entry.runId) !== null) {
             throw new Error('撤回后仍发现未结义务标记，停止');
         }
         return {
             ...summary,
             withdrawalId, withdrawnAt, withdrawalFile, withdrawalSha256: record.withdrawalSha256,
             archiveDir, dispatches: archivedDispatches.length, evidenceFiles: current.evidence.length,
-            usageEvents: current.usage.events.length, status: 'withdrawn'
+            usageEvents: current.usage.events.length, status: 'withdrawn', restoresPriorAccepted
         };
     }, { recoveryPolicy: engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY });
 }
