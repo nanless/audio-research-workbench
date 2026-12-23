@@ -907,6 +907,16 @@ def _open_publish_json_with_account_pool(
             )
             selected_key = selection['api_key']
             selected_account_id = selection['account_id']
+            if pool_strategy == 'equal_rotation':
+                import sys as _sys
+                print('[llm-pool-diag] stage=%s requested=%s mode=%s account=…%s candidates=%d affinity=%s' % (
+                    str((usage_context or {}).get('stage') or context),
+                    pool_strategy,
+                    str(selection.get('selection_mode') or ''),
+                    str(selected_account_id)[-8:],
+                    len(api_keys),
+                    bool(resolved_affinity),
+                ), file=_sys.stderr, flush=True)
             attempted_account_ids.add(selected_account_id)
         else:
             selection = None
