@@ -400,7 +400,7 @@ function hasValidActiveReaderFactScope(paper, plan, options = {}) {
     if (options.scoringAndReader && activeFact?.standaloneScoringOnly === true) {
         const pendingProof = paper.analysisFactReviewObligation;
         return Boolean(pendingProof
-            && require('./lib/daily-fact-review').stableHash(pendingProof) === require('./lib/daily-fact-review').stableHash(activeFact.proof)
+            && require('./lib/daily-fresh-source-plan').stableHash(pendingProof) === dailyFreshSources.stableHash(activeFact.proof)
             && activeFact.scoringOnly === true && activeFact.standaloneScoringOnly === true);
     }
     if (!activeFact || activeFact.scoringOnly || activeFact.coreOnly) {
