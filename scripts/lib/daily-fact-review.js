@@ -105,6 +105,15 @@ function validateFeedback(feedback, plan, paper) {
         && sha(analysis) === feedback.coreAnalysisSha256
         && sha(deep.extractSectionByTitle(analysis, '核心摘要')) === feedback.coreSummarySha256;
     const current = paper.analysisCheckpoint || paper.analysis || '';
+    const completedParent = String(paper.analysis || '');
+    const checkpoint = String(paper.analysisCheckpoint || '');
+    // Only an explicit primary-repair packet may use the completed parent
+    // while a rejected exploratory checkpoint shadows it. Core-only feedback
+    // remains bound to the current checkpoint and cannot use this fallback.
+    const rejectedTexts = [...(feedback.rejectedPrimaryClaims || [])];
+    const completedParentIsReviewedParent = Boolean(completedParent && checkpoint)
+        && rejectedTexts.some(claim => completedParent.includes(claim))
+        && !rejectedTexts.some(claim => checkpoint.includes(claim));
     const proof = proofFor(feedback);
     const sameReceipt = ['primaryAnalysis', 'coreSummaryRepair', 'apiReaderArticle', 'tagSelection'].some(stage => {
         const receipt = paper.analysisManifest?.stages?.[stage]?.factReview;
@@ -126,7 +135,9 @@ function validateFeedback(feedback, plan, paper) {
     });
     // 当前检查点可能已完成纠错；只有同一已执行反馈的证明，才能读取仍保留的原正文。
     const retainedOriginalMatches = anySameReceipt && matches(paper.analysis);
-    if (!matches(current) && !snapshotMatches && !retainedOriginalMatches) {
+    if (!matches(current)
+        && !(completedParentIsReviewedParent && matches(completedParent))
+        && !snapshotMatches && !retainedOriginalMatches) {
         fail('当前核心摘要正文绑定已过期，不能套用旧反馈');
     }
     const freeze = value => {
