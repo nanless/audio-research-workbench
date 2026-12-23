@@ -6964,13 +6964,15 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
     const requestedReviewFeedbackSha256 = requestedReviewFeedback
         ? crypto.createHash('sha256').update(requestedReviewFeedback).digest('hex')
         : null;
+    const standaloneScoringOnly = scoringFactReview.current(getPaperArxivId(paper))?.standaloneScoringOnly === true;
     const existingReaderReusable = !options.readerReviewParentSeedHandle
         && require('./analysis-engine.js').hasValidIntegratedApiReaderRecords(paper)
         && require('./lib/reader-author-source.js').canReuseReaderAuthorInputs(paper, sourceDetails)
-        && (paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
+        && (standaloneScoringOnly && !requestedReviewFeedback
+            || !standaloneScoringOnly && (paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
             === requestedReviewFeedbackSha256
             || (requestedReviewFeedback && paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
-                === crypto.createHash('sha256').update(rawRequestedReviewFeedback).digest('hex')));
+                === crypto.createHash('sha256').update(rawRequestedReviewFeedback).digest('hex'))));
     const existingReaderResourceSha256 = paper.apiReaderResources?.identitySha256 || '';
     if (!analysis || !resolveConferenceTextProfile(paper, sourceDetails, sourceText).hasFullText) {
         throw new Error('评分复验需要已完成 analysis 与可验证全文');
