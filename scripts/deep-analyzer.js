@@ -9568,6 +9568,10 @@ function invalidateRecoveryStageIfChanged(paper, manifest, stage, fingerprint, o
     const previousCheckpoint = previousStageCheckpoint(paper, stage);
     if (previousCheckpoint !== null) {
         paper.analysisCheckpoint = previousCheckpoint;
+    } else if (stage === 'coreSummaryRepair' && completedCoreRecovery.has(paper)
+        && typeof paper.analysisCheckpoint === 'string' && paper.analysisCheckpoint.trim()) {
+        // Ledger恢复稿没有旧中间checkpoint；prepareCompletedCoreRecovery刚设的
+        // 原始完成正文是清理core/scoring输入刻度的唯一父稿，不能随旧检查点缺失删除。
     } else {
         delete paper.analysisCheckpoint;
     }

@@ -5,6 +5,7 @@
 // obligations, snapshots, dispositions, fees and current analysis remain.
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const path = require('node:path');
 const Config = require('./config');
 const { normalizedId, getBeijingISOString } = require('./utils');
 const engine = require('./analysis-engine');
@@ -16,7 +17,13 @@ async function main(args = process.argv.slice(2)) {
     if (!ids.length || ids.some(id => !['2612.33359','2612.33695','2612.35372','2612.33277','2612.35317'].includes(id))) {
         throw new Error('用法: restore-daily-ledger-manifest <冻结的五篇论文ID>');
     }
-    const ledgerPath = Config.FILES.papers, resultPath = Config.FILES.deepAnalysisResult;
+    // Live papers.json is mutable (completed scoring syncs update it). Restore
+    // must read only the frozen pre-restore registry backup, never live ledger.
+    const ledgerPath = path.join(__dirname, '..', 'data/runtime/r9-recovery-backups-2044/papers.registry.pre-restore.json');
+    const resultPath = Config.FILES.deepAnalysisResult;
+    const ledgerStat = fs.lstatSync(ledgerPath);
+    if (!ledgerStat.isFile() || ledgerStat.isSymbolicLink() || (ledgerStat.mode & 0o077) !== 0
+        || ledgerStat.size !== 154290236) throw new Error('冻结ledger备份不是权限0600的预期普通文件，停止恢复');
     const ledgerRaw = fs.readFileSync(ledgerPath);
     const ledgerSha = sha(ledgerRaw);
     if (ledgerSha !== ledgerRecovery.LEDGER_FILE_SHA256) throw new Error('ledger整文件SHA不匹配冻结值，停止恢复');

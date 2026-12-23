@@ -9,7 +9,9 @@ process.env.PAPER_ANALYZER_API_KEY ||= 'unused-test-no-network';
 const recovery = require('../scripts/lib/ledger-manifest-recovery');
 const engine = require('../scripts/analysis-engine');
 const daily = require('../scripts/lib/daily-fresh-source-plan');
-const ledgerRaw = fs.readFileSync('data/current/papers.json');
+const deep = require('../scripts/deep-analyzer');
+const facts = require('../scripts/lib/daily-fact-review');
+const ledgerRaw = fs.readFileSync('data/runtime/r9-recovery-backups-2044/papers.registry.pre-restore.json');
 const ledgerSha = crypto.createHash('sha256').update(ledgerRaw).digest('hex');
 const ledger = JSON.parse(ledgerRaw).papers;
 const result = JSON.parse(fs.readFileSync('data/current/deep-analysis-result.json'));
@@ -44,4 +46,32 @@ test('冻结ledger manifest受控恢复：当前字节与最终层匹配、零�
     const ordinary = structuredClone(paper); delete ordinary.ledgerManifestRecoveryProof; delete ordinary.ledgerManifestRecoveryHistory;
     ordinary.analysisManifest = structuredClone(ledger[ID].analysisManifest); delete ordinary.analysisStageCheckpoints;
     assert.match(engine.getIncompleteAnalysisContentReason(ordinary), /标签阶段记录未通过核验/);
+});
+
+test('ledger恢复稿core-only保护：清coreSummaryRepair时保留已设主文checkpoint，普通无恢复记录仍删除', async () => {
+    const paper = structuredClone(papers[ID]);
+    const restored = recovery.restorePaperFromLedger(paper, ledger[ID], plan, { ledgerFileSha256: ledgerSha, now: '2026-12-23T21:30:00.000+08:00' });
+    const fb = facts.readFeedback('data/runtime/fact-feedback-r9-35317-coreonly/fact-feedback-2612.35317-2026-12-23-r9-coreonly.json');
+    restored.analysisFactReviewObligation = facts.proofFor(fb); delete restored.analysisCheckpoint; delete restored.analysisStageCheckpoints;
+    const source = daily.readDailyFreshSource(plan, restored);
+    await engine.withPaperAnalysisLock(restored, async () => {
+        const bound = facts.validateFeedback(fb, plan, restored);
+        facts.withCoreSummaryFactReview(bound, restored, () => {
+            assert.equal(deep.prepareCompletedCoreRecovery(restored, source), true);
+            assert.equal(restored.analysisCheckpoint, restored.analysis);
+            assert.equal(deep.invalidateRecoveryStageIfChanged(restored, restored.analysisManifest,
+                'coreSummaryRepair', 'f'.repeat(64)), true);
+            assert.equal(restored.analysisCheckpoint, restored.analysis);
+            assert.equal(restored.analysisManifest.stages.primaryAnalysis.status, 'complete');
+            assert.equal(restored.analysisManifest.stages.coreSummaryRepair, undefined);
+            assert.equal(restored.analysisManifest.stages.scoringAudit, undefined);
+            const ordinary = structuredClone(paper);
+            ordinary.analysisManifest = structuredClone(ledger[ID].analysisManifest);
+            delete ordinary.analysisStageCheckpoints;
+            ordinary.analysisCheckpoint = ordinary.analysis;
+            assert.equal(deep.invalidateRecoveryStageIfChanged(ordinary, ordinary.analysisManifest,
+                'coreSummaryRepair', 'f'.repeat(64)), true);
+            assert.equal(Object.hasOwn(ordinary, 'analysisCheckpoint'), false);
+        });
+    });
 });
