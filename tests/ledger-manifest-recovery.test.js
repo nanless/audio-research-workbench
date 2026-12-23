@@ -14,7 +14,7 @@ const facts = require('../scripts/lib/daily-fact-review');
 const ledgerRaw = fs.readFileSync('data/runtime/r9-recovery-backups-2044/papers.registry.pre-restore.json');
 const ledgerSha = crypto.createHash('sha256').update(ledgerRaw).digest('hex');
 const ledger = JSON.parse(ledgerRaw).papers;
-const result = JSON.parse(fs.readFileSync('data/current/deep-analysis-result.json'));
+const result = JSON.parse(fs.readFileSync('data/runtime/r9-recovery-backups-2044/deep-analysis-result.pre-restore.json'));
 const papers = Object.fromEntries(result.papers.map(p => [p.arxivId.replace(/v\d+$/, ''), p]));
 const plan = daily.requireDailyFreshSourceRecoveryPlan(result);
 const ID = '2612.35317';
