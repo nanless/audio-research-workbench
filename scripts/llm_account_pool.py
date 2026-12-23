@@ -1586,7 +1586,10 @@ def _choose_pool_candidate(
                 'evaluated': picked['eval'],
             }
 
-    if normalized_affinity:
+    if strategy == 'equal_rotation':
+        # 纯等权轮转：亲和只服务缓存/默认策略，不能把请求钉在单一账号。
+        start_index = _resolve_rotation_cursor(group, ordered_account_ids)
+    elif normalized_affinity:
         start_index = int(_sha256(normalized_affinity)[:8], 16) % len(ordered_account_ids)
     else:
         start_index = _resolve_rotation_cursor(group, ordered_account_ids)
@@ -1601,7 +1604,8 @@ def _choose_pool_candidate(
         return {
             'selected_index': index,
             'account_id': account_id,
-            'selection_mode': 'affinity' if normalized_affinity else 'equal_rotation',
+            'selection_mode': ('affinity' if normalized_affinity else 'equal_rotation')
+            if strategy != 'equal_rotation' else 'equal_rotation',
             'evaluated': evaluated,
         }
     return None

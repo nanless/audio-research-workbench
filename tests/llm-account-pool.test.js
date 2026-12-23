@@ -1858,6 +1858,16 @@ describe('OpenCode Go 月到期优先、同天剩余最多与三窗口额度调�
             nowMs: BASE_NOW + 3600_000 + 200, strategy: 'equal_rotation'
         });
         assert.notStrictEqual(eq1.apiKey, eq2.apiKey);
+        // 相同的 paper affinity 不能把显式 equal_rotation 固定在同一槽。
+        const eq3 = pool.selectApiKey(keys, ENDPOINT, file, {
+            nowMs: BASE_NOW + 3600_000 + 300, strategy: 'equal_rotation', affinityKey: '2611.12345'
+        });
+        const eq4 = pool.selectApiKey(keys, ENDPOINT, file, {
+            nowMs: BASE_NOW + 3600_000 + 400, strategy: 'equal_rotation', affinityKey: '2611.12345'
+        });
+        assert.notStrictEqual(eq3.apiKey, eq4.apiKey);
+        assert.strictEqual(eq3.selectionMode, 'equal_rotation');
+        assert.strictEqual(eq4.selectionMode, 'equal_rotation');
     });
 
     it('Node 与 Python 在同一共享状态文件上对到期优先、同天平局与消耗扣减完全一致', { skip: !HAS_PYTHON }, () => {

@@ -1558,7 +1558,8 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
         }
     }
 
-    const startIndex = affinityKey
+    const equalRotation = strategy === 'equal_rotation';
+    const startIndex = !equalRotation && affinityKey
         ? (parseInt(sha256(affinityKey).slice(0, 8), 16) % orderedAccountIds.length)
         : resolveRotationCursor(group, orderedAccountIds);
     for (let step = 0; step < orderedAccountIds.length; step += 1) {
@@ -1570,7 +1571,7 @@ function choosePoolCandidate(service, orderedAccountIds, group, excluded, nowMs,
         return {
             selectedIndex: index,
             accountId,
-            selectionMode: affinityKey ? 'affinity' : 'equal_rotation',
+            selectionMode: equalRotation ? 'equal_rotation' : (affinityKey ? 'affinity' : 'equal_rotation'),
             evaluated
         };
     }
