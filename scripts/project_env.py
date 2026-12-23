@@ -42,7 +42,9 @@ PROCESS_INPUT_KEYS = (
     "PD_PUBLISH_FIGURE_PAGE_VIEW_FILE",
     "PD_PUBLISH_DISPLAY_CORRECTIONS_FILE",
     "PD_PYTHON_RUNTIME_VERIFIED_BIN",
+    "PD_LLM_ACCOUNT_POOL_STRATEGY",
 )
+ALLOWED_ACCOUNT_POOL_STRATEGIES = ("expiry_priority", "equal_rotation")
 
 CHILD_ENV_PASSTHROUGH_KEYS = (
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
@@ -188,6 +190,10 @@ def load_project_env(env_file=None):
         else {}
     )
     parsed = {} if isolated else parse_env_file(env_file)
+    for strategy in (process_inputs.get("PD_LLM_ACCOUNT_POOL_STRATEGY"),
+                     parsed.get("PD_LLM_ACCOUNT_POOL_STRATEGY")):
+        if strategy is not None and strategy not in ALLOWED_ACCOUNT_POOL_STRATEGIES:
+            raise ValueError("PD_LLM_ACCOUNT_POOL_STRATEGY 只允许 expiry_priority 或 equal_rotation")
 
     for key in list(os.environ.keys()):
         if is_project_env_key(key):

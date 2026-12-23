@@ -184,6 +184,24 @@ print(json.dumps({'receivedBeforeBusiness': received, 'invalidManifestRejected':
                     RuntimeError, "只支持 HTTP CONNECT", get_required_fetch_proxy
                 )
 
+    def test_account_pool_strategy_is_validated_and_survives_repeated_project_env_loads(self):
+        with project_env_scope(), tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("PAPER_ANALYZER_MODEL=test-model\n", encoding="utf-8")
+            env.chmod(0o600)
+            os.environ["PD_LLM_ACCOUNT_POOL_STRATEGY"] = "equal_rotation"
+            os.environ["PD_UNTRUSTED_INHERITED"] = "must-disappear"
+            load_project_env(env)
+            load_project_env(env)
+            self.assertEqual(os.environ.get("PD_LLM_ACCOUNT_POOL_STRATEGY"), "equal_rotation")
+            self.assertNotIn("PD_UNTRUSTED_INHERITED", os.environ)
+            os.environ["PD_LLM_ACCOUNT_POOL_STRATEGY"] = "invalid_strategy"
+            with self.assertRaisesRegex(ValueError, "expiry_priority.*equal_rotation"):
+                load_project_env(env)
+            os.environ.pop("PD_LLM_ACCOUNT_POOL_STRATEGY")
+            load_project_env(env)
+            self.assertNotIn("PD_LLM_ACCOUNT_POOL_STRATEGY", os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

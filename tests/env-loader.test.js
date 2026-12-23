@@ -24,7 +24,9 @@ const PROJECT_KEYS = [
     'PAPER_DIGEST_TEST_ENV_FILE',
     'PD_ANALYSIS_CONCURRENCY',
     'KIMI_API_KEY',
-    'HTTPS_PROXY'
+    'HTTPS_PROXY',
+    'PD_LLM_ACCOUNT_POOL_STRATEGY',
+    'PD_UNTRUSTED_INHERITED'
 ];
 
 function withSavedEnv(fn) {
@@ -214,5 +216,21 @@ describe('env-loader', () => {
             assert.strictEqual(process.env.PD_ANALYSIS_CONCURRENCY, undefined);
             assert.strictEqual(process.env.PAPER_ANALYZER_MODEL, 'inner-model');
         });
+    });
+
+    it('受控保留并验证合法账号池策略，非法值拒绝且其他继承PD仍清除', () => {
+        withSavedEnv(() => withTempEnv(['PAPER_ANALYZER_MODEL=test-model'], envPath => {
+            process.env.PD_LLM_ACCOUNT_POOL_STRATEGY = 'equal_rotation';
+            process.env.PD_UNTRUSTED_INHERITED = 'must-disappear';
+            loadProjectEnv(envPath);
+            loadProjectEnv(envPath);
+            assert.strictEqual(process.env.PD_LLM_ACCOUNT_POOL_STRATEGY, 'equal_rotation');
+            assert.strictEqual(process.env.PD_UNTRUSTED_INHERITED, undefined);
+            process.env.PD_LLM_ACCOUNT_POOL_STRATEGY = 'invalid_strategy';
+            assert.throws(() => loadProjectEnv(envPath), /expiry_priority.*equal_rotation/);
+            delete process.env.PD_LLM_ACCOUNT_POOL_STRATEGY;
+            loadProjectEnv(envPath);
+            assert.strictEqual(process.env.PD_LLM_ACCOUNT_POOL_STRATEGY, undefined);
+        }));
     });
 });

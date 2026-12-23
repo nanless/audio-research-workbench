@@ -40,8 +40,10 @@ const PROCESS_INPUT_KEYS = Object.freeze([
     'PD_PUBLISH_RASTER_RECOVERY_FILE',
     'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE',
     'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE',
-    'PD_PYTHON_RUNTIME_VERIFIED_BIN'
+    'PD_PYTHON_RUNTIME_VERIFIED_BIN',
+    'PD_LLM_ACCOUNT_POOL_STRATEGY'
 ]);
+const ALLOWED_ACCOUNT_POOL_STRATEGIES = Object.freeze(['expiry_priority', 'equal_rotation']);
 
 function isScriptsEntrypoint(scriptPath = process.argv[1]) {
     if (!scriptPath) return false;
@@ -297,6 +299,11 @@ function loadProjectEnv(envFile) {
         }
     }
     const parsed = isolated ? {} : parseEnvFile(envFile);
+    for (const strategy of [processInputs.PD_LLM_ACCOUNT_POOL_STRATEGY, parsed.PD_LLM_ACCOUNT_POOL_STRATEGY]) {
+        if (strategy !== undefined && !ALLOWED_ACCOUNT_POOL_STRATEGIES.includes(strategy)) {
+            throw new Error('PD_LLM_ACCOUNT_POOL_STRATEGY 只允许 expiry_priority 或 equal_rotation');
+        }
+    }
 
     for (const key of Object.keys(process.env)) {
         if (isProjectEnvKey(key)) {
