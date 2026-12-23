@@ -92,6 +92,35 @@ def caption_phrase_matches(description, figures):
 
 
 EXPLICIT_SPEC_CONTRACT = 'daily-publication-explicit-figure-pages-v1'
+POSITION_HINTS_CONTRACT = 'daily-publication-review-position-hints-v1'
+
+
+def load_position_hints(path):
+    """Read audited pagePosition hints for crop descriptions that name a panel
+    but not an image ordinal. Each hint must name one paper and a unique
+    substring of the review issue; positions refer to Reader image order."""
+    if not path:
+        return []
+    value = json.loads(Path(path).read_text())
+    need(isinstance(value, dict) and set(value) == {'contract', 'hints'}
+         and value.get('contract') == POSITION_HINTS_CONTRACT
+         and isinstance(value.get('hints'), list),
+         '图位提示清单不是受控格式')
+    result = []
+    for hint in value['hints']:
+        need(isinstance(hint, dict), '图位提示必须是对象')
+        paper_id = normalized_id(hint.get('paperId'))
+        includes = hint.get('descriptionIncludes')
+        position = hint.get('pagePosition')
+        reason = hint.get('reason')
+        need(isinstance(includes, str) and len(includes.strip()) >= 8,
+             f'{paper_id} 图位提示缺少足够具体的描述片段')
+        need(type(position) is int and position >= 1, f'{paper_id} 图位提示位置无效')
+        need(isinstance(reason, str) and 0 < len(reason) <= 500,
+             f'{paper_id} 图位提示缺少理由')
+        result.append({'paperId': paper_id, 'descriptionIncludes': includes,
+                       'pagePosition': position, 'reason': reason})
+    return result
 
 
 def load_explicit_pages(path):
@@ -143,7 +172,8 @@ def load_explicit_pages(path):
     return result
 
 
-def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
+def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None,
+          position_hints=None):
     generation = json.loads((root / f'data/current/blog-generation-manifest-{date}.json').read_text())
     failures = json.loads((root / f'data/current/blog-review-failure-{date}.json').read_text())
     papers = [paper for paper in generation.get('publishedPapers') or [] if isinstance(paper, dict)]
@@ -200,12 +230,29 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
     # 与失败图片位置一一对应时，可按页面实际图片顺序定位目标。存在缺失、
     # 多余或歧义时不推断，继续走原有严格图号/唯一裁切图规则。
     unlabeled_by_paper = {}
+    review_position_hints = {}
+    # 明确登记、经审查像素位置与图注核实的描述可按 pagePosition 绑定到
+    # 唯一 Reader 图；其余仍走原有严格推断，存在歧义即失败。
+    for hint in position_hints or []:
+        matched_hints = [(paper_id, description) for paper_id, description, _path in page_issues
+                         if paper_id == hint['paperId'] and hint['descriptionIncludes'] in description]
+        need(len(matched_hints) == 1,
+             f"{hint['paperId']} 图位提示必须唯一匹配当前裁切失败：{hint['descriptionIncludes']}")
+        review_position_hints[matched_hints[0]] = hint['pagePosition']
+
     for paper_id, description, record_path in page_issues:
         if not re.search(r'(?:图片\s*\d+|Figure\s*\d+)', description):
             unlabeled_by_paper.setdefault((paper_id, record_path), []).append(description)
-    review_position_hints = {}
     for (paper_id, record_path), descriptions in unlabeled_by_paper.items():
         failed_positions = []
+        # 上一轮已整页派生的目标若本轮只剩非裁切复核项未过，不应再占
+        # “无图号裁切描述↔失败图位”的一一对应名额；它由下方 previous
+        # 分支按原图号保留，无需也不得重新猜图号。
+        covered_ordinals = {
+            item.get('figureOrdinal') for item in (previous or [])
+            if normalized_id(item.get('paperId')) == paper_id
+        }
+        paper_figures = by_id.get(paper_id).get('apiReaderFigures') or []
         checkpoint_dir = root / f'data/current/blog-review-checkpoints/{date}'
         for checkpoint in sorted(checkpoint_dir.glob('*.json')):
             try:
@@ -217,7 +264,10 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
             for unit in (record.get('result', {}).get('reviewEvidence') or {}).get('units', []):
                 position = (unit.get('evidence') or {}).get('pagePosition')
                 if unit.get('kind') == 'image' and unit.get('passed') is False and isinstance(position, int):
-                    failed_positions.append(position)
+                    covered = (1 <= position <= len(paper_figures)
+                               and paper_figures[position - 1].get('ordinal') in covered_ordinals)
+                    if not covered:
+                        failed_positions.append(position)
             break
         failed_positions = sorted(set(failed_positions))
         if len(descriptions) == len(failed_positions) and failed_positions:
@@ -491,6 +541,7 @@ def main(argv=None):
     parser.add_argument('--root', default=str(REPO_ROOT), help=argparse.SUPPRESS)
     parser.add_argument('--include-previous', help='沿用既有整页目标的 JSON（按论文+图号重新绑定当前身份）')
     parser.add_argument('--explicit-pages', help='显式页/图区/资产绑定清单 JSON')
+    parser.add_argument('--position-hints', help='经核实的无图号裁切描述→页面图片位置 JSON')
     options = parser.parse_args(argv)
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', options.date):
         parser.error('日期必须是 YYYY-MM-DD')
@@ -502,8 +553,9 @@ def main(argv=None):
         previous = previous_value.get('targets') if isinstance(previous_value, dict) else None
         need(isinstance(previous, list), '沿用清单缺少 targets')
     explicit_pages = load_explicit_pages(options.explicit_pages)
+    position_hints = load_position_hints(options.position_hints)
     value = build(options.date, root=Path(options.root).resolve(), previous=previous,
-                  explicit_pages=explicit_pages)
+                  explicit_pages=explicit_pages, position_hints=position_hints)
     text = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
     if not options.output:
         sys.stdout.write(text)
