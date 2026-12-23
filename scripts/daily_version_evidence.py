@@ -47,11 +47,22 @@ def _quiet_pymupdf_output():
         sys.stdout.flush()
     except Exception:
         pass
-    saved_stdout = os.dup(1)
     try:
-        # PyMuPDF 会绕过 Python 层，把 C 层诊断直接写到 fd 1。
-        # 版本证据由 Node 以 stdout JSON 解析，诊断改送 stderr 才不污染结果。
-        os.dup2(2, 1)
+        saved_stdout = os.dup(1)
+    except OSError:
+        # Some review worker threads have no usable process stdout fd. Native
+        # silencing is optional; version evidence and return values are not.
+        saved_stdout = None
+    redirected = False
+    try:
+        if saved_stdout is not None:
+            try:
+                # PyMuPDF 会绕过 Python 层，把 C 层诊断直接写到 fd 1。
+                # 版本证据由 Node 以 stdout JSON 解析，诊断改送 stderr 才不污染结果。
+                os.dup2(2, 1)
+                redirected = True
+            except OSError:
+                pass
         with contextlib.redirect_stdout(io.StringIO()):
             yield
     finally:
@@ -59,8 +70,17 @@ def _quiet_pymupdf_output():
             sys.stdout.flush()
         except Exception:
             pass
-        os.dup2(saved_stdout, 1)
-        os.close(saved_stdout)
+        if saved_stdout is not None:
+            try:
+                if redirected:
+                    os.dup2(saved_stdout, 1)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(saved_stdout)
+                except OSError:
+                    pass
 
 
 def pdf_evidence(binary):

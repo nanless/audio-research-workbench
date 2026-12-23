@@ -31,6 +31,29 @@ class VersionTests(unittest.TestCase):
         self.assertNotIn("MuPDF", result.stdout)
         self.assertIn("MuPDF error", result.stderr)
 
+    def test_quiet_output_degrades_safely_when_fd1_cannot_be_duplicated_or_redirected(self):
+        import errno
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from daily_version_evidence import _quiet_pymupdf_output
+        output = io.StringIO()
+        with redirect_stdout(output):
+            with patch('daily_version_evidence.os.dup', side_effect=OSError(errno.EBADF, 'Bad file descriptor')):
+                with _quiet_pymupdf_output():
+                    print('inside')
+            print('after')
+        self.assertEqual(output.getvalue(), 'after\n')
+        with redirect_stdout(output):
+            with patch('daily_version_evidence.os.dup', return_value=987654), \
+                    patch('daily_version_evidence.os.dup2', side_effect=OSError(errno.EBADF, 'Bad file descriptor')), \
+                    patch('daily_version_evidence.os.close') as closed:
+                with _quiet_pymupdf_output():
+                    print('inside')
+                closed.assert_called_once_with(987654)
+            print('after')
+        self.assertEqual(output.getvalue(), 'after\nafter\n')
+
     def test_conflicting_xmp(self):
         for x in ('<item dc:identifier="https://arxiv.org/abs/2612.10000v1"/>',
                   '<dc:identifier>arXiv:2612.10000v1</dc:identifier>'):
