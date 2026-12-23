@@ -313,7 +313,16 @@ function withCoreSummaryFactReview(coreBound, paper, callback) {
             completedPriorCoreOnly = paper.analysisManifest.stages.coreSummaryRepair.status === 'complete'
                 && !savedPrimary;
         } catch (_) { completedPriorCoreOnly = false; }
-        if (!completedPriorCoreOnly || previous) fail('核心纠错缺少原核心事实反馈包');
+        // A rejected standalone core attempt leaves its proof on a
+        // failed/contract_rejected stage. A fresh strict core-only packet with
+        // the same reviewed parent binding may replace that failed probe; a
+        // completed old proof or a different live parent remains protected.
+        const failedPriorCoreOnly = Boolean(savedCore)
+            && ['failed', 'contract_rejected', 'transient_failure']
+                .includes(paper.analysisManifest.stages.coreSummaryRepair.status)
+            && (!previous || daily.stableHash(previous.proof) === daily.stableHash(freshBound.proof));
+        if ((!completedPriorCoreOnly && !failedPriorCoreOnly)
+            || (previous && !failedPriorCoreOnly)) fail('核心纠错缺少原核心事实反馈包');
     }
     const guidance = [core.coreFeedback, previous?.feedback.primaryFeedback || ''].filter(Boolean).join('\n原主文事实约束仍适用，但本次只改核心摘要：\n');
     const quotes = [...new Set([...core.sourceQuotes, ...(previous?.feedback.sourceQuotes || [])])];
