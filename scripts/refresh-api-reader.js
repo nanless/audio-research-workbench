@@ -817,6 +817,10 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         result = await withPaperAnalysisLock(existing, async () => {
         const { paper: storedAnalysisRecord, plan: lockedDailySourcePlan } =
             readRefreshTargetAndPlan(resultPath, requested, refreshRecoveryEntryScope.getStore() || initialDailySourcePlan);
+        // pendingFactFeedback.register attaches the new obligation to this
+        // in-memory object before saving; compare saves with the canonical
+        // record bytes actually read under the lock, not that pending wiring.
+        const canonicalIdentityAtLock = stableFingerprint(storedAnalysisRecord);
         const runLockedRefresh = async () => {
         if (!options.scoringAndReader && (scoringRefresh.hasCheckpoint(storedAnalysisRecord) || scoringRefresh.hasPreservedCheckpoint(storedAnalysisRecord)))
             scoringRefresh.assertNoPending(storedAnalysisRecord);
@@ -838,7 +842,7 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         if (!dailyFreshSources.isPaperBoundToPlan(storedAnalysisRecord, lockedDailySourcePlan)) {
             throw new Error(`${requested} 的分析结果与当前封存的日更来源不一致；请使用 npm run reanalyze 根据已封存来源重新分析。`);
         }
-        let inputIdentity = stableFingerprint(storedAnalysisRecord);
+        let inputIdentity = canonicalIdentityAtLock;
         const scoringParent = structuredClone(storedAnalysisRecord);
         const saveCanonical = refreshed => {
             const saved = persistRefresh(() => updateJsonFileLocked(resultPath, payload => {
