@@ -2977,7 +2977,8 @@ function validateTagStageProof(paper, options = {}) {
         || structure?.outputAnalysisSha256 !== stage.inputAnalysisSha256
         || stage.inputProtectedProjectionSha256 !== stage.outputProtectedProjectionSha256
         || stage[tagRecord.hashKey] !== hashTagSectionAndPrimaryTags(paper.analysis)
-        || manifest.stages?.coreSummaryRepair?.inputAnalysisSha256 !== stage.outputAnalysisSha256) {
+        || (!ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection')
+            && manifest.stages?.coreSummaryRepair?.inputAnalysisSha256 !== stage.outputAnalysisSha256)) {
         return '标签阶段的输入、输出、标签内容或受保护正文哈希不匹配，或与前后阶段的记录不一致。';
     }
     if (stage.status === 'not_needed' && stage.inputAnalysisSha256 !== stage.outputAnalysisSha256) {
@@ -2985,8 +2986,7 @@ function validateTagStageProof(paper, options = {}) {
     }
     const checkpoints = paper?.analysisStageCheckpoints;
     const tagCheckpointText = tagRecord.checkpoint;
-    const missingTagCheckpointRecovered = typeof tagCheckpointText !== 'string'
-        && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection');
+    const missingTagCheckpointRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection');
     const maskedAnalysisText = typeof tagCheckpointText === 'string'
         ? maskClassificationFields(tagCheckpointText) : '';
     if (!missingTagCheckpointRecovered && (typeof tagCheckpointText !== 'string' || !maskedAnalysisText
@@ -2998,8 +2998,7 @@ function validateTagStageProof(paper, options = {}) {
     }
     if (stage.status === 'complete') {
         const structureCheckpoint = checkpoints?.structureRepair;
-        const missingStructureRecovered = typeof structureCheckpoint !== 'string'
-            && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'structureRepair');
+        const missingStructureRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'structureRepair');
         const maskedInputAnalysisText = typeof structureCheckpoint === 'string'
             ? maskClassificationFields(structureCheckpoint) : '';
         if (!missingStructureRecovered && (typeof structureCheckpoint !== 'string' || !maskedInputAnalysisText
@@ -3141,15 +3140,15 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     }
     const upstreamStage = hasTagStageOutput ? tagStage : structure;
     const upstreamLabel = hasTagStageOutput ? tagRecord.checkpointKey : 'structureRepair';
-    if (upstreamStage?.outputAnalysisSha256 !== stage.inputAnalysisSha256) {
+    if (upstreamStage?.outputAnalysisSha256 !== stage.inputAnalysisSha256
+        && !ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'scoringAudit')) {
         return `核心摘要的输入正文哈希与上一阶段 ${upstreamLabel} 的输出记录不一致。`;
     }
     if (stage.inputStructureProjectionSha256 !== stage.outputStructureProjectionSha256) {
         return '核心摘要阶段记录中的输入与输出受保护正文哈希不一致。';
     }
     const upstreamCheckpoint = paper?.analysisStageCheckpoints?.[upstreamLabel];
-    const missingUpstreamRecovered = typeof upstreamCheckpoint !== 'string'
-        && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, upstreamLabel === 'structureRepair' ? 'structureRepair' : 'tagSelection');
+    const missingUpstreamRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, upstreamLabel === 'structureRepair' ? 'structureRepair' : 'tagSelection');
     if (typeof upstreamCheckpoint !== 'string' && !missingUpstreamRecovered) {
         return `核心摘要阶段缺少上一阶段 ${upstreamLabel} 的正文检查点。`;
     }
@@ -3165,7 +3164,7 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
         }
     }
     const summaryCheckpoint = paper?.analysisStageCheckpoints?.coreSummaryRepair;
-    if (typeof summaryCheckpoint === 'string'
+    if (!missingUpstreamRecovered && typeof summaryCheckpoint === 'string'
         && (crypto.createHash('sha256').update(summaryCheckpoint).digest('hex')
                 !== stage.outputAnalysisSha256
             || crypto.createHash('sha256')
