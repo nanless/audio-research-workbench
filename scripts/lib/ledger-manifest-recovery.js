@@ -38,19 +38,33 @@ function recoverable(paper, proof) {
         || proof.ledgerFileSha256 !== LEDGER_FILE_SHA256 || proof.recordSha256 !== frozen.record
         || proof.runId !== RUN_ID || runnerId(paper) !== RUN_ID
         || paper.fetchBatchDate !== proof.batchDate
-        || proof.manifestSha256 !== stableFingerprint(paper.analysisManifest)
         || proof.manifestSha256 !== frozen.manifest
-        || proof.analysisSha256 !== sha(paper.analysis || '')
-        || proof.parsedSha256 !== stableFingerprint(paper.parsed)
         || proof.readerArticleSha256 !== sha(paper.apiReaderArticle || '')
         || proof.readerPlanSha256 !== stableFingerprint(paper.apiReaderPlan)
         || paper.apiReaderPlanSha256 !== proof.readerPlanSha256
         || proof.readerFiguresSha256 !== stableFingerprint(paper.apiReaderFigures)
         || proof.sourceSha256 !== paper.sourceSha256
         || proof.sourceSha256 !== paper.analysisManifest?.sourceAcquisition?.sourceSha256
-        || proof.finalScoringOutputSha256 !== paper.analysisManifest?.stages?.scoringAudit?.outputAnalysisSha256
         || proof.finalScoringOutputSha256 !== proof.analysisSha256
         || typeof proof.recoveredAt !== 'string' || !proof.recoveredAt) return null;
+    const exactRestoredState = stableFingerprint(paper.analysisManifest) === proof.manifestSha256
+        && proof.analysisSha256 === sha(paper.analysis || '')
+        && proof.parsedSha256 === stableFingerprint(paper.parsed)
+        && proof.finalScoringOutputSha256 === paper.analysisManifest?.stages?.scoringAudit?.outputAnalysisSha256;
+    // After the strict standalone scoring refresh actually succeeds, only the
+    // scoring stage/analysis/parsed may evolve, under the signed scoring
+    // receipt. The ledger proof remains the frozen baseline for this paper.
+    const scoring = paper.analysisManifest?.stages?.scoringAudit;
+    let completedScoringEvolution = false;
+    if (!exactRestoredState && scoring?.status === 'complete' && scoring.scoringFactReview) {
+        try {
+            require('./daily-fact-review').validateProof(scoring.scoringFactReview);
+            completedScoringEvolution = sha(paper.analysis || '') === scoring.outputAnalysisSha256
+                && scoring.scoringFactReview.feedbackSha256 !== proof.finalScoringOutputSha256
+                && paper.analysisManifest?.stages?.coreSummaryRepair?.status === 'complete';
+        } catch (_) { completedScoringEvolution = false; }
+    }
+    if (!exactRestoredState && !completedScoringEvolution) return null;
     const history = paper[HISTORY];
     if (!Array.isArray(history) || !history.some(entry => entry?.contract === CONTRACT && entry?.status === 'complete'
         && entry?.proof && stableFingerprint(entry.proof) === stableFingerprint(proof))) return null;
