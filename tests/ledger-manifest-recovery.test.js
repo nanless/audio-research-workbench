@@ -15,7 +15,7 @@ const ledger = JSON.parse(ledgerRaw).papers;
 const result = JSON.parse(fs.readFileSync('data/current/deep-analysis-result.json'));
 const papers = Object.fromEntries(result.papers.map(p => [p.arxivId.replace(/v\d+$/, ''), p]));
 const plan = daily.requireDailyFreshSourceRecoveryPlan(result);
-const ID = '2612.33359';
+const ID = '2612.35317';
 test('冻结ledger manifest受控恢复：当前字节与最终层匹配、零重建checkpoint、窄证明可冷核', () => {
     const paper = structuredClone(papers[ID]);
     const restored = recovery.restorePaperFromLedger(paper, ledger[ID], plan, { ledgerFileSha256: ledgerSha, now: '2026-12-23T20:40:00.000+08:00' });
