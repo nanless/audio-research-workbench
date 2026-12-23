@@ -894,6 +894,11 @@ def _open_publish_json_with_account_pool(
                 'exclude_account_ids': attempted_account_ids,
                 'affinity_key': resolved_affinity or None,
             }
+            pool_strategy = str(_H.os.environ.get('PD_LLM_ACCOUNT_POOL_STRATEGY', '') or '').strip().lower()
+            if pool_strategy == 'equal_rotation':
+                # Forward the explicit operator strategy through the client hook
+                # so pure request rotation cannot be swallowed by a wrapper.
+                select_kwargs['strategy'] = 'equal_rotation'
             if getattr(_H.select_api_key, '_supports_atomic_inflight_acquire', False):
                 select_kwargs['acquire_inflight_slot'] = True
             selection = _H.select_api_key(
