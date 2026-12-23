@@ -126,6 +126,22 @@ function assertSafeOutputDirectory(directory) {
     return absolute;
 }
 
+function selectCurrentFactFeedbackAnalysis(paper, options = {}) {
+    const completed = String(paper?.analysis || '');
+    const checkpoint = String(paper?.analysisCheckpoint || '');
+    const rejected = [
+        ...(Array.isArray(options.rejectedPrimaryClaims) ? options.rejectedPrimaryClaims : []),
+        ...(Array.isArray(options.rejectedCoreClaims) ? options.rejectedCoreClaims : []),
+        ...(Array.isArray(options.rejectedReaderClaims) ? options.rejectedReaderClaims : [])
+    ].filter(claim => typeof claim === 'string' && claim.trim());
+    // A rejected exploratory repair can leave a checkpoint that no longer has
+    // the sentence the new official fact feedback must replace. Bind the new
+    // packet to the completed parent only in that exact mismatch case.
+    if (completed && rejected.some(claim => completed.includes(claim))
+        && !rejected.some(claim => checkpoint.includes(claim))) return completed;
+    return checkpoint || completed;
+}
+
 function atomicWritePrivateJson(filePath, payload) {
     const resolved = normalizePlatformRootSymlink(path.resolve(filePath));
     assertSafeOutputDirectory(path.dirname(resolved));
@@ -263,7 +279,7 @@ function buildFactFeedback(options = {}) {
         }
     }
 
-    const currentAnalysis = paper.analysisCheckpoint || paper.analysis || '';
+    const currentAnalysis = selectCurrentFactFeedbackAnalysis(paper, options);
     if (typeof currentAnalysis !== 'string' || !currentAnalysis.trim()) {
         throw new Error(`论文 ${targetPaperId} 缺少可用于绑定 SHA 的主分析正文`);
     }
@@ -369,6 +385,7 @@ function main(argv = process.argv.slice(2)) {
 
 module.exports = {
     parseArgs,
+    selectCurrentFactFeedbackAnalysis,
     atomicWritePrivateJson,
     extractReviewFailureContext,
     buildFactFeedback,

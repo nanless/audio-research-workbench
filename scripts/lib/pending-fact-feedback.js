@@ -125,7 +125,15 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
         }
         return false;
     });
-    if (!consumed) return false;
+    if (!consumed) {
+        const completedAnalysis = String(paper.analysis || '');
+        const checkpointAnalysis = String(paper.analysisCheckpoint || '');
+        const oldBoundRejectedCheckpoint = Boolean(checkpointAnalysis)
+            && previous.feedback?.coreAnalysisSha256 === facts.sha(checkpointAnalysis)
+            && facts.sha(checkpointAnalysis) !== facts.sha(completedAnalysis);
+        const newBoundCompleted = feedback.coreAnalysisSha256 === facts.sha(completedAnalysis);
+        return oldBoundRejectedCheckpoint && newBoundCompleted;
+    }
     const successors = currentProofs.filter(proof => proof.feedbackSha256 !== oldProof.feedbackSha256);
     for (const proof of successors) facts.validateProof(proof);
     return true;
@@ -145,7 +153,7 @@ function register(paper, plan, feedback) {
         if (completedIndices) {
             console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
         } else {
-            console.log(`    [fact-feedback] 已消费旧义务 ${previous.proof.feedbackSha256.slice(0, 12)} 已被当前阶段的新事实证明取代，按官方新反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 接替（原包与历史保留）`);
+            console.log(`    [fact-feedback] 旧义务 ${previous.proof.feedbackSha256.slice(0, 12)} 已被当前阶段证明或其错误checkpoint绑定取代，按官方新反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 接替（原包与历史保留）`);
         }
     } else if (Object.hasOwn(paper, FIELD)
         && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)) {

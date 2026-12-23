@@ -21,3 +21,19 @@ test('completed or active old proof still blocks supersession', () => {
         assert.equal(pending.supersedesStaleConsumedObligation(x.paper, x.previous, x.feedback), false);
     }
 });
+
+test('pending proof bound only to a rejected checkpoint can be superseded by correctly re-bound primary/scoring feedback', () => {
+    const crypto = require('node:crypto');
+    const sha = text => crypto.createHash('sha256').update(text).digest('hex');
+    const completed = 'completed parent with rejected sentence';
+    const checkpoint = 'rejected checkpoint without sentence';
+    const oldProof = { feedbackSha256: 'b'.repeat(64) };
+    const paper = { analysis: completed, analysisCheckpoint: checkpoint,
+        analysisManifest: { stages: { coreSummaryRepair: { status: 'contract_rejected', factReview: { feedbackSha256: 'a'.repeat(64) } } } }, analysisStaleSnapshots: [] };
+    const previous = { proof: oldProof, feedback: { coreAnalysisSha256: sha(checkpoint) } };
+    const good = { primaryFeedback: 'correct fact', coreAnalysisSha256: sha(completed) };
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, good), true);
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous,
+        { primaryFeedback: 'wrong', coreAnalysisSha256: sha(checkpoint) }), false);
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { coreAnalysisSha256: sha(completed) }), false);
+});
