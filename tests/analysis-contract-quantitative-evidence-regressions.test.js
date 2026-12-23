@@ -233,3 +233,21 @@ test('negative contract checks reject FMD model-name alias, hypothetical FMD, an
     });
     assert.match(String(qualIssue), /原文未提供可核对的关键定量结果/);
 });
+
+test('observed trial proportions and descriptive interaction counts count as source quantitative evidence', () => {
+    assert.equal(contract.classifySourceQuantitativeEvidence(
+        'In a two-week deployment, eight teams conducted 78 annotated adversarial assistant trials across four embodiments.\n'
+        + 'Testers elicited constraint violations in 70.5% (55/78) of trials, spanning task integrity and authorization.'), true);
+    assert.equal(contract.classifySourceQuantitativeEvidence(
+        'In 25 of the 57 sessions with edit requests, at least one requested edit was retained.\n'
+        + 'The conversational agent exchanged 1,779 conversational turns across participants.'), true);
+});
+
+test('hypothetical, planned or inconsistent count statements do not count as observed evidence', () => {
+    assert.equal(contract.classifySourceQuantitativeEvidence(
+        'A hypothetical future study might report constraint violations in 70.5% (55/78) of trials.'), false);
+    assert.equal(contract.classifySourceQuantitativeEvidence(
+        'If we assume the conversational agent exchanged 1,779 conversational turns, the simulation is illustrative.'), false);
+    assert.equal(contract.classifySourceQuantitativeEvidence(
+        'The planned study expects 80% (55/78) of trials.'), false);
+});

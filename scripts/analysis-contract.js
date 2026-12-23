@@ -1719,6 +1719,29 @@ function hasSourceStatisticalHypothesisTestResult(sentence) {
         || /\b(?:median|mean|FMD)\b[^。！？!?\n]{0,48}[+−–-]?\d+(?:\.\d+)?/iu.test(text);
 }
 
+function hasSourceObservedDescriptiveCountResult(sentence) {
+    const text = String(sentence || '').normalize('NFKC').replace(/\s+/gu, ' ');
+    if (!text || /\b(?:hypothetical(?:ly)?|illustrative|assum(?:e|ed|ing)|suppose|planned|expected|predicted|future|would|could|should|retracted|withdrawn|fabricated|incorrect|false|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|according\s+to|reported\s+by)\b|假设|假想|假定|计划|预计|预期|未来|引用|转述|其他研究|先前研究|撤回/iu.test(text)) {
+        return false;
+    }
+    const proportion = text.match(/\b(\d{1,3}(?:\.\d+)?)\s*%\s*\(\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*\)\s*(?:of\s+)?(?:trials?|ratings?|sessions?|requests?|cases?|participants?|items?)\b/iu);
+    if (proportion) {
+        const numerator = Number(proportion[2].replace(/,/g, ''));
+        const denominator = Number(proportion[3].replace(/,/g, ''));
+        if (Number.isFinite(numerator) && Number.isFinite(denominator)
+            && numerator > 0 && numerator <= denominator
+            && Math.abs(Number(proportion[1]) - (100 * numerator / denominator)) <= 0.11) return true;
+    }
+    const fraction = text.match(/\b(\d[\d,]*)\s+of\s+(?:the\s+)?(\d[\d,]*)\s+(?:sessions?|participants?|trials?|requests?|cases?|episodes?)\b/iu);
+    if (fraction) {
+        const numerator = Number(fraction[1].replace(/,/g, ''));
+        const denominator = Number(fraction[2].replace(/,/g, ''));
+        if (Number.isFinite(numerator) && Number.isFinite(denominator)
+            && numerator > 0 && numerator <= denominator) return true;
+    }
+    return /\b\d[\d,]*\s+(?:conversational\s+turns?|recorded\s+sessions?|photo\s+sessions?)\b/iu.test(text);
+}
+
 function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null) {
     if (!sourceText) return null;
     if (sourceHasMeasuredMetricTable(sourceText) || sourceCorpusCurationResult(sourceText)
@@ -1800,7 +1823,8 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
                 }
             }
         }
-        if (hasSourceStatisticalHypothesisTestResult(observedSentence)) return true;
+        if (hasSourceStatisticalHypothesisTestResult(observedSentence)
+            || hasSourceObservedDescriptiveCountResult(observedSentence)) return true;
         if (!hasCoreSummaryQuantitativeEvidence(resultSentence)) return false;
         return hasBenchmarkContext
             // Explicit own measured metric comparisons (e.g. "It attains the low-\nest error rates (CER 4.08%, WER 13.11% versus ...)")
