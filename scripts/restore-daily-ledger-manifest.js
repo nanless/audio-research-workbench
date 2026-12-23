@@ -23,7 +23,8 @@ async function main(args = process.argv.slice(2)) {
     const ledger = JSON.parse(ledgerRaw).papers;
     if (!ledger || typeof ledger !== 'object') throw new Error('ledger papers格式无效');
     const initial = engine.readJsonFileStrict(resultPath);
-    const entryPlan = daily.prepareDailyFreshSourceRecoveryPayload(initial, engine.readJsonFileStrict(Config.FILES.filteredPapers), { label: '冻结ledger manifest恢复入口' });
+    const prepared = daily.prepareDailyFreshSourceRecoveryPayload(initial, engine.readJsonFileStrict(Config.FILES.filteredPapers), { label: '冻结ledger manifest恢复入口' });
+    const entryPlan = daily.requireDailyFreshSourceRecoveryPlan(prepared, { papers: prepared.papers, label: '冻结ledger manifest恢复入口' });
     for (const id of ids) {
         const target = (Array.isArray(initial) ? initial : initial.papers).find(paper => normalizedId(paper) === id);
         if (!target) throw new Error(`当前分析结果不存在论文 ${id}`);
