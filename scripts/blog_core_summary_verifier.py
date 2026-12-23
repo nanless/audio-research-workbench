@@ -1755,7 +1755,8 @@ def _validated_detailed_core_summary(paper, parsed, *, source_text=None):
     if stage.get('bindingSha256') != _H._stable_json_sha256(binding_body):
         raise _H.PublishDataValidationError('读者文章的详细核心摘要绑定 SHA 与按原字段重新计算的结果不一致。')
     structure = stages.get('structureRepair') if isinstance(stages, dict) else None
-    ledger_recovery = _H._ledger_recovery_allows_missing_checkpoints(paper)
+    from publish_common import _ledger_recovery_allows_missing_checkpoints
+    ledger_recovery = _ledger_recovery_allows_missing_checkpoints(paper)
     try:
         tag_record = _H.read_tag_stage_record(manifest, paper.get('analysisStageCheckpoints'))
     except ValueError as error:
