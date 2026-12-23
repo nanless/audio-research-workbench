@@ -27,7 +27,7 @@ CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'}
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
-CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '边缘切断', '边缘残缺')
+CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '拦腰截断', '明显裁切', '边缘切断', '边缘残缺')
 # 审查同时会明确写出“无裁切残缺/非边缘裁切”等否定观察；这些不是待替换的
 # 裁切目标，不能因为同句出现关键词就把页面/论文误登记为整页替换。
 NEGATED_CROP_PHRASES = ('无裁切残缺', '非边缘裁切', '不构成裁切残缺', '不判为裁切残缺',

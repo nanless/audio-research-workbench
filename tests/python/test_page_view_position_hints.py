@@ -31,3 +31,8 @@ class PositionHintTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load({'contract': 'daily-publication-review-position-hints-v1', 'hints': [
                 {'paperId': '2612.35127', 'descriptionIncludes': '裁切', 'pagePosition': 1, 'reason': 'x'}]})
+
+    def test_recognizes_review_observed_edge_crop_wording(self):
+        for phrase in ('图片顶部存在明显裁切', '顶部圆点被顶边拦腰截断'):
+            self.assertTrue(any(marker in phrase for marker in builder.CROP_ISSUES))
+            self.assertFalse(any(neg in phrase for neg in builder.NEGATED_CROP_PHRASES))
