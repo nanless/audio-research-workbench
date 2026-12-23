@@ -97,10 +97,25 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
         || !(String(feedback.primaryFeedback || '').trim()
             || String(feedback.scoringFeedback || '').trim())) return false;
     const oldProof = previous.proof;
-    const currentProofs = Object.values(paper.analysisManifest?.stages || {})
-        .flatMap(stage => [stage?.factReview, stage?.scoringFactReview].filter(Boolean));
+    // A feedback proof recorded on a failed/rejected stage is evidence that
+    // the old obligation was attempted and consumed its bounded retries; it
+    // is not a valid completed stage that may permanently block a new,
+    // source-bound primary/scoring feedback from taking over. Keep completed
+    // and in-flight stages strict, and retain the old failed proof/history.
+    const failedStatuses = new Set(['failed', 'contract_rejected', 'transient_failure']);
+    const currentProofs = [];
+    let failedStageConsumed = false;
+    for (const stage of Object.values(paper.analysisManifest?.stages || {})) {
+        for (const proof of [stage?.factReview, stage?.scoringFactReview].filter(Boolean)) {
+            if (failedStatuses.has(stage?.status)) {
+                if (daily.stableHash(proof) === daily.stableHash(oldProof)) failedStageConsumed = true;
+            } else {
+                currentProofs.push(proof);
+            }
+        }
+    }
     if (currentProofs.some(proof => daily.stableHash(proof) === daily.stableHash(oldProof))) return false;
-    const consumed = (paper.analysisStaleSnapshots || []).some(snapshot => {
+    const consumed = failedStageConsumed || (paper.analysisStaleSnapshots || []).some(snapshot => {
         if (!snapshot || typeof snapshot !== 'object') return false;
         if (snapshot.replacementFingerprint === oldProof.feedbackSha256) return true;
         for (const stage of Object.values(snapshot.payload?.stages || {})) {
