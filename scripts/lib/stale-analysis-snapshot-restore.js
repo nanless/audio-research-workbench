@@ -208,6 +208,15 @@ function reconcileRestoredDisposition(restored, plan) {
         });
         restored.analysisFactReviewObligation = structuredClone(proof);
     }
+    // A snapshot saved after core-only model success but before final cold
+    // verification carries the completed stage proof while disposition head is
+    // still registered. Seal that exact restored稿 as verified before clearing
+    // the pending obligation; append validates registered→verified and hashes.
+    if ((record?.kind === 'registered'
+        || (head?.kind === 'registered' && head.feedbackSha256 === proof.feedbackSha256))
+        && restored.analysisFactReviewObligation) {
+        dispositions.append({ plan, paper: restored, feedback, proof, kind: 'verified' });
+    }
     // 独立 core-only 快照没有主文父反馈：恢复的正文已由旧核心反馈修订完成，
     // 旧证明是对当时输入快照的约束，不能作为新链路上的 pending 再次绑定已修订
     // 正文（否则 coreSummarySha 会过期）。保留真实登记/旧证明与完成阶段记录，
