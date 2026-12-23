@@ -56,6 +56,11 @@
       "normalizedArxivId": "2612.33382",
       "url": "https://arxiv.org/pdf/2612.33382.pdf#pd-pdf-figure-2-9f528cd88d260733",
       "reason": "r9c严格审查发现原论文图号与图注归因冲突（正文Figure 2指language-aware supervision，而绑定Reader图注称TA-SQA评测），图身份不可靠；发布视图排除该图"
+    },
+    {
+      "normalizedArxivId": "2612.35217",
+      "url": "https://arxiv.org/pdf/2612.35217.pdf#pd-pdf-figure-1-e870c9d078b4725b",
+      "reason": "r10e严格审查确认该图左边缘裁切残缺：论文标题与左列作者/单位文字开头缺失，且夹带整页页眉，不是完整可用论文图；发布视图排除且不重画"
     }
   ]
 }
