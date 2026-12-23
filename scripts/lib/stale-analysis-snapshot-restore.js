@@ -39,12 +39,51 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
     for (const name of ['tableRepair', 'methodRepair', 'structureRepair', 'tagSelection']) {
         if (!['complete', 'not_needed'].includes(stages[name]?.status)) fail(`快照阶段不完整：${name}`);
     }
-    // 独立 core-only 纠错没有主文事实反馈：主分析 factReview 合法地不存在。
-    // 此时只接受无父证明的严格核心快照，仍强制核验主分析阶段完成、核心证明、
-    // 来源与正文约束；只要存在任一父证明，仍按原规则要求其与主分析一致。
-    const primaryProof = stages.primaryAnalysis.factReview
-        ? facts.validateProof(stages.primaryAnalysis.factReview) : null;
-    const coreProof = facts.validateProof(stages.coreSummaryRepair.factReview);
+    // 原始完整完成快照（完成于任何事实反馈之前）可能没有任何 factReview。
+    // 它不能伪装成已纠正核心稿；只有当前真实 pending 是严格 core-only 反馈、
+    // 绑定该快照完成正文，且评分输出 SHA 精确等于该正文时，才允许恢复其
+    // 上游完整阶段供该反馈重新执行。旧证明、费用、快照与 pending 全部保留。
+    const originalCompletedWithoutFeedback = Object.values(stages)
+        .every(stage => !stage?.factReview && !stage?.scoringFactReview);
+    let primaryProof = null;
+    let coreProof = null;
+    let coreFeedback = null;
+    if (originalCompletedWithoutFeedback) {
+        const scoringOutputSha = stages.scoringAudit.outputAnalysisSha256;
+        if (!SHA.test(String(scoringOutputSha || ''))
+            || scoringOutputSha !== sha(payload.analysisCheckpoint)) {
+            fail('原始完成快照的评分输出 SHA 与正文不一致');
+        }
+        const pending = paper.analysisFactReviewObligation;
+        if (!pending) fail('原始完成快照恢复缺少当前核验后的待执行核心反馈');
+        let pendingProof;
+        try { pendingProof = facts.validateProof(pending); }
+        catch (_) { fail('原始完成快照恢复的待执行核心反馈证明无效'); }
+        if (pendingProof.coreAnalysisSha256 !== sha(payload.analysisCheckpoint)) {
+            fail('待执行核心反馈未绑定该原始完成快照正文');
+        }
+        const filename = path.join(daily.factFeedbackDirectory(plan),
+            pendingProof.feedbackSha256 + '.json');
+        if (!fs.existsSync(filename)) fail('待执行核心反馈包缺失');
+        const feedback = facts.readFeedback(filename);
+        if (daily.stableHash(facts.proofFor(feedback)) !== daily.stableHash(pendingProof)) {
+            fail('待执行核心反馈包与证明不一致');
+        }
+        const savedFacts = require('./saved-fact-feedback');
+        if (!savedFacts.coreOnlyFeedback(feedback)) fail('原始完成快照只允许严格 core-only 待执行反馈');
+        if (!String(feedback.coreFeedback || '').trim()
+            || !Array.isArray(feedback.rejectedCoreClaims) || !feedback.rejectedCoreClaims.length
+            || !feedback.rejectedCoreClaims.some(claim => payload.analysisCheckpoint.includes(claim))) {
+            fail('待执行核心反馈缺少原始正文中的实际待纠正原句');
+        }
+        coreProof = pendingProof;
+        coreFeedback = feedback;
+    } else {
+        // 带事实反馈证明的快照仍严格校验父子血缘，不能借原始快照分支绕过。
+        primaryProof = stages.primaryAnalysis.factReview
+            ? facts.validateProof(stages.primaryAnalysis.factReview) : null;
+        coreProof = facts.validateProof(stages.coreSummaryRepair.factReview);
+    }
     if (primaryProof
         && daily.stableHash(primaryProof) === daily.stableHash(coreProof)) fail('父证明与核心证明不能相同');
     // 混合/父子反馈沿用原约束：替代指纹必须就是核心证明的反馈。
@@ -82,12 +121,13 @@ function restorePaperFromStaleSnapshot(paper, plan, payloadSha256, options = {})
         feedbacks.set(proof.feedbackSha256, feedback);
     }
     const parentFeedback = primaryProof ? feedbacks.get(primaryProof.feedbackSha256) : null;
-    const coreFeedback = feedbacks.get(coreProof.feedbackSha256);
+    if (!originalCompletedWithoutFeedback) coreFeedback = feedbacks.get(coreProof.feedbackSha256);
     if (parentFeedback && daily.stableHash(parentFeedback.sourceFiles) !== daily.stableHash(coreFeedback.sourceFiles)) {
         fail('父反馈与核心反馈来源文件不一致');
     }
     if (!String(coreFeedback.coreFeedback || '').trim()
-        || coreFeedback.rejectedCoreClaims.some(claim => payload.analysisCheckpoint.includes(claim))) {
+        || (!originalCompletedWithoutFeedback
+            && coreFeedback.rejectedCoreClaims.some(claim => payload.analysisCheckpoint.includes(claim)))) {
         fail('快照核心摘要仍含已拒原句或缺少核心反馈');
     }
     if (stages.scoringAudit.outputAnalysisSha256
@@ -130,7 +170,27 @@ function reconcileRestoredDisposition(restored, plan) {
     const dispositions = require('./daily-fact-dispositions');
     const facts = require('./daily-fact-review');
     const daily = require('./daily-fresh-source-plan');
-    const proof = facts.validateProof(restored.analysisManifest?.stages?.coreSummaryRepair?.factReview);
+    const savedCoreProof = restored.analysisManifest?.stages?.coreSummaryRepair?.factReview;
+    if (!savedCoreProof) {
+        const pending = restored.analysisFactReviewObligation;
+        if (!pending) fail('原始完成快照恢复后缺少待执行核心反馈证明');
+        let proof;
+        try { proof = facts.validateProof(pending); }
+        catch (_) { fail('原始完成快照恢复后的待执行核心反馈证明无效'); }
+        if (proof.coreAnalysisSha256 !== sha(restored.analysisCheckpoint)) {
+            fail('恢复后待执行核心反馈与原始完成正文绑定不一致');
+        }
+        const filename = path.join(daily.factFeedbackDirectory(plan),
+            proof.feedbackSha256 + '.json');
+        if (!fs.existsSync(filename)) fail('恢复后待执行核心反馈包缺失');
+        const feedback = facts.readFeedback(filename);
+        if (daily.stableHash(facts.proofFor(feedback)) !== daily.stableHash(proof)
+            || !require('./saved-fact-feedback').coreOnlyFeedback(feedback)) {
+            fail('恢复后待执行核心反馈包无效或非严格 core-only');
+        }
+        return null;
+    }
+    const proof = facts.validateProof(savedCoreProof);
     const history = dispositions.readHistory(plan.runDir, proof.paperId);
     const head = history.at(-1);
     const feedback = facts.readFeedback(path.join(daily.factFeedbackDirectory(plan), proof.feedbackSha256 + '.json'));

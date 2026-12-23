@@ -1340,3 +1340,59 @@ test('旧快照恢复接受无主文父证明的 core-only 完成快照，仍核
     forged.analysisStaleSnapshots = [forgedSnapshot];
     assert.throws(() => saved.restorePaperFromStaleSnapshot(forged, f.plan, forgedSnapshot.payloadSha256), /血缘不一致/);
 });
+
+test('旧快照恢复接受尚无任何事实证明的原始完成稿并保留当前严格core-only pending', async t => {
+    const f = await fixture(t);
+    const saved = require('../scripts/lib/stale-analysis-snapshot-restore');
+    const core = {
+        ...structuredClone(f.feedback), coreFeedback: '修正原始核心摘要中尚未反馈的断言。',
+        rejectedCoreClaims: [wrong], readerFeedback: '', rejectedReaderClaims: [], rejectedPrimaryClaims: [],
+        primaryFeedback: '', tagFeedback: '', scoringFeedback: '', rejectedTagClaims: [], rejectedScoringClaims: [],
+        sourceQuotes: [quote],
+    };
+    const pending = review.proofFor(core);
+    const feedbackDir = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true });
+    fs.writeFileSync(path.join(feedbackDir, pending.feedbackSha256 + '.json'), JSON.stringify(core), { mode: 0o600 });
+    const stages = {
+        primaryAnalysis: { status: 'complete' }, openSourceScan: { status: 'complete' }, revision: { status: 'complete' },
+        coreSummaryRepair: { status: 'complete' }, tableRepair: { status: 'not_needed' }, methodRepair: { status: 'not_needed' },
+        structureRepair: { status: 'not_needed' }, tagSelection: { status: 'not_needed' },
+        scoringAudit: { status: 'complete', outputAnalysisSha256: review.sha(original) }, apiReaderArticle: { status: 'complete' },
+    };
+    const payload = { analysisCheckpoint: original, analysisStageCheckpoints: { primaryAnalysis: original },
+        stages, contracts: {} };
+    const snapshot = { contract: 'stale-analysis-snapshot-v1', invalidatedStage: 'coreSummaryRepair',
+        replacementFingerprint: 'f'.repeat(64), payloadSha256: daily.stableHash(payload), payload,
+        capturedAt: '2026-12-23T17:00:00.000+08:00' };
+    const paper = { ...structuredClone(f.paper), analysis: original, analysisCheckpoint: baseline,
+        analysisStaleSnapshots: [structuredClone(snapshot)] };
+    paper.analysisFactReviewObligation = structuredClone(pending);
+    paper.analysisManifest = { ...paper.analysisManifest, stages: { primaryAnalysis: { status: 'complete' },
+        scoringAudit: { status: 'complete' }, coreSummaryRepair: { status: 'contract_rejected' } } };
+    const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-23T18:20:00.000+08:00' });
+    assert.deepEqual(restored.analysisManifest.stages, stages);
+    assert.equal(restored.analysis, original);
+    assert.equal(restored.analysisCheckpoint, original);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, pending.feedbackSha256);
+    assert.equal(restored.staleSnapshotRecoveryHistory.length, 1);
+    assert.equal(saved.reconcileRestoredDisposition(restored, f.plan), null);
+
+    const noPending = structuredClone(paper); delete noPending.analysisFactReviewObligation;
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(noPending, f.plan, snapshot.payloadSha256), /待执行核心反馈/);
+    const badSha = structuredClone(paper); badSha.analysisFactReviewObligation = { ...pending, coreAnalysisSha256: '0'.repeat(64) };
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(badSha, f.plan, snapshot.payloadSha256), /绑定该原始完成快照|待执行核心反馈/);
+    const badScore = structuredClone(snapshot); badScore.payload = structuredClone(payload);
+    delete badScore.payload.stages.scoringAudit.outputAnalysisSha256; badScore.payloadSha256 = daily.stableHash(badScore.payload);
+    const badScorePaper = structuredClone(paper); badScorePaper.analysisStaleSnapshots = [badScore];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(badScorePaper, f.plan, badScore.payloadSha256), /评分输出 SHA/);
+    const withProof = structuredClone(snapshot); withProof.payload = structuredClone(payload);
+    withProof.payload.stages.coreSummaryRepair.factReview = { invalid: true }; withProof.payloadSha256 = daily.stableHash(withProof.payload);
+    const withProofPaper = structuredClone(paper); withProofPaper.analysisStaleSnapshots = [withProof];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(withProofPaper, f.plan, withProof.payloadSha256), /证明|事实反馈/);
+    const tampered = structuredClone(paper); tampered.analysisStaleSnapshots = [structuredClone(snapshot)];
+    tampered.analysis = tampered.analysis + '篡改'; tampered.analysisCheckpoint = tampered.analysis;
+    const badPayload = structuredClone(snapshot); badPayload.payload = structuredClone(payload); badPayload.payload.analysisCheckpoint = tampered.analysis;
+    tampered.analysisStaleSnapshots = [badPayload];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(tampered, f.plan, snapshot.payloadSha256), /唯一|指纹|SHA|结构校验/);
+});

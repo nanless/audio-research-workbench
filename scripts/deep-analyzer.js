@@ -8054,6 +8054,18 @@ function previousStageCheckpoint(paper, stage) {
 const completedCoreRecovery = new WeakMap();
 const CORE_PROTECTED_STAGES = new Set(['primaryAnalysis', 'demoLinkScan', 'openSourceScan',
     'revision', 'tableRepair', 'methodRepair', 'structureRepair', 'tagSelection', 'taxonomySeal']);
+function completedOriginalPreFeedbackCore(candidate, source) {
+    const stages = Object.values(candidate?.analysisManifest?.stages || {});
+    if (!stages.length || stages.some(stage => !stage
+        || stage.factReview || stage.scoringFactReview)) return false;
+    const sourceText = String(source?.text || '');
+    if (!sourceText) return false;
+    const sourceSha256 = crypto.createHash('sha256').update(sourceText).digest('hex');
+    if (candidate.sourceSha256 !== sourceSha256
+        || candidate.analysisManifest?.sourceAcquisition?.sourceSha256 !== sourceSha256
+        || !require('./lib/model-text-sanitization').canReuseModelTextInputs(candidate, source)) return false;
+    return require('./analysis-engine').getIncompleteAnalysisContentReason(candidate) === null;
+}
 function prepareCompletedCoreRecovery(paper, source) {
     const facts = require('./lib/daily-fact-review'), active = facts.current(getPaperArxivId(paper));
     const sameProofReaderParent = active?.readerOnly && active.sameProofReaderParent === true;
@@ -8093,8 +8105,15 @@ function prepareCompletedCoreRecovery(paper, source) {
         if (candidate.analysisManifest?.stages?.primaryAnalysis?.status !== 'complete'
             || crypto.createHash('sha256').update(String(candidate.analysis || '')).digest('hex') !== expected
             || stableFingerprint(candidate.analysisManifest?.stages?.primaryAnalysis)
-                !== stableFingerprint(paper.analysisManifest?.stages?.primaryAnalysis)
-            || legacyPromptRenderingNeedsReplay(candidate, source) || legacyModelTextNeedsReplay(candidate, source)
+                !== stableFingerprint(paper.analysisManifest?.stages?.primaryAnalysis)) return false;
+        // A completed original analysis made before any fact feedback has no
+        // factReview proofs and legitimately still contains the rejected
+        // executive sentence. In the strict core-only scope this immutable
+        // upstream may be protected by source/input qualification alone, so
+        // only coreSummaryRepair (and scoringAudit) rerun; normal Reader or
+        // any packet without proofs never takes this branch.
+        if (completedOriginalPreFeedbackCore(candidate, source)) return true;
+        if (legacyPromptRenderingNeedsReplay(candidate, source) || legacyModelTextNeedsReplay(candidate, source)
             || !require('./lib/completed-reader-upstream').completedReaderUpstream(candidate, source)) return false;
         const evidence = buildTaskEvidenceContext(source.text, FULL_TEXT_MAX_CHARS, BROAD_EVIDENCE_PATTERNS, 'PRIMARY');
         if (candidate.analysisManifest.sourceAcquisition.usedTextSha256 !== crypto.createHash('sha256').update(evidence).digest('hex')) return false;
@@ -15004,6 +15023,7 @@ module.exports = {
     restoreSavedStagesForCoreSummaryRepair,
     canReuseStageForCoreSummaryRecovery,
     prepareCompletedCoreRecovery,
+    completedOriginalPreFeedbackCore,
     coreSummaryV3MigrationPromptSetIsAllowed,
     LEGACY_CORE_SUMMARY_RUNTIME_PROMPT_SHA256,
     currentCoreSummaryV3MigrationPromptsAreExact,
