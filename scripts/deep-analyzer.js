@@ -3750,6 +3750,19 @@ function recoverableStaleReaderRevisionStage(paper, sourceText) {
 const COMPLETED_PRIMARY_CHECKPOINT_RESUME_ERROR =
     '局部事实纠错没有当前错误原句，也没有同反馈已完成证明；不能扩大为完整主文请求';
 
+function selectPrimaryLocalFactRepairInput(paper, feedback) {
+    const completed = String(paper?.analysis || '');
+    const checkpoint = String(paper?.analysisCheckpoint || '');
+    const rejected = feedback?.rejectedPrimaryClaims || [];
+    // A rejected core-repair checkpoint may not contain the primary sentence
+    // that the saved completed analysis still has. Prefer the completed parent
+    // only for that exact mismatch; ordinary interrupted primary resume keeps
+    // using its checkpoint.
+    if (completed && rejected.some(claim => completed.includes(claim))
+        && !rejected.some(claim => checkpoint.includes(claim))) return completed;
+    return checkpoint || completed;
+}
+
 function hasReviewedCompletedPrimaryReaderSeed(paper, sourceText, reviewFeedback) {
     if (paper?.latestAnalysisAttemptError !== COMPLETED_PRIMARY_CHECKPOINT_RESUME_ERROR) return false;
     const facts = require('./lib/daily-fact-review');
@@ -11366,11 +11379,11 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         ...(paper.analysisStageCheckpoints ? { analysisStageCheckpoints: { ...paper.analysisStageCheckpoints } } : {}) };
     const analysisManifest = createAnalysisRecoveryManifest(recoveryPreparation);
     const savedPrimaryFactStage = analysisManifest.stages.primaryAnalysis;
-    const localFactRepairInput = String(paper.analysisCheckpoint || paper.analysis || '');
     const primaryReviewScope = require('./lib/daily-fact-review').current(arxivId);
     const activePrimaryFactReview = primaryReviewScope?.readerOnly ? '' : primaryReviewScope?.feedback.primaryFeedback?.trim();
     const localFactRepair = require('./lib/primary-fact-local-repair');
     const initialFactReview = require('./lib/daily-fact-review').current(arxivId);
+    const localFactRepairInput = selectPrimaryLocalFactRepairInput(paper, initialFactReview?.feedback);
     const localFactRepairPlan = !fullStageReanalysis && activePrimaryFactReview
         && initialFactReview.feedback.rejectedPrimaryClaims.some(claim => localFactRepairInput.includes(claim))
         ? localFactRepair.buildPlan(localFactRepairInput, initialFactReview.feedback) : null;
@@ -14692,6 +14705,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
 
 module.exports = {
     restoreCompletedCoreInput,
+    selectPrimaryLocalFactRepairInput,
     readerFigureAlt,
     isReaderTextOnlyPaper,
     validateStructuredFigurePlacement,
