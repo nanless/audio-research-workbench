@@ -3287,6 +3287,15 @@ def apply_publish_image_exclusions(papers, exclusions=None):
             article_sha256 = _javascript_string_sha256(article)
             plan_sha256 = _reader_record_sha256(plan, 'API reader 编辑计划')
             figures_sha256 = _reader_record_sha256(figures, 'API reader 图片记录')
+            if isinstance(stage.get('lengthEvidence'), dict):
+                # The public copy removed a complete figure/caption block; its
+                # prose floor is unchanged, while total Han length is genuinely
+                # smaller. Recompute the derived view's counts, never the source.
+                from reader_display_rules import count_length
+                total, prose = count_length(article)
+                stage['lengthEvidence'] = {
+                    **stage['lengthEvidence'], 'total': total, 'prose': prose,
+                }
             next_paper['apiReaderArticle'] = article
             next_paper['apiReaderArticleSha256'] = article_sha256
             next_paper['apiReaderPlan'] = plan
