@@ -551,7 +551,11 @@ function assertBatchTargetsMayRefreshDailyReader(payload, entryPlan, targetIds, 
             ? { ...options, reviewFeedback: options.reviewFeedbackById[id] } : options;
         const bound = boundByPaperId?.get(id) || null;
         const check = () => getDailyOperatorOrRetainedCandidateRefreshBlockReason(paper, entryPlan, itemOptions);
-        const reason = bound && factReview ? factReview.withFactReview(bound, check) : check();
+        const reason = bound && factReview
+            ? (options.scoringAndReader
+                ? factReview.withStandaloneScoringFactReview(bound, paper, check, { preLockReadOnly: true })
+                : factReview.withFactReview(bound, check))
+            : check();
         if (reason) blocked.push({ id, reason });
     }
     if (!blocked.length) return;
