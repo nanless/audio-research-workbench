@@ -73,7 +73,9 @@ function canKeepReader(parent, paper, source, feedback) {
         && require('./reader-author-source').canReuseReaderAuthorInputs(parent, source)
         && (parent.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256
             === (feedback ? sha(feedback) : null)
-            || (!feedback && !Object.hasOwn(parent.analysisManifest.stages.apiReaderArticle, 'reviewFeedbackSha256')
+            || (!feedback
+                && (!Object.hasOwn(parent.analysisManifest.stages.apiReaderArticle, 'reviewFeedbackSha256')
+                    || parent.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256 === sha(''))
                 && require('./daily-fact-review').current(id(parent))?.standaloneScoringOnly === true))
         && stable(parent.apiReaderResources) === stable(paper.apiReaderResources);
 }
