@@ -1401,3 +1401,38 @@ test('旧快照恢复接受尚无任何事实证明的原始完成稿并保留�
     tampered.analysisStaleSnapshots = [badPayload];
     assert.throws(() => saved.restorePaperFromStaleSnapshot(tampered, f.plan, snapshot.payloadSha256), /唯一|指纹|SHA|结构校验/);
 });
+
+test('standalone scoring-only作用域：无primary绑定、只授评分、保留旧核心证明并可受控替换旧评分', async t => {
+    const f = await fixture(t);
+    const scoring = {
+        ...structuredClone(f.feedback), primaryFeedback: '', coreFeedback: '', readerFeedback: '', tagFeedback: '',
+        scoringFeedback: '仅修正评分明细中的错误断言。', rejectedScoringClaims: ['旧评分断言'],
+        rejectedPrimaryClaims: [], rejectedCoreClaims: [], rejectedReaderClaims: [], rejectedTagClaims: [],
+        sourceQuotes: [quote],
+    };
+    assert.equal(review.strictStandaloneScoringFeedback(scoring), true);
+    for (const key of ['readerFeedback', 'coreFeedback', 'primaryFeedback', 'tagFeedback']) {
+        assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, [key]: '夹带修改' }), false);
+    }
+    assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedCoreClaims: ['夹带'] }), false);
+    assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedScoringClaims: [] }), false);
+    assert.throws(() => review.assertBatchFactFeedbackNotStandalone(scoring, 'score.json'), /scoring-only.*不能进入batch/);
+    assert.doesNotThrow(() => review.assertBatchFactFeedbackNotStandalone({ ...scoring, primaryFeedback: '主文修正' }, 'primary.json'));
+    const oldScoring = review.proofFor({ ...scoring, scoringFeedback: '旧评分反馈' });
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages.scoringAudit = { status: 'complete', scoringFactReview: oldScoring };
+    const coreProof = review.proofFor({ ...scoring, scoringFeedback: '', coreFeedback: '旧核心修正', rejectedScoringClaims: [] });
+    paper.analysisManifest.stages.coreSummaryRepair = { status: 'complete', factReview: coreProof };
+    const bound = review.validateFeedback(scoring, f.plan, paper);
+    review.withStandaloneScoringFactReview(bound, paper, () => {
+        assert.equal(review.current(ID).standaloneScoringOnly, true);
+        assert.equal(review.current(ID).primaryBound, undefined);
+        assert.deepEqual(review.fingerprintFields('scoringAudit', { status: 'complete', scoringFactReview: oldScoring }),
+            { scoringFactReview: bound.proof });
+        assert.deepEqual(paper.analysisManifest.stages.coreSummaryRepair.factReview, coreProof);
+        assert.doesNotThrow(() => review.assertScoringRequestAllowed({ scoringFactReview: oldScoring }));
+        assert.throws(() => review.assertScoringOnlyModelStageAllowed('primaryAnalysis'), /独立评分范围不允许/);
+        assert.throws(() => review.assertScoringOnlyModelStageAllowed('apiReaderArticle'), /独立评分范围不允许/);
+        assert.doesNotThrow(() => review.assertScoringOnlyModelStageAllowed('scoringAudit'));
+    }, { preLockReadOnly: true });
+});

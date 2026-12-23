@@ -530,6 +530,7 @@ async function main(options = {}) {
     for (const filename of feedbackFiles) {
         const feedback = factReview.readFeedback(filename);
         if (feedbacks.has(feedback.paperId)) throw new Error(`同一论文不能提供两份事实反馈：${feedback.paperId}`);
+        factReview.assertBatchFactFeedbackNotStandalone(feedback, filename);
         feedbacks.set(feedback.paperId, feedback);
     }
     const coreFeedbackFiles = options.coreSummaryFactFeedbackFiles === undefined

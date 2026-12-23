@@ -1,5 +1,6 @@
 const { historicalContract: historicalManualContract } = require('./lib/protocol-codec');
 const crypto = require('crypto');
+const ledgerManifestRecovery = require('./lib/ledger-manifest-recovery');
 const { TAG_STAGE_RECORD_CONTRACT, tagStageRecordDeclaration, isTagStageRecordDeclaration, readTagStageRecord } = require('./lib/tag-stage-record.js');
 const { sourceBackedSampleSizeBoundary } = require('./lib/experiment-source-setting-axes.js');
 const {
@@ -2984,24 +2985,27 @@ function validateTagStageProof(paper, options = {}) {
     }
     const checkpoints = paper?.analysisStageCheckpoints;
     const tagCheckpointText = tagRecord.checkpoint;
+    const missingTagCheckpointRecovered = typeof tagCheckpointText !== 'string'
+        && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection');
     const maskedAnalysisText = typeof tagCheckpointText === 'string'
         ? maskClassificationFields(tagCheckpointText) : '';
-    if (typeof tagCheckpointText !== 'string' || !maskedAnalysisText
+    if (!missingTagCheckpointRecovered && (typeof tagCheckpointText !== 'string' || !maskedAnalysisText
         || crypto.createHash('sha256').update(tagCheckpointText).digest('hex') !== stage.outputAnalysisSha256
         || crypto.createHash('sha256').update(maskedAnalysisText).digest('hex')
             !== stage.outputProtectedProjectionSha256
-        || hashTagSectionAndPrimaryTags(tagCheckpointText) !== stage[tagRecord.hashKey]) {
+        || hashTagSectionAndPrimaryTags(tagCheckpointText) !== stage[tagRecord.hashKey])) {
         return '标签阶段的正文检查点缺失，或正文、受保护内容和标签的哈希与阶段记录不符。';
     }
     if (stage.status === 'complete') {
         const structureCheckpoint = checkpoints?.structureRepair;
+        const missingStructureRecovered = typeof structureCheckpoint !== 'string'
+            && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'structureRepair');
         const maskedInputAnalysisText = typeof structureCheckpoint === 'string'
             ? maskClassificationFields(structureCheckpoint) : '';
-        if (typeof structureCheckpoint !== 'string' || !maskedInputAnalysisText
+        if (!missingStructureRecovered && (typeof structureCheckpoint !== 'string' || !maskedInputAnalysisText
             || crypto.createHash('sha256').update(structureCheckpoint).digest('hex') !== stage.inputAnalysisSha256
             || crypto.createHash('sha256').update(maskedInputAnalysisText).digest('hex')
-                !== stage.inputProtectedProjectionSha256
-        ) {
+                !== stage.inputProtectedProjectionSha256)) {
             return '标签阶段标为 complete 时，必须保留与其输入正文及受保护正文哈希一致的结构修复检查点。';
         }
     }
@@ -3144,17 +3148,21 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
         return '核心摘要阶段记录中的输入与输出受保护正文哈希不一致。';
     }
     const upstreamCheckpoint = paper?.analysisStageCheckpoints?.[upstreamLabel];
-    if (typeof upstreamCheckpoint !== 'string') {
+    const missingUpstreamRecovered = typeof upstreamCheckpoint !== 'string'
+        && ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, upstreamLabel === 'structureRepair' ? 'structureRepair' : 'tagSelection');
+    if (typeof upstreamCheckpoint !== 'string' && !missingUpstreamRecovered) {
         return `核心摘要阶段缺少上一阶段 ${upstreamLabel} 的正文检查点。`;
     }
-    const checkpointSummarySha256 = crypto.createHash('sha256')
-        .update(extractSection(upstreamCheckpoint, '核心摘要')).digest('hex');
-    if (crypto.createHash('sha256').update(upstreamCheckpoint).digest('hex')
-            !== stage.inputAnalysisSha256
-        || checkpointSummarySha256 !== stage.inputSummarySha256
-        || hashAnalysisWithMaskedCoreSummary(upstreamCheckpoint)
-            !== stage.inputStructureProjectionSha256) {
-        return `核心摘要阶段的输入正文、摘要或受保护正文哈希与上一阶段 ${upstreamLabel} 的正文检查点不一致。`;
+    if (!missingUpstreamRecovered) {
+        const checkpointSummarySha256 = crypto.createHash('sha256')
+            .update(extractSection(upstreamCheckpoint, '核心摘要')).digest('hex');
+        if (crypto.createHash('sha256').update(upstreamCheckpoint).digest('hex')
+                !== stage.inputAnalysisSha256
+            || checkpointSummarySha256 !== stage.inputSummarySha256
+            || hashAnalysisWithMaskedCoreSummary(upstreamCheckpoint)
+                !== stage.inputStructureProjectionSha256) {
+            return `核心摘要阶段的输入正文、摘要或受保护正文哈希与上一阶段 ${upstreamLabel} 的正文检查点不一致。`;
+        }
     }
     const summaryCheckpoint = paper?.analysisStageCheckpoints?.coreSummaryRepair;
     if (typeof summaryCheckpoint === 'string'
