@@ -114,6 +114,10 @@ function validateFeedback(feedback, plan, paper) {
     const completedParentIsReviewedParent = Boolean(completedParent && checkpoint)
         && rejectedTexts.some(claim => completedParent.includes(claim))
         && !rejectedTexts.some(claim => checkpoint.includes(claim));
+    const pendingCoreOnCompleted = Boolean(completedParent && checkpoint
+        && paper.analysisFactReviewObligation?.coreAnalysisSha256 === sha(completedParent))
+        && (feedback.rejectedCoreClaims || []).some(claim => completedParent.includes(claim))
+        && !(feedback.rejectedCoreClaims || []).some(claim => checkpoint.includes(claim));
     const proof = proofFor(feedback);
     const sameReceipt = ['primaryAnalysis', 'coreSummaryRepair', 'apiReaderArticle', 'tagSelection'].some(stage => {
         const receipt = paper.analysisManifest?.stages?.[stage]?.factReview;
@@ -137,6 +141,7 @@ function validateFeedback(feedback, plan, paper) {
     const retainedOriginalMatches = anySameReceipt && matches(paper.analysis);
     if (!matches(current)
         && !(completedParentIsReviewedParent && matches(completedParent))
+        && !(pendingCoreOnCompleted && matches(completedParent))
         && !snapshotMatches && !retainedOriginalMatches) {
         fail('当前核心摘要正文绑定已过期，不能套用旧反馈');
     }

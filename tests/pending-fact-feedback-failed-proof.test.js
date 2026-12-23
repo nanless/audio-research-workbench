@@ -37,3 +37,14 @@ test('pending proof bound only to a rejected checkpoint can be superseded by cor
         { primaryFeedback: 'wrong', coreAnalysisSha256: sha(checkpoint) }), false);
     assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { coreAnalysisSha256: sha(completed) }), false);
 });
+
+test('never-consumed primary packet can be replaced by correctly bound strict core-only packet for executive abstract', () => {
+    const crypto = require('node:crypto'); const sha = t => crypto.createHash('sha256').update(t).digest('hex');
+    const completed = 'completed parent with rejected sentence';
+    const paper = { analysis: completed, analysisCheckpoint: 'rejected checkpoint no claim', analysisManifest: { stages: {} }, analysisStaleSnapshots: [] };
+    const oldProof = { feedbackSha256: 'c'.repeat(64) };
+    const previous = { proof: oldProof, feedback: { primaryFeedback: 'primary scope', coreAnalysisSha256: sha(completed) } };
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { coreFeedback: 'core scope', coreAnalysisSha256: sha(completed) }), true);
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { coreFeedback: 'wrong', coreAnalysisSha256: sha('other') }), false);
+    assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { primaryFeedback: 'still wrong scope', coreAnalysisSha256: sha(completed) }), false);
+});

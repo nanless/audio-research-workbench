@@ -95,7 +95,8 @@ function truncatedTableCompletionIndices(previous, next, paper) {
 function supersedesStaleConsumedObligation(paper, previous, feedback) {
     if (!previous?.proof || !feedback
         || !(String(feedback.primaryFeedback || '').trim()
-            || String(feedback.scoringFeedback || '').trim())) return false;
+            || String(feedback.scoringFeedback || '').trim()
+            || String(feedback.coreFeedback || '').trim())) return false;
     const oldProof = previous.proof;
     // A feedback proof recorded on a failed/rejected stage is evidence that
     // the old obligation was attempted and consumed its bounded retries; it
@@ -132,7 +133,20 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
             && previous.feedback?.coreAnalysisSha256 === facts.sha(checkpointAnalysis)
             && facts.sha(checkpointAnalysis) !== facts.sha(completedAnalysis);
         const newBoundCompleted = feedback.coreAnalysisSha256 === facts.sha(completedAnalysis);
-        return oldBoundRejectedCheckpoint && newBoundCompleted;
+        if (oldBoundRejectedCheckpoint && newBoundCompleted) return true;
+        // A never-consumed primary+core packet may turn out to be the wrong
+        // repair scope because the rejected sentence is inside the executive
+        // abstract, which must be repaired by the strict core-only stage.
+        // Let the correctly bound core-only packet replace it; old proof and
+        // every prior obligation stay in history.
+        const newStrictCoreOnly = Boolean(String(feedback.coreFeedback || '').trim())
+            && !String(feedback.primaryFeedback || '').trim()
+            && !String(feedback.scoringFeedback || '').trim();
+        const oldRequestedPrimaryOrScoring = Boolean(previous.feedback?.primaryFeedback?.trim()
+            || previous.feedback?.scoringFeedback?.trim());
+        return newStrictCoreOnly && oldRequestedPrimaryOrScoring
+            && previous.feedback?.coreAnalysisSha256 === facts.sha(completedAnalysis)
+            && newBoundCompleted;
     }
     const successors = currentProofs.filter(proof => proof.feedbackSha256 !== oldProof.feedbackSha256);
     for (const proof of successors) facts.validateProof(proof);
