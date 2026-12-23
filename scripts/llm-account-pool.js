@@ -408,10 +408,19 @@ function snapshotLock(lockPath, staleMs) {
     let ownerStat = null;
     try {
         ownerStat = fs.lstatSync(ownerPath);
-        if (ownerStat.isSymbolicLink() || !ownerStat.isFile() || ownerStat.nlink !== 1) {
+        if (ownerStat.isSymbolicLink() || !ownerStat.isFile()) {
             throw new LlmAccountPoolStateError(`LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: ${ownerPath}`);
         }
-        candidates.push(ownerStat.mtimeMs);
+        if (ownerStat.nlink === 0) {
+            // The releasing owner already unlinked this inode; path lookup won
+            // the race against unlink. An unlinked inode is not a hard link.
+            ownerStat = null;
+        } else {
+            if (ownerStat.nlink !== 1) {
+                throw new LlmAccountPoolStateError(`LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: ${ownerPath}`);
+            }
+            candidates.push(ownerStat.mtimeMs);
+        }
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
     }
@@ -483,10 +492,15 @@ function removeLockDirChecked(lockPath, expectedSnapshot) {
             currentOwner = null;
         }
         if (currentOwner) {
-            if (currentOwner.isSymbolicLink() || !currentOwner.isFile() || currentOwner.nlink !== 1) {
+            if (currentOwner.isSymbolicLink() || !currentOwner.isFile()) {
                 throw new LlmAccountPoolStateError(`LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: ${ownerPath}`);
             }
-            if (currentOwner.dev !== expectedSnapshot.ownerDev || currentOwner.ino !== expectedSnapshot.ownerIno) {
+            if (currentOwner.nlink === 0) {
+                currentOwner = null;
+            } else if (currentOwner.nlink !== 1) {
+                throw new LlmAccountPoolStateError(`LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: ${ownerPath}`);
+            }
+            if (currentOwner && (currentOwner.dev !== expectedSnapshot.ownerDev || currentOwner.ino !== expectedSnapshot.ownerIno)) {
                 return false;
             }
             try {

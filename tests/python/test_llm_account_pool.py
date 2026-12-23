@@ -1555,5 +1555,45 @@ class LlmAccountPoolTest(unittest.TestCase):
             self.assertEqual(set(counts.values()), {4})
 
 
+    def test_snapshot_lock_treats_concurrently_unlinked_owner_as_absent_but_rejects_real_hardlink(self):
+        import os
+        import stat as stat_mod
+        from llm_account_pool import _snapshot_lock, LlmAccountPoolStateError
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / 'state.lock'
+            lock.mkdir()
+            owner = lock / 'owner.json'
+            owner.write_text('{}', encoding='utf-8')
+            real_lstat = Path.lstat
+            def racing_lstat(path_obj):
+                if path_obj == owner:
+                    real = real_lstat(path_obj)
+                    return os.stat_result((real.st_mode, real.st_ino, real.st_dev, 0,
+                                           real.st_uid, real.st_gid, real.st_size,
+                                           real.st_atime, real.st_mtime, real.st_ctime))
+                return real_lstat(path_obj)
+            with mock.patch.object(Path, 'lstat', autospec=True, side_effect=racing_lstat):
+                snap = _snapshot_lock(lock, 60)
+            self.assertFalse(snap['owner_present'])
+            linked = Path(tmp) / 'linked'
+            linked.write_text('{}', encoding='utf-8')
+            owner.unlink()
+            os.link(linked, owner)
+            with self.assertRaises(LlmAccountPoolStateError):
+                _snapshot_lock(lock, 60)
+
+    def test_state_lock_many_threads_short_lived_ownership_never_false_hardlink_error(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'pool.json'
+            def worker(index):
+                for turn in range(30):
+                    with _state_lock(state, timeout_seconds=10, stale_seconds=30):
+                        state.write_text('%d:%d' % (index, turn), encoding='utf-8')
+                return True
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                self.assertEqual(list(pool.map(worker, range(16))), [True] * 16)
+
+
 if __name__ == '__main__':
     unittest.main()
