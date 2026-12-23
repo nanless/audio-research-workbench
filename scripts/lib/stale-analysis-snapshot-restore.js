@@ -188,6 +188,12 @@ function reconcileRestoredDisposition(restored, plan) {
             || !require('./saved-fact-feedback').coreOnlyFeedback(feedback)) {
             fail('恢复后待执行核心反馈包无效或非严格 core-only');
         }
+        // 恢复已完成正文并保留当前 pending 核心反馈；上一轮失败尝试的
+        // 展示性错误标记不属于已恢复状态，清除后由当前反馈重新执行。
+        for (const field of ['latestAnalysisAttemptError', 'latestAnalysisAttemptAt',
+            'latestAnalysisAttemptErrorCode', 'latestAnalysisAttemptErrorRetryable',
+            'latestAnalysisAttemptErrorCategory', 'latestAnalysisAttemptErrorStatus',
+            'latestAnalysisAttemptErrorScope']) delete restored[field];
         return null;
     }
     const proof = facts.validateProof(savedCoreProof);

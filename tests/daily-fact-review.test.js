@@ -1368,6 +1368,8 @@ test('旧快照恢复接受尚无任何事实证明的原始完成稿并保留�
     const paper = { ...structuredClone(f.paper), analysis: original, analysisCheckpoint: baseline,
         analysisStaleSnapshots: [structuredClone(snapshot)] };
     paper.analysisFactReviewObligation = structuredClone(pending);
+    paper.latestAnalysisAttemptError = '上次失败尝试的错误标记';
+    paper.latestAnalysisAttemptErrorCode = 'DAILY_FACT_REVIEW_INTEGRITY';
     paper.analysisManifest = { ...paper.analysisManifest, stages: { primaryAnalysis: { status: 'complete' },
         scoringAudit: { status: 'complete' }, coreSummaryRepair: { status: 'contract_rejected' } } };
     const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-23T18:20:00.000+08:00' });
@@ -1377,6 +1379,9 @@ test('旧快照恢复接受尚无任何事实证明的原始完成稿并保留�
     assert.equal(restored.analysisFactReviewObligation.feedbackSha256, pending.feedbackSha256);
     assert.equal(restored.staleSnapshotRecoveryHistory.length, 1);
     assert.equal(saved.reconcileRestoredDisposition(restored, f.plan), null);
+    assert.equal(restored.latestAnalysisAttemptError, undefined);
+    assert.equal(restored.latestAnalysisAttemptErrorCode, undefined);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, pending.feedbackSha256);
 
     const noPending = structuredClone(paper); delete noPending.analysisFactReviewObligation;
     assert.throws(() => saved.restorePaperFromStaleSnapshot(noPending, f.plan, snapshot.payloadSha256), /待执行核心反馈/);
