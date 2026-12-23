@@ -188,6 +188,21 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None,
         papers = [by_analysis.get(normalized_id(paper.get('arxivId')), paper) for paper in papers]
     by_id = {normalized_id(paper.get('arxivId')): paper for paper in papers}
     need(len(by_id) == len(papers), '当日生成清单存在重复论文')
+    # Publish-time image exclusions remove an exact Reader figure from the
+    # public view. The page-view manifest must describe that same view and
+    # never keep asking to render a source figure that is intentionally omitted.
+    exclusions_path = root / 'config/publish-image-exclusions.json'
+    excluded_urls = set()
+    if exclusions_path.is_file():
+        for entry in (json.loads(exclusions_path.read_text()).get('exclusions') or []):
+            if isinstance(entry, dict) and isinstance(entry.get('url'), str):
+                excluded_urls.add(entry['url'])
+    if excluded_urls:
+        by_id = {paper_id: {
+            **paper,
+            'apiReaderFigures': [figure for figure in (paper.get('apiReaderFigures') or [])
+                                 if not (isinstance(figure, dict) and figure.get('url') in excluded_urls)]
+        } for paper_id, paper in by_id.items()}
 
     observations = {}
     crop_assets = {}
@@ -331,6 +346,8 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None,
         paper_id = normalized_id(item.get('paperId'))
         paper = by_id.get(paper_id)
         need(paper is not None, f'既有整页目标不在当日论文中: {paper_id}')
+        if item.get('sourceUrl') in excluded_urls:
+            continue  # 精确发布图片排除的旧整页目标随公开图一并移除。
         ordinal = item.get('figureOrdinal')
         figures = [figure for figure in paper.get('apiReaderFigures') or []
                    if isinstance(figure, dict) and figure.get('ordinal') == ordinal
