@@ -6220,7 +6220,11 @@ primary_method_tag: #Transformer
         self.assertNotIn(url, derived['apiReaderArticle'])
         self.assertNotIn('这张图在发布审查中被判定为空白', derived['apiReaderArticle'])
         self.assertEqual(derived['apiReaderFigures'], [])
-        self.assertEqual(derived['publishImageExclusionView']['version'], 2)
+        self.assertEqual(derived['publishImageExclusionView']['version'], 3)
+        self.assertEqual(
+            derived['publishImageExclusionView']['sourceApiReaderPlanSha256'],
+            original['apiReaderPlanSha256'],
+        )
         self.assertEqual(
             derived['analysisManifest']['stages']['apiReaderArticle']['figureCount'], 0,
         )

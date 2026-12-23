@@ -3241,6 +3241,7 @@ def apply_publish_image_exclusions(papers, exclusions=None):
                     f'{normalized_id} API reader v2 缺少可派生的正文/figure/stage'
                 )
             source_analysis_sha256 = _javascript_string_sha256(analysis)
+            source_plan_sha256 = _reader_record_sha256(plan, 'API reader 编辑计划')
             source_article_sha256 = _javascript_string_sha256(article)
             source_figures_sha256 = _reader_record_sha256(figures, 'API reader 图片记录')
             figure_urls = [
@@ -3309,11 +3310,12 @@ def apply_publish_image_exclusions(papers, exclusions=None):
                 next_paper['selectedImageUrls'] = selected
             next_paper[PUBLISH_IMAGE_EXCLUSIONS_FIELD] = active
             next_paper[PUBLISH_IMAGE_VIEW_FIELD] = {
-                'version': 2,
+                'version': 3,
                 'sourceAnalysisSha256': source_analysis_sha256,
                 'analysisSha256': source_analysis_sha256,
                 'sourceApiReaderArticleSha256': source_article_sha256,
                 'apiReaderArticleSha256': article_sha256,
+                'sourceApiReaderPlanSha256': source_plan_sha256,
                 'sourceApiReaderFiguresSha256': source_figures_sha256,
                 'apiReaderFiguresSha256': figures_sha256,
                 'excludedUrls': excluded_urls,

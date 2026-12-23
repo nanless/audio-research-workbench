@@ -506,6 +506,14 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
             'excludedUrls', 'effectiveSelectedImageUrls',
             'effectiveApiReaderFigureUrls', 'imageNarrativeContract',
         },
+        3: {
+            'version', 'sourceAnalysisSha256', 'analysisSha256',
+            'sourceApiReaderArticleSha256', 'apiReaderArticleSha256',
+            'sourceApiReaderPlanSha256', 'sourceApiReaderFiguresSha256',
+            'apiReaderFiguresSha256', 'excludedUrls',
+            'effectiveSelectedImageUrls', 'effectiveApiReaderFigureUrls',
+            'imageNarrativeContract',
+        },
     }.get(version)
     if expected_keys is None or set(view) != expected_keys \
             or view.get('imageNarrativeContract') != IMAGE_NARRATIVE_CONTRACT_VERSION:
@@ -543,7 +551,7 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
         raise PublishDataValidationError(
             f'{paper_label} 发布图片排除 URL 仍残留在读者正文'
         )
-    if version == 2:
+    if version in (2, 3):
         article = paper.get('apiReaderArticle')
         figures = paper.get('apiReaderFigures')
         if not isinstance(article, str) or not article.strip() or not isinstance(figures, list):
@@ -559,6 +567,11 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
                 raise PublishDataValidationError(
                     f'{paper_label} API reader 发布图片排除前来源 SHA 非法'
                 )
+        if version == 3 and not re.fullmatch(
+                r'[0-9a-f]{64}', str(view.get('sourceApiReaderPlanSha256') or '')):
+            raise PublishDataValidationError(
+                f'{paper_label} API reader 发布图片排除前计划 SHA 非法'
+            )
         if view.get('apiReaderArticleSha256') != article_sha \
                 or view.get('apiReaderFiguresSha256') != figures_sha:
             raise PublishDataValidationError(

@@ -1159,10 +1159,16 @@ def _publication_figure_page_view_target(paper, figure=None, *, hooks: Mapping |
         if (not isinstance(proof, dict) or proof.get('runId') != page_view['value']['runId']):
             raise _H.PublishDataValidationError('裁切原图整页出版目标与当前封存运行不同。')
         stage = (paper.get('analysisManifest') or {}).get('stages', {}).get('apiReaderArticle', {})
+        view = paper.get('publishImageExclusionView')
+        source_bound_view = (view if isinstance(view, dict) and view.get('version') == 3
+                             and isinstance(view.get('sourceApiReaderPlanSha256'), str) else None)
         for target in targets:
-            if (target['readerArticleSha256'] != paper.get('apiReaderArticleSha256')
-                    or target['readerPlanSha256'] != paper.get('apiReaderPlanSha256')
-                    or target['readerFiguresSha256'] != stage.get('figuresSha256')
+            if (target['readerArticleSha256'] != (source_bound_view.get('sourceApiReaderArticleSha256')
+                                                  if source_bound_view else paper.get('apiReaderArticleSha256'))
+                    or target['readerPlanSha256'] != (source_bound_view.get('sourceApiReaderPlanSha256')
+                                                      if source_bound_view else paper.get('apiReaderPlanSha256'))
+                    or target['readerFiguresSha256'] != (source_bound_view.get('sourceApiReaderFiguresSha256')
+                                                        if source_bound_view else stage.get('figuresSha256'))
                     or target['sourceFiles']['source.txt'] != paper.get('sourceSha256')):
                 raise _H.PublishDataValidationError('裁切原图整页出版目标与当前原 Reader 身份不同。')
         if figure is None:
