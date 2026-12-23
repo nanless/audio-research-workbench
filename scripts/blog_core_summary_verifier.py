@@ -1755,6 +1755,7 @@ def _validated_detailed_core_summary(paper, parsed, *, source_text=None):
     if stage.get('bindingSha256') != _H._stable_json_sha256(binding_body):
         raise _H.PublishDataValidationError('读者文章的详细核心摘要绑定 SHA 与按原字段重新计算的结果不一致。')
     structure = stages.get('structureRepair') if isinstance(stages, dict) else None
+    ledger_recovery = _H._ledger_recovery_allows_missing_checkpoints(paper)
     try:
         tag_record = _H.read_tag_stage_record(manifest, paper.get('analysisStageCheckpoints'))
     except ValueError as error:
@@ -1783,7 +1784,7 @@ def _validated_detailed_core_summary(paper, parsed, *, source_text=None):
             if isinstance(upstream_checkpoint, str) else None
         checkpoint_summary = checkpoint_parsed.get('summary') \
             if isinstance(checkpoint_parsed, dict) else None
-        if not isinstance(upstream_checkpoint, str) \
+        if not ledger_recovery and (not isinstance(upstream_checkpoint, str) \
                 or not isinstance(checkpoint_summary, str) \
                 or _H._javascript_string_sha256(upstream_checkpoint) \
                 != upstream.get('outputAnalysisSha256') \
@@ -1791,7 +1792,7 @@ def _validated_detailed_core_summary(paper, parsed, *, source_text=None):
                     checkpoint_summary.strip()
                 ) != stage.get('inputSummarySha256') \
                 or _H._analysis_sha256_ignoring_core_summary_body(upstream_checkpoint) \
-                != stage.get('inputStructureProjectionSha256'):
+                != stage.get('inputStructureProjectionSha256')):
             raise _H.PublishDataValidationError(
                 '读者文章的详细核心摘要所依赖的标签阶段正文或摘要缺失、格式无效，或正文、摘要或其他章节的 SHA 与阶段记录不一致。'
             )
@@ -1802,7 +1803,7 @@ def _validated_detailed_core_summary(paper, parsed, *, source_text=None):
         upstream = structure
         upstream_label = 'structureRepair'
     if not isinstance(upstream, dict) \
-            or upstream.get('outputAnalysisSha256') != stage.get('inputAnalysisSha256'):
+            or (not ledger_recovery and upstream.get('outputAnalysisSha256') != stage.get('inputAnalysisSha256')):
        raise _H.PublishDataValidationError(
            f'读者文章的详细核心摘要输入与 {upstream_label} 阶段输出的 SHA 不一致，或上游阶段记录缺失。'
        )
