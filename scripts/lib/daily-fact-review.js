@@ -282,7 +282,10 @@ function strictStandaloneScoringFeedback(feedback) {
         && ['primaryFeedback', 'coreFeedback', 'readerFeedback', 'tagFeedback']
             .every(key => !String(feedback[key] || '').trim())
         && ['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedReaderClaims', 'rejectedTagClaims']
-            .every(key => Array.isArray(feedback[key]) && feedback[key].length === 0);
+            .every(key => {
+                const value = feedback[key];
+                return value === undefined || (Array.isArray(value) && value.length === 0);
+            });
 }
 function assertBatchFactFeedbackNotStandalone(feedback, filename = '') {
     if (!strictStandaloneScoringFeedback(feedback)) return;

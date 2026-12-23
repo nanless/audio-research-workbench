@@ -1416,6 +1416,8 @@ test('standalone scoring-only作用域：无primary绑定、只授评分、保�
     }
     assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedCoreClaims: ['夹带'] }), false);
     assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedScoringClaims: [] }), false);
+    const compact = structuredClone(scoring); for (const key of ['primaryFeedback','tagFeedback','rejectedPrimaryClaims','rejectedTagClaims']) delete compact[key];
+    assert.equal(review.strictStandaloneScoringFeedback(compact), true, 'official fact-feedback:new omits empty optional fields');
     assert.throws(() => review.assertBatchFactFeedbackNotStandalone(scoring, 'score.json'), /scoring-only.*不能进入batch/);
     assert.doesNotThrow(() => review.assertBatchFactFeedbackNotStandalone({ ...scoring, primaryFeedback: '主文修正' }, 'primary.json'));
     const oldScoring = review.proofFor({ ...scoring, scoringFeedback: '旧评分反馈' });
