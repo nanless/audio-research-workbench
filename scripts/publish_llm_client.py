@@ -909,8 +909,7 @@ def _open_publish_json_with_account_pool(
             selected_account_id = selection['account_id']
             if pool_strategy == 'equal_rotation':
                 import sys as _sys
-                print('[llm-pool-diag] stage=%s requested=%s mode=%s account=…%s candidates=%d affinity=%s' % (
-                    str((usage_context or {}).get('stage') or context),
+                print('[llm-pool-diag] requested=%s mode=%s account=…%s candidates=%d affinity=%s' % (
                     pool_strategy,
                     str(selection.get('selection_mode') or ''),
                     str(selected_account_id)[-8:],
