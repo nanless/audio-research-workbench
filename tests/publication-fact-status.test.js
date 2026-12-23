@@ -116,3 +116,18 @@ test('撤回后当前稿变化或仍有事实义务仍拒绝', t => {
     assert.equal(factStatus(f.runDir, { ...f.paper, analysisFactReviewObligation: { feedbackSha256: 'f'.repeat(64) } },
         f.date).reason, '正式稿仍有事实待办');
 });
+
+test('图片排除v3视图按原Reader哈希核验事实处置，伪造来源哈希仍拒', t => {
+    const f = fixture(t);
+    const view = { version: 3, sourceApiReaderArticleSha256: hash(f.paper.apiReaderArticle.trim()),
+        sourceApiReaderPlanSha256: f.paper.apiReaderPlanSha256 };
+    const excluded = { ...f.paper, apiReaderArticle: f.paper.apiReaderArticle + '\n派生不含图块',
+        apiReaderArticleSha256: 'a'.repeat(64), apiReaderPlanSha256: 'b'.repeat(64),
+        publishImageExclusionView: view };
+    assert.equal(factStatus(f.runDir, excluded, f.date).status, 'verified');
+    assert.equal(factStatus(f.runDir, { ...excluded,
+        publishImageExclusionView: { ...view, sourceApiReaderArticleSha256: '0'.repeat(64) } },
+        f.date).reason, '处置与当前正式稿不同');
+    assert.equal(factStatus(f.runDir, { ...excluded,
+        publishImageExclusionView: { ...view, version: 2 } }, f.date).reason, '处置与当前正式稿不同');
+});

@@ -48,8 +48,18 @@ function factStatus(runDir, paper, date) {
             || !isDeepStrictEqual(last.sourceFiles, feedback.sourceFiles)
             || last.sourceFiles['source-manifest.json'] !== proof.sourceManifestSha256
             || last.sourceFiles['source.txt'] !== paper.sourceSha256) return block('反馈或来源漂移');
-        if (last.articleSha256 !== (paper.apiReaderArticle ? hash(paper.apiReaderArticle.trim()) : null)
-            || last.planSha256 !== (paper.apiReaderPlanSha256 || null)
+        // A validated publish-only image exclusion removes a whole figure block
+        // from apiReaderArticle and its plan. Fact dispositions remain bound to
+        // the canonical pre-exclusion稿; v3 proof carries those original hashes.
+        const exclusionView = paper.publishImageExclusionView;
+        const originalView = exclusionView && typeof exclusionView === 'object'
+            && exclusionView.version === 3 ? exclusionView : null;
+        const articleSha = originalView ? originalView.sourceApiReaderArticleSha256
+            : (paper.apiReaderArticle ? hash(paper.apiReaderArticle.trim()) : null);
+        const planSha = originalView ? originalView.sourceApiReaderPlanSha256
+            : (paper.apiReaderPlanSha256 || null);
+        if (last.articleSha256 !== articleSha
+            || last.planSha256 !== planSha
             || last.analysisSha256 !== hash(paper.analysis || '')) return block('处置与当前正式稿不同');
         // 官方撤回已解除误建且未消费的事实义务：保留处置审计，不冒充 verified，
         // 也不要求为已撤回的反馈补造阶段证明；当前稿仍须与撤回记录绑定一致。
