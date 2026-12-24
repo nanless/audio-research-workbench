@@ -13,6 +13,7 @@ function selectArchivedCheckpoints(paper) {
     const stage = paper?.analysisManifest?.stages?.tagSelection;
     const records = paper?.analysisStaleSnapshots;
     if (!stage || !Array.isArray(records)) throw new Error('缺少旧标签阶段记录或可核查的历史快照');
+    if (!['complete', 'not_needed'].includes(stage.status)) throw new Error('旧标签阶段不是已完成终态');
     if (!/^[a-f0-9]{64}$/.test(String(stage.registrySha256 || ''))
         || !/^[a-f0-9]{64}$/.test(String(stage.inputAnalysisSha256 || ''))
         || !/^[a-f0-9]{64}$/.test(String(stage.outputAnalysisSha256 || ''))) throw new Error('旧标签阶段哈希不完整');
