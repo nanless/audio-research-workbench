@@ -1777,3 +1777,36 @@ test('消歧识别当前 daily/historical Reader 实现，不把付费次数更�
     assert.equal(pickedDaily.envelope.identity.parserImplementationSha256, dailySha);
     assert.equal(pickedDaily.envelope.payload.attempts, 1);
 });
+test('完整全文裸 LaTeX 转义的耗尽候选可进新窗，截断响应仍拒', async t => {
+    setup(t);
+    const rawDraft = String.raw`{
+  "contract": "reader-draft",
+  "note": "\(12.5\\times8=100\) 与 \\(16\\times6\\) 的完整输出。"
+}`;
+    const payload = {
+        ...structuredClone(oldEnvelope.payload),
+        attempts: 2, fullAttempts: 2, draft: null, rawDraft,
+        noProgress: 0, validationFailureStreak: 1, transportFailures: 0,
+        failureSignature: 'a'.repeat(64),
+        issues: [{ path: null, message: '读者文章 JSON 无法解析: Bad escaped character in JSON at position 1 (line 1 column 1)' }]
+    };
+    payload.validationFailureSignature = repair.validationFailureSignature(payload.issues);
+    const previous = Object.fromEntries(['latestAnalysisAttemptErrorCode', 'latestAnalysisAttemptErrorCategory',
+        'latestAnalysisAttemptErrorScope', 'latestAnalysisAttemptRetryable', 'latestAnalysisAttemptError']
+        .map(key => [key, paper[key]]));
+    Object.assign(paper, {
+        latestAnalysisAttemptErrorCode: 'READER_FULL_ATTEMPTS_EXHAUSTED',
+        latestAnalysisAttemptErrorCategory: 'reader_recovery', latestAnalysisAttemptErrorScope: 'paper',
+        latestAnalysisAttemptRetryable: false, latestAnalysisAttemptError: payload.issues[0].message
+    });
+    t.after(() => {
+        for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete paper[key]; else paper[key] = value;
+        }
+    });
+    const tool = require('../scripts/reader-retry-new.js');
+    assert.equal(retry.exhaustedInitialFullWithoutLocalDraft(payload, paper), false);
+    assert.equal(tool.exhaustedInitialFullForRetry(payload, paper), true);
+    assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, rawDraft: rawDraft.slice(0, -2) }, paper), false);
+    assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, attempts: 1 }, paper), false);
+});
