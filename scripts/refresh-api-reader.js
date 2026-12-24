@@ -554,8 +554,12 @@ function assertBatchTargetsMayRefreshDailyReader(payload, entryPlan, targetIds, 
         if (!paper) continue;
         const itemOptions = options.reviewFeedbackById
             ? { ...options, reviewFeedback: options.reviewFeedbackById[id] } : options;
+        // 预锁作用域只在回调内有效；把标志传给回调，仅放行首次尚无
+        // obligation 的严格独立评分包，锁内登记时仍须逐字核对 proof。
+        const preLockItemOptions = options.scoringAndReader
+            ? { ...itemOptions, preLockReadOnly: true } : itemOptions;
         const bound = boundByPaperId?.get(id) || null;
-        const check = () => getDailyOperatorOrRetainedCandidateRefreshBlockReason(paper, entryPlan, itemOptions);
+        const check = () => getDailyOperatorOrRetainedCandidateRefreshBlockReason(paper, entryPlan, preLockItemOptions);
         const reason = bound && factReview
             ? (options.scoringAndReader
                 ? factReview.withStandaloneScoringFactReview(bound, paper, check, { preLockReadOnly: true })
