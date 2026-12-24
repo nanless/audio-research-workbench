@@ -49,8 +49,16 @@ function hasCompletedBoundFactFeedbackStages(paper, feedback, plan) {
                 // 核心摘要反馈只要求当前摘要满足受拒原句约束；模型/引擎确认摘要已合规
                 // 而无需改动时，阶段按 not_needed 记录并仍保存同反馈 factReview 证明。
                 // 这种已满足状态属完成；仍须核对证明与 validateRepairedClaims（原句仍在则拒绝）。
+                // tag-only 局部修也可能真实调用模型后保持原文不变（analysis===before）；
+                // 仅当同一阶段记录带完整且相等的 input/output SHA 时才承认 not_needed。
+                const unchangedTagSelection = stageName === 'tagSelection'
+                    && stage?.status === 'not_needed'
+                    && typeof stage.inputAnalysisSha256 === 'string'
+                    && /^[a-f0-9]{64}$/.test(stage.inputAnalysisSha256)
+                    && stage.inputAnalysisSha256 === stage.outputAnalysisSha256;
                 const completed = stage?.status === 'complete'
-                    || (stageName === 'coreSummaryRepair' && stage?.status === 'not_needed');
+                    || (stageName === 'coreSummaryRepair' && stage?.status === 'not_needed')
+                    || unchangedTagSelection;
                 if (!completed) return false;
                 const expected = factReview.fingerprintFields(stageName, stage);
                 const proofMatched = Object.keys(expected).length && Object.entries(expected).every(([field, value]) =>

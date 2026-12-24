@@ -17,7 +17,8 @@ const canonical = value => Array.isArray(value) ? value.map(canonical)
 const stable = value => hash(JSON.stringify(canonical(value)));
 
 function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tamperProof = false,
-    withdrawn = false } = {}) {
+    withdrawn = false, tagOnly = false, tagInput = 'c'.repeat(64), tagOutput = 'c'.repeat(64),
+    tagStatus = 'not_needed', omitTagProof = false } = {}) {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'publication-fact-status-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const runId = '22222222-2222-4222-8222-222222222222';
@@ -34,9 +35,12 @@ function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tam
     const feedback = {
         contract: 'daily-bound-fact-review-v1', paperId, batchDate: date, runId, sourceFiles,
         coreAnalysisSha256: hash(analysis), coreSummarySha256: hash('summary'),
-        primaryFeedback: '按来源修正主文原句。', coreFeedback: '按来源修正核心摘要原句。',
-        readerFeedback: '', rejectedPrimaryClaims: ['错误主文原句'], rejectedCoreClaims: ['错误摘要原句'],
-        rejectedReaderClaims: [], sourceQuotes: ['来源引文']
+        ...(tagOnly ? { coreFeedback: '', readerFeedback: '', tagFeedback: '按来源修正标签。',
+            rejectedCoreClaims: [], rejectedReaderClaims: [], rejectedTagClaims: ['错误标签'] }
+            : { primaryFeedback: '按来源修正主文原句。', coreFeedback: '按来源修正核心摘要原句。',
+                readerFeedback: '', rejectedPrimaryClaims: ['错误主文原句'], rejectedCoreClaims: ['错误摘要原句'],
+                rejectedReaderClaims: [] }),
+        sourceQuotes: ['来源引文']
     };
     const feedbackSha256 = stable(feedback);
     const proof = { contract: 'daily-bound-fact-review-v1', paperId, runId, batchDate: date, sourceFiles,
@@ -51,7 +55,10 @@ function fixture(t, { coreStatus = 'not_needed', primaryStatus = 'complete', tam
         arxivId: `${paperId}v1`, sourceSha256: sourceFiles['source.txt'],
         batchDate: date, freshRewriteProvenance: { runId, sourceManifestSha256: sourceFiles['source-manifest.json'] },
         analysis, apiReaderArticle: article, apiReaderPlanSha256: planSha,
-        analysisManifest: { stages: {
+        analysisManifest: { stages: tagOnly ? {
+            tagSelection: { status: tagStatus, inputAnalysisSha256: tagInput, outputAnalysisSha256: tagOutput,
+                ...(omitTagProof ? {} : { factReview: stageProof('tag') }) }
+        } : {
             primaryAnalysis: { status: primaryStatus, factReview: stageProof('primary') },
             coreSummaryRepair: { status: coreStatus, factReview: stageProof('core') },
             scoringAudit: { status: 'complete', factReview: stageProof('scoring') },
@@ -94,6 +101,23 @@ test('核心摘要阶段 not_needed 且阶段证明同反馈可登记 verified',
 test('核心摘要阶段 not_needed 的宽限不适用于其他阶段', t => {
     const f = fixture(t, { primaryStatus: 'not_needed' });
     assert.equal(factStatus(f.runDir, f.paper, f.date).reason, '缺少同稿阶段反馈证明');
+});
+
+test('tag-only真实模型局部修复后正文未变：仅同反馈证明且输入输出SHA相等登记verified', t => {
+    const positive = fixture(t, { tagOnly: true });
+    assert.equal(factStatus(positive.runDir, positive.paper, positive.date).status, 'verified');
+    for (const [label, options, mutate] of [
+        ['input≠output', { tagOnly: true, tagOutput: 'd'.repeat(64) }, p => p],
+        ['status失败', { tagOnly: true, tagStatus: 'failed' }, p => p],
+        ['缺少SHA', { tagOnly: true, tagInput: '' }, p => p],
+        ['缺少factReview', { tagOnly: true, omitTagProof: true }, p => p],
+        ['错误反馈证明', { tagOnly: true }, p => { p.analysisManifest.stages.tagSelection.factReview.feedbackSha256 = 'f'.repeat(64); }]
+    ]) {
+        const negative = fixture(t, options);
+        mutate(negative.paper);
+        assert.equal(factStatus(negative.runDir, negative.paper, negative.date).reason,
+            '缺少同稿阶段反馈证明', label);
+    }
 });
 
 test('核心摘要阶段证明被篡改仍拒绝', t => {

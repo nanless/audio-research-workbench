@@ -77,8 +77,15 @@ function factStatus(runDir, paper, date) {
             const proof = stageRecord?.[field];
             // 核心摘要已满足约束时阶段按 not_needed 记录同反馈证明，
             // 与写入端 completed-bound-fact-feedback 的完成语义一致。
+            // 标签局部修复真实执行后若正文逐字未改，也仅在相同有界SHA记录时记为完成。
+            const unchangedTagSelection = stage === 'tagSelection'
+                && stageRecord?.status === 'not_needed'
+                && typeof stageRecord.inputAnalysisSha256 === 'string'
+                && /^[a-f0-9]{64}$/.test(stageRecord.inputAnalysisSha256)
+                && stageRecord.inputAnalysisSha256 === stageRecord.outputAnalysisSha256;
             const completed = stageRecord?.status === 'complete'
-                || (stage === 'coreSummaryRepair' && stageRecord?.status === 'not_needed');
+                || (stage === 'coreSummaryRepair' && stageRecord?.status === 'not_needed')
+                || unchangedTagSelection;
             return completed && proof?.feedbackSha256 === last.feedbackSha256
                 && proof.paperId === paperId && proof.runId === runId && isDeepStrictEqual(proof.sourceFiles, last.sourceFiles);
         })) return block('缺少同稿阶段反馈证明');

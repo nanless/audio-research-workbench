@@ -131,6 +131,50 @@ test('批次初筛和锁内重读共用完成判定，保留反馈且新出现�
     assert.deepEqual(review.readFeedback(f.feedbackFile), f.feedback);
 });
 
+test('tag-only真实not_needed仅在同反馈证明且输入输出SHA相等时算完成，反例均拒绝', async t => {
+    const f = await createBoundFeedbackPaperSample(t);
+    f.paper.analysis = baseline;
+    f.paper.analysisCheckpoint = baseline;
+    const tagFeedback = {
+        ...f.feedback, coreAnalysisSha256: review.sha(baseline),
+        coreSummarySha256: review.sha(deep.extractSectionByTitle(baseline, '核心摘要')),
+        coreFeedback: '', readerFeedback: '', rejectedCoreClaims: [], rejectedReaderClaims: [],
+        tagFeedback: '按封存来源修正错误标签，保持有证据的标签。', rejectedTagClaims: [wrong]
+    };
+    const bound = review.validateFeedback(tagFeedback, f.plan, f.paper);
+    f.paper.analysisManifest.stages = {
+        tagSelection: { status: 'not_needed', factReview: bound.proof,
+            inputAnalysisSha256: 'c'.repeat(64), outputAnalysisSha256: 'c'.repeat(64) }
+    };
+    const previous = daily.isPaperReusableForAnalysis;
+    daily.isPaperReusableForAnalysis = () => true;
+    t.after(() => { daily.isPaperReusableForAnalysis = previous; });
+    assert.equal(batch.hasCompletedBoundFactFeedback(f.paper, tagFeedback, f.plan), true);
+    const wrongPacket = { ...tagFeedback, tagFeedback: tagFeedback.tagFeedback + '另请修正另一句。' };
+    for (const change of [
+        paper => { paper.analysisManifest.stages.tagSelection.outputAnalysisSha256 = 'd'.repeat(64); },
+        paper => { paper.analysisManifest.stages.tagSelection.status = 'failed'; },
+        paper => { delete paper.analysisManifest.stages.tagSelection.inputAnalysisSha256; },
+        paper => { delete paper.analysisManifest.stages.tagSelection.factReview; },
+        paper => { paper.analysisManifest.stages.tagSelection.factReview =
+            review.validateFeedback(wrongPacket, f.plan, paper).proof; }
+    ]) {
+        const paper = structuredClone(f.paper);
+        change(paper);
+        assert.equal(batch.hasCompletedBoundFactFeedback(paper, tagFeedback, f.plan), false);
+    }
+    // 已拒原句仍在正文中，即使输入输出SHA相同也必须拒绝。
+    const claimedPaper = structuredClone(f.paper);
+    claimedPaper.analysis = baseline + wrong;
+    claimedPaper.analysisCheckpoint = claimedPaper.analysis;
+    const claimFeedback = { ...tagFeedback, coreAnalysisSha256: review.sha(claimedPaper.analysis),
+        coreSummarySha256: review.sha(deep.extractSectionByTitle(claimedPaper.analysis, '核心摘要')) };
+    claimedPaper.analysisManifest.stages.tagSelection.factReview = review.validateFeedback(claimFeedback, f.plan, claimedPaper).proof;
+    assert.equal(batch.hasCompletedBoundFactFeedback(claimedPaper, claimFeedback, f.plan), false);
+    const badSource = { ...tagFeedback, sourceFiles: { ...tagFeedback.sourceFiles, 'source.txt': 'f'.repeat(64) } };
+    assert.throws(() => batch.hasCompletedBoundFactFeedback(f.paper, badSource, f.plan), /来源|SHA/);
+});
+
 test('事实单句local只接受显式Reader包，拒混核心/无反馈/自定义分析/其它失败且不改状态', async t => {
     const f = await createBoundFeedbackPaperSample(t);
     const batchPath = require.resolve('../scripts/batch-analyze'), previous = require.cache[batchPath];
