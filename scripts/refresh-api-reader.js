@@ -796,7 +796,8 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             }
             return;
         }
-        if (existing) assertMayRefreshDailyReaderRecord(existing, initialDailySourcePlan, options);
+        if (existing) assertMayRefreshDailyReaderRecord(existing, initialDailySourcePlan,
+            factEntry && options.scoringAndReader ? { ...options, preLockReadOnly: true } : options);
         if (!existing || (!isSuccessfulAnalysisRecord(existing)
             && !(options.scoringAndReader && (canRepairScoringBinding(existing) || scoringRefresh.hasCheckpoint(existing)
                 || scoringRefresh.hasPreservedCheckpoint(existing)))
