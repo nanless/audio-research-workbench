@@ -399,6 +399,11 @@ function hasValidActiveReaderFactScope(paper, plan, options = {}) {
     }
     if (options.scoringAndReader && activeFact?.standaloneScoringOnly === true) {
         const pendingProof = paper.analysisFactReviewObligation;
+        // 首次独立评分反馈在预锁检查时尚未持久化 obligation；
+        // 只对已由 withStandaloneScoringFactReview 建立、严格 scoring-only 的
+        // 新包放行这一次无旧 proof 的预检。锁内保存时仍须登记并逐字核对 proof。
+        if (options.preLockReadOnly === true && pendingProof === undefined
+            && require('./lib/daily-fact-review').strictStandaloneScoringFeedback(activeFact.feedback)) return true;
         return Boolean(pendingProof
             && require('./lib/daily-fresh-source-plan').stableHash(pendingProof) === dailyFreshSources.stableHash(activeFact.proof)
             && activeFact.scoringOnly === true && activeFact.standaloneScoringOnly === true);
@@ -1166,6 +1171,7 @@ module.exports = {
     canRepairCompletedPrimaryReader,
     finishReviewedPrimaryReaderRefresh,
     getDailyOperatorOrRetainedCandidateRefreshBlockReason,
+    hasValidActiveReaderFactScope,
     assertMayRefreshDailyReaderRecord,
     CONTROLLED_READER_RECOVERY_HINT,
     formatControlledReaderRecoveryHint,

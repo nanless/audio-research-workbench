@@ -1436,5 +1436,21 @@ test('standalone scoring-only作用域：无primary绑定、只授评分、保�
         assert.throws(() => review.assertScoringOnlyModelStageAllowed('primaryAnalysis'), /独立评分范围不允许/);
         assert.throws(() => review.assertScoringOnlyModelStageAllowed('apiReaderArticle'), /独立评分范围不允许/);
         assert.doesNotThrow(() => review.assertScoringOnlyModelStageAllowed('scoringAudit'));
+        const refresh = require('../scripts/refresh-api-reader');
+        const ordinalPaper = structuredClone(paper);
+        ordinalPaper.analysisManifest.stages.apiReaderArticle = {
+            status: 'complete', ordinalCompletionProof: { path: 'ordinal-completions', sha256: 'a'.repeat(64) },
+        };
+        delete ordinalPaper.analysisFactReviewObligation;
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { scoringAndReader: true, preLockReadOnly: true }), true,
+        '严格scoring-only新包首次预检允许尚无obligation；锁内登记后仍核对proof');
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { scoringAndReader: true }), false, '非预锁阶段不得跳过已登记proof核对');
+        assert.equal(refresh.hasValidActiveReaderFactScope({
+            ...ordinalPaper, analysisFactReviewObligation: { ...bound.proof, feedbackSha256: 'f'.repeat(64) },
+        }, f.plan, { scoringAndReader: true, preLockReadOnly: true }), false, '已有不同obligation仍须拒绝');
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { preLockReadOnly: true }), false, '非scoring-and-reader模式不获例外');
     }, { preLockReadOnly: true });
 });
