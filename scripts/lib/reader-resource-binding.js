@@ -2807,6 +2807,13 @@ function inferContextFacetsForRetraction(source, start, fallbackFacet, end = sta
     return inferred.length ? inferred : (fallbackFacet ? [fallbackFacet] : []);
 }
 
+// A generic "we use/adopt/evaluate …" clause can own a numbered footnote that
+// repeats the paper's own repository URL (especially when PDF extraction moves
+// the footnote next to an unrelated sentence). It is not a third-party claim
+// by itself. Strong third-party markers below are never resolved by this rule.
+const STRONG_THIRD_PARTY_ATTRIBUTION = /\b(?:third[- ]party|baselines?|provided by|prior work|their (?:code|model)|unchanged .{0,40}weights)\b|第三方|基线/i;
+const WEAK_GENERIC_THIRD_PARTY_ATTRIBUTION = /\bwe (?:use|adopt|evaluate)\b/i;
+
 // Offline comparison only. Neither a title match nor a probe grants authorship.
 // Keep every mention: the same address can describe a dependency and a release.
 function compareResourceAttribution({ paperId, sourceText, sourceSha256, resource, probe }) {
@@ -2820,6 +2827,7 @@ function compareResourceAttribution({ paperId, sourceText, sourceSha256, resourc
         .filter(k => probe['has' + k + 'Files'] === true)
         .map(k => ({ Code:'code', Dataset:'dataset', Weight:'model' })[k]) : [];
     const mentions = [];
+    const weakThirdPartyOnly = [];
     for (let pos = 0; pos < sourceText.length;) {
         const start = findTokenWithUrlBoundary(sourceText, token, pos);
         if (start < 0) break;
@@ -2831,7 +2839,9 @@ function compareResourceAttribution({ paperId, sourceText, sourceSha256, resourc
         const tail = sourceText.slice(pos, pos + 180).split(/[。；;]|\.\s|\n/)[0];
         const context = clause + ' ' + tail;
         const deferred = hasNotReleasedContext(context) || hasFollowingResourceRetraction(sourceText, pos);
-        const third = /\b(?:third[- ]party|baselines?|we (?:use|adopt|evaluate)|provided by|prior work|their (?:code|model)|unchanged .{0,40}weights)\b|第三方|基线/i.test(context);
+        const strongThirdParty = STRONG_THIRD_PARTY_ATTRIBUTION.test(context);
+        const third = strongThirdParty || WEAK_GENERIC_THIRD_PARTY_ATTRIBUTION.test(context);
+        weakThirdPartyOnly.push(!strongThirdParty && third);
         const legacyWarning = hasExplicitThirdPartySourceAttribution(sourceText, start, pos);
         const roles = RESOURCE_FACET_SPECS.filter(([, re]) => re.test(clause)).map(([role]) => role);
         const explicit = /\b(?:our|we (?:introduce|publish|release|provide)|for (?:the|this) study|submitted code)\b|本文|我们/i.test(clause)
@@ -2842,6 +2852,23 @@ function compareResourceAttribution({ paperId, sourceText, sourceSha256, resourc
         mentions.push({ line, start, footnote, quote: sourceText.slice(start - clause.length - (lead.length - lead.trimEnd().length), pos + tail.length),
             roles, owner, deferred, third, explicit, badge, legacyWarning });
     }
+    // A numbered footnote repeating the same first-party URL inherits an earlier
+    // explicit/badge author attribution only when: it has no resource facet of
+    // its own, its sole third-party signal is the generic verb above, and the
+    // paper already explicitly labelled this exact URL as its own resource.
+    // Strong references (baseline/third-party/prior work) and unanchored or
+    // mixed-owner cases keep their original third_party/unresolved verdict.
+    const authorAnchor = resource.type !== 'third_party' && resource.origin !== 'third_party'
+        ? mentions.findIndex(m => m.owner === 'author' && (m.explicit || m.badge)
+            && m.roles.includes(resource.type))
+        : -1;
+    if (authorAnchor >= 0) mentions.forEach((m, i) => {
+        if (i > authorAnchor && m.owner === 'third_party' && m.footnote !== null
+            && m.roles.length === 0 && weakThirdPartyOnly[i]) {
+            m.owner = 'author';
+            m.third = false;
+        }
+    });
     const owners = new Set(mentions.map(m => m.owner));
     const owner = owners.size === 1 ? mentions[0].owner : 'unresolved';
     const roles = [...new Set(mentions.flatMap(m => m.roles))].sort();
