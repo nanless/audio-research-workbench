@@ -60,7 +60,7 @@ npm run verify               # 固定 Hugo、全仓语法、JS 单测、三组 P
 | `scripts/conference_extractor.py` | 历史会议提取凭证逐字节锁定 SHA | 新会议默认使用布局增强版 `scripts/conference_layout_extractor.py`（`PD_CONFERENCE_EXTRACTOR_PROFILE=enhanced`） |
 | `scripts/lib/keyword-prefilter.js` | 历史会议筛选回放逐字节绑定 | 日更关键词与正文音频锚点叠层写在 `scripts/lib/daily-filter-prefilter.js` |
 | `config/original-file-evidence.json`、`scripts/lib/git-prompt-evidence-index.json` | 索引旧版提示词与历史合同的 Git blob OID 与原始 SHA | 只追加新历史条目，绝不删改或覆盖既有历史映射 |
-| `config/tag-catalog.json` | 400 项九维分类词表与历史版本快照严格纯追加兼容 | 仅在末尾纯追加新概念并同步生成快照，不改既有概念身份与定义边界 |
+| `config/tag-catalog.json` | 401 项九维分类词表与历史版本快照严格纯追加兼容 | 仅在末尾纯追加新概念并同步生成快照，不改既有概念身份与定义边界 |
 
 ## 4. 日常存储与台账维护
 

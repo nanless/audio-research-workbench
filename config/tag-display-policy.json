@@ -2,8 +2,8 @@
   "baseRegistrySha256": "9673bc0122e1905a5dcfd8b223675400cc2fa4c36095bc0e5f817edf99a0ec5c",
   "baseSnapshotSha256": "1cc2384be119fb051d089a5eb9c34a1592b759dcff0f6bdc6f8104a986f7d682",
   "contract": "paper-tag-presentation-policy",
-  "preferredProjectionSha256": "25e0f49113b2f37c16f30891b493cb754a8ec095a6131d024dfcaef8de86105f",
-  "preferredRegistrySha256": "cbc73274c47fbd5c437b03f452ad95d0291094f5a9ad2c3685220ebf41c4afcf",
-  "preferredSnapshotSha256": "a18961cca318dec3a2f688e0eb96560071775bc7958f6d5630883aedc3dce174",
+  "preferredProjectionSha256": "f9b3625e17c11331fe19ebd40c5490a2ff21d5d64ae94d2911b2a7c5ce90a137",
+  "preferredRegistrySha256": "29a8c3e37d5cfebc43588a57ee94b2466591808d8731a4731df7605c5c9fd8f0",
+  "preferredSnapshotSha256": "9eb259db9bfe2b04f1f364bcbcd9d3833ff7a98a2fd0831d759e89961bf5d614",
   "schemaFingerprint": "70174eb456fce6a6b82b642ba7180a38da2ca9c439cd393e561c3537823df2bb"
 }
