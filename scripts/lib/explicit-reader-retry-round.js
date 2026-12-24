@@ -166,6 +166,30 @@ function atomic(file, value) {
 // A first explicit window may follow two completed, unusable full responses.
 // This only recognizes the normal saved stop; it neither repairs the response
 // nor grants authority outside the existing source/lock/CAS and budget checks.
+// JSON.parse 的严格性不能放宽。这里只在完整闭合的原始全文草稿上，把未构成
+// JSON 合法转义的反斜杠加倍，供“是否为完整对象”的存在性探测；不改存档草稿。
+// 必须按状态机处理：合法的 `\\` 已消耗一对，不能让后一行正则再误改其第二个
+// 反斜杠，否则诸如 `\(12.5\\times8=100\)` 与 `\\(16\\times6\\)` 混用仍解析失败。
+function normalizedCompleteDraftJsonForProbe(rawDraft) {
+    if (typeof rawDraft !== 'string' || rawDraft.length > 16 * 1024 * 1024) return null;
+    let normalized = '';
+    for (let index = 0; index < rawDraft.length; index += 1) {
+        const char = rawDraft[index];
+        if (char !== '\\') {
+            normalized += char;
+            continue;
+        }
+        if (index + 1 >= rawDraft.length) return null;
+        const next = rawDraft[index + 1];
+        if ('"\\/bfnrtu'.includes(next)) {
+            normalized += char + next;
+            index += 1;
+        } else {
+            normalized += '\\\\';
+        }
+    }
+    return normalized;
+}
 function exhaustedInitialFullWithoutLocalDraft(payload, paper) {
     const repair = require('./reader-repair');
     if (payload?.status !== 'failed' || payload.explicitReaderRetryRound
@@ -199,7 +223,9 @@ function exhaustedInitialFullWithoutLocalDraft(payload, paper) {
             /^读者文章 JSON 无法解析: Bad escaped character in JSON/.test(issue.message || ''));
         if (hasBadEscapeIssue) {
             try {
-                const value = JSON.parse(trimmed.replace(/\\(?!["\\/bfnrtu])/g, '\\\\'));
+                const normalized = normalizedCompleteDraftJsonForProbe(trimmed);
+                if (normalized === null) return false;
+                const value = JSON.parse(normalized);
                 return Boolean(value && typeof value === 'object' && !Array.isArray(value));
             } catch (__) { return false; }
         }

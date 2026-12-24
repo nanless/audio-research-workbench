@@ -1805,8 +1805,11 @@ test('完整全文裸 LaTeX 转义的耗尽候选可进新窗，截断响应仍�
         }
     });
     const tool = require('../scripts/reader-retry-new.js');
-    assert.equal(retry.exhaustedInitialFullWithoutLocalDraft(payload, paper), false);
+    assert.equal(retry.exhaustedInitialFullWithoutLocalDraft(payload, paper), true);
     assert.equal(tool.exhaustedInitialFullForRetry(payload, paper), true);
     assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, rawDraft: rawDraft.slice(0, -2) }, paper), false);
     assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, attempts: 1 }, paper), false);
+    assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, failureSignature: 'bad' }, paper), false);
+    assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, validationFailureSignature: 'bad' }, paper), false);
+    assert.equal(tool.exhaustedInitialFullForRetry({ ...payload, transportFailures: 1 }, paper), false);
 });

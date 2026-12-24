@@ -229,70 +229,10 @@ function resolveOriginalEnvelopeProof(_attemptsDir, found) {
     };
 }
 
-// The protocol predicate intentionally parses a bounded, complete raw draft
-// before treating an exhausted initial full generation as eligible for a new
-// window. Its single-pass escape normalization misses LaTeX such as `\\(16...`
-// after an already valid JSON escape pair. Normalize only lone invalid JSON
-// escapes here, then let the unchanged protocol predicate validate every
-// counter, issue/signature, marker and source/security condition. This helper
-// is only a syntax probe: the saved draft, payload and request bytes are never
-// changed, and a truncated or otherwise broken response still fails.
-function normalizeInvalidJsonEscapesForProbe(rawDraft) {
-    if (typeof rawDraft !== 'string' || rawDraft.length > 16 * 1024 * 1024) return null;
-    let normalized = '';
-    let changed = false;
-    for (let index = 0; index < rawDraft.length; index += 1) {
-        const char = rawDraft[index];
-        if (char !== '\\') {
-            normalized += char;
-            continue;
-        }
-        if (index + 1 >= rawDraft.length) return null;
-        const next = rawDraft[index + 1];
-        if ('"\\/bfnrtu'.includes(next)) {
-            normalized += char + next;
-            index += 1;
-            continue;
-        }
-        normalized += '\\\\';
-        changed = true;
-    }
-    return changed ? normalized : null;
-}
-
-function exhaustedInitialFullForRetry(payload, paper) {
-    if (retry.exhaustedInitialFullWithoutLocalDraft(payload, paper)) return true;
-    const hasBadEscapeIssue = payload?.issues?.some(issue =>
-        /^读者文章 JSON 无法解析: Bad escaped character in JSON/.test(issue?.message || ''));
-    if (!hasBadEscapeIssue) return false;
-    if (payload?.status !== 'failed' || payload.explicitReaderRetryRound
-        || payload.attempts !== 2 || payload.fullAttempts !== 2 || payload.draft !== null
-        || payload.noProgress !== 0 || payload.validationFailureStreak !== 1
-        || (payload.transportFailures || 0) !== 0
-        || typeof payload.rawDraft !== 'string' || !payload.rawDraft.trim()
-        || payload.rawDraft.length > 16 * 1024 * 1024
-        || !/^[a-f0-9]{64}$/.test(payload.failureSignature || '')
-        || !Array.isArray(payload.issues) || !payload.issues.length
-        || payload.issues.some(issue => issue?.path !== null || issue.diagnosticOnly === true
-            || !/^读者文章 (?:version 必须为|JSON 无法解析:|顶层 缺少字段:)/.test(issue.message || ''))
-        || payload.validationFailureSignature !== repair.validationFailureSignature(payload.issues)
-        || paper?.latestAnalysisAttemptErrorCode !== 'READER_FULL_ATTEMPTS_EXHAUSTED'
-        || paper.latestAnalysisAttemptErrorCategory !== 'reader_recovery'
-        || paper.latestAnalysisAttemptErrorScope !== 'paper'
-        || paper.latestAnalysisAttemptRetryable !== false
-        || (!payload.issues.some(issue => String(paper.latestAnalysisAttemptError || '').includes(issue.message))
-            && String(paper.latestAnalysisAttemptError || '').trim()
-                !== '长文全文生成次数已用完，现有草稿尚不能按当前允许范围修复；已保留失败记录。')
-        || repair.parseRecoveryDraft(payload.draft) || repair.parseRecoveryDraft(payload.rawDraft)
-        || repair.buildTopLevelMetadataRepairContext(payload.rawDraft)) return false;
-    const normalized = normalizeInvalidJsonEscapesForProbe(payload?.rawDraft);
-    if (normalized === null || !normalized.trim().startsWith('{') || !normalized.trim().endsWith('}')) return false;
-    try {
-        const value = JSON.parse(normalized);
-        return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-    } catch (_) { return false; }
-}
-
+// Kept as a named CLI predicate so focused tests can verify that manifest
+// admission uses exactly the runtime protocol check (no CLI-only tolerance).
+const exhaustedInitialFullForRetry = (payload, paper) =>
+    retry.exhaustedInitialFullWithoutLocalDraft(payload, paper);
 function buildGrantForPaper({ plan, paper, found, options }) {
     const payload = found.envelope.payload;
     const identity = found.envelope.identity;
@@ -479,7 +419,6 @@ module.exports = {
     atomicWritePrivateJson,
     findFailedCandidateEnvelope,
     exhaustedInitialFullForRetry,
-    normalizeInvalidJsonEscapesForProbe,
     resolveOriginalEnvelopeProof,
     buildGrantForPaper,
     buildRetryManifest,
