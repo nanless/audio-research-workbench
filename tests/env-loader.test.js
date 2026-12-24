@@ -26,6 +26,7 @@ const PROJECT_KEYS = [
     'KIMI_API_KEY',
     'HTTPS_PROXY',
     'PD_LLM_ACCOUNT_POOL_STRATEGY',
+    'PD_OPENAI_RESPONSES_STREAM',
     'PD_UNTRUSTED_INHERITED'
 ];
 
@@ -231,6 +232,27 @@ describe('env-loader', () => {
             delete process.env.PD_LLM_ACCOUNT_POOL_STRATEGY;
             loadProjectEnv(envPath);
             assert.strictEqual(process.env.PD_LLM_ACCOUNT_POOL_STRATEGY, undefined);
+        }));
+    });
+
+    it('Responses非流式布尔标志受控保留，非法值拒绝且其他继承PD仍清除', () => {
+        withSavedEnv(() => withTempEnv(['PAPER_ANALYZER_MODEL=test-model'], envPath => {
+            process.env.PD_OPENAI_RESPONSES_STREAM = '0';
+            process.env.PD_UNTRUSTED_INHERITED = 'must-disappear';
+            loadProjectEnv(envPath);
+            loadProjectEnv(envPath);
+            assert.strictEqual(process.env.PD_OPENAI_RESPONSES_STREAM, '0');
+            assert.strictEqual(process.env.PD_UNTRUSTED_INHERITED, undefined);
+            for (const bad of ['2', 'stream', '']) {
+                process.env.PD_OPENAI_RESPONSES_STREAM = bad;
+                assert.throws(() => loadProjectEnv(envPath), /官方布尔值/);
+            }
+            process.env.PD_OPENAI_RESPONSES_STREAM = 'off';
+            loadProjectEnv(envPath);
+            assert.strictEqual(process.env.PD_OPENAI_RESPONSES_STREAM, 'off');
+            delete process.env.PD_OPENAI_RESPONSES_STREAM;
+            loadProjectEnv(envPath);
+            assert.strictEqual(process.env.PD_OPENAI_RESPONSES_STREAM, undefined);
         }));
     });
 });

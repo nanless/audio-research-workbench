@@ -46,8 +46,11 @@ const PROCESS_INPUT_KEYS = Object.freeze([
     'PD_BLOG_REVIEW_LLM_MAX_INFLIGHT',
     'PD_BLOG_REVIEW_MAX_TOKENS',
     'PD_BLOG_REVIEW_TIMEOUT',
-    'PD_BLOG_REVIEW_CHUNK_CHARS'
+    'PD_BLOG_REVIEW_CHUNK_CHARS',
+    'PD_OPENAI_RESPONSES_STREAM'
 ]);
+const BOOLEAN_PROCESS_FLAGS = Object.freeze(['PD_OPENAI_RESPONSES_STREAM']);
+const BOOLEAN_PROCESS_VALUES = Object.freeze(['0', '1', 'true', 'false', 'yes', 'no', 'on', 'off']);
 const ALLOWED_ACCOUNT_POOL_STRATEGIES = Object.freeze(['expiry_priority', 'equal_rotation']);
 
 function isScriptsEntrypoint(scriptPath = process.argv[1]) {
@@ -307,6 +310,13 @@ function loadProjectEnv(envFile) {
     for (const strategy of [processInputs.PD_LLM_ACCOUNT_POOL_STRATEGY, parsed.PD_LLM_ACCOUNT_POOL_STRATEGY]) {
         if (strategy !== undefined && !ALLOWED_ACCOUNT_POOL_STRATEGIES.includes(strategy)) {
             throw new Error('PD_LLM_ACCOUNT_POOL_STRATEGY 只允许 expiry_priority 或 equal_rotation');
+        }
+    }
+    for (const flag of BOOLEAN_PROCESS_FLAGS) {
+        for (const value of [processInputs[flag], parsed[flag]]) {
+            if (value !== undefined && !BOOLEAN_PROCESS_VALUES.includes(String(value).trim().toLowerCase())) {
+                throw new Error(`${flag} 只允许官方布尔值 0/1/true/false/yes/no/on/off`);
+            }
         }
     }
 
