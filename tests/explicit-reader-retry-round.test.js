@@ -1743,3 +1743,37 @@ test('没有对应活跃显式轮的归档旧候选不被触碰', async t => {
     }), { mode: 0o600 });
     assert.equal(retry.retireResolvedExplicitRounds(directory, activePaperForResolvedRound()), 0);
 });
+test('消歧识别当前 daily/historical Reader 实现，不把付费次数更多的旧失败线当成新轮来源', async t => {
+    setup(t);
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.mkdirSync(directory, { recursive: true });
+    const fingerprint = require('../scripts/lib/reader-implementation-fingerprint');
+    const repairSha = repair.readerRepairImplementationSha256();
+    const historicalSha = fingerprint.currentReaderParserImplementationSha256({ workflow: 'historical' });
+    const dailySha = fingerprint.currentReaderParserImplementationSha256({ workflow: 'daily' });
+    const staleIdentity = { ...structuredClone(oldEnvelope.identity),
+        parserImplementationSha256: 'a'.repeat(64), repairImplementationSha256: repairSha };
+    const historicalIdentity = { ...structuredClone(oldEnvelope.identity),
+        parserImplementationSha256: historicalSha, repairImplementationSha256: repairSha };
+    repair.saveFailedCandidate(directory, staleIdentity, {
+        ...structuredClone(oldEnvelope.payload), attempts: 6, fullAttempts: 1
+    });
+    repair.saveFailedCandidate(directory, historicalIdentity, {
+        ...structuredClone(oldEnvelope.payload), attempts: 2, fullAttempts: 2
+    });
+    const tool = require('../scripts/reader-retry-new.js');
+    const pickedHistorical = tool.findFailedCandidateEnvelope(
+        directory, '2610.90071', plan.runId, paper.sourceSha256);
+    assert.equal(pickedHistorical.envelope.identity.parserImplementationSha256, historicalSha);
+    assert.equal(pickedHistorical.envelope.payload.attempts, 2);
+    fs.rmSync(path.join(directory, `${repair.hashDraft(historicalIdentity)}.json`));
+    const dailyIdentity = { ...structuredClone(oldEnvelope.identity),
+        parserImplementationSha256: dailySha, repairImplementationSha256: repairSha };
+    repair.saveFailedCandidate(directory, dailyIdentity, {
+        ...structuredClone(oldEnvelope.payload), attempts: 1, fullAttempts: 1
+    });
+    const pickedDaily = tool.findFailedCandidateEnvelope(
+        directory, '2610.90071', plan.runId, paper.sourceSha256);
+    assert.equal(pickedDaily.envelope.identity.parserImplementationSha256, dailySha);
+    assert.equal(pickedDaily.envelope.payload.attempts, 1);
+});

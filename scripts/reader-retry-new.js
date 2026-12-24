@@ -174,11 +174,17 @@ function findFailedCandidateEnvelope(attemptsDir, paperId, planRunId, sourceSha2
         throw new Error(`找不到 ${paperId} 在运行 ${planRunId} 下的 Reader 失败候选记录`);
     }
     if (matches.length > 1) {
-        const currentParserSha = require('./lib/reader-implementation-fingerprint')
-            .currentReaderParserImplementationSha256({ workflow: 'daily' });
+        // The fast recovery CLI can build its retry identity with the daily or
+        // historical adapter (the latter is used by direct daily batch runs).
+        // Both are current implementations for this daily source run; selecting
+        // only 'daily' here would miss the candidate just written by the live
+        // retry and fall back to an obsolete, more-attempted failure line.
+        const fingerprint = require('./lib/reader-implementation-fingerprint');
+        const currentParserShas = new Set(['daily', 'historical'].map(workflow =>
+            fingerprint.currentReaderParserImplementationSha256({ workflow })));
         const currentRepairSha = repair.readerRepairImplementationSha256();
         const narrowed = matches.filter(item =>
-            item.envelope?.identity?.parserImplementationSha256 === currentParserSha
+            currentParserShas.has(item.envelope?.identity?.parserImplementationSha256)
             && item.envelope?.identity?.repairImplementationSha256 === currentRepairSha);
         if (narrowed.length === 1) return narrowed[0];
         // 实现指纹升级后，同输入的历史候选不再匹配当前实现身份；按"最后失败线"
