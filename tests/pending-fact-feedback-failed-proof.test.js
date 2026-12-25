@@ -48,3 +48,11 @@ test('never-consumed primary packet can be replaced by correctly bound strict co
     assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { coreFeedback: 'wrong', coreAnalysisSha256: sha('other') }), false);
     assert.equal(pending.supersedesStaleConsumedObligation(paper, previous, { primaryFeedback: 'still wrong scope', coreAnalysisSha256: sha(completed) }), false);
 });
+
+test('only a registered orphan disposition head may be reconciled to the current pending proof', () => {
+    const proof = { feedbackSha256: 'd'.repeat(64) };
+    assert.equal(pending.orphanRegisteredDisposition({ kind: 'registered', feedbackSha256: 'e'.repeat(64) }, proof), true);
+    assert.equal(pending.orphanRegisteredDisposition({ kind: 'registered', feedbackSha256: proof.feedbackSha256 }, proof), false);
+    assert.equal(pending.orphanRegisteredDisposition({ kind: 'verified', feedbackSha256: 'e'.repeat(64) }, proof), false);
+    assert.equal(pending.orphanRegisteredDisposition(null, proof), false);
+});

@@ -2262,3 +2262,29 @@ test('固定核心恢复谱系允许独立coreOnly证明仅存于核心摘要阶
     assert.equal(saved.readSavedFeedback(forgedParent, sample.plan), null);
     assert.equal(pending.completed(forgedParent, sample.plan), false);
 });
+
+test('受控恢复中止遗留的孤儿registered链尾可按当前有效义务衔接并保留全部旧登记', async t => {
+    const sample = await createReviewedReaderSample(t);
+    const pending = require('../scripts/lib/pending-fact-feedback');
+    const dispositions = require('../scripts/lib/daily-fact-dispositions');
+    const feedbackA = { ...sample.feedback, rejectedPrimaryClaims: [], readerFeedback: '新的已核验Reader修订要求。' };
+    await engine.withPaperAnalysisLock(sample.paper, () => pending.register(sample.paper, sample.plan, feedbackA));
+    const proofA = facts.proofFor(feedbackA);
+    const feedbackB = { ...feedbackA, readerFeedback: `${feedbackA.readerFeedback} 已中止恢复的第二份反馈。` };
+    const boundB = facts.validateFeedback(feedbackB, sample.plan, sample.paper);
+    facts.withFactReview(boundB, () => undefined);
+    await engine.withPaperAnalysisLock(sample.paper, () => {
+        dispositions.append({ plan: sample.plan, paper: sample.paper, feedback: feedbackB,
+            proof: boundB.proof, kind: 'registered', supersedes: proofA.feedbackSha256 });
+    });
+    const history = () => dispositions.readHistory(sample.plan.runDir, sample.id);
+    assert.deepEqual(history().map(record => record.feedbackSha256), [proofA.feedbackSha256, boundB.proof.feedbackSha256]);
+    assert.equal(sample.paper[pending.FIELD].feedbackSha256, proofA.feedbackSha256);
+    await engine.withPaperAnalysisLock(sample.paper, () => pending.register(sample.paper, sample.plan, feedbackA));
+    const records = history();
+    assert.deepEqual(records.map(record => record.feedbackSha256),
+        [proofA.feedbackSha256, boundB.proof.feedbackSha256, proofA.feedbackSha256]);
+    assert.equal(records[2].generation, 3);
+    assert.equal(records[2].previousSha256, records[1].sha256);
+    assert.deepEqual(sample.paper[pending.FIELD], proofA);
+});

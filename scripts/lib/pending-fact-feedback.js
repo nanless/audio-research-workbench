@@ -13,6 +13,10 @@ function dispositionHead(paper, plan) {
     const dir = plan?.runDir || path.join(require('../config').FILES.dailyFreshSourceRunsDir, runId);
     return dispositions.readHistory(dir, paperId).at(-1) || null;
 }
+function orphanRegisteredDisposition(head, proof) {
+    return Boolean(head?.kind === 'registered' && head.feedbackSha256 && proof?.feedbackSha256
+        && head.feedbackSha256 !== proof.feedbackSha256);
+}
 const FIELD = 'analysisFactReviewObligation';
 function planFor(paper) {
     const runId = paper?.freshRewriteProvenance?.runId;
@@ -155,6 +159,12 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
     const bound = facts.validateFeedback(feedback, plan, paper);
+    // 受控旧快照恢复可能在写入新登记后因后续绑定校验失败而中止，
+    // 留下没有当前义务支撑的 registered 链尾。当前论文锁内的有效义务
+    // 仍是唯一依据：只要没有替换尚未完成的义务（上面的既有门禁已逐项
+    // 核验），就用当前有效反馈的登记衔接该孤儿链尾，保留全部旧记录。
+    const reconcileOrphanHead = Object.hasOwn(paper, FIELD)
+        && orphanRegisteredDisposition(dispositionHead(paper, plan), bound.proof);
     let supersedes = null;
     if (Object.hasOwn(paper, FIELD) && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)
         && !completed(paper, plan)) {
@@ -181,6 +191,11 @@ function register(paper, plan, feedback) {
         // 同反馈的 complete 阶段证明实际消费，新严格反馈可正常接替它登记。
         const head = dispositionHead(paper, plan);
         if (head?.kind === 'registered') supersedes = head.feedbackSha256;
+    }
+    if (reconcileOrphanHead) {
+        const head = dispositionHead(paper, plan);
+        supersedes = head.feedbackSha256;
+        console.log(`    [fact-feedback] 当前有效反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 的处置登记衔接无当前义务支撑的链尾 ${head.feedbackSha256.slice(0, 12)}（旧记录保留）`);
     }
     // Stores the actual packet through its existing verified mechanism first.
     try {
@@ -221,5 +236,5 @@ function recordVerified(paper, plan) {
         throw error;
     }
 }
-module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead,
+module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead, orphanRegisteredDisposition,
     supersedesStaleConsumedObligation };
