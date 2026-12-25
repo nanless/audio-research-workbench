@@ -257,7 +257,11 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None,
         review_position_hints[matched_hints[0]] = hint['pagePosition']
 
     for paper_id, description, record_path in page_issues:
-        if not re.search(r'(?:图片\s*\d+|Figure\s*\d+)', description):
+        # An explicit, audited review-position hint already binds this exact
+        # observation. Never let the later checkpoint fallback re-map the
+        # same text to another still-failing image on the page.
+        if ((paper_id, description) not in review_position_hints
+                and not re.search(r'(?:图片\s*\d+|Figure\s*\d+)', description)):
             unlabeled_by_paper.setdefault((paper_id, record_path), []).append(description)
     for (paper_id, record_path), descriptions in unlabeled_by_paper.items():
         failed_positions = []
