@@ -31,6 +31,7 @@ const USAGE = [
     '  [--core-feedback <TEXT>] [--reject-core <CLAIM> ...]',
     '  [--primary-feedback <TEXT> --reject-primary <CLAIM> ...]',
     '  [--scoring-feedback <TEXT> --reject-scoring <CLAIM> ...]',
+    '  [--tag-feedback <TEXT> --reject-tag <CLAIM> ...]',
     '  [--from-review-failure [PATH]] [--out <PATH>] [--dry-run] [--json]'
 ].join('\n');
 
@@ -42,10 +43,12 @@ function parseArgs(argv = process.argv.slice(2)) {
         readerFeedback: '',
         coreFeedback: '',
         primaryFeedback: '',
+        tagFeedback: '',
         scoringFeedback: '',
         rejectedReaderClaims: [],
         rejectedCoreClaims: [],
         rejectedPrimaryClaims: [],
+        rejectedTagClaims: [],
         rejectedScoringClaims: [],
         sourceQuotes: [],
         out: null,
@@ -68,10 +71,12 @@ function parseArgs(argv = process.argv.slice(2)) {
         else if (value === '--reader-feedback') options.readerFeedback = requireValue('--reader-feedback', argv[++index]).trim();
         else if (value === '--core-feedback') options.coreFeedback = requireValue('--core-feedback', argv[++index]).trim();
         else if (value === '--primary-feedback') options.primaryFeedback = requireValue('--primary-feedback', argv[++index]).trim();
+        else if (value === '--tag-feedback') options.tagFeedback = requireValue('--tag-feedback', argv[++index]).trim();
         else if (value === '--scoring-feedback') options.scoringFeedback = requireValue('--scoring-feedback', argv[++index]).trim();
         else if (value === '--reject') options.rejectedReaderClaims.push(requireValue('--reject', argv[++index]));
         else if (value === '--reject-core') options.rejectedCoreClaims.push(requireValue('--reject-core', argv[++index]));
         else if (value === '--reject-primary') options.rejectedPrimaryClaims.push(requireValue('--reject-primary', argv[++index]));
+        else if (value === '--reject-tag') options.rejectedTagClaims.push(requireValue('--reject-tag', argv[++index]));
         else if (value === '--reject-scoring') options.rejectedScoringClaims.push(requireValue('--reject-scoring', argv[++index]));
         else if (value === '--quote') options.sourceQuotes.push(requireValue('--quote', argv[++index]));
         else if (value === '--out') options.out = path.resolve(requireValue('--out', argv[++index]));
@@ -124,6 +129,22 @@ function assertSafeOutputDirectory(directory) {
         }
     }
     return absolute;
+}
+
+function selectCurrentFactFeedbackAnalysis(paper, options = {}) {
+    const completed = String(paper?.analysis || '');
+    const checkpoint = String(paper?.analysisCheckpoint || '');
+    const rejected = [
+        ...(Array.isArray(options.rejectedPrimaryClaims) ? options.rejectedPrimaryClaims : []),
+        ...(Array.isArray(options.rejectedCoreClaims) ? options.rejectedCoreClaims : []),
+        ...(Array.isArray(options.rejectedReaderClaims) ? options.rejectedReaderClaims : [])
+    ].filter(claim => typeof claim === 'string' && claim.trim());
+    // A rejected exploratory repair can leave a checkpoint that no longer has
+    // the sentence the new official fact feedback must replace. Bind the new
+    // packet to the completed parent only in that exact mismatch case.
+    if (completed && rejected.some(claim => completed.includes(claim))
+        && !rejected.some(claim => checkpoint.includes(claim))) return completed;
+    return checkpoint || completed;
 }
 
 function atomicWritePrivateJson(filePath, payload) {
@@ -263,7 +284,7 @@ function buildFactFeedback(options = {}) {
         }
     }
 
-    const currentAnalysis = paper.analysisCheckpoint || paper.analysis || '';
+    const currentAnalysis = selectCurrentFactFeedbackAnalysis(paper, options);
     if (typeof currentAnalysis !== 'string' || !currentAnalysis.trim()) {
         throw new Error(`论文 ${targetPaperId} 缺少可用于绑定 SHA 的主分析正文`);
     }
@@ -278,6 +299,7 @@ function buildFactFeedback(options = {}) {
     }
     const coreFeedback = String(options.coreFeedback || '').trim();
     const primaryFeedback = String(options.primaryFeedback || '').trim();
+    const tagFeedback = String(options.tagFeedback || '').trim();
     const scoringFeedback = String(options.scoringFeedback || '').trim();
 
     let rejectedReaderClaims = [...(options.rejectedReaderClaims || [])];
@@ -288,7 +310,11 @@ function buildFactFeedback(options = {}) {
     }
     const rejectedCoreClaims = [...(options.rejectedCoreClaims || [])];
     const rejectedPrimaryClaims = [...(options.rejectedPrimaryClaims || [])];
+    const rejectedTagClaims = [...(options.rejectedTagClaims || [])];
     const rejectedScoringClaims = [...(options.rejectedScoringClaims || [])];
+    if (Boolean(tagFeedback) !== Boolean(rejectedTagClaims.length)) {
+        throw new Error('标签反馈必须同时提供 --tag-feedback 与至少一条 --reject-tag，且只触发标签局部修复');
+    }
 
     let sourceQuotes = [...(options.sourceQuotes || [])];
     if (!sourceQuotes.length && reviewContext?.extractedQuotes?.length) {
@@ -311,6 +337,7 @@ function buildFactFeedback(options = {}) {
         rejectedCoreClaims,
         rejectedReaderClaims,
         ...(primaryFeedback ? { primaryFeedback, rejectedPrimaryClaims } : {}),
+        ...(tagFeedback ? { tagFeedback, rejectedTagClaims } : {}),
         ...(scoringFeedback ? { scoringFeedback, rejectedScoringClaims } : {}),
         sourceQuotes
     };
@@ -369,6 +396,7 @@ function main(argv = process.argv.slice(2)) {
 
 module.exports = {
     parseArgs,
+    selectCurrentFactFeedbackAnalysis,
     atomicWritePrivateJson,
     extractReviewFailureContext,
     buildFactFeedback,

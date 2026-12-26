@@ -258,7 +258,8 @@ def _present_significance_stars(summary):
     return _SUMMARY_STARS.sub(render, summary)
 
 
-def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed, source_text=None):
+def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed, source_text=None,
+                                    preserve_third_party_label=False):
     """Resolve display fields through the caller's already loaded publisher.
 
     This is a read-only resolver, not pure computation: the detailed summary
@@ -267,7 +268,10 @@ def resolve_reader_decision_display(publisher, paper, *, plan, resources, parsed
     no publication eligibility and never replace saved evidence.
     """
     resource_block = publisher.render_verified_reader_resources(resources, paper=paper)
-    resource_block = resource_block.replace('- 第三方资源：', '- 论文所列链接：')
+    if not preserve_third_party_label:
+        resource_block = resource_block.replace('- 第三方资源：', '- 论文所列链接：')
+    # 日更专用：第三方文献/项目资源不是本文作者提供的资源，保留渲染器的
+    # 「第三方资源」标签，避免误标为论文所列作者资源；会议/历史保持原标签。
     scoring_block = publisher.render_verified_reader_scoring_notes(paper, parsed=parsed)
     summary = (publisher._validated_detailed_core_summary(paper, parsed, source_text=source_text)
                if source_text is not None else publisher._validated_detailed_core_summary(paper, parsed))

@@ -116,6 +116,34 @@ class Round4SanitizerAndPreflightTests(unittest.TestCase):
         self.assertIn('`\\upphi \\sg \\Softmax \\((A,⊥)\\)`', out)
         self.assertIn('```latex\n\\uptheta + \\GELU(x) + ⊥\n```', out)
 
+    def test_sanitize_katex_projects_unicode_daggers_only_inside_math(self):
+        sample = (
+            '---\n'
+            'title: "dagger † 标题保持原样"\n'
+            '---\n\n'
+            '正文：估计 \\(c\u0302=G_Q^{†}r\\)、伪逆 \\(G_Q^{†}\\) 与 \\(\\Psi=(J_1U_s)^{†}(J_2U_s)\\)。\n'
+            '双匕首 \\(A^{‡}\\) 与行内代码 `\\(G_Q^{†}\\)` 区分开。\n'
+            '正文中的字面 † 与 ‡ 不是数学，保持原样；独立行 \\(x † y\\) 的符号在数学内。\n'
+            '```latex\n\\(G_Q^{†}\\) 与 \\(A^{‡}\\)\n```\n'
+        )
+        out = publish_common.sanitize_katex_unsupported_commands(sample)
+        # 正例：数学定界符内的 Unicode 匕首投影为 KaTeX 支持的 TeX 命令。
+        self.assertIn('\\(c\u0302=G_Q^{\\dagger}r\\)', out)
+        self.assertIn('\\(G_Q^{\\dagger}\\)', out)
+        self.assertIn('\\(\\Psi=(J_1U_s)^{\\dagger}(J_2U_s)\\)', out)
+        self.assertIn('\\(A^{\\ddagger}\\)', out)
+        self.assertIn('\\(x \\dagger y\\)', out)
+        # 反例：标题、正文、行内代码、围栏代码块中的 †/‡ 原字节保持不变。
+        self.assertIn('title: "dagger † 标题保持原样"', out)
+        self.assertIn('正文中的字面 † 与 ‡ 不是数学，保持原样', out)
+        self.assertIn('`\\(G_Q^{†}\\)`', out)
+        self.assertIn('```latex\n\\(G_Q^{†}\\) 与 \\(A^{‡}\\)\n```', out)
+        # 幂等且通过既有 Markdown 门禁。
+        self.assertEqual(publish_common.sanitize_katex_unsupported_commands(out), out)
+        from markdown_hugo_gate import validate_markdown_format_gate
+        self.assertEqual(
+            validate_markdown_format_gate('dagger.md', {'title': 't', 'date': '2026-12-21'}, out), [])
+
     def test_sanitize_katex_normalizes_fullwidth_math_punctuation_and_escaped_stars_only_inside_math(self):
         from markdown_hugo_gate import validate_markdown_format_gate
 

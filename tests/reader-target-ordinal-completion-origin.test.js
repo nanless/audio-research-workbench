@@ -30,6 +30,19 @@ const REAL_CANDIDATE = path.join(REAL_ATTEMPTS, 'ef4e4ef23ad439975487596be2f8903
 const ordinal = require('../scripts/lib/reader-target-ordinal-patch');
 const deep = require('../scripts/deep-analyzer');
 
+test('正常费用序号链允许握手前重试：3/4 段合法，5 段、缺终态或双 disposition 拒绝', () => {
+    const shape = (n, ends = n, dispositions = 1) => [
+        Array.from({ length: n }), Array.from({ length: ends }), Array.from({ length: dispositions })
+    ];
+    // 真实复现：2 次 ECONNRESET（其中一次为 pre-TLS 握手重试）后第 3 次 200 成功。
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(3)), true);
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(4)), true);
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(5)), false);
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(3, 2)), false);
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(3, 3, 2)), false);
+    assert.equal(ordinal.normalFeeTransportChainShapeValid(...shape(0)), false);
+});
+
 function readSavedPaperById(arxivId, archiveDate) {
     const candidates = [path.join(ROOT, 'data/current/deep-analysis-result.json')];
     if (archiveDate) candidates.push(path.join(ROOT, 'data/archive', archiveDate, 'deep-analysis-result.json'));

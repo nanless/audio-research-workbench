@@ -2,7 +2,7 @@
 
 官方会议线与日更、历史更新三条流程保持齐平维护，从官方目录和 PDF 开始，完成筛选后使用统一的 `process` 入口，再生成、审查和发布博客。分析、Reader、评分、标签及发布展示共享日更实现；官方 PDF 的身份与能力核验保留会议适配。已有博客的批量更新使用历史流程，保留已有 URL。
 
-标签统一使用新版400项九维词表：单篇及汇总成员只呈现实际选项及祖先路径，父级不算直接命中，总目录保持完整。生成和审查/推送须核验站点已有本批SHA的双份原快照，缺失先完成受控词表同步，不能借会议图片或sidecar通道写入未审目录资产；见[统一标签规则](tag-display-policy.md#三条流程共用的目录与呈现)。
+标签统一使用新版401项九维词表：单篇及汇总成员只呈现实际选项及祖先路径，父级不算直接命中，总目录保持完整。生成和审查/推送须核验站点已有本批SHA的双份原快照，缺失先完成受控词表同步，不能借会议图片或sidecar通道写入未审目录资产；见[统一标签规则](tag-display-policy.md#三条流程共用的目录与呈现)。
 
 ## 工作区与入口选择
 
@@ -503,6 +503,10 @@ process 会将余额、认证、限流、配置及被分类为系统传输故障
 已有真实完整 Reader 的资源归属或单句核心事实确需零请求纠正时，先停稳并完成当前实现的 `--postprocess-only --retry-failed`，再使用 `--postprocess-only --source-corrections ABSOLUTE_PATH`。资源纠正（`conference-source-resource-correction-batch`）与核心单句纠正（`conference-source-core-correction-batch`）清单与权限严格分离，硬禁模型与网络，经完整热核、冷重放与暂存后在论文锁内按 CAS 单事务采纳。
 
 完整物理目录绑定、原失败链保留与合同保护边界见[会议恢复与迁移参考：认证来源事实的零请求纠正](conference-recovery-reference.md#认证来源事实的零请求纠正)。
+
+### 核心摘要的受控本地纠正
+
+对已通过正常分析的叙述型事实错漏（多句数字、方向或术语，且未必触发确定性语义规则），在实现已迁移且进程停稳后，可运行 `conference:migrate-process -- --apply … --postprocess-only --core-corrections ABSOLUTE_PATH`。清单绑定当前 `state.json` 原始 SHA、`stateSha256`、每篇原分析的 analysis/run/source 三份 CAS、原文逐字 UTF-16 证据区间与唯一的替换前后文本；每篇只允许改 `## 核心摘要`（其余十二节由 masked projection 保护），逐条编辑必须唯一命中 1–8 条，修正后的摘要须重过当前语义合同，原八维评分审计按正常归一重放且归一结果必须不变。执行时为每篇创建全新子执行，在核心阶段写入 `executionKind: operator` / `model: operator-local` / `newApiRequests: 0` 与本地来源证据，重新经正常渲染与暂存后原子采纳；旧分析、旧凭证、旧失败和费用原字节保留。含来源纠正的父稿、未完成成员或需改变评分/Reader 的修订不走该入口；普通 Reader 文章与页面不得手改。
 
 ### 来源升级需要明确的新分析授权
 

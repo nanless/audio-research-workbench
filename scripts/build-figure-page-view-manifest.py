@@ -27,7 +27,8 @@ CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'}
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
-CROP_ISSUES = ('裁切残缺', '裁切残留', '拦腰切断', '边缘切断', '边缘残缺')
+CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '拦腰截断', '明显裁切', '边缘切断', '边缘残缺',
+               '被裁切造成的图片残缺')
 # 审查同时会明确写出“无裁切残缺/非边缘裁切”等否定观察；这些不是待替换的
 # 裁切目标，不能因为同句出现关键词就把页面/论文误登记为整页替换。
 NEGATED_CROP_PHRASES = ('无裁切残缺', '非边缘裁切', '不构成裁切残缺', '不判为裁切残缺',
@@ -92,6 +93,77 @@ def caption_phrase_matches(description, figures):
 
 
 EXPLICIT_SPEC_CONTRACT = 'daily-publication-explicit-figure-pages-v1'
+POSITION_HINTS_CONTRACT = 'daily-publication-review-position-hints-v1'
+FORCED_PAGE_EVIDENCE_CONTRACT = 'daily-publication-forced-crop-evidence-v1'
+
+
+def load_forced_page_evidence(path):
+    """Read audited pixel evidence for sparse edge ink missed by the全宽 threshold.
+
+    Only entries whose exact paper/ordinal and review-description fragment match
+    a live crop failure are used. Each adds the documented ``强制整页`` wording
+    to cropObservation so the existing derivation records forcedSourcePageView;
+    the complete page still goes through normal multimodal review.
+    """
+    if not path:
+        return []
+    value = json.loads(Path(path).read_text())
+    need(isinstance(value, dict) and set(value) == {'contract', 'evidence'}
+         and value.get('contract') == FORCED_PAGE_EVIDENCE_CONTRACT
+         and isinstance(value.get('evidence'), list),
+         '强制整页证据清单不是受控格式')
+    result = []
+    for entry in value['evidence']:
+        need(isinstance(entry, dict), '强制整页证据必须是对象')
+        paper_id = normalized_id(entry.get('paperId'))
+        ordinal = entry.get('figureOrdinal')
+        includes = entry.get('descriptionIncludes')
+        supplement = entry.get('observationSupplement')
+        reason = entry.get('reason')
+        exclude = entry.get('excludeFromTargets') is True
+        need(type(ordinal) is int and ordinal >= 1, f'{paper_id} 强制整页证据图号无效')
+        need(isinstance(includes, str) and len(includes.strip()) >= 8,
+             f'{paper_id} 强制整页证据缺少具体审查描述片段')
+        if not exclude:
+            need(isinstance(supplement, str) and 1 <= len(supplement.strip()) <= 3500
+                 and '强制整页' in supplement and len(supplement.strip()) >= 16,
+                 f'{paper_id} 强制整页证据缺少受控观察增补')
+        need(isinstance(reason, str) and 0 < len(reason.strip()) <= 1200,
+             f'{paper_id} 强制整页证据缺少核验理由')
+        result.append({'paperId': paper_id, 'figureOrdinal': ordinal,
+                       'descriptionIncludes': includes.strip(),
+                       'observationSupplement': (supplement or '').strip(),
+                       'reason': reason.strip(), 'excludeFromTargets': exclude,
+                       'used': False})
+    return result
+
+
+def load_position_hints(path):
+    """Read audited pagePosition hints for crop descriptions that name a panel
+    but not an image ordinal. Each hint must name one paper and a unique
+    substring of the review issue; positions refer to Reader image order."""
+    if not path:
+        return []
+    value = json.loads(Path(path).read_text())
+    need(isinstance(value, dict) and set(value) == {'contract', 'hints'}
+         and value.get('contract') == POSITION_HINTS_CONTRACT
+         and isinstance(value.get('hints'), list),
+         '图位提示清单不是受控格式')
+    result = []
+    for hint in value['hints']:
+        need(isinstance(hint, dict), '图位提示必须是对象')
+        paper_id = normalized_id(hint.get('paperId'))
+        includes = hint.get('descriptionIncludes')
+        position = hint.get('pagePosition')
+        reason = hint.get('reason')
+        need(isinstance(includes, str) and len(includes.strip()) >= 8,
+             f'{paper_id} 图位提示缺少足够具体的描述片段')
+        need(type(position) is int and position >= 1, f'{paper_id} 图位提示位置无效')
+        need(isinstance(reason, str) and 0 < len(reason) <= 500,
+             f'{paper_id} 图位提示缺少理由')
+        result.append({'paperId': paper_id, 'descriptionIncludes': includes,
+                       'pagePosition': position, 'reason': reason})
+    return result
 
 
 def load_explicit_pages(path):
@@ -143,7 +215,8 @@ def load_explicit_pages(path):
     return result
 
 
-def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
+def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None,
+          position_hints=None, forced_page_evidence=None):
     generation = json.loads((root / f'data/current/blog-generation-manifest-{date}.json').read_text())
     failures = json.loads((root / f'data/current/blog-review-failure-{date}.json').read_text())
     papers = [paper for paper in generation.get('publishedPapers') or [] if isinstance(paper, dict)]
@@ -158,6 +231,21 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         papers = [by_analysis.get(normalized_id(paper.get('arxivId')), paper) for paper in papers]
     by_id = {normalized_id(paper.get('arxivId')): paper for paper in papers}
     need(len(by_id) == len(papers), '当日生成清单存在重复论文')
+    # Publish-time image exclusions remove an exact Reader figure from the
+    # public view. The page-view manifest must describe that same view and
+    # never keep asking to render a source figure that is intentionally omitted.
+    exclusions_path = root / 'config/publish-image-exclusions.json'
+    excluded_urls = set()
+    if exclusions_path.is_file():
+        for entry in (json.loads(exclusions_path.read_text()).get('exclusions') or []):
+            if isinstance(entry, dict) and isinstance(entry.get('url'), str):
+                excluded_urls.add(entry['url'])
+    if excluded_urls:
+        by_id = {paper_id: {
+            **paper,
+            'apiReaderFigures': [figure for figure in (paper.get('apiReaderFigures') or [])
+                                 if not (isinstance(figure, dict) and figure.get('url') in excluded_urls)]
+        } for paper_id, paper in by_id.items()}
 
     observations = {}
     crop_assets = {}
@@ -194,8 +282,73 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
             # 资产记录本身没有论文编号时无法映射到 Reader 图，跳过；
             # 真正的页面级裁切会在 content/posts 记录上命中。
             continue
-        page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description))
-    for paper_id, description in page_issues:
+        page_issues.append((f'{page_match.group(1)}.{page_match.group(2)}', description, record_path))
+    # 模型可能只描述「图片底部被裁切」而没有写图号或资产路径。同一轮审查
+    # 检查点保存了每个失败图片在页面中的位置；当该页所有无图号的裁切描述
+    # 与失败图片位置一一对应时，可按页面实际图片顺序定位目标。存在缺失、
+    # 多余或歧义时不推断，继续走原有严格图号/唯一裁切图规则。
+    unlabeled_by_paper = {}
+    review_position_hints = {}
+    # 明确登记、经审查像素位置与图注核实的描述可按 pagePosition 绑定到
+    # 唯一 Reader 图；其余仍走原有严格推断，存在歧义即失败。
+    for hint in position_hints or []:
+        matched_hints = [(paper_id, description) for paper_id, description, _path in page_issues
+                         if paper_id == hint['paperId'] and hint['descriptionIncludes'] in description]
+        need(len(matched_hints) == 1,
+             f"{hint['paperId']} 图位提示必须唯一匹配当前裁切失败：{hint['descriptionIncludes']}")
+        review_position_hints[matched_hints[0]] = hint['pagePosition']
+
+    for paper_id, description, record_path in page_issues:
+        exclusions = [forced for forced in (forced_page_evidence or [])
+                      if forced.get('excludeFromTargets') and not forced['used']
+                      and forced['paperId'] == paper_id
+                      and forced['descriptionIncludes'] in description]
+        if exclusions:
+            for forced in exclusions:
+                forced['used'] = True
+            continue
+        # An explicit, audited review-position hint already binds this exact
+        # observation. Never let the later checkpoint fallback re-map the
+        # same text to another still-failing image on the page.
+        if ((paper_id, description) not in review_position_hints
+                and not re.search(r'(?:图片\s*\d+|Figure\s*\d+)', description)):
+            unlabeled_by_paper.setdefault((paper_id, record_path), []).append(description)
+    for (paper_id, record_path), descriptions in unlabeled_by_paper.items():
+        failed_positions = []
+        # 上一轮已整页派生的目标若本轮只剩非裁切复核项未过，不应再占
+        # “无图号裁切描述↔失败图位”的一一对应名额；它由下方 previous
+        # 分支按原图号保留，无需也不得重新猜图号。
+        covered_ordinals = {
+            item.get('figureOrdinal') for item in (previous or [])
+            if normalized_id(item.get('paperId')) == paper_id
+        }
+        paper_figures = by_id.get(paper_id).get('apiReaderFigures') or []
+        checkpoint_dir = root / f'data/current/blog-review-checkpoints/{date}'
+        for checkpoint in sorted(checkpoint_dir.glob('*.json')):
+            try:
+                record = json.loads(checkpoint.read_text())
+            except (OSError, ValueError):
+                continue
+            if record.get('path') != record_path:
+                continue
+            for unit in (record.get('result', {}).get('reviewEvidence') or {}).get('units', []):
+                position = (unit.get('evidence') or {}).get('pagePosition')
+                if unit.get('kind') == 'image' and unit.get('passed') is False and isinstance(position, int):
+                    covered = (1 <= position <= len(paper_figures)
+                               and paper_figures[position - 1].get('ordinal') in covered_ordinals)
+                    if not covered:
+                        failed_positions.append(position)
+            break
+        failed_positions = sorted(set(failed_positions))
+        if len(descriptions) == len(failed_positions) and failed_positions:
+            for description, position in zip(descriptions, failed_positions):
+                review_position_hints[(paper_id, description)] = position
+
+    for paper_id, description, record_path in page_issues:
+        if any(forced.get('excludeFromTargets') and forced['paperId'] == paper_id
+               and forced['descriptionIncludes'] in description
+               for forced in (forced_page_evidence or [])):
+            continue
         paper = by_id.get(paper_id)
         need(paper is not None, f'裁切失败页面不在当日论文中: {paper_id}')
         figures = [figure for figure in paper.get('apiReaderFigures') or []
@@ -214,7 +367,10 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                  f'{paper_id} Figure {number} 目标不唯一: {[figure.get("label") for figure in figures]}')
             target = matches[0]
         else:
-            if len(figures) == 1:
+            position_hint = review_position_hints.get((paper_id, description))
+            if position_hint is not None and 1 <= position_hint <= len(figures):
+                target = figures[position_hint - 1]
+            elif len(figures) == 1:
                 target = figures[0]
             else:
                 explicit_matches = [
@@ -243,12 +399,24 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
                              f'{paper_id} 裁切失败缺少图号且候选不唯一: '
                              f'{[(figure.get("ordinal"), figure.get("label")) for figure in figures]}')
                         target = crop_figures[0]
+        for forced in forced_page_evidence or []:
+            if (not forced['used'] and forced['paperId'] == paper_id
+                    and not forced.get('excludeFromTargets')
+                    and forced['figureOrdinal'] == target['ordinal']
+                    and forced['descriptionIncludes'] in description):
+                if figure := target:
+                    need(figure.get('pdfCropContract') == 'reader-pdf-figure-crop-v1',
+                         f'{paper_id} 图 {target["ordinal"]} 强制整页仅支持已认证 PDF 裁切图')
+                description = description.rstrip() + ' ' + forced['observationSupplement']
+                forced['used'] = True
         observations.setdefault(target['url'], description)
     # 已发布的整页目标必须保留在清单里，否则重新生成会把它们退回裁切图。
     for item in previous or []:
         paper_id = normalized_id(item.get('paperId'))
         paper = by_id.get(paper_id)
         need(paper is not None, f'既有整页目标不在当日论文中: {paper_id}')
+        if item.get('sourceUrl') in excluded_urls:
+            continue  # 精确发布图片排除的旧整页目标随公开图一并移除。
         ordinal = item.get('figureOrdinal')
         figures = [figure for figure in paper.get('apiReaderFigures') or []
                    if isinstance(figure, dict) and figure.get('ordinal') == ordinal
@@ -266,6 +434,8 @@ def build(date, *, root=REPO_ROOT, previous=None, explicit_pages=None):
         else:
             observations.setdefault(figures[0]['url'], description)
     need(bool(observations) or bool(crop_assets) or bool(explicit_pages), '审查失败记录没有边缘裁切目标')
+    need(all(item['used'] for item in (forced_page_evidence or [])),
+         '强制整页证据未命中任何当前裁切失败页')
 
     supplies = {}
     for paper_id, paper in by_id.items():
@@ -459,6 +629,8 @@ def main(argv=None):
     parser.add_argument('--root', default=str(REPO_ROOT), help=argparse.SUPPRESS)
     parser.add_argument('--include-previous', help='沿用既有整页目标的 JSON（按论文+图号重新绑定当前身份）')
     parser.add_argument('--explicit-pages', help='显式页/图区/资产绑定清单 JSON')
+    parser.add_argument('--position-hints', help='经核实的无图号裁切描述→页面图片位置 JSON')
+    parser.add_argument('--forced-page-evidence', help='经核验的稀疏边缘裁切证据→受控强制整页 JSON')
     options = parser.parse_args(argv)
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', options.date):
         parser.error('日期必须是 YYYY-MM-DD')
@@ -470,8 +642,11 @@ def main(argv=None):
         previous = previous_value.get('targets') if isinstance(previous_value, dict) else None
         need(isinstance(previous, list), '沿用清单缺少 targets')
     explicit_pages = load_explicit_pages(options.explicit_pages)
+    position_hints = load_position_hints(options.position_hints)
+    forced_page_evidence = load_forced_page_evidence(options.forced_page_evidence)
     value = build(options.date, root=Path(options.root).resolve(), previous=previous,
-                  explicit_pages=explicit_pages)
+                  explicit_pages=explicit_pages, position_hints=position_hints,
+                  forced_page_evidence=forced_page_evidence)
     text = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
     if not options.output:
         sys.stdout.write(text)

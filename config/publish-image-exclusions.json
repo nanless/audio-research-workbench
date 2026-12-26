@@ -41,6 +41,26 @@
       "normalizedArxivId": "2609.04867",
       "url": "https://arxiv.org/html/2609.04867v1/prism-bench.png",
       "reason": "多模态发布审查确认原论文 Figure 4 多处将 Music 错写为 Muisc，像素文字错误无法由正文修复"
+    },
+    {
+      "normalizedArxivId": "2612.35217",
+      "url": "https://arxiv.org/pdf/2612.35217.pdf#pd-pdf-figure-2-670a5a815096133e",
+      "reason": "r9c多模态严格审查确认论文Figure 2（Staff board）含可辨识真人员工照片与姓名，公开博客须避免重复暴露个人身份信息；封存源保留为私有证据，发布视图仅排除该图并由受控display清除具体图像归因"
+    },
+    {
+      "normalizedArxivId": "2612.35127",
+      "url": "https://arxiv.org/pdf/2612.35127.pdf#pd-pdf-figure-2-05ec075b768eccbc",
+      "reason": "r9c严格审查确认原论文Figure 2 panel (b)横轴说明在源PDF/印刷图右端被裁切残缺；不能重画或伪造像素，发布视图排除该源图并保留裁切说明"
+    },
+    {
+      "normalizedArxivId": "2612.33382",
+      "url": "https://arxiv.org/pdf/2612.33382.pdf#pd-pdf-figure-2-9f528cd88d260733",
+      "reason": "r9c严格审查发现原论文图号与图注归因冲突（正文Figure 2指language-aware supervision，而绑定Reader图注称TA-SQA评测），图身份不可靠；发布视图排除该图"
+    },
+    {
+      "normalizedArxivId": "2612.35217",
+      "url": "https://arxiv.org/pdf/2612.35217.pdf#pd-pdf-figure-1-e870c9d078b4725b",
+      "reason": "r10e严格审查确认该图左边缘裁切残缺：论文标题与左列作者/单位文字开头缺失，且夹带整页页眉，不是完整可用论文图；发布视图排除且不重画"
     }
   ]
 }

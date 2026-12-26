@@ -1504,5 +1504,96 @@ class LlmAccountPoolTest(unittest.TestCase):
         self.assertEqual(lap.resolve_live_sync_timeout_ms(18000), 18000)
 
 
+    def test_equal_rotation_ignores_same_affinity_across_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / 'pool.json'
+            keys = ['key-alpha', 'key-beta', 'key-gamma']
+            expected = expected_key_order(keys)
+            picks = [select_api_key(keys, ENDPOINT, state_file, now_ms=5000 + i,
+                                    affinity_key='2612.33288', strategy='equal_rotation')
+                     for i in range(7)]
+            self.assertEqual([p['api_key'] for p in picks], [expected[i % 3] for i in range(7)])
+            self.assertTrue(all(p['selection_mode'] == 'equal_rotation' for p in picks))
+            # 默认策略的显式亲和固定槽行为保持。
+            default_a = select_api_key(keys, ENDPOINT, state_file, now_ms=9000, affinity_key='2612.33288')
+            default_b = select_api_key(keys, ENDPOINT, state_file, now_ms=9100, affinity_key='2612.33288')
+            self.assertEqual(default_a['api_key'], default_b['api_key'])
+            self.assertEqual(default_b['selection_mode'], 'affinity')
+
+    def test_equal_rotation_skips_exhausted_and_single_account_is_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / 'pool.json'
+            keys = ['key-alpha', 'key-beta', 'key-gamma']
+            expected = expected_key_order(keys)
+            first = select_api_key(keys, ENDPOINT, state_file, now_ms=1000, affinity_key='paper', strategy='equal_rotation')
+            self.assertEqual(first['api_key'], expected[0])
+            mark_quota_exhausted(first, {'limit_class': 'weekly', 'blocked_until_ms': 10**15}, state_file, now_ms=1100)
+            picks = [select_api_key(keys, ENDPOINT, state_file, now_ms=1200 + i, affinity_key='paper', strategy='equal_rotation')['api_key']
+                     for i in range(4)]
+            self.assertEqual(picks, [expected[1], expected[2], expected[1], expected[2]])
+            one_state = Path(tmp) / 'single.json'
+            single = [select_api_key(['only-key'], ENDPOINT, one_state, now_ms=2000 + i,
+                                     affinity_key='paper', strategy='equal_rotation')['api_key'] for i in range(2)]
+            self.assertEqual(single, ['only-key', 'only-key'])
+
+    def test_equal_rotation_concurrent_requests_cover_all_eligible_accounts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / 'pool.json'
+            keys = ['key-alpha', 'key-beta', 'key-gamma']
+            expected = set(expected_key_order(keys))
+            def pick(i):
+                return select_api_key(keys, ENDPOINT, state_file, now_ms=3000 + i,
+                                      affinity_key='same-paper', strategy='equal_rotation')
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                results = list(executor.map(pick, range(12)))
+            counts = {}
+            for result in results:
+                counts[result['api_key']] = counts.get(result['api_key'], 0) + 1
+                self.assertEqual(result['selection_mode'], 'equal_rotation')
+            self.assertEqual(set(counts), expected)
+            self.assertEqual(set(counts.values()), {4})
+
+
+    def test_snapshot_lock_treats_concurrently_unlinked_owner_as_absent_but_rejects_real_hardlink(self):
+        import os
+        import stat as stat_mod
+        from llm_account_pool import _snapshot_lock, LlmAccountPoolStateError
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / 'state.lock'
+            lock.mkdir()
+            owner = lock / 'owner.json'
+            owner.write_text('{}', encoding='utf-8')
+            real_lstat = Path.lstat
+            def racing_lstat(path_obj):
+                if path_obj == owner:
+                    real = real_lstat(path_obj)
+                    return os.stat_result((real.st_mode, real.st_ino, real.st_dev, 0,
+                                           real.st_uid, real.st_gid, real.st_size,
+                                           real.st_atime, real.st_mtime, real.st_ctime))
+                return real_lstat(path_obj)
+            with mock.patch.object(Path, 'lstat', autospec=True, side_effect=racing_lstat):
+                snap = _snapshot_lock(lock, 60)
+            self.assertFalse(snap['owner_present'])
+            linked = Path(tmp) / 'linked'
+            linked.write_text('{}', encoding='utf-8')
+            owner.unlink()
+            os.link(linked, owner)
+            with self.assertRaises(LlmAccountPoolStateError):
+                _snapshot_lock(lock, 60)
+
+    def test_state_lock_many_threads_short_lived_ownership_never_false_hardlink_error(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'pool.json'
+            def worker(index):
+                for turn in range(30):
+                    with _state_lock(state, timeout_seconds=10, stale_seconds=30):
+                        state.write_text('%d:%d' % (index, turn), encoding='utf-8')
+                return True
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                self.assertEqual(list(pool.map(worker, range(16))), [True] * 16)
+
+
 if __name__ == '__main__':
     unittest.main()

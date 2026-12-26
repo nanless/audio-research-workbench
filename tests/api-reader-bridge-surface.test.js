@@ -278,6 +278,23 @@ test('内容修复保留生产绑定，按实际字节和指标重新记录，�
     assert.equal(JSON.stringify(paper), once);
 });
 
+test('确定性修复改写正文后同步重算 lengthEvidence，保留 sourceChars', (t) => {
+    const measured = { policy: 'structured-prose-floor-v1', total: 123, prose: 110, sections: 1, sourceChars: 0 };
+    t.mock.method(require('../scripts/lib/reader-contract'), 'validateNewReaderLength', () => measured);
+    const paper = signedFixture();
+    const stage = paper.analysisManifest.stages.apiReaderArticle;
+    stage.lengthEvidence = {
+        policy: 'structured-prose-floor-v1', total: 1, prose: 1, sections: 1, sourceChars: 77
+    };
+    assert.equal(repairApiReaderArticleAndPlanBindings(paper, paper.analysisManifest), true);
+    assert.equal(stage.lengthEvidence.total, measured.total);
+    assert.equal(stage.lengthEvidence.prose, measured.prose);
+    assert.equal(stage.lengthEvidence.sections, measured.sections);
+    assert.equal(stage.lengthEvidence.policy, measured.policy);
+    assert.equal(stage.lengthEvidence.sourceChars, 77);
+    assert.equal(repairApiReaderArticleAndPlanBindings(paper, paper.analysisManifest), false);
+});
+
 test('内容指标只把已绑定的图和 TeX 注入复核回解析器质量视图', () => {
     const figure = { ordinal: 1, label: 'Figure 1', caption: 'A result chart.',
         url: 'https://arxiv.org/html/2609.03622v1/fig.png' };

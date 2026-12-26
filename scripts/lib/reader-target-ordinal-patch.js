@@ -420,6 +420,13 @@ function replay({paper,identity,directory,requestId,pins,applyOptions={}}) {
     validateSeal(seal.value,{identity,requestId,requestSha256:q.sha256,responseSha256:r.sha256,compilationSha256:c.sha256,raw:r.value.rawResponse,request:q.value,directory:dir});
     return {...result,verifiedOriginalRequestResponse:true,normalParserRequired:true};
 }
+// 正常费用链的传输尝试上限：Reader 传输尝试 2 次，加上 deep-analyzer 的
+// MAX_PRE_TLS_RETRIES=2 次握手前重试（不消耗 transportAttempt），最多 4 段请求。
+const NORMAL_FEE_TRANSPORT_STARTS_MAX = 4;
+function normalFeeTransportChainShapeValid(starts, ends, dispositions) {
+    return starts.length >= 1 && starts.length <= NORMAL_FEE_TRANSPORT_STARTS_MAX
+        && ends.length === starts.length && dispositions.length === 1;
+}
 function validateSealRecords(seal,expected) {
     if(!format.isRecord(seal,expected.request.readerTargetOrdinalRequest)||seal.id!==expected.requestId||seal.identitySha256!==repair.hashDraft(expected.identity)
         ||seal.requestSha256!==expected.requestSha256||seal.responseSha256!==expected.responseSha256||seal.compilationSha256!==expected.compilationSha256
@@ -445,8 +452,7 @@ function validateSealRecords(seal,expected) {
         inputs.push(w.providerInputSha256);
     }
     const starts=events.filter(e=>e.kind==='request_started'),ends=events.filter(e=>e.kind==='request'),dispositions=events.filter(e=>e.kind==='disposition');
-    if(events.length!==starts.length+ends.length+dispositions.length||starts.length<1||starts.length>2
-        ||ends.length!==starts.length||dispositions.length!==1
+    if(events.length!==starts.length+ends.length+dispositions.length||!normalFeeTransportChainShapeValid(starts,ends,dispositions)
         ||usageFiles.size!==events.length
         ||events.some(e=>!isUsageEventFormat(e)||e.runId!==expected.identity.freshAnalysis.runId
             ||e.paperId!==expected.identity.paperId||e.stage!=='apiReaderRepair'||e.unitId!==sha(expected.requestId)
@@ -1001,7 +1007,20 @@ function readVerifiedCompletion(paper, planning=false, returnVerifiedRevisionPoi
                     const plan=daily.readDailyFreshSourcePlan(daily.dailyFreshSourceReference({...actualRun,runDir:path.dirname(runFile)}));
                     const recovered=feedbackModule.readSavedFeedback(paper,plan);
                     const feedback=recovered?.readerFeedback||recovered?.feedback;
-                    return feedback?facts.validateFeedback(feedback,plan,paper):null;
+                    if(feedback) return facts.validateFeedback(feedback,plan,paper);
+                    // core-only/scoring-only 后无旧 primary/Reader 父包的严格 Reader 修订：
+                    // 义务清理后仍从本阶段已保存的 factReview 与反馈文件冷核同一证明。
+                    try {
+                        const stages=paper.analysisManifest?.stages||{},core=stages.coreSummaryRepair,scoring=stages.scoringAudit;
+                        if(stages.primaryAnalysis?.factReview||!core?.factReview||!scoring?.scoringFactReview||!stage?.factReview) return null;
+                        facts.validateProof(core.factReview);facts.validateProof(scoring.scoringFactReview);facts.validateProof(stage.factReview);
+                        const filename=path.join(daily.factFeedbackDirectory(plan),stage.factReview.feedbackSha256+'.json');
+                        if(!fs.existsSync(filename)) return null;
+                        const current=facts.readFeedback(filename);
+                        if(daily.stableHash(facts.proofFor(current))!==daily.stableHash(stage.factReview)
+                            ||!feedbackModule.readerOnlyFeedback(current)) return null;
+                        return facts.validateFeedback(current,plan,paper);
+                    } catch (_) { return null; }
                 };
                 const hasPending=Object.hasOwn(paper,pendingModule.FIELD);
                 const bound=hasPending?pendingModule.read(paper):readSavedBound();
@@ -1205,14 +1224,61 @@ function supersedeOrdinalCompletionBeforeReset(paper) {
     // 封存来源/论文一致后，才把它记成被接替历史；不授予完成、不替代生成校验。
     return adoptOrphanedOrdinalCompletion(paper);
 }
+
+// 确定性表面修复改写已封存的 Reader 正文后，旧序号完成证明只对旧稿成立。
+// 仅当指针文件仍是本论文、本日更来源、SHA 相符且为目录内最新一笔
+// normal-final-completion 时，按密封文件自身记录的旧稿 SHA 与补丁记录把它
+// 归档到 readerRevisionHistory，并从当前阶段移除已失效的完成标记。
+// 这里不授予新的完成证明；任何不一致都返回 false，由原有冷核校验继续阻断。
+function retireSurfaceRepairOrdinalCompletion(paper, manifest, { articleSha256, planSha256 } = {}) {
+    const stage = manifest?.stages?.apiReaderArticle;
+    const proof = stage?.ordinalCompletionProof;
+    if (!stage || !proof?.path || !SHA.test(String(proof.sha256 || ''))
+        || typeof articleSha256 !== 'string' || typeof planSha256 !== 'string') return false;
+    const prov = paper?.freshRewriteProvenance;
+    if (!isFreshSourceProvenance(prov)) return false;
+    let saved;
+    try {
+        const checked = read(proof.path, proof.sha256);
+        saved = checked?.value;
+        if (!format.isCompilation(saved) || saved.kind !== 'normal-final-completion'
+            || saved.paperId !== canonical(paper)
+            || !isDeepStrictEqual(saved.freshRewriteProvenance, prov)
+            || typeof saved.articleSha256 !== 'string' || typeof saved.planSha256 !== 'string'
+            || !Array.isArray(saved.records)) return false;
+        const attempts = path.join(require('../config').FILES.dailyFreshSourceRunsDir, prov.runId, 'reader-attempts');
+        const dir = completionDirectory(attempts), files = completionFiles(dir, paper);
+        const selected = files.find(name => matchesRelocatedRepoPath(proof.path, path.join(dir, name)));
+        if (!selected || files.at(-1) !== selected) return false;
+        savedSourceScope(paper, saved.identity, attempts);
+    } catch (_) {
+        return false;
+    }
+    // 完成证明本身仍与修复后的当前稿一致：没有失效，不需要归档。
+    if (saved.articleSha256 === articleSha256 && saved.planSha256 === planSha256) return false;
+    paper.readerRevisionHistory = {
+        contract: 'daily-reader-revision-history-v1',
+        reason: 'stage-invalidated',
+        completionProof: { path: proof.path, sha256: proof.sha256 },
+        previousArticleSha256: saved.articleSha256,
+        previousPlanSha256: saved.planSha256,
+        previousOrdinalPatchCompilations: structuredClone(saved.records),
+        recordedAt: new Date().toISOString()
+    };
+    for (const key of ['ordinalCompletionProof', 'ordinalPatchContract',
+        'ordinalPatchSchemaFingerprint', 'ordinalPatchCompilations']) delete stage[key];
+    if (manifest.contracts) delete manifest.contracts.readerTargetOrdinalPatch;
+    return true;
+}
+
 function adoptOrphanedOrdinalCompletion(paper) {
     const manifest = paper?.analysisManifest, stage = manifest?.stages?.apiReaderArticle;
-    if (!stage || stage.status === 'complete' || paper.apiReaderArticle) return false;
+    if (!manifest || paper.apiReaderArticle || stage?.status === 'complete') return false;
     if (paper.readerRevisionHistory?.completionProof) return false;
     const marked = manifest?.contracts?.readerTargetOrdinalPatch !== undefined
-        || stage.ordinalPatchContract !== undefined || stage.ordinalPatchSchemaFingerprint !== undefined
-        || stage.ordinalPatchCompilations !== undefined || stage.ordinalCompletionProof !== undefined
-        || stage.ordinalPatchHistory !== undefined;
+        || stage?.ordinalPatchContract !== undefined || stage?.ordinalPatchSchemaFingerprint !== undefined
+        || stage?.ordinalPatchCompilations !== undefined || stage?.ordinalCompletionProof !== undefined
+        || stage?.ordinalPatchHistory !== undefined;
     if (marked) return false;
     const prov = paper?.freshRewriteProvenance;
     if (!isFreshSourceProvenance(prov)) return false;
@@ -1243,5 +1309,5 @@ module.exports={isCombinedReaderFinalRejection,clearSupersededCompletionMarker,r
     // request. It keeps an immutable paid parent readable after a later normal
     // completion is indexed; all stage/source/patch/usage replay remains intact.
     authenticateHistoricalCompletion:paper=>Boolean(readVerifiedCompletion(paper,false,false,true)),
-    verifiedSupersededCompletionPointer,supersedeOrdinalCompletionBeforeReset,adoptOrphanedOrdinalCompletion,hasArchivedOrdinaryCompletion:paper=>readVerifiedCompletion(paper)?.archivedOrdinary===true,compile,seal,replay,attachOrigin,attachSavedOrigin,sealCompletion,validateCompletion,
-    recordSupersededOrdinalChain,SUPERSEDED_ORDINAL_CHAIN_REASON};
+    verifiedSupersededCompletionPointer,supersedeOrdinalCompletionBeforeReset,retireSurfaceRepairOrdinalCompletion,adoptOrphanedOrdinalCompletion,hasArchivedOrdinaryCompletion:paper=>readVerifiedCompletion(paper)?.archivedOrdinary===true,compile,seal,replay,attachOrigin,attachSavedOrigin,sealCompletion,validateCompletion,
+    recordSupersededOrdinalChain,SUPERSEDED_ORDINAL_CHAIN_REASON,normalFeeTransportChainShapeValid};

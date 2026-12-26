@@ -4914,6 +4914,75 @@ def repair_merged_markdown_table_rows(article):
     return '\n'.join(out) + ('\n' if article.endswith('\n') else '')
 
 
+def align_markdown_table_separators(article):
+    """使 GFM 表头与紧随其后的分隔行严格等宽（只修分隔行，不改表头或数据）。
+
+    生成链前段的多轮展示修补只处理单元格内容，理论上可能留下与表头列数
+    不一致的分隔行；Hugo/Goldmark 会因此不识别整张表。本函数只在真实存在
+    不一致时重写该分隔行：列数取表头列数，已有列的对齐冒号保留，缺列用
+    `---`，多余列删除。普通正文、围栏代码块与已正确的表完全不动。
+    """
+    if not isinstance(article, str) or '|' not in article:
+        return article
+    lines = article.splitlines()
+    separator = re.compile(r'^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$')
+    fence = None
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            token = stripped[:3]
+            fence = None if fence == token else (fence or token)
+            continue
+        if fence is not None:
+            continue
+        if not stripped.startswith('|') or index + 1 >= len(lines) \
+                or not separator.match(lines[index + 1]):
+            continue
+        header_cells = _split_markdown_table_header_cells(stripped)
+        sep_raw = lines[index + 1].strip()
+        sep_body = sep_raw[:-1] if sep_raw.endswith('|') else sep_raw
+        sep_body = sep_body[1:] if sep_body.startswith('|') else sep_body
+        tokens = [token.strip() for token in sep_body.split('|')]
+        if len(tokens) == len(header_cells):
+            continue
+        fixed = []
+        for column in range(len(header_cells)):
+            token = tokens[column] if column < len(tokens) else ''
+            if not re.fullmatch(r':?-+:?', token or ''):
+                token = '---'
+            fixed.append(token)
+        lines[index + 1] = '| ' + ' | '.join(fixed) + ' |'
+    return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
+
+
+def _split_markdown_table_header_cells(line):
+    """按 GFM 行内转义规则切分表头；`\\|` 属于单元格内容而非列分隔符。"""
+    text = line.strip()
+    if text.startswith('|'):
+        text = text[1:]
+    cells = []
+    current = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '\\' and index + 1 < len(text):
+            current.append(char)
+            current.append(text[index + 1])
+            index += 2
+            continue
+        if char == '|':
+            if text[index + 1:].strip() == '':
+                break
+            cells.append(''.join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    cells.append(''.join(current))
+    return cells
+
+
 def merge_pdf_wrapped_table_hyphens(article):
     """Display-only repair for PDF-wrapped hyphenated continuation rows in Markdown tables.
 
@@ -5068,6 +5137,7 @@ def render_packet(packet):
     article = normalize_conference_inline_math(article)
     article = heal_pdf_accent_math(article)
     article = repair_merged_markdown_table_rows(article)
+    article = align_markdown_table_separators(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):
         asset_by_url = {}
@@ -5255,7 +5325,7 @@ def render_packet(packet):
     raw_track = str(publication.get('track') or paper.get('conferenceTrack') or paper.get('track') or '').strip()
     valid_track = raw_track if raw_track and len(raw_track) <= 500 and not re.search(r'[\x00-\x1f\x7f]', raw_track) else ''
     plain_title = publisher.plain_title_for_publish(title)
-    plain_one_sentence = publisher.plain_title_for_publish(one_sentence)
+    plain_one_sentence = display_frontmatter_description(publisher.plain_title_for_publish(one_sentence))
     is_arxiv_preprint_pdf = is_versioned_arxiv_pdf_url(pdf_url)
     pdf_link_label = 'arXiv 预印本 PDF' if is_arxiv_preprint_pdf else '官方 PDF'
     source_link_line = f'会议来源：[官方记录]({record_url}) · [{pdf_link_label}]({pdf_url})'
@@ -5432,6 +5502,17 @@ def packet_bytes():
         return b''.join(chunks)
     finally:
         os.close(fd)
+
+
+
+def display_frontmatter_description(text):
+    """Plain display text for the YAML frontmatter description.
+
+    Alpha LaTeX commands such as \\sigma are not YAML double-quote escapes.
+    Page bodies keep their LaTeX; only this display scalar spells the Greek
+    letter as Unicode so the quoted description contains no backslash escape.
+    """
+    return str(text).replace('\\sigma', 'σ').replace('\\Sigma', 'Σ')
 
 
 def main():

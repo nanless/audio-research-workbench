@@ -3257,6 +3257,21 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
     const newFiguresSha = Array.isArray(repairedFigures)
         ? stableFingerprint(repairedFigures)
         : null;
+    // 确定性修复可能改写正文标题/货币写法或图序；已封存的序号完成证明与
+    // 长度证据只对旧字节成立，必须在更新当前阶段前按密封文件哈希归档旧证明
+    // 并重算 lengthEvidence，否则后续冷核会把修复后的合法稿判为不一致。
+    const ordinalProofRetired = require('./lib/reader-target-ordinal-patch')
+        .retireSurfaceRepairOrdinalCompletion(paper, analysisManifest, {
+            articleSha256: articleSha, planSha256: newSha
+        });
+    const measuredLength = stage.lengthEvidence
+        ? require('./lib/reader-contract').validateNewReaderLength(article, repairedPlan.sections.length)
+        : null;
+    const lengthEvidenceStale = Boolean(measuredLength && (
+        measuredLength.total !== stage.lengthEvidence.total
+        || measuredLength.prose !== stage.lengthEvidence.prose
+        || measuredLength.sections !== stage.lengthEvidence.sections
+    ));
     if (oldSha === newSha && paper.apiReaderPlanSha256 === newSha
         && stage.planSha256 === newSha
         && originalArticle === article
@@ -3265,7 +3280,8 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
         && oldFiguresSha === newFiguresSha
         && (!Array.isArray(repairedFigures)
             || (stage.figureCount === repairedFigures.length
-                && stage.figuresSha256 === newFiguresSha))) {
+                && stage.figuresSha256 === newFiguresSha))
+        && !lengthEvidenceStale && !ordinalProofRetired) {
         return rollbackLegacyImageSupplementForModernReader(paper, analysisManifest);
     }
     const qualityView = restoreApiReaderInjectionMarkers(article, repairedPlan, repairedFigures || []);
@@ -3309,6 +3325,13 @@ function repairApiReaderArticleAndPlanBindingsUnchecked(paper, analysisManifest)
     };
     if (repairedPlan.sourceBindingsSha256) {
         stage.sourceBindingsSha256 = repairedPlan.sourceBindingsSha256;
+    }
+    if (measuredLength && stage.lengthEvidence) {
+        stage.lengthEvidence = {
+            ...stage.lengthEvidence,
+            ...measuredLength,
+            sourceChars: stage.lengthEvidence.sourceChars
+        };
     }
     if (Array.isArray(repairedFigures)) {
         paper.apiReaderFigures = repairedFigures;
@@ -3736,6 +3759,19 @@ function recoverableStaleReaderRevisionStage(paper, sourceText) {
 
 const COMPLETED_PRIMARY_CHECKPOINT_RESUME_ERROR =
     '局部事实纠错没有当前错误原句，也没有同反馈已完成证明；不能扩大为完整主文请求';
+
+function selectPrimaryLocalFactRepairInput(paper, feedback) {
+    const completed = String(paper?.analysis || '');
+    const checkpoint = String(paper?.analysisCheckpoint || '');
+    const rejected = feedback?.rejectedPrimaryClaims || [];
+    // A rejected core-repair checkpoint may not contain the primary sentence
+    // that the saved completed analysis still has. Prefer the completed parent
+    // only for that exact mismatch; ordinary interrupted primary resume keeps
+    // using its checkpoint.
+    if (completed && rejected.some(claim => completed.includes(claim))
+        && !rejected.some(claim => checkpoint.includes(claim))) return completed;
+    return checkpoint || completed;
+}
 
 function hasReviewedCompletedPrimaryReaderSeed(paper, sourceText, reviewFeedback) {
     if (paper?.latestAnalysisAttemptError !== COMPLETED_PRIMARY_CHECKPOINT_RESUME_ERROR) return false;
@@ -5252,6 +5288,16 @@ async function generateApiReaderArticleDetailedUnlocked(paper, analysis, sourceE
         // 上一轮若在封签前中断，先把挂起的归一化稿写回，保证本次 prepare 与实际候选一致。
         flushCandidateWriteBack();
         const ordinaryOrdinal = require('./lib/reader-target-ordinal-patch');
+        // 上一进程若在封签完成文件后、论文记录落盘前被杀，本记录只剩未完成阶段而无
+        // 正文/完成标记；先按原证明文件核验并登记为被接替历史，再走正常重新生成，
+        // 否则 planning 读取完成目录会误判「completion index/marker removed」。
+        const readerStageForAdoption = paper.analysisManifest?.stages?.apiReaderArticle;
+        if (!repairContext
+            && (!readerStageForAdoption || readerStageForAdoption.status !== 'complete')
+            && !String(paper.apiReaderArticle || '').trim()
+            && ordinaryOrdinal.adoptOrphanedOrdinalCompletion(paper)) {
+            console.log('    [deep] ℹ️  已核验并登记上次中断留下的 Reader 完成文件为被接替历史，按正常全文重新生成');
+        }
         if (!repairContext) {
             const readerBaseMissing = !String(paper.apiReaderArticle || '').trim();
             const activeCompletion = ordinaryOrdinal.hasActiveCompletion(paper);
@@ -6928,13 +6974,15 @@ async function refreshApiScoringAndReaderInternal(paper, sourceDetails, options 
     const requestedReviewFeedbackSha256 = requestedReviewFeedback
         ? crypto.createHash('sha256').update(requestedReviewFeedback).digest('hex')
         : null;
+    const standaloneScoringOnly = scoringFactReview.current(getPaperArxivId(paper))?.standaloneScoringOnly === true;
     const existingReaderReusable = !options.readerReviewParentSeedHandle
         && require('./analysis-engine.js').hasValidIntegratedApiReaderRecords(paper)
         && require('./lib/reader-author-source.js').canReuseReaderAuthorInputs(paper, sourceDetails)
-        && (paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
+        && (standaloneScoringOnly && !requestedReviewFeedback
+            || !standaloneScoringOnly && (paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
             === requestedReviewFeedbackSha256
             || (requestedReviewFeedback && paper.analysisManifest?.stages?.apiReaderArticle?.reviewFeedbackSha256
-                === crypto.createHash('sha256').update(rawRequestedReviewFeedback).digest('hex')));
+                === crypto.createHash('sha256').update(rawRequestedReviewFeedback).digest('hex'))));
     const existingReaderResourceSha256 = paper.apiReaderResources?.identitySha256 || '';
     if (!analysis || !resolveConferenceTextProfile(paper, sourceDetails, sourceText).hasFullText) {
         throw new Error('评分复验需要已完成 analysis 与可验证全文');
@@ -8018,6 +8066,55 @@ function previousStageCheckpoint(paper, stage) {
 const completedCoreRecovery = new WeakMap();
 const CORE_PROTECTED_STAGES = new Set(['primaryAnalysis', 'demoLinkScan', 'openSourceScan',
     'revision', 'tableRepair', 'methodRepair', 'structureRepair', 'tagSelection', 'taxonomySeal']);
+function completedOriginalPreFeedbackCore(candidate, source) {
+    const stages = Object.values(candidate?.analysisManifest?.stages || {});
+    if (!stages.length || stages.some(stage => !stage
+        || stage.factReview || stage.scoringFactReview)) return false;
+    const sourceText = String(source?.text || '');
+    if (!sourceText) return false;
+    const sourceSha256 = crypto.createHash('sha256').update(sourceText).digest('hex');
+    if (candidate.sourceSha256 !== sourceSha256
+        || candidate.analysisManifest?.sourceAcquisition?.sourceSha256 !== sourceSha256
+        || !require('./lib/model-text-sanitization').canReuseModelTextInputs(candidate, source)) return false;
+    return require('./analysis-engine').getIncompleteAnalysisContentReason(candidate) === null;
+}
+// A previous core-only feedback attempt can fail after invalidating a completed
+// upstream stage (for example openSourceScan) and before replacing the rejected
+// executive abstract. When a new core-only packet supersedes that failed
+// obligation, recover only the already completed pre-core upstream from the
+// immutable invalidation snapshot; coreSummaryRepair and scoringAudit still
+// rerun under the current feedback, so no rejected summary or old score is reused.
+function completedCorePreRepairUpstream(candidate, source) {
+    const engine = require('./analysis-engine'), facts = require('./lib/daily-fact-review');
+    const stages = candidate?.analysisManifest?.stages;
+    const active = facts.current(getPaperArxivId(candidate));
+    // A rejected standalone probe may leave an invalid analysisCheckpoint as
+    // the bound parent. After restoring the last valid completed snapshot, a
+    // new strict core-only packet whose rejected claim is present in that old
+    // executive abstract may supersede the completed old core; only the core
+    // and scoring stages rerun, never primary/Reader or upstream stages.
+    const rejectedClaims = active?.feedback?.rejectedCoreClaims || [];
+    const supersedesCompletedOldCore = stages?.coreSummaryRepair?.status === 'complete'
+        && stages?.scoringAudit?.status === 'complete' && rejectedClaims.length > 0
+        && rejectedClaims.some(claim => String(candidate.analysis || '').includes(claim));
+    if (!stages || stages.primaryAnalysis?.status !== 'complete' || !engine.hasValidAnalysisBody(candidate)
+        || stages.apiReaderArticle?.status !== 'complete'
+        || ((stages.coreSummaryRepair?.status === 'complete' || stages.scoringAudit?.status === 'complete')
+            && !supersedesCompletedOldCore)) return false;
+    if (!source || !require('./lib/model-text-sanitization').canReuseModelTextInputs(candidate, source)) return false;
+    const hash = crypto.createHash('sha256').update(source.text).digest('hex');
+    if (hash !== candidate.sourceSha256 || hash !== candidate.analysisManifest.sourceAcquisition?.sourceSha256) return false;
+    require('./lib/fresh-analysis-context').assertFreshPaper(candidate);
+    for (const name of new Set([...CORE_PROTECTED_STAGES, 'tagSelection'])) {
+        if (!isRecoveryStageComplete(candidate.analysisManifest, name)) return false;
+        const saved = stages[physicalRecoveryStage(candidate.analysisManifest, name, candidate.analysisStageCheckpoints)];
+        if (!saved) return false;
+        const current = facts.fingerprintFields(name, saved);
+        for (const field of ['factReview', 'scoringFactReview'])
+            if (!require('node:util').isDeepStrictEqual(saved?.[field], current[field])) return false;
+    }
+    return true;
+}
 function prepareCompletedCoreRecovery(paper, source) {
     const facts = require('./lib/daily-fact-review'), active = facts.current(getPaperArxivId(paper));
     const sameProofReaderParent = active?.readerOnly && active.sameProofReaderParent === true;
@@ -8037,11 +8134,23 @@ function prepareCompletedCoreRecovery(paper, source) {
     const expected = active.coreBound.proof.coreAnalysisSha256;
     const candidates = [paper, ...(paper.analysisStaleSnapshots || []).flatMap(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
-        return payload && snapshot.invalidatedStage === 'coreSummaryRepair'
-            && snapshot.replacementFingerprint === active.coreBound.proof.feedbackSha256
-            && crypto.createHash('sha256').update(payload.analysisCheckpoint).digest('hex') === expected
+        if (!payload || snapshot.invalidatedStage !== 'coreSummaryRepair') return [];
+        const payloadSha = crypto.createHash('sha256').update(payload.analysisCheckpoint).digest('hex');
+        const completedParentSuperseded = payloadSha === expected
+            && payload.stages?.coreSummaryRepair?.status === 'complete'
+            && payload.stages?.scoringAudit?.status === 'complete'
+            && (active.feedback?.rejectedCoreClaims || []).some(claim =>
+                String(payload.analysisCheckpoint || '').includes(claim));
+        return (payloadSha === expected
+            && (snapshot.replacementFingerprint === active.coreBound.proof.feedbackSha256
+                || completedParentSuperseded))
             ? [{ ...paper, analysis: payload.analysisCheckpoint,
-                analysisManifest: { ...paper.analysisManifest, stages: payload.stages, contracts: payload.contracts } }] : [];
+                analysisManifest: { ...paper.analysisManifest, stages: payload.stages, contracts: payload.contracts },
+                // 失效快照保存的是核心失败前的完整上游检查点；不能用失败后
+                // 已缩减为 primary/demo/apiReader 的当前检查点表去核验
+                // tagSelection 等已完成阶段，否则合法父快照会被误判缺失。
+                ...(payload.analysisStageCheckpoints
+                    ? { analysisStageCheckpoints: structuredClone(payload.analysisStageCheckpoints) } : {}) }] : [];
     })];
     const checkpoint = typeof paper.analysisCheckpoint === 'string' ? paper.analysisCheckpoint : '';
     const checkpointView = { ...paper, analysis: checkpoint, parsed: parseAnalysis(checkpoint) };
@@ -8057,9 +8166,17 @@ function prepareCompletedCoreRecovery(paper, source) {
         if (candidate.analysisManifest?.stages?.primaryAnalysis?.status !== 'complete'
             || crypto.createHash('sha256').update(String(candidate.analysis || '')).digest('hex') !== expected
             || stableFingerprint(candidate.analysisManifest?.stages?.primaryAnalysis)
-                !== stableFingerprint(paper.analysisManifest?.stages?.primaryAnalysis)
-            || legacyPromptRenderingNeedsReplay(candidate, source) || legacyModelTextNeedsReplay(candidate, source)
-            || !require('./lib/completed-reader-upstream').completedReaderUpstream(candidate, source)) return false;
+                !== stableFingerprint(paper.analysisManifest?.stages?.primaryAnalysis)) return false;
+        // A completed original analysis made before any fact feedback has no
+        // factReview proofs and legitimately still contains the rejected
+        // executive sentence. In the strict core-only scope this immutable
+        // upstream may be protected by source/input qualification alone, so
+        // only coreSummaryRepair (and scoringAudit) rerun; normal Reader or
+        // any packet without proofs never takes this branch.
+        if (completedOriginalPreFeedbackCore(candidate, source)) return true;
+        if (legacyPromptRenderingNeedsReplay(candidate, source) || legacyModelTextNeedsReplay(candidate, source)
+            || (!require('./lib/completed-reader-upstream').completedReaderUpstream(candidate, source)
+                && !completedCorePreRepairUpstream(candidate, source))) return false;
         const evidence = buildTaskEvidenceContext(source.text, FULL_TEXT_MAX_CHARS, BROAD_EVIDENCE_PATTERNS, 'PRIMARY');
         if (candidate.analysisManifest.sourceAcquisition.usedTextSha256 !== crypto.createHash('sha256').update(evidence).digest('hex')) return false;
         for (const [name, saved] of Object.entries(candidate.analysisManifest.stages)) {
@@ -8074,6 +8191,35 @@ function prepareCompletedCoreRecovery(paper, source) {
         return true;
     }));
     if (!parent) return false;
+    if (!require('./lib/completed-reader-upstream').completedReaderUpstream(parent, source)) {
+        const protectedNames = new Set([...CORE_PROTECTED_STAGES, 'tagSelection']);
+        const restoredStages = { ...(paper.analysisManifest?.stages || {}) };
+        for (const [name, saved] of Object.entries(parent.analysisManifest.stages || {})) {
+            if (protectedNames.has(name) && isRecoveryStageComplete(parent.analysisManifest, name))
+                restoredStages[name] = structuredClone(saved);
+        }
+        paper.analysisManifest = {
+            ...paper.analysisManifest,
+            stages: restoredStages,
+            contracts: {
+                ...(paper.analysisManifest?.contracts || {}),
+                ...Object.fromEntries(['experimentTables', 'methodDetail', 'editorialLeakage', 'tagSelectionRecord']
+                    .filter(key => parent.analysisManifest.contracts?.[key] !== undefined)
+                    .map(key => [key, structuredClone(parent.analysisManifest.contracts[key])])),
+            },
+        };
+        if (parent.analysisStageCheckpoints) {
+            const restoredCheckpoints = { ...(paper.analysisStageCheckpoints || {}) };
+            for (const name of Object.keys(parent.analysisManifest.stages || {})) {
+                if (Object.hasOwn(parent.analysisStageCheckpoints, name))
+                    restoredCheckpoints[name] = parent.analysisStageCheckpoints[name];
+            }
+            paper.analysisStageCheckpoints = restoredCheckpoints;
+        }
+        if (typeof parent.analysisCheckpoint === 'string' && parent.analysisCheckpoint.trim())
+            paper.analysisCheckpoint = parent.analysisCheckpoint;
+        console.log('    [deep] ♻️  已从失效快照恢复核心前的已完成上游阶段；仅重做核心摘要及后续评分');
+    }
     completedCoreRecovery.set(paper, { sourceSha256: crypto.createHash('sha256').update(source.text).digest('hex'),
         stages: structuredClone(parent.analysisManifest.stages) });
     if (!paper.analysisCheckpoint) paper.analysisCheckpoint = paper.analysis;
@@ -9511,6 +9657,10 @@ function invalidateRecoveryStageIfChanged(paper, manifest, stage, fingerprint, o
     const previousCheckpoint = previousStageCheckpoint(paper, stage);
     if (previousCheckpoint !== null) {
         paper.analysisCheckpoint = previousCheckpoint;
+    } else if (stage === 'coreSummaryRepair' && completedCoreRecovery.has(paper)
+        && typeof paper.analysisCheckpoint === 'string' && paper.analysisCheckpoint.trim()) {
+        // Ledger恢复稿没有旧中间checkpoint；prepareCompletedCoreRecovery刚设的
+        // 原始完成正文是清理core/scoring输入刻度的唯一父稿，不能随旧检查点缺失删除。
     } else {
         delete paper.analysisCheckpoint;
     }
@@ -10136,6 +10286,7 @@ const {
     CUTOFF_EFFORT_DOWNGRADE,
     CUTOFF_DOWNGRADE_STAGES,
     capReasoningEffort,
+    nextCutoffReasoningEffort,
     resolveRawPaperAffinityId,
     resolvePromptCachePaperId,
     buildStagePromptCacheKey,
@@ -10269,7 +10420,7 @@ async function callModelWithConfig(messages, maxTokens, maxRetries = API_MAX_RET
                     stageName
                 );
                 const currentResolvedEffort = capReasoningEffort(stageBaseEffort, reasoningEffortOverride);
-                const nextDowngradedEffort = CUTOFF_EFFORT_DOWNGRADE[currentResolvedEffort] || '';
+                const nextDowngradedEffort = nextCutoffReasoningEffort(currentResolvedEffort, cfg.model);
                 if (apiType === 'openai_responses'
                     && CUTOFF_DOWNGRADE_STAGES.has(stageName)
                     && (isStream300sCutoff || (isLongGatewayDrop && attemptElapsedMs >= 240_000))
@@ -11342,11 +11493,11 @@ async function analyzePaperDeepInternal(paper, options = {}) {
         ...(paper.analysisStageCheckpoints ? { analysisStageCheckpoints: { ...paper.analysisStageCheckpoints } } : {}) };
     const analysisManifest = createAnalysisRecoveryManifest(recoveryPreparation);
     const savedPrimaryFactStage = analysisManifest.stages.primaryAnalysis;
-    const localFactRepairInput = String(paper.analysisCheckpoint || paper.analysis || '');
     const primaryReviewScope = require('./lib/daily-fact-review').current(arxivId);
     const activePrimaryFactReview = primaryReviewScope?.readerOnly ? '' : primaryReviewScope?.feedback.primaryFeedback?.trim();
     const localFactRepair = require('./lib/primary-fact-local-repair');
     const initialFactReview = require('./lib/daily-fact-review').current(arxivId);
+    const localFactRepairInput = selectPrimaryLocalFactRepairInput(paper, initialFactReview?.feedback);
     const localFactRepairPlan = !fullStageReanalysis && activePrimaryFactReview
         && initialFactReview.feedback.rejectedPrimaryClaims.some(claim => localFactRepairInput.includes(claim))
         ? localFactRepair.buildPlan(localFactRepairInput, initialFactReview.feedback) : null;
@@ -14678,6 +14829,7 @@ async function checkAndFixTables(paper, analysis, sourceText, preparedEvidence =
 
 module.exports = {
     restoreCompletedCoreInput,
+    selectPrimaryLocalFactRepairInput,
     readerFigureAlt,
     isReaderTextOnlyPaper,
     validateStructuredFigurePlacement,
@@ -14977,6 +15129,8 @@ module.exports = {
     restoreSavedStagesForCoreSummaryRepair,
     canReuseStageForCoreSummaryRecovery,
     prepareCompletedCoreRecovery,
+    completedCorePreRepairUpstream,
+    completedOriginalPreFeedbackCore,
     coreSummaryV3MigrationPromptSetIsAllowed,
     LEGACY_CORE_SUMMARY_RUNTIME_PROMPT_SHA256,
     currentCoreSummaryV3MigrationPromptsAreExact,
@@ -15027,6 +15181,7 @@ module.exports = {
     CUTOFF_EFFORT_DOWNGRADE,
     CUTOFF_DOWNGRADE_STAGES,
     capReasoningEffort,
+    nextCutoffReasoningEffort,
     findTrailingReferencesRange,
     isParallelReaderBranchEnabled,
     isPrimaryStreamCutoffRetry,

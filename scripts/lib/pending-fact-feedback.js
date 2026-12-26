@@ -13,6 +13,10 @@ function dispositionHead(paper, plan) {
     const dir = plan?.runDir || path.join(require('../config').FILES.dailyFreshSourceRunsDir, runId);
     return dispositions.readHistory(dir, paperId).at(-1) || null;
 }
+function orphanRegisteredDisposition(head, proof) {
+    return Boolean(head?.kind === 'registered' && head.feedbackSha256 && proof?.feedbackSha256
+        && head.feedbackSha256 !== proof.feedbackSha256);
+}
 const FIELD = 'analysisFactReviewObligation';
 function planFor(paper) {
     const runId = paper?.freshRewriteProvenance?.runId;
@@ -34,7 +38,15 @@ function read(paper, plan) {
 }
 function completed(paper, plan) {
     if (!Object.hasOwn(paper || {}, FIELD)) {
-        try { return dispositionHead(paper, plan)?.kind !== 'registered'; }
+        try {
+            const head = dispositionHead(paper, plan);
+            if (head?.kind !== 'registered') return true;
+            // 受控旧快照恢复可能把已实际完成的核心反馈重新写回头部登记；
+            // 只有同反馈、同指纹的 coreSummaryRepair 已完成阶段才能证明它已消费。
+            const core = paper?.analysisManifest?.stages?.coreSummaryRepair;
+            return Boolean(core?.status === 'complete'
+                && core?.factReview?.feedbackSha256 === head.feedbackSha256);
+        }
         catch (_) { return false; }
     }
     try {
@@ -87,12 +99,28 @@ function truncatedTableCompletionIndices(previous, next, paper) {
 function supersedesStaleConsumedObligation(paper, previous, feedback) {
     if (!previous?.proof || !feedback
         || !(String(feedback.primaryFeedback || '').trim()
-            || String(feedback.scoringFeedback || '').trim())) return false;
+            || String(feedback.scoringFeedback || '').trim()
+            || String(feedback.coreFeedback || '').trim())) return false;
     const oldProof = previous.proof;
-    const currentProofs = Object.values(paper.analysisManifest?.stages || {})
-        .flatMap(stage => [stage?.factReview, stage?.scoringFactReview].filter(Boolean));
+    // A feedback proof recorded on a failed/rejected stage is evidence that
+    // the old obligation was attempted and consumed its bounded retries; it
+    // is not a valid completed stage that may permanently block a new,
+    // source-bound primary/scoring feedback from taking over. Keep completed
+    // and in-flight stages strict, and retain the old failed proof/history.
+    const failedStatuses = new Set(['failed', 'contract_rejected', 'transient_failure']);
+    const currentProofs = [];
+    let failedStageConsumed = false;
+    for (const stage of Object.values(paper.analysisManifest?.stages || {})) {
+        for (const proof of [stage?.factReview, stage?.scoringFactReview].filter(Boolean)) {
+            if (failedStatuses.has(stage?.status)) {
+                if (daily.stableHash(proof) === daily.stableHash(oldProof)) failedStageConsumed = true;
+            } else {
+                currentProofs.push(proof);
+            }
+        }
+    }
     if (currentProofs.some(proof => daily.stableHash(proof) === daily.stableHash(oldProof))) return false;
-    const consumed = (paper.analysisStaleSnapshots || []).some(snapshot => {
+    const consumed = failedStageConsumed || (paper.analysisStaleSnapshots || []).some(snapshot => {
         if (!snapshot || typeof snapshot !== 'object') return false;
         if (snapshot.replacementFingerprint === oldProof.feedbackSha256) return true;
         for (const stage of Object.values(snapshot.payload?.stages || {})) {
@@ -102,7 +130,28 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
         }
         return false;
     });
-    if (!consumed) return false;
+    if (!consumed) {
+        const completedAnalysis = String(paper.analysis || '');
+        const checkpointAnalysis = String(paper.analysisCheckpoint || '');
+        const oldBoundRejectedCheckpoint = Boolean(checkpointAnalysis)
+            && previous.feedback?.coreAnalysisSha256 === facts.sha(checkpointAnalysis)
+            && facts.sha(checkpointAnalysis) !== facts.sha(completedAnalysis);
+        const newBoundCompleted = feedback.coreAnalysisSha256 === facts.sha(completedAnalysis);
+        if (oldBoundRejectedCheckpoint && newBoundCompleted) return true;
+        // A never-consumed primary+core packet may turn out to be the wrong
+        // repair scope because the rejected sentence is inside the executive
+        // abstract, which must be repaired by the strict core-only stage.
+        // Let the correctly bound core-only packet replace it; old proof and
+        // every prior obligation stay in history.
+        const newStrictCoreOnly = Boolean(String(feedback.coreFeedback || '').trim())
+            && !String(feedback.primaryFeedback || '').trim()
+            && !String(feedback.scoringFeedback || '').trim();
+        const oldRequestedPrimaryOrScoring = Boolean(previous.feedback?.primaryFeedback?.trim()
+            || previous.feedback?.scoringFeedback?.trim());
+        return newStrictCoreOnly && oldRequestedPrimaryOrScoring
+            && previous.feedback?.coreAnalysisSha256 === facts.sha(completedAnalysis)
+            && newBoundCompleted;
+    }
     const successors = currentProofs.filter(proof => proof.feedbackSha256 !== oldProof.feedbackSha256);
     for (const proof of successors) facts.validateProof(proof);
     return true;
@@ -110,6 +159,12 @@ function supersedesStaleConsumedObligation(paper, previous, feedback) {
 function register(paper, plan, feedback) {
     if (!require('../analysis-engine').paperAnalysisLockHeld(paper)) throw new Error('持久化事实反馈义务须持有论文锁');
     const bound = facts.validateFeedback(feedback, plan, paper);
+    // 受控旧快照恢复可能在写入新登记后因后续绑定校验失败而中止，
+    // 留下没有当前义务支撑的 registered 链尾。当前论文锁内的有效义务
+    // 仍是唯一依据：只要没有替换尚未完成的义务（上面的既有门禁已逐项
+    // 核验），就用当前有效反馈的登记衔接该孤儿链尾，保留全部旧记录。
+    const reconcileOrphanHead = Object.hasOwn(paper, FIELD)
+        && orphanRegisteredDisposition(dispositionHead(paper, plan), bound.proof);
     let supersedes = null;
     if (Object.hasOwn(paper, FIELD) && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)
         && !completed(paper, plan)) {
@@ -122,7 +177,7 @@ function register(paper, plan, feedback) {
         if (completedIndices) {
             console.log(`    [fact-feedback] 未消费义务 ${previous.proof.feedbackSha256.slice(0, 12)} 的截断表格原句按当前父稿完整原表补全为 ${bound.proof.feedbackSha256.slice(0, 12)}（第 ${completedIndices.map(i => i + 1).join(', ')} 条，原包保留）`);
         } else {
-            console.log(`    [fact-feedback] 已消费旧义务 ${previous.proof.feedbackSha256.slice(0, 12)} 已被当前阶段的新事实证明取代，按官方新反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 接替（原包与历史保留）`);
+            console.log(`    [fact-feedback] 旧义务 ${previous.proof.feedbackSha256.slice(0, 12)} 已被当前阶段证明或其错误checkpoint绑定取代，按官方新反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 接替（原包与历史保留）`);
         }
     } else if (Object.hasOwn(paper, FIELD)
         && daily.stableHash(paper[FIELD]) !== daily.stableHash(bound.proof)) {
@@ -130,6 +185,17 @@ function register(paper, plan, feedback) {
         // 未完成义务仍只能按上面的截断表格补全路径替换。
         const previous = read(paper, plan);
         supersedes = previous?.proof.feedbackSha256 || null;
+    }
+    if (!Object.hasOwn(paper, FIELD) && completed(paper, plan)) {
+        // 旧快照恢复后，成功阶段证明对应的登记可能仍在处置链尾部；该登记已被
+        // 同反馈的 complete 阶段证明实际消费，新严格反馈可正常接替它登记。
+        const head = dispositionHead(paper, plan);
+        if (head?.kind === 'registered') supersedes = head.feedbackSha256;
+    }
+    if (reconcileOrphanHead) {
+        const head = dispositionHead(paper, plan);
+        supersedes = head.feedbackSha256;
+        console.log(`    [fact-feedback] 当前有效反馈 ${bound.proof.feedbackSha256.slice(0, 12)} 的处置登记衔接无当前义务支撑的链尾 ${head.feedbackSha256.slice(0, 12)}（旧记录保留）`);
     }
     // Stores the actual packet through its existing verified mechanism first.
     try {
@@ -170,5 +236,5 @@ function recordVerified(paper, plan) {
         throw error;
     }
 }
-module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead,
+module.exports = { FIELD, read, completed, register, recordVerified, dispositionHead, orphanRegisteredDisposition,
     supersedesStaleConsumedObligation };

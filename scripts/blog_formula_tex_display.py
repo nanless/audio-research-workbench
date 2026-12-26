@@ -1527,7 +1527,9 @@ def reader_cell_comparison(value, *, normalize_source_cell=None, hooks: Mapping 
         if normalize_source_cell is not None
         else _require_hook(hooks, '_normalize_api_reader_source_cell')
     )
-    unescaped = str(value or '').replace('\\|', '|')
+    # 表格单元格里的孤立反引号与竖线一样会被发布转义为 \` / \|，比较时
+    # 对称还原；来源原文的裸反引号（如 Cos`ı fan tutte）仍是逐字来源值。
+    unescaped = str(value or '').replace('\\|', '|').replace('\\`', '`')
     projected = project_fn(unescaped)
     return norm_fn(_TRAILING_DIRECTION_RUN.sub(r'\1', projected))
 

@@ -42,7 +42,17 @@ PROCESS_INPUT_KEYS = (
     "PD_PUBLISH_FIGURE_PAGE_VIEW_FILE",
     "PD_PUBLISH_DISPLAY_CORRECTIONS_FILE",
     "PD_PYTHON_RUNTIME_VERIFIED_BIN",
+    "PD_LLM_ACCOUNT_POOL_STRATEGY",
+    "PD_BLOG_REVIEW_CONCURRENCY",
+    "PD_BLOG_REVIEW_LLM_MAX_INFLIGHT",
+    "PD_BLOG_REVIEW_MAX_TOKENS",
+    "PD_BLOG_REVIEW_TIMEOUT",
+    "PD_BLOG_REVIEW_CHUNK_CHARS",
+    "PD_OPENAI_RESPONSES_STREAM",
 )
+BOOLEAN_PROCESS_FLAGS = ("PD_OPENAI_RESPONSES_STREAM",)
+BOOLEAN_PROCESS_VALUES = ("0", "1", "true", "false", "yes", "no", "on", "off")
+ALLOWED_ACCOUNT_POOL_STRATEGIES = ("expiry_priority", "equal_rotation")
 
 CHILD_ENV_PASSTHROUGH_KEYS = (
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
@@ -188,6 +198,14 @@ def load_project_env(env_file=None):
         else {}
     )
     parsed = {} if isolated else parse_env_file(env_file)
+    for strategy in (process_inputs.get("PD_LLM_ACCOUNT_POOL_STRATEGY"),
+                     parsed.get("PD_LLM_ACCOUNT_POOL_STRATEGY")):
+        if strategy is not None and strategy not in ALLOWED_ACCOUNT_POOL_STRATEGIES:
+            raise ValueError("PD_LLM_ACCOUNT_POOL_STRATEGY 只允许 expiry_priority 或 equal_rotation")
+    for flag in BOOLEAN_PROCESS_FLAGS:
+        for value in (process_inputs.get(flag), parsed.get(flag)):
+            if value is not None and str(value).strip().lower() not in BOOLEAN_PROCESS_VALUES:
+                raise ValueError(f"{flag} 只允许官方布尔值 0/1/true/false/yes/no/on/off")
 
     for key in list(os.environ.keys()):
         if is_project_env_key(key):

@@ -71,8 +71,12 @@ function canKeepReader(parent, paper, source, feedback) {
     const engine = require('../analysis-engine');
     return engine.hasValidIntegratedApiReaderRecords(parent)
         && require('./reader-author-source').canReuseReaderAuthorInputs(parent, source)
-        && parent.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256
+        && (parent.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256
             === (feedback ? sha(feedback) : null)
+            || (!feedback
+                && (!Object.hasOwn(parent.analysisManifest.stages.apiReaderArticle, 'reviewFeedbackSha256')
+                    || parent.analysisManifest.stages.apiReaderArticle.reviewFeedbackSha256 === sha(''))
+                && require('./daily-fact-review').current(id(parent))?.standaloneScoringOnly === true))
         && stable(parent.apiReaderResources) === stable(paper.apiReaderResources);
 }
 function verifyParent(paper, parent, input) {
@@ -166,8 +170,12 @@ function readCheckpoint(paper, plan, source, feedback = '') {
     if (!isDeepStrictEqual(seed, body.readerRevisionSeed)) reject('原父Reader签名种子改变');
     if (body.reuseReader && !canKeepReader(body.parentPaper, paper, source, body.feedback))
         reject('原Reader或资源不能继续复用');
-    if (require('./daily-fact-review').current(id(paper))?.scoringOnly && !body.reuseReader)
+    const standaloneScoringOnly = require('./daily-fact-review').current(id(paper))?.standaloneScoringOnly === true;
+    if (require('./daily-fact-review').current(id(paper))?.scoringOnly
+        && !body.reuseReader && !(standaloneScoringOnly
+            && canKeepReader(body.parentPaper, paper, source, body.feedback))) {
         reject('独立评分范围不能重新请求Reader');
+    }
     return body;
 }
 function markPending(paper, receipt) {
@@ -376,9 +384,13 @@ function finishCheckpoint(paper, plan, source, feedback) {
 }
 function hasCompletedReader(paper, receipt) {
     const stage = paper.analysisManifest?.stages?.apiReaderArticle;
-    return !!require('../analysis-engine').hasValidIntegratedApiReaderRecords(paper) && stage?.reviewFeedbackSha256
-        === (receipt.feedback ? sha(receipt.feedback) : null)
-        && (receipt.reuseReader
+    const standalone = require('./daily-fact-review').current(id(paper))?.standaloneScoringOnly === true;
+    const keptStandaloneReader = standalone && !receipt.feedback
+        && isDeepStrictEqual(stage, receipt.parentPaper.analysisManifest.stages.apiReaderArticle);
+    return !!require('../analysis-engine').hasValidIntegratedApiReaderRecords(paper)
+        && (stage?.reviewFeedbackSha256 === (receipt.feedback ? sha(receipt.feedback) : null)
+            || (standalone && !receipt.feedback))
+        && ((receipt.reuseReader || keptStandaloneReader)
             ? isDeepStrictEqual(stage, receipt.parentPaper.analysisManifest.stages.apiReaderArticle)
             : Number.isFinite(Date.parse(stage.refreshedAt))
                 && Date.parse(stage.refreshedAt) >= Date.parse(receipt.savedAt));

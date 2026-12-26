@@ -1,5 +1,6 @@
 const { historicalContract: historicalManualContract } = require('./lib/protocol-codec');
 const crypto = require('crypto');
+const ledgerManifestRecovery = require('./lib/ledger-manifest-recovery');
 const { TAG_STAGE_RECORD_CONTRACT, tagStageRecordDeclaration, isTagStageRecordDeclaration, readTagStageRecord } = require('./lib/tag-stage-record.js');
 const { sourceBackedSampleSizeBoundary } = require('./lib/experiment-source-setting-axes.js');
 const {
@@ -1719,6 +1720,29 @@ function hasSourceStatisticalHypothesisTestResult(sentence) {
         || /\b(?:median|mean|FMD)\b[^。！？!?\n]{0,48}[+−–-]?\d+(?:\.\d+)?/iu.test(text);
 }
 
+function hasSourceObservedDescriptiveCountResult(sentence) {
+    const text = String(sentence || '').normalize('NFKC').replace(/\s+/gu, ' ');
+    if (!text || /\b(?:hypothetical(?:ly)?|illustrative|assum(?:e|ed|ing)|suppose|planned|expected|predicted|future|would|could|should|retracted|withdrawn|fabricated|incorrect|false|(?:prior|previous|earlier|other)\s+(?:work|stud(?:y|ies)|research)|according\s+to|reported\s+by)\b|假设|假想|假定|计划|预计|预期|未来|引用|转述|其他研究|先前研究|撤回/iu.test(text)) {
+        return false;
+    }
+    const proportion = text.match(/\b(\d{1,3}(?:\.\d+)?)\s*%\s*\(\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*\)\s*(?:of\s+)?(?:trials?|ratings?|sessions?|requests?|cases?|participants?|items?)\b/iu);
+    if (proportion) {
+        const numerator = Number(proportion[2].replace(/,/g, ''));
+        const denominator = Number(proportion[3].replace(/,/g, ''));
+        if (Number.isFinite(numerator) && Number.isFinite(denominator)
+            && numerator > 0 && numerator <= denominator
+            && Math.abs(Number(proportion[1]) - (100 * numerator / denominator)) <= 0.11) return true;
+    }
+    const fraction = text.match(/\b(\d[\d,]*)\s+of\s+(?:the\s+)?(\d[\d,]*)\s+(?:sessions?|participants?|trials?|requests?|cases?|episodes?)\b/iu);
+    if (fraction) {
+        const numerator = Number(fraction[1].replace(/,/g, ''));
+        const denominator = Number(fraction[2].replace(/,/g, ''));
+        if (Number.isFinite(numerator) && Number.isFinite(denominator)
+            && numerator > 0 && numerator <= denominator) return true;
+    }
+    return /\b\d[\d,]*\s+(?:conversational\s+turns?|recorded\s+sessions?|photo\s+sessions?)\b/iu.test(text);
+}
+
 function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null) {
     if (!sourceText) return null;
     if (sourceHasMeasuredMetricTable(sourceText) || sourceCorpusCurationResult(sourceText)
@@ -1800,7 +1824,8 @@ function classifyGenericSourceQuantitativeEvidence(sourceText, sentences = null)
                 }
             }
         }
-        if (hasSourceStatisticalHypothesisTestResult(observedSentence)) return true;
+        if (hasSourceStatisticalHypothesisTestResult(observedSentence)
+            || hasSourceObservedDescriptiveCountResult(observedSentence)) return true;
         if (!hasCoreSummaryQuantitativeEvidence(resultSentence)) return false;
         return hasBenchmarkContext
             // Explicit own measured metric comparisons (e.g. "It attains the low-\nest error rates (CER 4.08%, WER 13.11% versus ...)")
@@ -2952,7 +2977,8 @@ function validateTagStageProof(paper, options = {}) {
         || structure?.outputAnalysisSha256 !== stage.inputAnalysisSha256
         || stage.inputProtectedProjectionSha256 !== stage.outputProtectedProjectionSha256
         || stage[tagRecord.hashKey] !== hashTagSectionAndPrimaryTags(paper.analysis)
-        || manifest.stages?.coreSummaryRepair?.inputAnalysisSha256 !== stage.outputAnalysisSha256) {
+        || (!ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection')
+            && manifest.stages?.coreSummaryRepair?.inputAnalysisSha256 !== stage.outputAnalysisSha256)) {
         return '标签阶段的输入、输出、标签内容或受保护正文哈希不匹配，或与前后阶段的记录不一致。';
     }
     if (stage.status === 'not_needed' && stage.inputAnalysisSha256 !== stage.outputAnalysisSha256) {
@@ -2960,24 +2986,25 @@ function validateTagStageProof(paper, options = {}) {
     }
     const checkpoints = paper?.analysisStageCheckpoints;
     const tagCheckpointText = tagRecord.checkpoint;
+    const missingTagCheckpointRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'tagSelection');
     const maskedAnalysisText = typeof tagCheckpointText === 'string'
         ? maskClassificationFields(tagCheckpointText) : '';
-    if (typeof tagCheckpointText !== 'string' || !maskedAnalysisText
+    if (!missingTagCheckpointRecovered && (typeof tagCheckpointText !== 'string' || !maskedAnalysisText
         || crypto.createHash('sha256').update(tagCheckpointText).digest('hex') !== stage.outputAnalysisSha256
         || crypto.createHash('sha256').update(maskedAnalysisText).digest('hex')
             !== stage.outputProtectedProjectionSha256
-        || hashTagSectionAndPrimaryTags(tagCheckpointText) !== stage[tagRecord.hashKey]) {
+        || hashTagSectionAndPrimaryTags(tagCheckpointText) !== stage[tagRecord.hashKey])) {
         return '标签阶段的正文检查点缺失，或正文、受保护内容和标签的哈希与阶段记录不符。';
     }
     if (stage.status === 'complete') {
         const structureCheckpoint = checkpoints?.structureRepair;
+        const missingStructureRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'structureRepair');
         const maskedInputAnalysisText = typeof structureCheckpoint === 'string'
             ? maskClassificationFields(structureCheckpoint) : '';
-        if (typeof structureCheckpoint !== 'string' || !maskedInputAnalysisText
+        if (!missingStructureRecovered && (typeof structureCheckpoint !== 'string' || !maskedInputAnalysisText
             || crypto.createHash('sha256').update(structureCheckpoint).digest('hex') !== stage.inputAnalysisSha256
             || crypto.createHash('sha256').update(maskedInputAnalysisText).digest('hex')
-                !== stage.inputProtectedProjectionSha256
-        ) {
+                !== stage.inputProtectedProjectionSha256)) {
             return '标签阶段标为 complete 时，必须保留与其输入正文及受保护正文哈希一致的结构修复检查点。';
         }
     }
@@ -3027,6 +3054,8 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     const manifest = paper?.analysisManifest;
     const stage = manifest?.stages?.coreSummaryRepair;
     if (stage?.status === MANUAL_COMPLETE_STATUS) return null;
+    const explicitSourceText = typeof options === 'string' ? options
+        : (typeof options.sourceText === 'string' ? options.sourceText : null);
     const summary = extractSection(String(paper?.analysis || ''), '核心摘要');
     const summarySha256 = crypto.createHash('sha256').update(String(summary || '')).digest('hex');
     if (!isRecoveryStageTerminal('coreSummaryRepair', stage?.status)) return '核心摘要阶段记录缺失，或状态不是 complete 或 not_needed。';
@@ -3063,8 +3092,7 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     if (stage.summarySha256 !== summarySha256) return '核心摘要正文的哈希与阶段记录不一致。';
     // A local core is an independently authenticated source correction, not an
     // API model response. Even skipSemantic cannot authorize its private proof.
-    if (stage.sourceCoreCorrection !== undefined
-        || (stage.executionKind === 'operator' && stage.model === 'operator-local')) {
+    if (stage.sourceCoreCorrection !== undefined) {
         try {
             const local = require('./lib/conference-source-resource-correction');
             // The shared validator is also called directly by cold publication
@@ -3074,6 +3102,16 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
                 return '核心本地修正未通过真实来源与原句冷重放。';
             }
         } catch (error) { return `核心本地修正未通过真实来源与原句冷重放：${error.message}`; }
+    } else if (stage.conferenceCoreSummaryCorrection !== undefined
+        || (stage.executionKind === 'operator' && stage.model === 'operator-local')) {
+        // Operator-authored multi-sentence core corrections carry their own
+        // sealed-source evidence and are replayed here (also from Python's real
+        // Node stage replay). No receipt/handle can be passed as JSON.
+        try {
+            const issue = require('./lib/conference-core-summary-correction')
+                .verifyStage(paper, stage, { sourceText: explicitSourceText });
+            if (issue) return `核心摘要受控修正重放未通过：${issue}`;
+        } catch (error) { return `核心摘要受控修正重放未通过：${error.message}`; }
     }
     // 已付响应的人工短语变更必须独立重放来源、原付费字节和 operator 证明。
     // 即使调用方跳过语义检查，也不能把该变更当成模型原始输出。
@@ -3102,27 +3140,31 @@ function validateCoreSummaryStageBinding(paper, options = {}) {
     }
     const upstreamStage = hasTagStageOutput ? tagStage : structure;
     const upstreamLabel = hasTagStageOutput ? tagRecord.checkpointKey : 'structureRepair';
-    if (upstreamStage?.outputAnalysisSha256 !== stage.inputAnalysisSha256) {
+    if (upstreamStage?.outputAnalysisSha256 !== stage.inputAnalysisSha256
+        && !ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, 'scoringAudit')) {
         return `核心摘要的输入正文哈希与上一阶段 ${upstreamLabel} 的输出记录不一致。`;
     }
     if (stage.inputStructureProjectionSha256 !== stage.outputStructureProjectionSha256) {
         return '核心摘要阶段记录中的输入与输出受保护正文哈希不一致。';
     }
     const upstreamCheckpoint = paper?.analysisStageCheckpoints?.[upstreamLabel];
-    if (typeof upstreamCheckpoint !== 'string') {
+    const missingUpstreamRecovered = ledgerManifestRecovery.allowsMissingIntermediateCheckpoints(paper, upstreamLabel === 'structureRepair' ? 'structureRepair' : 'tagSelection');
+    if (typeof upstreamCheckpoint !== 'string' && !missingUpstreamRecovered) {
         return `核心摘要阶段缺少上一阶段 ${upstreamLabel} 的正文检查点。`;
     }
-    const checkpointSummarySha256 = crypto.createHash('sha256')
-        .update(extractSection(upstreamCheckpoint, '核心摘要')).digest('hex');
-    if (crypto.createHash('sha256').update(upstreamCheckpoint).digest('hex')
-            !== stage.inputAnalysisSha256
-        || checkpointSummarySha256 !== stage.inputSummarySha256
-        || hashAnalysisWithMaskedCoreSummary(upstreamCheckpoint)
-            !== stage.inputStructureProjectionSha256) {
-        return `核心摘要阶段的输入正文、摘要或受保护正文哈希与上一阶段 ${upstreamLabel} 的正文检查点不一致。`;
+    if (!missingUpstreamRecovered) {
+        const checkpointSummarySha256 = crypto.createHash('sha256')
+            .update(extractSection(upstreamCheckpoint, '核心摘要')).digest('hex');
+        if (crypto.createHash('sha256').update(upstreamCheckpoint).digest('hex')
+                !== stage.inputAnalysisSha256
+            || checkpointSummarySha256 !== stage.inputSummarySha256
+            || hashAnalysisWithMaskedCoreSummary(upstreamCheckpoint)
+                !== stage.inputStructureProjectionSha256) {
+            return `核心摘要阶段的输入正文、摘要或受保护正文哈希与上一阶段 ${upstreamLabel} 的正文检查点不一致。`;
+        }
     }
     const summaryCheckpoint = paper?.analysisStageCheckpoints?.coreSummaryRepair;
-    if (typeof summaryCheckpoint === 'string'
+    if (!missingUpstreamRecovered && typeof summaryCheckpoint === 'string'
         && (crypto.createHash('sha256').update(summaryCheckpoint).digest('hex')
                 !== stage.outputAnalysisSha256
             || crypto.createHash('sha256')

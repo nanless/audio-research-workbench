@@ -2638,6 +2638,39 @@ function resolveApiReaderAuthors(paper, sourceDetails) {
         }
     }
 
+    // 官方元数据偶尔把 LaTeX 排版命令（本次为 \maketitle）并入作者姓名。
+    // 仅当元数据明确含该污染，且封存 PDF 首页 v3 作者证据完整（哈希、姓名、
+    // 机构、原文逐人出现）时，优先采用已验证的 PDF 作者姓名与机构；其他
+    // 姓名不一致仍按下方的既有策略退回元数据并标注机构不可得。
+    const corruptedMetadataAuthor = rawAuthors.some(author =>
+        /\\maketitle\b/.test(typeof author === 'string' ? author : String(author?.name || '')));
+    const cleanPdfPage1Authors = parsed?.contract === PDF_PAGE1_AUTHOR_CONTRACT_V3
+        && validatePdfPage1AuthorEvidence(parsed)
+        && Array.isArray(parsed.authors) && parsed.authors.length > 0
+        && parsed.authors.every(author => (
+            typeof author?.name === 'string' && author.name.trim()
+            && !/\\[A-Za-z]+/.test(author.name)
+            && Array.isArray(author.affiliations) && author.affiliations.length > 0
+            && author.affiliations.every(aff => typeof aff === 'string' && aff.trim())
+            && normalizeName(parsed.sourceEvidence).includes(normalizeName(author.name))
+        ));
+    if (corruptedMetadataAuthor && cleanPdfPage1Authors) {
+        const pdfNames = parsed.authors.map(author => normalizeName(author.name));
+        const knownPdfAuthorIndex = buildKnownAuthorIndex(pdfNames);
+        const pdfAuthors = parsed.authors.map((author, index) => ({
+            name: pdfNames[index],
+            affiliations: author.affiliations
+                .map(value => sanitizeReaderAffiliationValue(value, knownPdfAuthorIndex))
+                .filter(Boolean)
+        }));
+        if (pdfAuthors.every(author => author.affiliations.length > 0)) {
+            return bindApiReaderAuthorIdentity(paper, activeDetails, {
+                authors: pdfAuthors,
+                sourceDomSha256: parsed.sourceDomSha256
+            });
+        }
+    }
+
     // 解析出来的姓名集合不匹配时，不能继续借用其中任何机构关联。
     // 原封存对象保留用于诊断；只在本次解析中退回正式元数据姓名和明确不可得状态。
     let alignedMap = null;

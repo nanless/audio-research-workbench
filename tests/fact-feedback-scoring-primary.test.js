@@ -34,3 +34,25 @@ test('fact-feedback:new 拒绝缺少值或未知的主分析/评分参数', () =
     assert.throws(() => parseArgs(['--paper', '2612.28142', '--unknown-scoring', 'x']),
         /未知参数/);
 });
+
+test('fact-feedback:new 支持成对标签事实反馈并保持其他反馈默认关闭', () => {
+    const options = parseArgs([
+        '--paper', '2612.35302',
+        '--tag-feedback', '主任务应改为健康时序表示学习，不能标为音频特征提取。',
+        '--reject-tag', '音频特征提取',
+        '--quote', '核心并不是音频或语音任务'
+    ]);
+    assert.equal(options.tagFeedback, '主任务应改为健康时序表示学习，不能标为音频特征提取。');
+    assert.deepEqual(options.rejectedTagClaims, ['音频特征提取']);
+    assert.equal(options.readerFeedback, '');
+    assert.equal(options.coreFeedback, '');
+    assert.equal(options.primaryFeedback, '');
+    assert.equal(options.scoringFeedback, '');
+    assert.deepEqual(options.sourceQuotes, ['核心并不是音频或语音任务']);
+    assert.throws(() => parseArgs(['--paper', '2612.35302', '--tag-feedback']),
+        /--tag-feedback 需要非空参数值/);
+    assert.throws(() => parseArgs(['--paper', '2612.35302', '--reject-tag', '--quote', 'x']),
+        /--reject-tag 需要非空参数值/);
+    assert.throws(() => parseArgs(['--paper', '2612.35302', '--unknown-tag', 'x']),
+        /未知参数/);
+});

@@ -3241,6 +3241,7 @@ def apply_publish_image_exclusions(papers, exclusions=None):
                     f'{normalized_id} API reader v2 缺少可派生的正文/figure/stage'
                 )
             source_analysis_sha256 = _javascript_string_sha256(analysis)
+            source_plan_sha256 = _reader_record_sha256(plan, 'API reader 编辑计划')
             source_article_sha256 = _javascript_string_sha256(article)
             source_figures_sha256 = _reader_record_sha256(figures, 'API reader 图片记录')
             figure_urls = [
@@ -3286,6 +3287,15 @@ def apply_publish_image_exclusions(papers, exclusions=None):
             article_sha256 = _javascript_string_sha256(article)
             plan_sha256 = _reader_record_sha256(plan, 'API reader 编辑计划')
             figures_sha256 = _reader_record_sha256(figures, 'API reader 图片记录')
+            if isinstance(stage.get('lengthEvidence'), dict):
+                # The public copy removed a complete figure/caption block; its
+                # prose floor is unchanged, while total Han length is genuinely
+                # smaller. Recompute the derived view's counts, never the source.
+                from reader_display_rules import count_length
+                total, prose = count_length(article)
+                stage['lengthEvidence'] = {
+                    **stage['lengthEvidence'], 'total': total, 'prose': prose,
+                }
             next_paper['apiReaderArticle'] = article
             next_paper['apiReaderArticleSha256'] = article_sha256
             next_paper['apiReaderPlan'] = plan
@@ -3309,11 +3319,12 @@ def apply_publish_image_exclusions(papers, exclusions=None):
                 next_paper['selectedImageUrls'] = selected
             next_paper[PUBLISH_IMAGE_EXCLUSIONS_FIELD] = active
             next_paper[PUBLISH_IMAGE_VIEW_FIELD] = {
-                'version': 2,
+                'version': 3,
                 'sourceAnalysisSha256': source_analysis_sha256,
                 'analysisSha256': source_analysis_sha256,
                 'sourceApiReaderArticleSha256': source_article_sha256,
                 'apiReaderArticleSha256': article_sha256,
+                'sourceApiReaderPlanSha256': source_plan_sha256,
                 'sourceApiReaderFiguresSha256': source_figures_sha256,
                 'apiReaderFiguresSha256': figures_sha256,
                 'excludedUrls': excluded_urls,
@@ -6099,9 +6110,10 @@ def _build_api_reader_display_fields(paper, payload=None, *, source_text=None):
     decision = resolve_reader_decision_display(
         SimpleNamespace(render_verified_reader_resources=render_verified_reader_resources,
                         render_verified_reader_scoring_notes=render_verified_reader_scoring_notes,
-                        _validated_detailed_core_summary=_validated_detailed_core_summary),
+        _validated_detailed_core_summary=_validated_detailed_core_summary),
         paper, plan=payload['plan'],
         resources=payload['resourceIdentityProof']['resources'], parsed=parsed, source_text=source_text,
+        preserve_third_party_label=True,
     )
     return {
         'summary': decision['summary'],
@@ -6776,7 +6788,7 @@ paper_digest_reader_quality_schema_fingerprint: "{DIGEST_INDEX_READER_QUALITY_FI
 
 ✅ 筛选入选 {total} 篇 → 🔬 深度分析完成
 
-{'每篇论文保留完整分层分类；热门方向按主任务的最上级方向统计，每篇仅计入所属主方向。排行榜也显示最上级任务。' if tag_metadata else ''}
+{'每篇论文保留完整分层分类；热门方向按主任务的最上级方向统计，每篇仅计入所属主方向。排行榜也显示最上级任务。任务归类按论文的核心研究对象判定：以 ASR-WER 等识别指标评估文本到语音（TTS）合成配置的研究，核心研究对象仍是语音合成，归入语音合成而非语音识别（示例见[原论文摘要](https://arxiv.org/abs/2612.32234)）。' if tag_metadata else ''}
 
 """
     md += _render_daily_thematic_brief(scored, unscored, date_str, paper_slugs, tag_metadata)
@@ -10932,9 +10944,11 @@ def _run_reader_author_source_replay(payload, paper_ids):
                   if key not in {'NODE_OPTIONS', 'NODE_PATH'}}
     replay_runner = globals().get('_run_node_replay_cli')
     if replay_runner is not None:
+        # 本地作者重放最多合并 8 篇；满载时逐篇冷读 PDF 可能超过 30 秒。
+        # 这是无模型请求的纯本地校验，给批处理留足时间，输出上限不变。
         result = replay_runner(
             cli, payload, node=node, cwd=str(SHARED_SCRIPTS_DIR.parent),
-            env=replay_env, timeout_seconds=30, max_output_bytes=1024 * 1024,
+            env=replay_env, timeout_seconds=120, max_output_bytes=1024 * 1024,
         )
     else:
         with tempfile.TemporaryFile() as source_file:
@@ -10945,7 +10959,7 @@ def _run_reader_author_source_replay(payload, paper_ids):
                 [node, str(cli), str(source_file.fileno())],
                 cwd=str(SHARED_SCRIPTS_DIR.parent),
                 env=replay_env,
-                timeout_seconds=30, max_output_bytes=1024 * 1024,
+                timeout_seconds=120, max_output_bytes=1024 * 1024,
                 pass_fds=(source_file.fileno(),),
             )
     if result.returncode != 0 or result.timed_out or result.output_truncated \

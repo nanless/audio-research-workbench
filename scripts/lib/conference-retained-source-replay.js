@@ -108,6 +108,62 @@ function sourceIdentityReaderRevision(executionId, deps) {
 }
 function completionItemProjections(item, deps, sourceAncestors = new Set(), directory = null, originalDirectory = null) {
     const result = [completionItem(item)];
+    if (item.coreSummaryCorrectionAdoption && !item.readerRevision) {
+        // Operator-authored core-summary correction: the current complete child
+        // is a verified scientific descendant of its old complete parent. The
+        // archived completion receipts only cover the parent, so project this
+        // adoption back through the old parent item (including any preserved
+        // Reader/reanalysis bindings) before matching those receipts.
+        const adoption = item.coreSummaryCorrectionAdoption;
+        if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
+            throw new Error('受控核心修正原完成凭证投影循环或超过16层。');
+        }
+        if (!adoption || typeof adoption !== 'object' || Array.isArray(adoption)
+            || adoption.newApiRequests !== 0 || typeof adoption.previousExecutionId !== 'string'
+            || !SHA_RE.test(String(adoption.parentAnalysisFileSha256 || ''))
+            || !SHA_RE.test(String(adoption.manifestSha256 || ''))) {
+            throw new Error('受控核心修正采纳记录不合法。');
+        }
+        const childLoaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: deps.files.conferenceAnalysisDir,
+            executionId: item.analysisRunId });
+        if (childLoaded.analysisFileSha256 !== item.analysisProof?.analysisSha256
+            || childLoaded.run.executionId !== item.analysisRunId) {
+            throw new Error('受控核心修正子执行与当前成员分析凭证不一致。');
+        }
+        const parentLoaded = deps.adapter.loadConferenceAnalysis({ analysisRoot: deps.files.conferenceAnalysisDir,
+            executionId: adoption.previousExecutionId });
+        if (parentLoaded.run.status !== 'complete' || parentLoaded.analysis.status !== 'complete'
+            || parentLoaded.analysisFileSha256 !== adoption.parentAnalysisFileSha256
+            || parentLoaded.run.paperId !== item.paperId) {
+            throw new Error('受控核心修正原父执行完成凭证不闭合。');
+        }
+        const prior = adoption.previousBindings && typeof adoption.previousBindings === 'object'
+            && !Array.isArray(adoption.previousBindings) ? adoption.previousBindings : {};
+        let priorCore = prior.coreSummaryCorrectionAdoption;
+        if (!priorCore) {
+            const priorStage = parentLoaded.analysis?.papers?.[0]?.analysisManifest?.stages?.coreSummaryRepair;
+            const priorProof = priorStage?.conferenceCoreSummaryCorrection;
+            if (priorStage?.status === 'complete' && priorStage?.executionKind === 'operator'
+                && priorProof?.contract === 'conference-core-summary-correction-v1'
+                && priorProof?.executionId === adoption.previousExecutionId) {
+                priorCore = { newApiRequests: 0, previousExecutionId: priorProof.parentExecutionId,
+                    parentAnalysisFileSha256: priorProof.parentAnalysisFileSha256,
+                    manifestSha256: priorProof.manifestSha256, previousBindings: {} };
+            }
+        }
+        const parentItem = { ...item, analysisRunId: adoption.previousExecutionId,
+            analysisProof: { analysisSha256: parentLoaded.analysisFileSha256,
+                completionReceiptSha256: parentLoaded.run.completionReceipt?.receiptSha256,
+                sourceSnapshotSha256: parentLoaded.run.sourceSnapshotSha256 } };
+        for (const key of ['coreSummaryCorrectionAdoption', 'previousBindings', 'readerRevision',
+            'textMaintenanceAdoption', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) delete parentItem[key];
+        if (priorCore) parentItem.coreSummaryCorrectionAdoption = priorCore;
+        for (const key of ['readerRevision', 'reviewReanalysisAdoption', 'sourceResourceCorrectionAdoption']) {
+            if (prior[key] !== undefined) parentItem[key] = prior[key];
+        }
+        const next = new Set(sourceAncestors); next.add(item.analysisRunId);
+        return [...result, ...completionItemProjections(parentItem, deps, next, directory, originalDirectory)];
+    }
     if (item.sourceResourceCorrectionAdoption) {
         if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
             throw new Error('来源纠正原完成凭证投影循环或超过16层。');
@@ -117,7 +173,7 @@ function completionItemProjections(item, deps, sourceAncestors = new Set(), dire
             .readPreviousSourceIdentityItem(item);
         return [...result, ...completionItemProjections(original, deps, next, directory, originalDirectory)];
     }
-    if (item.reviewReanalysisAdoption && directory) {
+    if (item.reviewReanalysisAdoption && directory && !item.textMaintenanceAdoption) {
         if (sourceAncestors.has(item.analysisRunId) || sourceAncestors.size >= 16) {
             throw new Error('审查重分析原完成凭证投影循环或超过16层。');
         }
@@ -252,7 +308,14 @@ function createRetainedSourceReplay(context, deps) {
         }
         deps.adapter.verifyPlanAuthority(loaded, shared.planHandle, shared.sourceRoot);
         verifyRetainedExtraction(item, shared.sourceMembers.get(item.paperId), deps, {
-            allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption)
+            allowReanalysisPromotedPlan: Boolean(item.reviewReanalysisAdoption
+                || item.coreSummaryCorrectionAdoption?.previousBindings?.reviewReanalysisAdoption)
+                && typeof options.nativePlanReceiptSha256 === 'string'
+                && binding?.planReceiptSha256 === options.nativePlanReceiptSha256,
+            // Our operator core correction prepared a fresh child on the native
+            // retained plan; the archived parent proof may have been issued on a
+            // promoted plan over the exact same PDF/text/artifacts bytes.
+            allowCorePromotedPlan: Boolean(item.coreSummaryCorrectionAdoption)
                 && typeof options.nativePlanReceiptSha256 === 'string'
                 && binding?.planReceiptSha256 === options.nativePlanReceiptSha256
         });
@@ -398,7 +461,13 @@ function verifyRetainedExtraction(item, bound, deps, options = {}) {
         && proof.pdfSha256 === item.sourceProof.pdfSha256
         && proof.textSha256 === item.sourceProof.textSha256
         && proof.artifactsSha256 === item.sourceProof.artifactsSha256;
-    if ((!exactSourceProof && !sameBytesPromotedReanalysis)
+    const sameBytesCorePromotedPlan = options.allowCorePromotedPlan === true
+        && Boolean(item.coreSummaryCorrectionAdoption)
+        && Boolean(item.sourceProof)
+        && proof.pdfSha256 === item.sourceProof.pdfSha256
+        && proof.textSha256 === item.sourceProof.textSha256
+        && proof.artifactsSha256 === item.sourceProof.artifactsSha256;
+    if ((!exactSourceProof && !sameBytesPromotedReanalysis && !sameBytesCorePromotedPlan)
         || proof.verificationSha256 !== bound.extractionVerificationSha256
         || snapshot.metadata.sha256 !== bound.metadataSha256) {
         throw new Error('原会议抽取文件与原成员、暂存凭证的逐项 SHA 不一致。');

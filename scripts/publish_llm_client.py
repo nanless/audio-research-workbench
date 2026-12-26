@@ -421,6 +421,12 @@ STAGE_REASONING_EFFORT_TIERS = {
     'revision': 'high',
 }
 
+CUTOFF_EFFORT_DOWNGRADE = {
+    'xhigh': 'high',
+    'high': 'medium',
+    'medium': 'low',
+}
+
 
 def resolve_stage_reasoning_effort(value, model=None, *, stage=None):
     base = _H.normalize_reasoning_effort(value, model)
@@ -444,6 +450,26 @@ def resolve_stage_reasoning_effort(value, model=None, *, stage=None):
     if base not in allowed or mapped_tier not in allowed:
         return base
     return allowed[min(allowed.index(base), allowed.index(mapped_tier))]
+
+
+def next_cutoff_reasoning_effort(current_effort, model=None):
+    """300s 截断后下一次重试的合法低一档推理强度。"""
+    allowed = REASONING_EFFORTS if model is None else _H.reasoning_efforts_for(model)
+    raw = str(current_effort or '').strip().lower()
+    if not raw:
+        return ''
+    current = raw if raw in allowed else normalize_reasoning_effort(raw, model)
+    if not current:
+        return ''
+    mapped = CUTOFF_EFFORT_DOWNGRADE.get(current)
+    if mapped:
+        normalized = normalize_reasoning_effort(mapped, model)
+        if normalized and allowed.index(normalized) < allowed.index(current):
+            return normalized
+    elif current != 'max':
+        return ''
+    index = allowed.index(current)
+    return allowed[index - 1] if index > 0 else ''
 
 
 class _ResponseClock:
@@ -868,6 +894,11 @@ def _open_publish_json_with_account_pool(
                 'exclude_account_ids': attempted_account_ids,
                 'affinity_key': resolved_affinity or None,
             }
+            pool_strategy = str(_H.os.environ.get('PD_LLM_ACCOUNT_POOL_STRATEGY', '') or '').strip().lower()
+            if pool_strategy == 'equal_rotation':
+                # Forward the explicit operator strategy through the client hook
+                # so pure request rotation cannot be swallowed by a wrapper.
+                select_kwargs['strategy'] = 'equal_rotation'
             if getattr(_H.select_api_key, '_supports_atomic_inflight_acquire', False):
                 select_kwargs['acquire_inflight_slot'] = True
             selection = _H.select_api_key(
@@ -876,6 +907,15 @@ def _open_publish_json_with_account_pool(
             )
             selected_key = selection['api_key']
             selected_account_id = selection['account_id']
+            if pool_strategy == 'equal_rotation':
+                import sys as _sys
+                print('[llm-pool-diag] requested=%s mode=%s account=…%s candidates=%d affinity=%s' % (
+                    pool_strategy,
+                    str(selection.get('selection_mode') or ''),
+                    str(selected_account_id)[-8:],
+                    len(api_keys),
+                    bool(resolved_affinity),
+                ), file=_sys.stderr, flush=True)
             attempted_account_ids.add(selected_account_id)
         else:
             selection = None
@@ -1221,7 +1261,6 @@ def call_publish_llm_api(
     request_prompt = prompt
     structured_recovery_used = False
     reasoning_effort_override = None
-    cutoff_downgrade_ladder = {'xhigh': 'high', 'high': 'medium', 'medium': 'low'}
     usage_context = {'logicalRequestId': str(uuid.uuid4()), **(usage_context or {})}
     for attempt in range(max_retries):
         started_at = _H.time.monotonic()
@@ -1472,7 +1511,7 @@ def call_publish_llm_api(
                         )
                     )
                 )
-                next_effort = cutoff_downgrade_ladder.get(str(current_payload_effort or '').lower())
+                next_effort = next_cutoff_reasoning_effort(current_payload_effort, model)
                 if is_long_cutoff and next_effort:
                     reasoning_effort_override = next_effort
                     print(

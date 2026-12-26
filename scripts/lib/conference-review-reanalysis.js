@@ -190,6 +190,38 @@ function loadAndValidateManifest({ manifestPath, state, runtimeRoot, analysisRoo
     return { manifestPath: loaded.filename, manifestSha256: loaded.sha256, manifest, members: validatedMembers };
 }
 
+// A review-reanalysis adoption replaces the paper's complete analysis
+// execution. Any earlier operator core-summary marker still attached to the
+// item points at the superseded execution and must be removed before the
+// surrounding migration validates maintenance provenance. This is an
+// idempotent state-only cleanup (no paid requests, no receipt rewriting).
+function clearStaleCoreSummaryAdoptionMarkers({ stateFile, state, deps }) {
+    const stale = Object.entries(state.items || {}).filter(([, item]) => (
+        item?.reviewReanalysisAdoption?.newExecutionId === item.analysisRunId
+        && item.coreSummaryCorrectionAdoption !== undefined));
+    if (stale.length === 0) return state;
+    return deps.engine.updateJsonFileLocked(stateFile, current => {
+        const checked = processApi.assertState(current);
+        if (checked.stateSha256 !== state.stateSha256) {
+            fail('审查重分析清理旧核心采纳前进程 CAS 发生变化');
+        }
+        const next = structuredClone(checked);
+        for (const [paperId, item] of stale) {
+            const currentItem = next.items[paperId];
+            if (!currentItem || currentItem.analysisRunId !== item.analysisRunId
+                || currentItem.reviewReanalysisAdoption?.newExecutionId !== currentItem.analysisRunId) {
+                fail(`审查重分析清理前论文状态发生变化：${paperId}`);
+            }
+            delete currentItem.coreSummaryCorrectionAdoption;
+            currentItem.updatedAt = deps.now();
+        }
+        next.generation = checked.generation + 1;
+        next.updatedAt = deps.now();
+        next.stateSha256 = processApi.stateDigest(next);
+        return processApi.assertState(next);
+    });
+}
+
 async function runReviewReanalysisBatch({ manifestPath, directory, state, shared, context, options }, deps) {
     const runtimeRoot = path.resolve(deps.files.conferenceProcessDir, '..');
     const analysisRoot = deps.files.conferenceAnalysisDir;
@@ -325,6 +357,10 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
                 delete updatedItem.readerRevision;
                 delete updatedItem.textMaintenanceAdoption;
                 delete updatedItem.sourceResourceCorrectionAdoption;
+                // A full reanalysis replaces the old analysis subtree, so a
+                // prior operator core-summary adoption bound to that subtree
+                // cannot remain attached to the new execution.
+                delete updatedItem.coreSummaryCorrectionAdoption;
                 next.items[entry.paperId] = updatedItem;
             }
             next.status = 'running';
@@ -346,6 +382,10 @@ async function runReviewReanalysisBatch({ manifestPath, directory, state, shared
             }
         }
     }
+
+    // Recovery for a review-reanalysis that was interrupted after its new
+    // execution was adopted but before the surrounding migration finalized.
+    nextState = clearStaleCoreSummaryAdoptionMarkers({ stateFile, state: nextState, deps });
 
     const adoptedSummary = adoptions.map(entry => ({
         paperId: entry.paperId,
@@ -380,5 +420,6 @@ module.exports = {
     RECEIPT_CONTRACT,
     reanalysisExecutionId,
     loadAndValidateManifest,
+    clearStaleCoreSummaryAdoptionMarkers,
     runReviewReanalysisBatch
 };

@@ -984,9 +984,14 @@ function operatorMarked(paper) {
     const stage = paper?.analysisManifest?.stages?.apiReaderArticle;
     const own = hasOperatorProvenance(stage?.operatorProvenance);
     const conference = paper?.source === 'conference' || /^conference:/u.test(paper?.id || '');
-    return own || conference && Object.values(paper?.analysisManifest?.stages || {}).some(item =>
-        item?.executionKind === 'operator' || item?.model === 'operator-local'
-        || item?.protocol === 'local_operator' || item?.operatorProvenance || item?.operatorHistory);
+    return own || conference && Object.entries(paper?.analysisManifest?.stages || {}).some(([name, item]) =>
+        // A core-summary fact correction is a local operator stage with its own
+        // sealed-source replay, not an operator Reader revision: it never
+        // rewrites apiReaderArticle and cannot supply that route's receipt.
+        !(name === 'coreSummaryRepair' && item?.conferenceCoreSummaryCorrection
+            && item?.operatorProvenance === undefined && item?.operatorHistory === undefined)
+        && (item?.executionKind === 'operator' || item?.model === 'operator-local'
+            || item?.protocol === 'local_operator' || item?.operatorProvenance || item?.operatorHistory));
 }
 // A maintenance adoption may move the process pointer past this immutable
 // operator Reader. Only the real registered child/parent capability can replay

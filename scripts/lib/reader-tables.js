@@ -25,16 +25,19 @@ function projectReaderMathSymbols(value) {
 
 function escapeMarkdownTableCell(value) {
     const text = String(value ?? '');
-    if (!text.includes('|')) return text;
-    return text.replace(/(\\*)(\|)/g, (_m, slashes, pipe) => (
-        slashes.length % 2 === 1 ? `${slashes}${pipe}` : `${slashes}\\${pipe}`
+    if (!text.includes('|') && !text.includes('`')) return text;
+    // 单个反引号会让 Markdown 表格行解析器进入代码跨区，吞掉后续竖线。
+    // 来源表中的 PDF 抽取残字（例如 “Cos`ı fan tutte”）须逐字保留，因此像
+    // 竖线一样转义，并由 unescapeMarkdownTableCell 对称还原后做来源比较。
+    return text.replace(/(\\*)([|`])/g, (_m, slashes, marker) => (
+        slashes.length % 2 === 1 ? `${slashes}${marker}` : `${slashes}\\${marker}`
     ));
 }
 
 function unescapeMarkdownTableCell(value) {
     const text = String(value ?? '');
-    if (!text.includes('\\|')) return text;
-    return text.replace(/\\\|/g, '|');
+    if (!text.includes('\\|') && !text.includes('\\`')) return text;
+    return text.replace(/\\([|`])/g, '$1');
 }
 
 // 选择与完整表共用同一个单元格显示投影：先取原 DOM 的已验证显示视图，
@@ -723,6 +726,9 @@ function validateReaderResultTableCoverage(sections, artifacts) {
     const measurementValue = value => {
         const text = String(value || '').normalize('NFKC').replace(/[*`∗†‡]/g, '').trim()
             .replace(/^约\s*(?=[+−-]?(?:\d|\.\d))/, '');
+        // 原文常把定位失败按“失败序列数/总序列数”报告；这是定量结果，
+        // 不能因为数字前有 fails 就被当成无数值的说明文字。
+        if (/^fails?\s+\d+\s*\/\s*\d+$/i.test(text)) return true;
         // 同格明确报告两个结果值的升降，不把远处的方法型号或日期借作结果。
         const number = '[+−-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+−-]?\\d+)?';
         // 中文正文里的测量单位要和英文单位同权：`14.51秒`、`25.5倍` 是实测值，

@@ -364,12 +364,20 @@ def _snapshot_lock(lock_path, stale_seconds):
     owner_stat = None
     try:
         owner_stat = owner_path.lstat()
-        if stat.S_ISLNK(owner_stat.st_mode) or not stat.S_ISREG(owner_stat.st_mode) \
-                or owner_stat.st_nlink != 1:
+        if stat.S_ISLNK(owner_stat.st_mode) or not stat.S_ISREG(owner_stat.st_mode):
             raise LlmAccountPoolStateError(
                 f'LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: {owner_path}'
             )
-        mtimes.append(owner_stat.st_mtime)
+        if owner_stat.st_nlink == 0:
+            # lstat may resolve just as the releasing owner unlinks this path;
+            # nlink=0 is an already unlinked inode, not a hard-link attack.
+            owner_stat = None
+        else:
+            if owner_stat.st_nlink != 1:
+                raise LlmAccountPoolStateError(
+                    f'LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: {owner_path}'
+                )
+            mtimes.append(owner_stat.st_mtime)
     except FileNotFoundError:
         owner_stat = None
     age = time.time() - max(mtimes)
@@ -440,12 +448,17 @@ def _remove_lock_dir_checked(lock_path, expected_snapshot):
         except FileNotFoundError:
             current_owner = None
         if current_owner is not None:
-            if stat.S_ISLNK(current_owner.st_mode) or not stat.S_ISREG(current_owner.st_mode) \
-                    or current_owner.st_nlink != 1:
+            if stat.S_ISLNK(current_owner.st_mode) or not stat.S_ISREG(current_owner.st_mode):
                 raise LlmAccountPoolStateError(
                     f'LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: {owner_path}'
                 )
-            if (current_owner.st_dev, current_owner.st_ino) != (
+            if current_owner.st_nlink == 0:
+                current_owner = None
+            elif current_owner.st_nlink != 1:
+                raise LlmAccountPoolStateError(
+                    f'LLM 账号池 owner 路径禁止使用 symlink、非普通文件或硬链接: {owner_path}'
+                )
+            if current_owner is not None and (current_owner.st_dev, current_owner.st_ino) != (
                 expected_snapshot['owner_dev'], expected_snapshot['owner_ino']
             ):
                 return False
@@ -1586,7 +1599,10 @@ def _choose_pool_candidate(
                 'evaluated': picked['eval'],
             }
 
-    if normalized_affinity:
+    if strategy == 'equal_rotation':
+        # 纯等权轮转：亲和只服务缓存/默认策略，不能把请求钉在单一账号。
+        start_index = _resolve_rotation_cursor(group, ordered_account_ids)
+    elif normalized_affinity:
         start_index = int(_sha256(normalized_affinity)[:8], 16) % len(ordered_account_ids)
     else:
         start_index = _resolve_rotation_cursor(group, ordered_account_ids)
@@ -1601,7 +1617,8 @@ def _choose_pool_candidate(
         return {
             'selected_index': index,
             'account_id': account_id,
-            'selection_mode': 'affinity' if normalized_affinity else 'equal_rotation',
+            'selection_mode': ('affinity' if normalized_affinity else 'equal_rotation')
+            if strategy != 'equal_rotation' else 'equal_rotation',
             'evaluated': evaluated,
         }
     return None

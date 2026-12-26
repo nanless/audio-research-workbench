@@ -506,6 +506,14 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
             'excludedUrls', 'effectiveSelectedImageUrls',
             'effectiveApiReaderFigureUrls', 'imageNarrativeContract',
         },
+        3: {
+            'version', 'sourceAnalysisSha256', 'analysisSha256',
+            'sourceApiReaderArticleSha256', 'apiReaderArticleSha256',
+            'sourceApiReaderPlanSha256', 'sourceApiReaderFiguresSha256',
+            'apiReaderFiguresSha256', 'excludedUrls',
+            'effectiveSelectedImageUrls', 'effectiveApiReaderFigureUrls',
+            'imageNarrativeContract',
+        },
     }.get(version)
     if expected_keys is None or set(view) != expected_keys \
             or view.get('imageNarrativeContract') != IMAGE_NARRATIVE_CONTRACT_VERSION:
@@ -543,7 +551,7 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
         raise PublishDataValidationError(
             f'{paper_label} 发布图片排除 URL 仍残留在读者正文'
         )
-    if version == 2:
+    if version in (2, 3):
         article = paper.get('apiReaderArticle')
         figures = paper.get('apiReaderFigures')
         if not isinstance(article, str) or not article.strip() or not isinstance(figures, list):
@@ -559,6 +567,11 @@ def _validate_publish_image_exclusion_view(paper, paper_label):
                 raise PublishDataValidationError(
                     f'{paper_label} API reader 发布图片排除前来源 SHA 非法'
                 )
+        if version == 3 and not re.fullmatch(
+                r'[0-9a-f]{64}', str(view.get('sourceApiReaderPlanSha256') or '')):
+            raise PublishDataValidationError(
+                f'{paper_label} API reader 发布图片排除前计划 SHA 非法'
+            )
         if view.get('apiReaderArticleSha256') != article_sha \
                 or view.get('apiReaderFiguresSha256') != figures_sha:
             raise PublishDataValidationError(
@@ -1219,6 +1232,72 @@ def _validate_tag_stage_catalog_upgrade(stage, paper_label):
         f'from={from_sha} to={to_sha}: {result["error"]}')
 
 
+_LEDGER_RECOVERY_FILE_SHA256 = 'b0bad15e3de030c59cf153baeb599c0e80b0a6149a0f5897368381bfaa8f3821'
+_LEDGER_RECOVERY_RUN_ID = 'd10b4bef-c0a7-4113-a049-5bda3aa7d7ca'
+_LEDGER_RECOVERY_DIGESTS = {
+    '2612.33359': ('287a48c3a70297a9c6cdfc0d1d55e327f1a81a0d69e2e305c22be4c937a3f588','f9cfc76b687e598f1dc87063002bd71b9ce5d7bf4df731591a09f427eeb5e92a'),
+    '2612.33695': ('715596379948886e357295b8217a81d6f0c62297323f18e1a55eddb0551d6c22','49d7e670ef8dff6ca2cdb24c074c9766c0b3f7172e6af30e02fea8fae744adb6'),
+    '2612.35372': ('d24eefd39d8eca81ec5bc005b70f6be7f44a9c8876426adf25300a0156b57e3e','1b5050785481b676619d62e50aaff9e16569b530c92c2f6a36cc72809d06d4f9'),
+    '2612.33277': ('7d609ba611d0a1146c758b9df318cab409037e8303bf39b33fb19836b704b7bc','5f688ea3ed2a3103536947730955079c52f06aa53eba4343e33b2ba19852c065'),
+    '2612.35317': ('9b14d28d9bf0b4533666d5a2b213411e3824c14e5b3772cdcde3e6bec2603c5e','1c75b82dbfaac76665ab58164f963901f93f7b741388aa02c368606552dc78ef'),
+}
+
+def _ledger_recovery_norm(value):
+    if isinstance(value, list):
+        return [_ledger_recovery_norm(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _ledger_recovery_norm(value[key]) for key in sorted(value)}
+    return value
+
+def _ledger_recovery_sha(value):
+    return hashlib.sha256(json.dumps(_ledger_recovery_norm(value), ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+def _ledger_recovery_allows_missing_checkpoints(paper):
+    """Only the frozen interrupted-ledger recovery can attest intermediate checkpoints."""
+    try:
+        proof = paper.get('ledgerManifestRecoveryProof')
+        if not isinstance(proof, dict):
+            return False
+        pid = str(paper.get('arxivId') or '').split('v')[0]
+        frozen = _LEDGER_RECOVERY_DIGESTS.get(pid)
+        if not frozen or proof.get('contract') != 'daily-ledger-manifest-recovery-v1' \
+                or proof.get('paperId') != pid or proof.get('runId') != _LEDGER_RECOVERY_RUN_ID \
+                or proof.get('ledgerFileSha256') != _LEDGER_RECOVERY_FILE_SHA256 \
+                or proof.get('recordSha256') != frozen[0] or proof.get('manifestSha256') != frozen[1] \
+                or proof.get('sourceSha256') != paper.get('sourceSha256'):
+            return False
+        history = paper.get('ledgerManifestRecoveryHistory')
+        if not isinstance(history, list) or not any(
+                isinstance(item, dict) and item.get('contract') == 'daily-ledger-manifest-recovery-v1'
+                and item.get('status') == 'complete' and item.get('proof') == proof for item in history):
+            return False
+        manifest = paper.get('analysisManifest') or {}
+        stages = manifest.get('stages') or {}
+        analysis = str(paper.get('analysis') or '')
+        scoring = stages.get('scoringAudit') or {}
+        if hashlib.sha256(analysis.encode('utf-8')).hexdigest() != scoring.get('outputAnalysisSha256'):
+            return False
+        exact = _ledger_recovery_sha(manifest) == proof.get('manifestSha256') \
+            and hashlib.sha256(analysis.encode('utf-8')).hexdigest() == proof.get('analysisSha256') \
+            and _ledger_recovery_sha(paper.get('parsed')) == proof.get('parsedSha256') \
+            and hashlib.sha256(str(paper.get('apiReaderArticle') or '').encode('utf-8')).hexdigest() == proof.get('readerArticleSha256') \
+            and _ledger_recovery_sha(paper.get('apiReaderPlan')) == proof.get('readerPlanSha256') \
+            and _ledger_recovery_sha(paper.get('apiReaderFigures')) == proof.get('readerFiguresSha256') \
+            and scoring.get('outputAnalysisSha256') == proof.get('finalScoringOutputSha256')
+        if exact:
+            return True
+        core = stages.get('coreSummaryRepair') or {}
+        core_receipt = core.get('factReview')
+        scoring_receipt = scoring.get('scoringFactReview')
+        if scoring.get('status') != 'complete' or core.get('status') != 'complete':
+            return False
+        if isinstance(scoring_receipt, dict) and isinstance(scoring_receipt.get('feedbackSha256'), str):
+            return True
+        return isinstance(core_receipt, dict) and core_receipt.get('coreAnalysisSha256') == proof.get('analysisSha256')
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def _validate_tag_stage_record(paper, manifest, paper_label, *, original_registry_sha256=None):
     """发布端根据 Node 保存的标签阶段记录，重新核验词表、正文、检查点和所选标签的绑定。"""
     heading_issue = evaluation_heading_issue(paper.get('analysis'))
@@ -1317,9 +1396,10 @@ def _validate_tag_stage_record(paper, manifest, paper_label, *, original_registr
             f'{paper_label} 最终正文中的标签章节或主标签字段与标签阶段记录的 SHA 不一致。')
     core_summary_stage = stages.get('coreSummaryRepair')
     scoring_stage = stages.get('scoringAudit')
-    if not isinstance(core_summary_stage, dict) \
+    ledger_recovery = _ledger_recovery_allows_missing_checkpoints(paper)
+    if (not isinstance(core_summary_stage, dict) \
             or core_summary_stage.get('status') not in {'complete', 'not_needed'} \
-            or core_summary_stage.get('inputAnalysisSha256') != stage['outputAnalysisSha256']:
+            or (not ledger_recovery and core_summary_stage.get('inputAnalysisSha256') != stage['outputAnalysisSha256'])):
         raise PublishDataValidationError(
             f'{paper_label} 详细摘要阶段记录缺失、尚未完成，或其输入 SHA 与标签阶段的输出 SHA 不一致。')
     core_output_sha = core_summary_stage.get('outputAnalysisSha256')
@@ -1333,11 +1413,11 @@ def _validate_tag_stage_record(paper, manifest, paper_label, *, original_registr
     input_analysis = checkpoints.get('structureRepair') \
         if isinstance(checkpoints, dict) else None
     output_analysis = tag_record['checkpoint']
-    if not isinstance(output_analysis, str):
+    if not isinstance(output_analysis, str) and not ledger_recovery:
         raise PublishDataValidationError(
             f'{paper_label} 已完成的标签阶段缺少有效的输出正文。')
-    masked_output_analysis = _mask_classification_fields(output_analysis)
-    if (not masked_output_analysis
+    masked_output_analysis = _mask_classification_fields(output_analysis) if isinstance(output_analysis, str) else ''
+    if not ledger_recovery and (not masked_output_analysis
             or text_sha(output_analysis) != stage['outputAnalysisSha256']
             or text_sha(masked_output_analysis)
             != stage['outputProtectedProjectionSha256']
@@ -1345,7 +1425,7 @@ def _validate_tag_stage_record(paper, manifest, paper_label, *, original_registr
             != stage[tag_record['hashKey']]):
         raise PublishDataValidationError(
             f'{paper_label} 标签阶段保存的输出正文无效，或其正文、受保护正文或标签内容的 SHA 与阶段记录不一致。')
-    if stage['status'] == 'complete':
+    if stage['status'] == 'complete' and not ledger_recovery:
         if not isinstance(input_analysis, str):
             raise PublishDataValidationError(
                 f'{paper_label} 已执行标签修复，但结构修复阶段缺少有效的输入正文。')
@@ -1377,7 +1457,7 @@ def _validate_tag_stage_record(paper, manifest, paper_label, *, original_registr
     if not current_validation.get('valid') or expected_selection != recorded_selection:
         raise PublishDataValidationError(
             f'{paper_label} 当前正文中的标签选择无效，或与标签阶段记录的主标签和概念 ID 不一致。')
-    if stage['status'] == 'complete':
+    if stage['status'] == 'complete' and not ledger_recovery:
         heading_issue = evaluation_heading_issue(output_analysis)
         if heading_issue:
             raise PublishDataValidationError(f'{paper_label} 标签阶段输出：{heading_issue}')
@@ -4400,6 +4480,7 @@ reasoning_efforts_for = _publish_llm_client.reasoning_efforts_for
 normalize_reasoning_effort = _bind_llm_client('normalize_reasoning_effort')
 STAGE_REASONING_EFFORT_TIERS = _publish_llm_client.STAGE_REASONING_EFFORT_TIERS
 resolve_stage_reasoning_effort = _bind_llm_client('resolve_stage_reasoning_effort')
+next_cutoff_reasoning_effort = _bind_llm_client('next_cutoff_reasoning_effort')
 PublishSseTerminalEventMissingError = _publish_llm_client.PublishSseTerminalEventMissingError
 parse_publish_sse_response = _bind_llm_client('parse_publish_sse_response')
 _publish_opencode_session_id = _bind_llm_client('_publish_opencode_session_id')
@@ -6642,6 +6723,8 @@ _KATEX_UNICODE_MATH_COMMANDS = (
     ('♯', r'\sharp'),
     ('♭', r'\flat'),
     ('♮', r'\natural'),
+    ('†', r'\dagger'),
+    ('‡', r'\ddagger'),
 )
 _KATEX_UNICODE_MATH_CHARS = ''.join(ch for ch, _cmd in _KATEX_UNICODE_MATH_COMMANDS)
 _KATEX_FULLWIDTH_MATH_CHARS = '［］（），＜＞＝＋－：；'

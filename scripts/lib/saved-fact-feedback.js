@@ -255,6 +255,63 @@ function readerOnlyFeedback(feedback) {
         && ['primaryFeedback', 'coreFeedback', 'tagFeedback', 'scoringFeedback'].every(key => !String(feedback[key] || '').trim())
         && ['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedTagClaims', 'rejectedScoringClaims'].every(key => !(feedback[key] || []).length);
 }
+// 一篇原稿先完成严格 core-only 与 scoring-only 后，Reader 自动重建可能失败，
+// 此时只保留 core/scoring 两阶段的新证明，没有 primary/Reader 的历史 Reader
+// 父包可读。新严格 reader-only 包绑定当前完整稿时允许只重做 Reader/plan；
+// 必须同时具备已完成且证明有效的 core+scoring、无 primary/Reader 旧证明、
+// 上游完整且新包已通过常规 validateFeedback。
+function postCoreScoringReaderParentAllowed(paper, plan, feedback) {
+    if (!readerOnlyFeedback(feedback)) return false;
+    const stages = paper?.analysisManifest?.stages || {};
+    const primary = stages.primaryAnalysis, reader = stages.apiReaderArticle;
+    const core = stages.coreSummaryRepair, scoring = stages.scoringAudit;
+    if (primary?.status !== 'complete' || reader?.status !== 'complete'
+        || primary?.factReview || reader?.factReview) return false;
+    if (core?.status !== 'complete' || !core.factReview
+        || scoring?.status !== 'complete' || !scoring.scoringFactReview) return false;
+    try {
+        facts.validateProof(core.factReview);
+        facts.validateProof(scoring.scoringFactReview);
+    } catch (_) { return false; }
+    for (const [name, stage] of Object.entries(stages)) {
+        if (name === 'coreSummaryRepair') continue;
+        if (stage?.factReview && daily.stableHash(stage.factReview) !== daily.stableHash(core.factReview)) return false;
+        if (stage?.scoringFactReview && daily.stableHash(stage.scoringFactReview) !== daily.stableHash(scoring.scoringFactReview)) return false;
+    }
+    if (!completedReaderUpstream(paper, plan)) return false;
+    facts.validateFeedback(feedback, plan, paper);
+    return true;
+}
+// 只读完成核验使用已盖新Reader证明的候选稿：此时 apiReaderArticle.factReview
+// 正是当前 readerBound.proof，不应被“Reader 旧证明”条件误挡。仍核 primary
+// 无旧反馈，core/scoring 证明有效且其余证明不冒充，并保持完整上游校验。
+function postCoreScoringReaderCompletionAllowed(paper, plan, readerBound) {
+    const feedback = readerBound?.feedback;
+    if (!readerOnlyFeedback(feedback)) return false;
+    const stages = paper?.analysisManifest?.stages || {};
+    const primary = stages.primaryAnalysis, reader = stages.apiReaderArticle;
+    const core = stages.coreSummaryRepair, scoring = stages.scoringAudit;
+    if (primary?.status !== 'complete' || reader?.status !== 'complete' || primary?.factReview) return false;
+    if (core?.status !== 'complete' || !core.factReview
+        || scoring?.status !== 'complete' || !scoring.scoringFactReview) return false;
+    try {
+        const readerProof = facts.validateProof(reader.factReview);
+        const coreProof = facts.validateProof(core.factReview);
+        const scoringProof = facts.validateProof(scoring.scoringFactReview);
+        if (daily.stableHash(readerProof) !== daily.stableHash(readerBound.proof)) return false;
+        for (const [name, stage] of Object.entries(stages)) {
+            if (name === 'coreSummaryRepair') continue;
+            if (stage?.factReview) {
+                const hash = daily.stableHash(facts.validateProof(stage.factReview));
+                if (hash !== daily.stableHash(coreProof) && hash !== daily.stableHash(readerProof)) return false;
+            }
+            if (stage?.scoringFactReview && daily.stableHash(stage.scoringFactReview) !== daily.stableHash(scoringProof)) return false;
+        }
+    } catch (_) { return false; }
+    if (!completedReaderUpstream(paper, plan)) return false;
+    facts.validateFeedback(feedback, plan, paper);
+    return true;
+}
 function completedReaderUpstream(paper, plan) {
     const engine = require('../analysis-engine'), contract = require('../analysis-contract');
     const stages = paper?.analysisManifest?.stages;
@@ -339,8 +396,62 @@ async function protectedReaderUpstreamFallback(paper, analyze, options) {
 function analyzeWithRecoveredFeedback(paper, plan, analyze, explicitFeedback = null, options = {}) {
     const pending = require('./pending-fact-feedback');
     if (!explicitFeedback && Object.hasOwn(paper, pending.FIELD)) explicitFeedback = pending.read(paper, plan).feedback;
-    return require('./fresh-analysis-context').withFreshPaperContext(paper, () =>
-        analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explicitFeedback, options));
+    return require('./fresh-analysis-context').withFreshPaperContext(paper, () => {
+        const recovered = explicitFeedback
+            && recoverVerifiedArchivedReaderRevision(paper, plan, explicitFeedback);
+        return recovered || analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explicitFeedback, options);
+    });
+}
+
+// r4 的真实中断形状：成功路径先写 verified 处置，随后旧冷核失败而未把同一
+// 合规候选写回正式稿。仅当处置头 verified 的反馈/正文/计划/分析 SHA 与
+// failedBundleHistory 中同一严格 Reader 证明的完整候选逐项相等，且该候选
+// 在真实锁内通过现有完成核验时，把这份已核候选幂等激活；不新增/删除处置。
+function recoverVerifiedArchivedReaderRevision(paper, plan, feedback) {
+    const pending = require('./pending-fact-feedback'), engine = require('../analysis-engine');
+    if (!engine.paperAnalysisLockHeld(paper) || !paper.analysisFactReviewObligation
+        || !readerOnlyFeedback(feedback)) return null;
+    try {
+        const proof = facts.proofFor(feedback), head = pending.dispositionHead(paper, plan);
+        if (head?.kind !== 'verified' || head.feedbackSha256 !== proof.feedbackSha256
+            || daily.stableHash(proof) !== daily.stableHash(paper.analysisFactReviewObligation)) return null;
+        const { isReaderContractKey } = require('./merge-failed-reader-bundle');
+        const required = ['apiReaderArticle', 'apiReaderArticleSha256', 'apiReaderPlan', 'apiReaderPlanSha256',
+            'apiReaderResources', 'apiReaderFigures', 'apiReaderAuthors'];
+        const packets = (paper.apiReaderFailedBundleHistory || []).filter(packet =>
+            packet.sourceSha256 === paper.sourceSha256
+            && Boolean(packet.stages?.apiReaderArticle?.factReview)
+            && daily.stableHash(packet.stages.apiReaderArticle.factReview) === daily.stableHash(proof)
+            && Object.keys(packet.stages || {}).length === 1
+            && required.every(key => Object.hasOwn(packet.fields || {}, key))
+            && Object.keys(packet.fields || {}).length === required.length
+            && Object.keys(packet.contracts || {}).every(isReaderContractKey));
+        for (const packet of packets) {
+            const candidate = structuredClone(paper);
+            Object.assign(candidate, structuredClone(packet.fields));
+            candidate.analysisManifest = structuredClone(paper.analysisManifest);
+            for (const key of Object.keys(candidate.analysisManifest.contracts || {}))
+                if (isReaderContractKey(key)) delete candidate.analysisManifest.contracts[key];
+            Object.assign(candidate.analysisManifest.contracts, structuredClone(packet.contracts || {}));
+            Object.assign(candidate.analysisManifest.stages, structuredClone(packet.stages));
+            if (packet.readerRevisionHistory)
+                candidate.readerRevisionHistory = structuredClone(packet.readerRevisionHistory);
+            const articleSha = candidate.apiReaderArticle ? facts.sha(candidate.apiReaderArticle.trim()) : null;
+            if (head.articleSha256 !== articleSha || head.planSha256 !== (candidate.apiReaderPlanSha256 || null)
+                || head.analysisSha256 !== facts.sha(candidate.analysis || '')) continue;
+            const completedCandidate = structuredClone(candidate);
+            delete completedCandidate.analysisFactReviewObligation;
+            facts.validateProof(completedCandidate.analysisManifest.stages.apiReaderArticle.factReview);
+            if (!pending.completed(completedCandidate, plan)
+                || !engine.hasValidIntegratedApiReaderRecords(completedCandidate)
+                || !require('./completed-bound-fact-feedback').hasCompletedBoundFactFeedbackStages(
+                    completedCandidate, feedback, plan)) continue;
+            Object.assign(paper, completedCandidate);
+            delete paper.analysisFactReviewObligation;
+            return paper;
+        }
+    } catch (_) { return null; }
+    return null;
 }
 
 function prepareNormalReaderOrdinalSupersession(paper) {
@@ -682,7 +793,9 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
         }
         sameProofParent = facts.validateHistoricalSavedParentFeedback(parentFeedback, plan, paper, primaryProof);
     }
-    if (!parent && !sameProofParent && hasSavedProof(paper)) {
+    const postCoreScoringParent = !parent && !sameProofParent && explicitFeedback
+        && postCoreScoringReaderParentAllowed(paper, plan, feedback);
+    if (!parent && !sameProofParent && !postCoreScoringParent && hasSavedProof(paper)) {
         const error = new Error('缺少之前的纠错说明，保留未完成记录');
         error.code = 'READER_PARENT_FEEDBACK_MISSING'; error.retryable = false; throw error;
     }
@@ -701,6 +814,6 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
     // 原摘要包已独立验证，本次只读取其已完成产物，不进入摘要修改作用域。
     return facts.withFactReview(parentBound, refresh);
 }
-module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
+module.exports = { recoverArchivedCompletedReader, recoverVerifiedArchivedReaderRevision, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, postCoreScoringReaderCompletionAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
     readerOnlyFeedback, completedReaderUpstream, analyzeWithRecoveredFeedback, protectedReaderUpstream,
     prepareNormalReaderOrdinalSupersession };

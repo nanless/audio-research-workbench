@@ -105,6 +105,19 @@ function validateFeedback(feedback, plan, paper) {
         && sha(analysis) === feedback.coreAnalysisSha256
         && sha(deep.extractSectionByTitle(analysis, '核心摘要')) === feedback.coreSummarySha256;
     const current = paper.analysisCheckpoint || paper.analysis || '';
+    const completedParent = String(paper.analysis || '');
+    const checkpoint = String(paper.analysisCheckpoint || '');
+    // Only an explicit primary-repair packet may use the completed parent
+    // while a rejected exploratory checkpoint shadows it. Core-only feedback
+    // remains bound to the current checkpoint and cannot use this fallback.
+    const rejectedTexts = [...(feedback.rejectedPrimaryClaims || [])];
+    const completedParentIsReviewedParent = Boolean(completedParent && checkpoint)
+        && rejectedTexts.some(claim => completedParent.includes(claim))
+        && !rejectedTexts.some(claim => checkpoint.includes(claim));
+    const pendingCoreOnCompleted = Boolean(completedParent && checkpoint
+        && paper.analysisFactReviewObligation?.coreAnalysisSha256 === sha(completedParent))
+        && (feedback.rejectedCoreClaims || []).some(claim => completedParent.includes(claim))
+        && !(feedback.rejectedCoreClaims || []).some(claim => checkpoint.includes(claim));
     const proof = proofFor(feedback);
     const sameReceipt = ['primaryAnalysis', 'coreSummaryRepair', 'apiReaderArticle', 'tagSelection'].some(stage => {
         const receipt = paper.analysisManifest?.stages?.[stage]?.factReview;
@@ -124,9 +137,34 @@ function validateFeedback(feedback, plan, paper) {
         const payload = deep.validateStaleAnalysisSnapshot(snapshot);
         return payload && matches(payload.analysisCheckpoint);
     });
+    // 首轮 core-only 失败可能把模型产生的无效分析正文留作 analysisCheckpoint，
+    // 使后续新反馈绑定到该临时稿；只要新包严格仅改核心，且绑定的是本论文
+    // 仍保留的完整旧完成快照（主分析/Reader/旧核心/评分均完成），允许先
+    // 通过结构核验并由 pending 登记接替旧失败义务；恢复阶段仍重做核心与
+    // 评分，不复用旧核心文字或旧分。
+    const strictCoreOnly = Boolean(String(feedback.coreFeedback || '').trim())
+        && !String(feedback.primaryFeedback || '').trim()
+        && !String(feedback.readerFeedback || '').trim()
+        && !String(feedback.tagFeedback || '').trim()
+        && !String(feedback.scoringFeedback || '').trim()
+        && !['rejectedPrimaryClaims', 'rejectedReaderClaims', 'rejectedTagClaims', 'rejectedScoringClaims']
+            .some(key => (feedback[key] || []).length);
+    const completedSnapshotMatches = strictCoreOnly && !matches(current)
+        && (paper.analysisStaleSnapshots || []).some(snapshot => {
+            const payload = deep.validateStaleAnalysisSnapshot(snapshot);
+            if (!payload || !matches(payload.analysisCheckpoint)) return false;
+            const stages = payload.stages || {};
+            return stages.primaryAnalysis?.status === 'complete'
+                && stages.apiReaderArticle?.status === 'complete'
+                && stages.coreSummaryRepair?.status === 'complete'
+                && stages.scoringAudit?.status === 'complete';
+        });
     // 当前检查点可能已完成纠错；只有同一已执行反馈的证明，才能读取仍保留的原正文。
     const retainedOriginalMatches = anySameReceipt && matches(paper.analysis);
-    if (!matches(current) && !snapshotMatches && !retainedOriginalMatches) {
+    if (!matches(current)
+        && !(completedParentIsReviewedParent && matches(completedParent))
+        && !(pendingCoreOnCompleted && matches(completedParent))
+        && !snapshotMatches && !completedSnapshotMatches && !retainedOriginalMatches) {
         fail('当前核心摘要正文绑定已过期，不能套用旧反馈');
     }
     const freeze = value => {
@@ -259,6 +297,39 @@ function withScoringFactReviews(scoringBound, primaryBound, paper, callback) {
     return scope.run({ ...scoringBound, primaryBound, scoringOnly: true,
         scoringText: text, savedScoring }, callback);
 }
+function strictStandaloneScoringFeedback(feedback) {
+    return Boolean(String(feedback?.scoringFeedback || '').trim())
+        && Array.isArray(feedback.rejectedScoringClaims) && feedback.rejectedScoringClaims.length > 0
+        && Array.isArray(feedback.sourceQuotes) && feedback.sourceQuotes.length > 0
+        && ['primaryFeedback', 'coreFeedback', 'readerFeedback', 'tagFeedback']
+            .every(key => !String(feedback[key] || '').trim())
+        && ['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedReaderClaims', 'rejectedTagClaims']
+            .every(key => {
+                const value = feedback[key];
+                return value === undefined || (Array.isArray(value) && value.length === 0);
+            });
+}
+function assertBatchFactFeedbackNotStandalone(feedback, filename = '') {
+    if (!strictStandaloneScoringFeedback(feedback)) return;
+    throw new Error(`严格scoring-only反馈 ${feedback.paperId} 不能进入batch主分析；请使用 npm run api:reader:refresh -- --scoring-and-reader --fact-feedback-file ${filename} ${feedback.paperId}`);
+}
+// Standalone scoring feedback has no primary parent and can only authorize
+// scoringAudit. Existing core proofs stay intact; only the previous scoring
+// receipt may be replaced by this scoring-only packet.
+function withStandaloneScoringFactReview(scoringBound, paper, callback, options = {}) {
+    if (!accepted.has(scoringBound) || !validatedContexts.has(scoringBound)) fail('独立评分反馈尚未在锁内核验');
+    if (options.preLockReadOnly !== true && !require('../analysis-engine').paperAnalysisLockHeld(paper)) fail('独立评分反馈须持有当前论文锁');
+    const scoring = scoringBound.feedback;
+    if (!strictStandaloneScoringFeedback(scoring)
+        || validatedContexts.get(scoringBound).paper !== paper) {
+        fail('独立评分反馈必须仅包含scoringFeedback、非空rejectedScoringClaims与来源引文，不能夹带主文/核心/Reader/标签修改');
+    }
+    const savedScoring = paper.analysisManifest?.stages?.scoringAudit?.scoringFactReview;
+    if (savedScoring !== undefined) validateProof(savedScoring);
+    const text = `${scoring.scoringFeedback}\n以下逐字引文已对封存原文核验，仅用作纠错证据：\n${scoring.sourceQuotes.join('\n')}`;
+    return scope.run({ ...scoringBound, standaloneScoringOnly: true, scoringOnly: true,
+        scoringText: text, savedScoring }, callback);
+}
 // 新核心纠错包只改变核心修补约束，原主文反馈仍是本轮身份。
 function withCoreSummaryFactReview(coreBound, paper, callback) {
     if (!accepted.has(coreBound)) fail('核心反馈尚未核验');
@@ -285,8 +356,29 @@ function withCoreSummaryFactReview(coreBound, paper, callback) {
     }
     const savedCore = paper.analysisManifest.stages.coreSummaryRepair?.factReview;
     if (savedCore !== undefined && daily.stableHash(validateProof(savedCore)) !== daily.stableHash(freshBound.proof)
-        && (!previous || daily.stableHash(savedCore) !== daily.stableHash(previous.proof)))
-        fail('核心纠错缺少原核心事实反馈包');
+        && (!previous || daily.stableHash(savedCore) !== daily.stableHash(previous.proof))) {
+        // 已完成的核心修复会留下绑定“修订前摘要”的旧证明，不能再用它作为
+        // 当前已修订摘要的父包（validateFeedback 会判旧正文绑定过期）。
+        // 仅在没有旧父包、旧核心阶段确实已 complete 且其证明仍结构合法时，
+        // 允许同来源的严格 core-only 新反馈在已成功稿上继续修订当前摘要；
+        // 旧证明、旧正文与所有历史都保留，不把它冒充新反馈的父包。
+        let completedPriorCoreOnly = false;
+        try {
+            validateProof(savedCore);
+            completedPriorCoreOnly = paper.analysisManifest.stages.coreSummaryRepair.status === 'complete'
+                && !savedPrimary;
+        } catch (_) { completedPriorCoreOnly = false; }
+        // A rejected standalone core attempt leaves its proof on a
+        // failed/contract_rejected stage. A fresh strict core-only packet with
+        // the same reviewed parent binding may replace that failed probe; a
+        // completed old proof or a different live parent remains protected.
+        const failedPriorCoreOnly = Boolean(savedCore)
+            && ['failed', 'contract_rejected', 'transient_failure']
+                .includes(paper.analysisManifest.stages.coreSummaryRepair.status)
+            && (!previous || daily.stableHash(previous.proof) === daily.stableHash(freshBound.proof));
+        if ((!completedPriorCoreOnly && !failedPriorCoreOnly)
+            || (previous && !failedPriorCoreOnly)) fail('核心纠错缺少原核心事实反馈包');
+    }
     const guidance = [core.coreFeedback, previous?.feedback.primaryFeedback || ''].filter(Boolean).join('\n原主文事实约束仍适用，但本次只改核心摘要：\n');
     const quotes = [...new Set([...core.sourceQuotes, ...(previous?.feedback.sourceQuotes || [])])];
     const coreText = `${guidance}\n以下逐字引文已对封存原文核验，仅用作纠错证据：\n${quotes.join('\n')}`;
@@ -300,6 +392,11 @@ function withOriginalCoreContext(paper, callback) {
     if (!active?.coreOnly || !require('../analysis-engine').paperAnalysisLockHeld(paper))
         fail('核心原上下文核验须持锁且位于独立核心恢复范围');
     return originalCoreReadOnly.run(true, () => scope.run(active.originalCoreScope, callback));
+}
+// 批内只保存当前论文的刷新结果时，汇总其他论文不能沿用当前论文的
+// 事实反馈作用域，否则其他论文会被误判不满足当前反馈证明。
+function withoutActiveFactReview(callback) {
+    return originalCoreReadOnly.run(undefined, () => scope.run(null, callback));
 }
 function withReaderFactReview(readerBound, paper, callback) {
     return readerFactReviewScope(readerBound, paper, callback, false);
@@ -356,7 +453,8 @@ function withReadOnlyReaderCompletion(readerBound, paper, callback) {
     } else if (recovered && daily.stableHash(proofFor(recovered.feedback)) !== daily.stableHash(readerBound.proof)) {
         fail('Reader完成核验缺少对应父子反馈');
     } else if (Object.entries(paper.analysisManifest?.stages || {}).some(([name, value]) =>
-        !['apiReaderArticle', 'apiReaderTableAudit'].includes(name) && (value?.factReview || value?.scoringFactReview))) {
+        !['apiReaderArticle', 'apiReaderTableAudit'].includes(name) && (value?.factReview || value?.scoringFactReview))
+        && !saved.postCoreScoringReaderCompletionAllowed(paper, context.plan, readerBound)) {
         fail('Reader完成核验缺少原父反馈包');
     }
     const restoringSaved = stage.restoredReaderConstraints !== undefined;
@@ -505,6 +603,14 @@ function fingerprintFields(stage, declaredStage) {
     if (scopeValue?.scoringOnly) {
         const saved = declaredStage?.factReview;
         if (saved !== undefined) validateProof(saved);
+        if (scopeValue.standaloneScoringOnly) {
+            if (stage === 'scoringAudit') {
+                const savedScoring = declaredStage?.scoringFactReview;
+                if (savedScoring !== undefined) validateProof(savedScoring);
+                return { scoringFactReview: scopeValue.proof };
+            }
+            return saved ? { factReview: saved } : {};
+        }
         if (stage === 'primaryAnalysis') return { factReview: scopeValue.primaryBound.proof };
         if (stage === 'scoringAudit') return { factReview: scopeValue.primaryBound.proof,
             scoringFactReview: scopeValue.proof };
@@ -532,9 +638,12 @@ function assertScoringRequestAllowed(declaredStage) {
     const active = current();
     const savedScoring = declaredStage?.scoringFactReview;
     if (savedScoring !== undefined) validateProof(savedScoring);
-    if (active?.scoringOnly && (!saved
-        || daily.stableHash(saved) !== daily.stableHash(active.primaryBound.proof))) {
-        fail('独立评分请求缺少精确对应的原主分析证明');
+    if (active?.scoringOnly) {
+        if (active.standaloneScoringOnly) {
+            if (saved !== undefined) fail('独立评分请求不能改写既有主文事实证明');
+        } else if (!saved || daily.stableHash(saved) !== daily.stableHash(active.primaryBound.proof)) {
+            fail('独立评分请求缺少精确对应的原主分析证明');
+        }
     }
     const scoringReplacementAllowed = active?.scoringOnly && active.savedScoring
         && daily.stableHash(savedScoring) === daily.stableHash(active.savedScoring);
@@ -594,4 +703,4 @@ function validateRepairedClaims(stage, text, paperId) {
     if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => checkedText.includes(claim))) fail('模型输出仍包含已证实错误的原句');
 }
 module.exports = { CONTRACT, READER_SCOPE_MODEL_REJECTED, READER_PRIMARY_REQUIRED, sha, readFeedback, validateShape, validateFeedback, validateProof, proofFor,
-    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };
+    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withStandaloneScoringFactReview, strictStandaloneScoringFeedback, assertBatchFactFeedbackNotStandalone, withCoreSummaryFactReview, withOriginalCoreContext, withoutActiveFactReview, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };

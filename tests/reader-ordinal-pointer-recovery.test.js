@@ -71,3 +71,96 @@ test('指针恢复拒绝历史指针摘要不符或最新完成文件归属/来�
     const badLatest = fixture(t, (value, seq) => { if (seq === 3) value.paperId = '2612.00000'; });
     assert.throws(() => ordinal.supersedeOrdinalCompletionBeforeReset(badLatest.paper), /orphaned ordinal completion differs/);
 });
+
+test('确定性表面修复改稿后按密封文件归档旧完成证明并清除失效标记', t => {
+    const { paper, files } = fixture(t);
+    const proof = { path: files[2], sha256: sha(fs.readFileSync(files[2])) };
+    const stage = {
+        status: 'complete', articleSha256: 'e'.repeat(64), planSha256: 'f'.repeat(64),
+        ordinalPatchContract: ordinal.CONTRACT,
+        ordinalPatchSchemaFingerprint: format.wireHeader().schemaFingerprint,
+        ordinalPatchCompilations: [], ordinalCompletionProof: proof
+    };
+    paper.analysisManifest.stages.apiReaderArticle = stage;
+    paper.analysisManifest.contracts = { readerTargetOrdinalPatch: ordinal.CONTRACT };
+    assert.equal(ordinal.retireSurfaceRepairOrdinalCompletion(paper, paper.analysisManifest, {
+        articleSha256: 'e'.repeat(64), planSha256: 'f'.repeat(64)
+    }), true);
+    assert.equal(paper.readerRevisionHistory.completionProof.path, files[2]);
+    assert.equal(paper.readerRevisionHistory.completionProof.sha256, proof.sha256);
+    assert.equal(paper.readerRevisionHistory.previousArticleSha256, 'a'.repeat(64));
+    assert.equal(paper.readerRevisionHistory.previousPlanSha256, 'b'.repeat(64));
+    assert.equal(stage.ordinalCompletionProof, undefined);
+    assert.equal(stage.ordinalPatchContract, undefined);
+    assert.equal(stage.ordinalPatchCompilations, undefined);
+    assert.equal(paper.analysisManifest.contracts.readerTargetOrdinalPatch, undefined);
+    // 再次调用时已无指针可归档，不改动已写入的历史。
+    assert.equal(ordinal.retireSurfaceRepairOrdinalCompletion(paper, paper.analysisManifest, {
+        articleSha256: 'e'.repeat(64), planSha256: 'f'.repeat(64)
+    }), false);
+});
+
+test('完成证明仍与当前稿一致或密封文件不可信时不归档', t => {
+    const stable = fixture(t);
+    const stableProof = { path: stable.files[2], sha256: sha(fs.readFileSync(stable.files[2])) };
+    const stableStage = { status: 'complete', articleSha256: 'a'.repeat(64), planSha256: 'b'.repeat(64),
+        ordinalPatchContract: ordinal.CONTRACT, ordinalCompletionProof: stableProof };
+    stable.paper.analysisManifest.stages.apiReaderArticle = stableStage;
+    stable.paper.analysisManifest.contracts = { readerTargetOrdinalPatch: ordinal.CONTRACT };
+    assert.equal(ordinal.retireSurfaceRepairOrdinalCompletion(stable.paper, stable.paper.analysisManifest, {
+        articleSha256: 'a'.repeat(64), planSha256: 'b'.repeat(64)
+    }), false);
+    assert.deepEqual(stableStage.ordinalCompletionProof, stableProof);
+    assert.equal(stable.paper.readerRevisionHistory.completionProof.path, stable.files[1]);
+
+    for (const mutate of [
+        ({ proof }) => { proof.sha256 = '0'.repeat(64); },
+        ({ paper }) => { paper.analysisManifest.stages.apiReaderArticle.ordinalCompletionProof.path = '/tmp/not-this-run.json'; }
+    ]) {
+        const bad = fixture(t);
+        const proof = { path: bad.files[2], sha256: sha(fs.readFileSync(bad.files[2])) };
+        const stage = { status: 'complete', articleSha256: 'e'.repeat(64), planSha256: 'f'.repeat(64),
+            ordinalPatchContract: ordinal.CONTRACT, ordinalCompletionProof: proof };
+        bad.paper.analysisManifest.stages.apiReaderArticle = stage;
+        bad.paper.analysisManifest.contracts = { readerTargetOrdinalPatch: ordinal.CONTRACT };
+        mutate({ paper: bad.paper, proof });
+        assert.equal(ordinal.retireSurfaceRepairOrdinalCompletion(bad.paper, bad.paper.analysisManifest, {
+            articleSha256: 'e'.repeat(64), planSha256: 'f'.repeat(64)
+        }), false);
+        assert.ok(stage.ordinalCompletionProof, '不可信证明不得被清理或放行');
+    }
+});
+
+test('进程在封签后保存前中断：未完成阶段且无正文时把孤儿完成文件登记为被接替历史', t => {
+    const { paper, files } = fixture(t);
+    delete paper.readerRevisionHistory;
+    paper.apiReaderArticle = undefined;
+    delete paper.apiReaderArticle;
+    paper.analysisManifest.stages.apiReaderArticle = { status: 'invalid_output', error: 'interrupted' };
+    // 尚未登记被接替历史前，planning 校验仍会拒绝孤儿完成文件。
+    assert.throws(() => ordinal.hasActiveCompletion(paper), /completion index\/marker removed/);
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(paper), true);
+    assert.equal(paper.readerRevisionHistory.reason, 'stage-invalidated');
+    assert.equal(paper.readerRevisionHistory.completionProof.path, files[2]);
+    assert.equal(paper.readerRevisionHistory.completionProof.sha256,
+        sha(fs.readFileSync(files[2])));
+    // 登记为历史后可继续作为普通全文基线，不再被 planning 校验拒绝。
+    assert.equal(ordinal.hasActiveCompletion(paper), false);
+});
+
+test('阶段记录整体缺失（仅完成文件在盘上）时也可核验收养为被接替历史', t => {
+    const { paper, files } = fixture(t);
+    delete paper.readerRevisionHistory;
+    delete paper.apiReaderArticle;
+    delete paper.analysisManifest.stages.apiReaderArticle;
+    assert.throws(() => ordinal.hasActiveCompletion(paper), /completion index\/marker removed/);
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(paper), true);
+    assert.equal(paper.readerRevisionHistory.completionProof.path, files[2]);
+    assert.equal(paper.readerRevisionHistory.previousArticleSha256, 'a'.repeat(64));
+    assert.equal(ordinal.hasActiveCompletion(paper), false);
+    const withArticle = fixture(t);
+    delete withArticle.paper.readerRevisionHistory;
+    delete withArticle.paper.analysisManifest.stages.apiReaderArticle;
+    withArticle.paper.apiReaderArticle = 'existing';
+    assert.equal(ordinal.adoptOrphanedOrdinalCompletion(withArticle.paper), false);
+});

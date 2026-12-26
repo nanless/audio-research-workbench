@@ -1280,3 +1280,177 @@ test('历史父反馈仅在精确已保存证明且快照绑定过期时放行�
     const illegalPrimary = { ...structuredClone(core), primaryFeedback: '夹带主文改动', rejectedPrimaryClaims: ['旧主文句'] };
     assert.throws(() => operatorFacts.validateOperatorParentCoreFeedback(paper, f.plan, parent, illegalPrimary), /严格核心专用/);
 });
+
+test('旧快照恢复接受无主文父证明的 core-only 完成快照，仍核对证明血缘', async t => {
+    const f = await fixture(t);
+    const saved = require('../scripts/lib/stale-analysis-snapshot-restore');
+    const core = {
+        ...structuredClone(f.feedback),
+        coreFeedback: '只修正核心摘要中的错误断言。',
+        rejectedCoreClaims: ['旧核心摘要断言'],
+        readerFeedback: '', rejectedReaderClaims: [], rejectedPrimaryClaims: [],
+        primaryFeedback: '', tagFeedback: '', scoringFeedback: '',
+        rejectedTagClaims: [], rejectedScoringClaims: [],
+        sourceQuotes: [quote],
+    };
+    const coreProof = review.proofFor(core);
+    const feedbackDir = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true });
+    fs.writeFileSync(path.join(feedbackDir, coreProof.feedbackSha256 + '.json'), JSON.stringify(core), { mode: 0o600 });
+    const stages = {
+        primaryAnalysis: { status: 'complete' },
+        openSourceScan: { status: 'complete' },
+        revision: { status: 'complete' },
+        tableRepair: { status: 'not_needed' },
+        methodRepair: { status: 'not_needed' },
+        structureRepair: { status: 'not_needed' },
+        tagSelection: { status: 'not_needed' },
+        coreSummaryRepair: { status: 'complete', factReview: coreProof },
+        scoringAudit: { status: 'complete' },
+        apiReaderArticle: { status: 'complete' },
+    };
+    const payload = {
+        analysisCheckpoint: original,
+        analysisStageCheckpoints: { primaryAnalysis: original, coreSummaryRepair: original, scoringAudit: original },
+        stages, contracts: {},
+    };
+    const snapshot = {
+        contract: 'stale-analysis-snapshot-v1',
+        invalidatedStage: 'coreSummaryRepair',
+        // 后续新核心反馈使旧成功阶段失效时，替代指纹可以不是旧快照的核心证明。
+        replacementFingerprint: 'f'.repeat(64),
+        payloadSha256: daily.stableHash(payload),
+        payload,
+        capturedAt: '2026-12-21T20:58:03.466+08:00',
+    };
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages = structuredClone(stages);
+    paper.analysisManifest.stages.coreSummaryRepair.status = 'contract_rejected';
+    paper.analysisStaleSnapshots = [structuredClone(snapshot)];
+    paper.analysisCheckpoint = original; paper.analysis = original;
+    paper.analysisFactReviewObligation = coreProof;
+    const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-21T21:40:00.000+08:00' });
+    assert.deepEqual(restored.analysisManifest.stages, stages);
+    assert.equal(restored.analysis, original);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, coreProof.feedbackSha256);
+    const forged = structuredClone(paper);
+    const forgedPayload = structuredClone(payload);
+    forgedPayload.stages.scoringAudit.factReview = coreProof;
+    const forgedSnapshot = { ...snapshot, payload: forgedPayload, payloadSha256: daily.stableHash(forgedPayload) };
+    forged.analysisStaleSnapshots = [forgedSnapshot];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(forged, f.plan, forgedSnapshot.payloadSha256), /血缘不一致/);
+});
+
+test('旧快照恢复接受尚无任何事实证明的原始完成稿并保留当前严格core-only pending', async t => {
+    const f = await fixture(t);
+    const saved = require('../scripts/lib/stale-analysis-snapshot-restore');
+    const core = {
+        ...structuredClone(f.feedback), coreFeedback: '修正原始核心摘要中尚未反馈的断言。',
+        rejectedCoreClaims: [wrong], readerFeedback: '', rejectedReaderClaims: [], rejectedPrimaryClaims: [],
+        primaryFeedback: '', tagFeedback: '', scoringFeedback: '', rejectedTagClaims: [], rejectedScoringClaims: [],
+        sourceQuotes: [quote],
+    };
+    const pending = review.proofFor(core);
+    const feedbackDir = daily.factFeedbackDirectory(f.plan);
+    fs.mkdirSync(feedbackDir, { recursive: true });
+    fs.writeFileSync(path.join(feedbackDir, pending.feedbackSha256 + '.json'), JSON.stringify(core), { mode: 0o600 });
+    const stages = {
+        primaryAnalysis: { status: 'complete' }, openSourceScan: { status: 'complete' }, revision: { status: 'complete' },
+        coreSummaryRepair: { status: 'complete' }, tableRepair: { status: 'not_needed' }, methodRepair: { status: 'not_needed' },
+        structureRepair: { status: 'not_needed' }, tagSelection: { status: 'not_needed' },
+        scoringAudit: { status: 'complete', outputAnalysisSha256: review.sha(original) }, apiReaderArticle: { status: 'complete' },
+    };
+    const payload = { analysisCheckpoint: original, analysisStageCheckpoints: { primaryAnalysis: original },
+        stages, contracts: {} };
+    const snapshot = { contract: 'stale-analysis-snapshot-v1', invalidatedStage: 'coreSummaryRepair',
+        replacementFingerprint: 'f'.repeat(64), payloadSha256: daily.stableHash(payload), payload,
+        capturedAt: '2026-12-23T17:00:00.000+08:00' };
+    const paper = { ...structuredClone(f.paper), analysis: original, analysisCheckpoint: baseline,
+        analysisStaleSnapshots: [structuredClone(snapshot)] };
+    paper.analysisFactReviewObligation = structuredClone(pending);
+    paper.latestAnalysisAttemptError = '上次失败尝试的错误标记';
+    paper.latestAnalysisAttemptErrorCode = 'DAILY_FACT_REVIEW_INTEGRITY';
+    paper.analysisManifest = { ...paper.analysisManifest, stages: { primaryAnalysis: { status: 'complete' },
+        scoringAudit: { status: 'complete' }, coreSummaryRepair: { status: 'contract_rejected' } } };
+    const restored = saved.restorePaperFromStaleSnapshot(paper, f.plan, snapshot.payloadSha256, { now: '2026-12-23T18:20:00.000+08:00' });
+    assert.deepEqual(restored.analysisManifest.stages, stages);
+    assert.equal(restored.analysis, original);
+    assert.equal(restored.analysisCheckpoint, original);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, pending.feedbackSha256);
+    assert.equal(restored.staleSnapshotRecoveryHistory.length, 1);
+    assert.equal(saved.reconcileRestoredDisposition(restored, f.plan), null);
+    assert.equal(restored.latestAnalysisAttemptError, undefined);
+    assert.equal(restored.latestAnalysisAttemptErrorCode, undefined);
+    assert.equal(restored.analysisFactReviewObligation.feedbackSha256, pending.feedbackSha256);
+
+    const noPending = structuredClone(paper); delete noPending.analysisFactReviewObligation;
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(noPending, f.plan, snapshot.payloadSha256), /待执行核心反馈/);
+    const badSha = structuredClone(paper); badSha.analysisFactReviewObligation = { ...pending, coreAnalysisSha256: '0'.repeat(64) };
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(badSha, f.plan, snapshot.payloadSha256), /绑定该原始完成快照|待执行核心反馈/);
+    const badScore = structuredClone(snapshot); badScore.payload = structuredClone(payload);
+    delete badScore.payload.stages.scoringAudit.outputAnalysisSha256; badScore.payloadSha256 = daily.stableHash(badScore.payload);
+    const badScorePaper = structuredClone(paper); badScorePaper.analysisStaleSnapshots = [badScore];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(badScorePaper, f.plan, badScore.payloadSha256), /评分输出 SHA/);
+    const withProof = structuredClone(snapshot); withProof.payload = structuredClone(payload);
+    withProof.payload.stages.coreSummaryRepair.factReview = { invalid: true }; withProof.payloadSha256 = daily.stableHash(withProof.payload);
+    const withProofPaper = structuredClone(paper); withProofPaper.analysisStaleSnapshots = [withProof];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(withProofPaper, f.plan, withProof.payloadSha256), /证明|事实反馈/);
+    const tampered = structuredClone(paper); tampered.analysisStaleSnapshots = [structuredClone(snapshot)];
+    tampered.analysis = tampered.analysis + '篡改'; tampered.analysisCheckpoint = tampered.analysis;
+    const badPayload = structuredClone(snapshot); badPayload.payload = structuredClone(payload); badPayload.payload.analysisCheckpoint = tampered.analysis;
+    tampered.analysisStaleSnapshots = [badPayload];
+    assert.throws(() => saved.restorePaperFromStaleSnapshot(tampered, f.plan, snapshot.payloadSha256), /唯一|指纹|SHA|结构校验/);
+});
+
+test('standalone scoring-only作用域：无primary绑定、只授评分、保留旧核心证明并可受控替换旧评分', async t => {
+    const f = await fixture(t);
+    const scoring = {
+        ...structuredClone(f.feedback), primaryFeedback: '', coreFeedback: '', readerFeedback: '', tagFeedback: '',
+        scoringFeedback: '仅修正评分明细中的错误断言。', rejectedScoringClaims: ['旧评分断言'],
+        rejectedPrimaryClaims: [], rejectedCoreClaims: [], rejectedReaderClaims: [], rejectedTagClaims: [],
+        sourceQuotes: [quote],
+    };
+    assert.equal(review.strictStandaloneScoringFeedback(scoring), true);
+    for (const key of ['readerFeedback', 'coreFeedback', 'primaryFeedback', 'tagFeedback']) {
+        assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, [key]: '夹带修改' }), false);
+    }
+    assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedCoreClaims: ['夹带'] }), false);
+    assert.equal(review.strictStandaloneScoringFeedback({ ...scoring, rejectedScoringClaims: [] }), false);
+    const compact = structuredClone(scoring); for (const key of ['primaryFeedback','tagFeedback','rejectedPrimaryClaims','rejectedTagClaims']) delete compact[key];
+    assert.equal(review.strictStandaloneScoringFeedback(compact), true, 'official fact-feedback:new omits empty optional fields');
+    assert.throws(() => review.assertBatchFactFeedbackNotStandalone(scoring, 'score.json'), /scoring-only.*不能进入batch/);
+    assert.doesNotThrow(() => review.assertBatchFactFeedbackNotStandalone({ ...scoring, primaryFeedback: '主文修正' }, 'primary.json'));
+    const oldScoring = review.proofFor({ ...scoring, scoringFeedback: '旧评分反馈' });
+    const paper = structuredClone(f.paper);
+    paper.analysisManifest.stages.scoringAudit = { status: 'complete', scoringFactReview: oldScoring };
+    const coreProof = review.proofFor({ ...scoring, scoringFeedback: '', coreFeedback: '旧核心修正', rejectedScoringClaims: [] });
+    paper.analysisManifest.stages.coreSummaryRepair = { status: 'complete', factReview: coreProof };
+    const bound = review.validateFeedback(scoring, f.plan, paper);
+    review.withStandaloneScoringFactReview(bound, paper, () => {
+        assert.equal(review.current(ID).standaloneScoringOnly, true);
+        assert.equal(review.current(ID).primaryBound, undefined);
+        assert.deepEqual(review.fingerprintFields('scoringAudit', { status: 'complete', scoringFactReview: oldScoring }),
+            { scoringFactReview: bound.proof });
+        assert.deepEqual(paper.analysisManifest.stages.coreSummaryRepair.factReview, coreProof);
+        assert.doesNotThrow(() => review.assertScoringRequestAllowed({ scoringFactReview: oldScoring }));
+        assert.throws(() => review.assertScoringOnlyModelStageAllowed('primaryAnalysis'), /独立评分范围不允许/);
+        assert.throws(() => review.assertScoringOnlyModelStageAllowed('apiReaderArticle'), /独立评分范围不允许/);
+        assert.doesNotThrow(() => review.assertScoringOnlyModelStageAllowed('scoringAudit'));
+        const refresh = require('../scripts/refresh-api-reader');
+        const ordinalPaper = structuredClone(paper);
+        ordinalPaper.analysisManifest.stages.apiReaderArticle = {
+            status: 'complete', ordinalCompletionProof: { path: 'ordinal-completions', sha256: 'a'.repeat(64) },
+        };
+        delete ordinalPaper.analysisFactReviewObligation;
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { scoringAndReader: true, preLockReadOnly: true }), true,
+        '严格scoring-only新包首次预检允许尚无obligation；锁内登记后仍核对proof');
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { scoringAndReader: true }), false, '非预锁阶段不得跳过已登记proof核对');
+        assert.equal(refresh.hasValidActiveReaderFactScope({
+            ...ordinalPaper, analysisFactReviewObligation: { ...bound.proof, feedbackSha256: 'f'.repeat(64) },
+        }, f.plan, { scoringAndReader: true, preLockReadOnly: true }), false, '已有不同obligation仍须拒绝');
+        assert.equal(refresh.hasValidActiveReaderFactScope(ordinalPaper, f.plan,
+            { preLockReadOnly: true }), false, '非scoring-and-reader模式不获例外');
+    }, { preLockReadOnly: true });
+});

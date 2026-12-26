@@ -600,6 +600,54 @@ function readerAdjacentMetricUnitEvidence(quote, metric, value, unit) {
         });
 }
 
+// PDF 表格被逐格抽成“一行一个单元格”后，列名行与数据行之间没有同一句的
+// 指标-单位-数值邻接，但完整逐字 quote 仍逐格覆盖整表。仅当 quote 中连续出现
+// 全部 rendered 表头标签，且随后每个渲染数据行都按同一顺序逐格出现时才认可列头
+// 单位证据；少一格、错序、额外改写值均不通过，不跨表/跨行借用。
+function readerQuotedColumnSequenceCoversTable(table, quote) {
+    const norm = value => String(value || '').normalize('NFKC')
+        .replace(/[`*_↑↓]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const header = (table?.header || []).map(norm);
+    const rows = (table?.rows || []).map(row => (row || []).map(norm));
+    if (header.length < 2 || header.some(value => !value)
+        || !rows.length || rows.some(cells => cells.length !== header.length || cells.some(value => !value))) return false;
+    const lines = String(quote || '').normalize('NFKC').split(/\r?\n/).map(norm).filter(Boolean);
+    const methodIndex = header.indexOf('method');
+    const firstRowLabel = rows[0][0];
+    const methodAt = lines.indexOf('method', Math.max(0, lines.indexOf(firstRowLabel) - header.length - 4));
+    if (methodAt < 0) return false;
+    // 数据首行是明确的边界：Method 之后、首数据行之前的逐行内容就是原表
+    // 的列名(指标)行；无分组时为 AUC/EER…，有分组时同样只取指标行。
+    const firstRowAt = lines.indexOf(firstRowLabel, methodAt + 1);
+    if (firstRowAt < 0) return false;
+    const metricLines = lines.slice(methodAt + 1, firstRowAt);
+    if (metricLines.length !== header.length - 1) return false;
+    const groups = lines.slice(Math.max(0, methodAt - metricLines.length), methodAt);
+    // rendered 表头可能是 "AUC (%)" 或压平后的 "ASV19 AUC (%)"；逐列必须
+    // 对应当前 Method 块的原指标行，分组前缀须在 Method 前的连续分组行中真实出现。
+    for (let column = 0; column < header.length; column += 1) {
+        if (column === methodIndex) {
+            if (header[column] !== 'method') return false;
+            continue;
+        }
+        const metricIndex = column < methodIndex ? column : column - 1;
+        const metric = metricLines[metricIndex];
+        if (!metric) return false;
+        const label = header[column];
+        if (label === metric) continue;
+        if (!label.endsWith(' ' + metric)) return false;
+        const prefix = label.slice(0, -(metric.length + 1));
+        if (!prefix || !lines.slice(0, methodAt).includes(prefix)) return false;
+        if (groups.length && !groups.includes(prefix)) return false;
+    }
+    let cursor = firstRowAt;
+    for (const cells of rows) {
+        if (!cells.every((value, index) => lines[cursor + index] === value)) return false;
+        cursor += cells.length;
+    }
+    return true;
+}
+
 function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}) {
     const pdfColumns = [
         ...require('./reader-sealed-pdf-column-units').coverage(table, sourceQuotes),
@@ -661,6 +709,7 @@ function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}
             || /(?:^|\s)[-+−－]\d+(?:\.\d+)?\s*$/u.test(match[1]))) continue;
         const unit = (mappedZhUnit || match[2] || match[3] || match[4]).toLowerCase();
         const metric = compact(match[1]);
+        const quotedColumnSequence = quotes.some(quote => readerQuotedColumnSequenceCoversTable(table, quote));
         const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const declaration = header.replace(/\s*([([])/g, ' $1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*');
         const declaredUnit = new RegExp(`(?<![a-z0-9_])${declaration}(?![a-z0-9_])`, 'g');
@@ -703,7 +752,7 @@ function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}
                         });
                     })
                 ))));
-                if (!covered && !pdfColumns.some(item => item.row === row + 1 && item.column === column
+                if (!covered && !quotedColumnSequence && !pdfColumns.some(item => item.row === row + 1 && item.column === column
                     && item.unit === unit && readerNumericTokens(item.value).includes(token)))
                     failures.push({ row: row + 1, column, token, unit });
             }

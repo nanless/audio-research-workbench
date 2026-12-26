@@ -6234,6 +6234,24 @@
       "scopeNote": "纳入：不经独立ASR-LLM-TTS级联管线、由统一语音语言模型直接生成回复语音词元或音频流（含双工或半双工）的模型族。排除：传统ASR+文本LLM+TTS松耦合级联系统；仅接收语音输入但只输出文本的音频理解大模型。",
       "status": "active",
       "replacedBy": null
+    },
+    {
+      "id": "task.health-timeseries-representation",
+      "facet": "task",
+      "preferredLabel": {
+        "zh": "健康时序表示学习",
+        "en": "Health time-series representation learning"
+      },
+      "aliases": [
+        "可穿戴健康时序表示学习",
+        "多模态健康时序表征学习",
+        "Wearable health time-series representation learning"
+      ],
+      "broaderId": null,
+      "definition": "以多模态生理、行为或可穿戴传感器同步时间序列为输入，学习可供下游线性探针或检测头使用的窗口表示，捕捉跨模态随时间共同演化的健康动力学，而非从音频或语音中抽取声学特征。",
+      "scopeNote": "纳入：同步多模态健康时序的自监督或通用表示学习、跨视角预测与生理/行为潜状态建模，以及冻结表示上的线性探针或事件检测评测。排除：仅以音频或语音为输入、或输出声学特征的任务；纯临床诊断、疾病风险评估或治疗决策系统本身；不以健康时序表示学习为目标的通用工业时间序列监测。",
+      "status": "active",
+      "replacedBy": null
     }
   ]
 }

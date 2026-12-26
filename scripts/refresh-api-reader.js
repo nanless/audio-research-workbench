@@ -44,6 +44,7 @@ const {
     inferAnalysisBatchDate,
     normalizeCompatibleBatchDate
 } = require('./digest-status.js');
+const dailyFactReview = require('./lib/daily-fact-review.js');
 const { normalizedId, getBeijingISOString } = require('./utils.js');
 const { runFailureRounds } = require('./lib/analysis-failure-rounds.js');
 const { writeAnalysisBatchReport } = require('./lib/analysis-batch-report.js');
@@ -108,8 +109,9 @@ function parseAndValidateFactFeedbackFiles(factFeedbackFiles, targetIds = null, 
         throw new Error('factFeedbackFiles 必须为非空文件路径数组。');
     }
     if (factFeedbackFiles.length === 0) return new Map();
-    if (options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly || options.scoringAndReader) {
-        throw new Error('--fact-feedback-file 只能用于刷新完整读者文章，不能与 --authors-only、--figures-only、--surface-bindings-only 或 --scoring-and-reader 同时使用。');
+    if (options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly
+        || (options.scoringAndReader && (options.reviewFeedback || options.reviewFeedbackFile))) {
+        throw new Error('--fact-feedback-file 只能用于完整Reader刷新或严格standalone评分刷新，不能与 --authors-only、--figures-only、--surface-bindings-only 或额外Reader反馈同时使用。');
     }
     const factReview = require('./lib/daily-fact-review');
     const targetSet = Array.isArray(targetIds)
@@ -121,6 +123,9 @@ function parseAndValidateFactFeedbackFiles(factFeedbackFiles, targetIds = null, 
             throw new Error('factFeedbackFiles 必须为非空文件路径数组。');
         }
         const feedback = factReview.readFeedback(file);
+        if (options.scoringAndReader && !factReview.strictStandaloneScoringFeedback(feedback)) {
+            throw new Error(`--scoring-and-reader --fact-feedback-file ${file} 只允许严格scoring-only包：仅非空scoringFeedback/rejectedScoringClaims/sourceQuotes，其余内容、范围反馈和拒绝声明全空。`);
+        }
         const paperId = normalizedId({ arxivId: feedback.paperId });
         if (!paperId) {
             throw new Error(`事实反馈文件缺少有效的论文 ID：${file}`);
@@ -379,7 +384,7 @@ function canRepairSurfaceBinding(paper) {
 }
 
 function hasValidActiveReaderFactScope(paper, plan, options = {}) {
-    if (options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly || options.scoringAndReader) {
+    if (options.authorsOnly || options.figuresOnly || options.surfaceBindingsOnly) {
         return false;
     }
     if (paper.apiReaderFactFeedbackCorrection !== undefined
@@ -389,6 +394,21 @@ function hasValidActiveReaderFactScope(paper, plan, options = {}) {
     const requested = normalizedId(paper);
     if (!requested) return false;
     const activeFact = require('./lib/daily-fact-review').current(requested);
+    if (!activeFact || activeFact.scoringOnly || activeFact.coreOnly) {
+        if (!(options.scoringAndReader && activeFact?.standaloneScoringOnly === true
+            && activeFact.scoringOnly === true)) return false;
+    }
+    if (options.scoringAndReader && activeFact?.standaloneScoringOnly === true) {
+        const pendingProof = paper.analysisFactReviewObligation;
+        // 首次独立评分反馈在预锁检查时尚未持久化 obligation；
+        // 只对已由 withStandaloneScoringFactReview 建立、严格 scoring-only 的
+        // 新包放行这一次无旧 proof 的预检。锁内保存时仍须登记并逐字核对 proof。
+        if (options.preLockReadOnly === true && pendingProof === undefined
+            && require('./lib/daily-fact-review').strictStandaloneScoringFeedback(activeFact.feedback)) return true;
+        return Boolean(pendingProof
+            && require('./lib/daily-fresh-source-plan').stableHash(pendingProof) === dailyFreshSources.stableHash(activeFact.proof)
+            && activeFact.scoringOnly === true && activeFact.standaloneScoringOnly === true);
+    }
     if (!activeFact || activeFact.scoringOnly || activeFact.coreOnly) {
         return false;
     }
@@ -535,9 +555,17 @@ function assertBatchTargetsMayRefreshDailyReader(payload, entryPlan, targetIds, 
         if (!paper) continue;
         const itemOptions = options.reviewFeedbackById
             ? { ...options, reviewFeedback: options.reviewFeedbackById[id] } : options;
+        // 预锁作用域只在回调内有效；把标志传给回调，仅放行首次尚无
+        // obligation 的严格独立评分包，锁内登记时仍须逐字核对 proof。
+        const preLockItemOptions = options.scoringAndReader
+            ? { ...itemOptions, preLockReadOnly: true } : itemOptions;
         const bound = boundByPaperId?.get(id) || null;
-        const check = () => getDailyOperatorOrRetainedCandidateRefreshBlockReason(paper, entryPlan, itemOptions);
-        const reason = bound && factReview ? factReview.withFactReview(bound, check) : check();
+        const check = () => getDailyOperatorOrRetainedCandidateRefreshBlockReason(paper, entryPlan, preLockItemOptions);
+        const reason = bound && factReview
+            ? (options.scoringAndReader
+                ? factReview.withStandaloneScoringFactReview(bound, paper, check, { preLockReadOnly: true })
+                : factReview.withFactReview(bound, check))
+            : check();
         if (reason) blocked.push({ id, reason });
     }
     if (!blocked.length) return;
@@ -769,7 +797,8 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             }
             return;
         }
-        if (existing) assertMayRefreshDailyReaderRecord(existing, initialDailySourcePlan, options);
+        if (existing) assertMayRefreshDailyReaderRecord(existing, initialDailySourcePlan,
+            factEntry && options.scoringAndReader ? { ...options, preLockReadOnly: true } : options);
         if (!existing || (!isSuccessfulAnalysisRecord(existing)
             && !(options.scoringAndReader && (canRepairScoringBinding(existing) || scoringRefresh.hasCheckpoint(existing)
                 || scoringRefresh.hasPreservedCheckpoint(existing)))
@@ -784,7 +813,12 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         }
         const factReview = require('./lib/daily-fact-review');
         const initialBound = factReview.validateFeedback(factEntry.feedback, initialDailySourcePlan, existing);
-        factReview.withFactReview(initialBound, runPreLockChecks);
+        if (options.scoringAndReader) {
+            factReview.withStandaloneScoringFactReview(initialBound, existing, runPreLockChecks,
+                { preLockReadOnly: true });
+        } else {
+            factReview.withFactReview(initialBound, runPreLockChecks);
+        }
     } else {
         runPreLockChecks();
     }
@@ -794,6 +828,10 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         result = await withPaperAnalysisLock(existing, async () => {
         const { paper: storedAnalysisRecord, plan: lockedDailySourcePlan } =
             readRefreshTargetAndPlan(resultPath, requested, refreshRecoveryEntryScope.getStore() || initialDailySourcePlan);
+        // pendingFactFeedback.register attaches the new obligation to this
+        // in-memory object before saving; compare saves with the canonical
+        // record bytes actually read under the lock, not that pending wiring.
+        const canonicalIdentityAtLock = stableFingerprint(storedAnalysisRecord);
         const runLockedRefresh = async () => {
         if (!options.scoringAndReader && (scoringRefresh.hasCheckpoint(storedAnalysisRecord) || scoringRefresh.hasPreservedCheckpoint(storedAnalysisRecord)))
             scoringRefresh.assertNoPending(storedAnalysisRecord);
@@ -815,7 +853,7 @@ async function refreshApiReaderInternal(targetId, options = {}) {
         if (!dailyFreshSources.isPaperBoundToPlan(storedAnalysisRecord, lockedDailySourcePlan)) {
             throw new Error(`${requested} 的分析结果与当前封存的日更来源不一致；请使用 npm run reanalyze 根据已封存来源重新分析。`);
         }
-        let inputIdentity = stableFingerprint(storedAnalysisRecord);
+        let inputIdentity = canonicalIdentityAtLock;
         const scoringParent = structuredClone(storedAnalysisRecord);
         const saveCanonical = refreshed => {
             const saved = persistRefresh(() => updateJsonFileLocked(resultPath, payload => {
@@ -833,7 +871,9 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             require('./lib/reader-paid-resolved-render').assertPaidResolvedRenderSnapshot();
             const updated = [...rows]; updated[matches[0]] = refreshed;
             if (Array.isArray(payload)) return updated;
-            const summary = getAnalysisRunSummary(updated);
+            // 当前论文保存时仍处于它的事实反馈作用域；对其他论文验成功
+            // 时须清空该作用域，否则会把同批已完成稿误记为失败。
+            const summary = dailyFactReview.withoutActiveFactReview(() => getAnalysisRunSummary(updated));
             const next = { ...payload, papers: updated, status: summary.status,
                 stats: { ...(payload.stats || {}), analysisStatus: summary.status,
                     remainingFailed: summary.remaining, analyzedSuccess: summary.success, analyzedFailed: summary.remaining },
@@ -1012,6 +1052,12 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             ), { refreshReaderDiagnostics: options.refreshReaderDiagnostics }
         );
         let refreshed = await executeRefreshWithDailyContext();
+        if (factEntry && options.scoringAndReader
+            && require('./lib/daily-fact-review').current(requested)?.standaloneScoringOnly === true) {
+            const pending = require('./lib/pending-fact-feedback');
+            pending.recordVerified(refreshed, lockedDailySourcePlan);
+            delete refreshed.analysisFactReviewObligation;
+        }
         if (completedPrimaryRecoveryInput) {
             refreshed = finishReviewedPrimaryReaderRefresh(completedPrimaryRecoveryInput,
                 refreshed, lockedDailySourcePlan, options);
@@ -1053,6 +1099,13 @@ async function refreshApiReaderInternal(targetId, options = {}) {
                 throw new Error(`取得分析锁后，事实反馈文件的论文身份已变化：${factEntry.file}`);
             }
             const lockedBound = factReview.validateFeedback(lockedFeedback, lockedDailySourcePlan, storedAnalysisRecord);
+            if (options.scoringAndReader) {
+                if (!factReview.strictStandaloneScoringFeedback(lockedFeedback)) {
+                    throw new Error(`${requested} 的 --scoring-and-reader 反馈必须是严格standalone scoring-only包`);
+                }
+                require('./lib/pending-fact-feedback').register(storedAnalysisRecord, lockedDailySourcePlan, lockedFeedback);
+                return await factReview.withStandaloneScoringFactReview(lockedBound, storedAnalysisRecord, runLockedRefresh);
+            }
             return await factReview.withFactReview(lockedBound, runLockedRefresh);
         }
         return await runLockedRefresh();
@@ -1126,6 +1179,7 @@ module.exports = {
     canRepairCompletedPrimaryReader,
     finishReviewedPrimaryReaderRefresh,
     getDailyOperatorOrRetainedCandidateRefreshBlockReason,
+    hasValidActiveReaderFactScope,
     assertMayRefreshDailyReaderRecord,
     CONTROLLED_READER_RECOVERY_HINT,
     formatControlledReaderRecoveryHint,

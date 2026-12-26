@@ -12,7 +12,7 @@ const cli = require('./conference-process.js');
 const recovery = require('./lib/conference-process-recovery.js');
 const retainedSourceReplay = require('./lib/conference-retained-source-replay.js');
 
-const USAGE = '--apply --catalog NAME.json --report NAME.json --filter UUID --from PROCESS_UUID [--concurrency 1..60] [--postprocess-concurrency 1..5] [--reuse-complete-pages] [--retry-failed] [--postprocess-only [--preserve-failed-readers]] [--source-corrections ABSOLUTE_PATH] [--reader-review-feedback ABSOLUTE_PATH [--reader-review-window ABSOLUTE_PATH]] [--review-reanalysis-manifest ABSOLUTE_PATH] [--recovery-manifest ABSOLUTE_PATH] [--reader-corrections ABSOLUTE_PATH] [--reader-retry-guidance ABSOLUTE_PATH]';
+const USAGE = '--apply --catalog NAME.json --report NAME.json --filter UUID --from PROCESS_UUID [--concurrency 1..60] [--postprocess-concurrency 1..5] [--reuse-complete-pages] [--retry-failed] [--postprocess-only [--preserve-failed-readers]] [--source-corrections ABSOLUTE_PATH] [--core-corrections ABSOLUTE_PATH] [--reader-review-feedback ABSOLUTE_PATH [--reader-review-window ABSOLUTE_PATH]] [--review-reanalysis-manifest ABSOLUTE_PATH] [--recovery-manifest ABSOLUTE_PATH] [--reader-corrections ABSOLUTE_PATH] [--reader-retry-guidance ABSOLUTE_PATH]';
 const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 function parseArgs(argv) {
@@ -24,7 +24,7 @@ function parseArgs(argv) {
             if (Object.hasOwn(values, flag)) throw new Error(`命令写法不对，用法：${USAGE}`);
             values[flag] = true; index += 1; continue;
         }
-        if (!['--catalog', '--report', '--filter', '--from', '--concurrency', '--postprocess-concurrency', '--recovery-manifest', '--reader-corrections', '--source-corrections', '--reader-review-feedback', '--reader-review-window', '--review-reanalysis-manifest', '--reader-retry-guidance'].includes(flag)
+        if (!['--catalog', '--report', '--filter', '--from', '--concurrency', '--postprocess-concurrency', '--recovery-manifest', '--reader-corrections', '--source-corrections', '--core-corrections', '--reader-review-feedback', '--reader-review-window', '--review-reanalysis-manifest', '--reader-retry-guidance'].includes(flag)
             || !value || Object.hasOwn(values, flag)) throw new Error(`命令写法不对，用法：${USAGE}`);
         values[flag] = value; index += 2;
     }
@@ -51,7 +51,12 @@ function parseArgs(argv) {
             || values['--recovery-manifest'] || values['--reader-corrections'] || values['--source-corrections']
             || values['--reader-review-feedback'] || values['--reader-review-window'] || values['--review-reanalysis-manifest']))
         || (values['--source-corrections'] && (!path.isAbsolute(values['--source-corrections'])
-            || !values['--postprocess-only'] || values['--reader-corrections']))) {
+            || !values['--postprocess-only'] || values['--reader-corrections']))
+        || (values['--core-corrections'] && (!path.isAbsolute(values['--core-corrections'])
+            || !values['--postprocess-only'] || values['--retry-failed'] || values['--preserve-failed-readers']
+            || values['--reader-corrections'] || values['--source-corrections']
+            || values['--reader-review-feedback'] || values['--reader-review-window']
+            || values['--review-reanalysis-manifest'] || values['--reader-retry-guidance']))) {
         throw new Error(`命令写法不对，用法：${USAGE}`);
     }
     return { apply: true, statusOnly: false, catalogName: values['--catalog'],
@@ -66,7 +71,8 @@ function parseArgs(argv) {
         ...(values['--review-reanalysis-manifest'] ? { reviewReanalysisManifest: values['--review-reanalysis-manifest'] } : {}),
         ...(values['--reader-retry-guidance'] ? { readerRetryGuidance: values['--reader-retry-guidance'] } : {}),
         ...(values['--reader-corrections'] ? { readerCorrections: values['--reader-corrections'] } : {}),
-        ...(values['--source-corrections'] ? { sourceCorrections: values['--source-corrections'] } : {}) };
+        ...(values['--source-corrections'] ? { sourceCorrections: values['--source-corrections'] } : {}),
+        ...(values['--core-corrections'] ? { coreCorrections: values['--core-corrections'] } : {}) };
 }
 
 function withoutImplementation(authority, format = 'tag-catalog') {
@@ -345,6 +351,12 @@ function migrateAndRun(options, runtime = {}) {
         || options.reviewReanalysisManifest || !path.isAbsolute(options.readerRetryGuidance))) {
         throw new Error('--reader-retry-guidance 只适用于普通 --apply --retry-failed，并须提供绝对路径');
     }
+    if (options.coreCorrections && (!options.postprocessOnly || options.retryFailed || options.preserveFailedReaders
+        || options.recoveryManifest || options.readerCorrections || options.sourceCorrections
+        || options.readerReviewFeedback || options.readerReviewWindow || options.reviewReanalysisManifest
+        || options.readerRetryGuidance)) {
+        throw new Error('--core-corrections 仅可单独搭配 --postprocess-only，硬禁模型请求');
+    }
     const deps = { ...processApi.defaultDependencies?.(), ...(runtime.dependencies || {}) };
     const context = (deps.loadAuthority || processApi.loadAuthority)(options, deps);
     const directory = processApi.safeProcessDirectory(deps.files.conferenceProcessDir,
@@ -357,6 +369,10 @@ function migrateAndRun(options, runtime = {}) {
     const runLocked = async () => {
         let state = processApi.assertState(cli.readSafeJson(stateFile));
         const guidance = require('./lib/conference-reader-retry-guidance');
+        if (state.status === 'running') {
+            state = require('./lib/conference-review-reanalysis')
+                .clearStaleCoreSummaryAdoptionMarkers({ stateFile, state, deps });
+        }
         if (guidance.activeReleaseSha(state) && !options.readerRetryGuidance) {
             throw new Error('会议普通 Reader 重试尚在进行，须使用原 --reader-retry-guidance 清单继续');
         }
@@ -369,7 +385,9 @@ function migrateAndRun(options, runtime = {}) {
                     processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state });
             } catch (error) {
                 const resumableReviewReanalysis = error?.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
-                    && error.message === 'Text maintenance: new complete process required'
+                    && (error.message === 'Text maintenance: new complete process required'
+                        || (error.message === 'Text maintenance: core summary operator descendant provenance'
+                            && Object.values(state.items || {}).some(item => Boolean(item.reviewReanalysisAdoption))))
                     && !options.postprocessOnly
                     && state.status === 'running'
                     && Object.values(state.items || {}).length > 0
@@ -380,7 +398,7 @@ function migrateAndRun(options, runtime = {}) {
                     && error.message === 'Text maintenance: new complete process required'
                     && resumableInterruptedMigrationState(state, directory, context.authority.implementationSha256);
                 if (!resumableReviewReanalysis && !resumableInterruptedMigration) throw error;
-                if (resumableInterruptedMigration) {
+                if (resumableInterruptedMigration || resumableReviewReanalysis) {
                     require('./lib/conference-reader-review-maintenance').assertNoPendingReaderReviewMaintenance({
                         processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state
                     }, { allowRunningResume: true });
@@ -483,6 +501,13 @@ function migrateAndRun(options, runtime = {}) {
             // local transaction; it cannot enter paid dispatch below.
             state = await require('./lib/conference-source-resource-correction-apply').applyAndStageBatch({
                 manifestPath: options.sourceCorrections, directory, state, shared }, deps);
+        }
+        if (options.coreCorrections) {
+            if (!options.postprocessOnly || requiresMigration || lifecycleNeedsRefresh) {
+                throw new Error('核心摘要受控修正要求当前实现已完整迁移，并显式仅后处理；先完成普通迁移再绑定停稳状态');
+            }
+            state = await require('./lib/conference-core-summary-correction-apply').applyAndStageBatch({
+                manifestPath: options.coreCorrections, directory, state, shared }, deps);
         }
         // 只有实现或生命周期确实需要时，才重新处理已完成的论文。发布器或渲染器的提交
         // 会在 LLM 流程运行期间改变实现指纹，这时重跑只是把暂存页拉回与记录一致，
@@ -749,6 +774,7 @@ function migrateAndRun(options, runtime = {}) {
                 stagedComplete: stagedProofs.size, stageFailed: stageFailures.size,
                 adoptedSavedChildren: savedChildren.adopted, savedChildAdoptionFailures: savedChildren.failures,
                 sourceCorrectionsApplied: Boolean(options.sourceCorrections),
+                coreSummaryCorrectionsApplied: Boolean(options.coreCorrections),
                 preservedFailedReaders: Boolean(options.preserveFailedReaders), newApiRequests: 0 };
             // 已保存子稿采纳失败不能被吞成成功：仍报告真实失败集，调用方才能重试。
             if (savedChildren.failures.length) return { ...base, status: 'partial', savedChildAdoptionBlocked: true };

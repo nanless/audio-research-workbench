@@ -40,8 +40,18 @@ const PROCESS_INPUT_KEYS = Object.freeze([
     'PD_PUBLISH_RASTER_RECOVERY_FILE',
     'PD_PUBLISH_FIGURE_PAGE_VIEW_FILE',
     'PD_PUBLISH_DISPLAY_CORRECTIONS_FILE',
-    'PD_PYTHON_RUNTIME_VERIFIED_BIN'
+    'PD_PYTHON_RUNTIME_VERIFIED_BIN',
+    'PD_LLM_ACCOUNT_POOL_STRATEGY',
+    'PD_BLOG_REVIEW_CONCURRENCY',
+    'PD_BLOG_REVIEW_LLM_MAX_INFLIGHT',
+    'PD_BLOG_REVIEW_MAX_TOKENS',
+    'PD_BLOG_REVIEW_TIMEOUT',
+    'PD_BLOG_REVIEW_CHUNK_CHARS',
+    'PD_OPENAI_RESPONSES_STREAM'
 ]);
+const BOOLEAN_PROCESS_FLAGS = Object.freeze(['PD_OPENAI_RESPONSES_STREAM']);
+const BOOLEAN_PROCESS_VALUES = Object.freeze(['0', '1', 'true', 'false', 'yes', 'no', 'on', 'off']);
+const ALLOWED_ACCOUNT_POOL_STRATEGIES = Object.freeze(['expiry_priority', 'equal_rotation']);
 
 function isScriptsEntrypoint(scriptPath = process.argv[1]) {
     if (!scriptPath) return false;
@@ -297,6 +307,18 @@ function loadProjectEnv(envFile) {
         }
     }
     const parsed = isolated ? {} : parseEnvFile(envFile);
+    for (const strategy of [processInputs.PD_LLM_ACCOUNT_POOL_STRATEGY, parsed.PD_LLM_ACCOUNT_POOL_STRATEGY]) {
+        if (strategy !== undefined && !ALLOWED_ACCOUNT_POOL_STRATEGIES.includes(strategy)) {
+            throw new Error('PD_LLM_ACCOUNT_POOL_STRATEGY 只允许 expiry_priority 或 equal_rotation');
+        }
+    }
+    for (const flag of BOOLEAN_PROCESS_FLAGS) {
+        for (const value of [processInputs[flag], parsed[flag]]) {
+            if (value !== undefined && !BOOLEAN_PROCESS_VALUES.includes(String(value).trim().toLowerCase())) {
+                throw new Error(`${flag} 只允许官方布尔值 0/1/true/false/yes/no/on/off`);
+            }
+        }
+    }
 
     for (const key of Object.keys(process.env)) {
         if (isProjectEnvKey(key)) {

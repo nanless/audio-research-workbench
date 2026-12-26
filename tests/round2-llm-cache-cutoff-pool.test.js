@@ -153,6 +153,8 @@ test('Round 2: capReasoningEffort, generalized CUTOFF_EFFORT_DOWNGRADE ladder, a
     assert.equal(deep.capReasoningEffort('high', 'medium'), 'medium');
     assert.equal(deep.capReasoningEffort('minimal', 'high'), 'minimal');
     assert.equal(deep.capReasoningEffort('medium', 'high'), 'medium');
+    assert.equal(deep.capReasoningEffort('max', 'high'), 'high');
+    assert.equal(deep.capReasoningEffort('max', 'low'), 'low');
     assert.equal(deep.capReasoningEffort('high', ''), 'high');
     assert.equal(deep.capReasoningEffort('', 'high'), '', 'empty base effort must never be upgraded to cap');
 
@@ -160,6 +162,17 @@ test('Round 2: capReasoningEffort, generalized CUTOFF_EFFORT_DOWNGRADE ladder, a
     for (const stage of ['primaryAnalysis', 'apiReaderArticle', 'revision', 'apiReaderRepair', 'scoringAudit', 'structureRepair']) {
         assert.ok(deep.CUTOFF_DOWNGRADE_STAGES.has(stage), `CUTOFF_DOWNGRADE_STAGES should include ${stage}`);
     }
+    // deepseek-v4.1-flash 合法档为 low/high/max；max 阶段必须能合法降档。
+    assert.equal(deep.nextCutoffReasoningEffort('max', 'deepseek-v4.1-flash'), 'high');
+    assert.equal(deep.nextCutoffReasoningEffort('high', 'deepseek-v4.1-flash'), 'low');
+    assert.equal(deep.nextCutoffReasoningEffort('low', 'deepseek-v4.1-flash'), '');
+    assert.equal(deep.nextCutoffReasoningEffort('', 'deepseek-v4.1-flash'), '');
+    assert.equal(deep.nextCutoffReasoningEffort('medium', 'deepseek-v4.1-flash'), '');
+    // 旧 muse-spark 阶梯保持原行为，不得降到 low 以下。
+    assert.equal(deep.nextCutoffReasoningEffort('xhigh', 'muse-spark-1.3-contributor'), 'high');
+    assert.equal(deep.nextCutoffReasoningEffort('high', 'muse-spark-1.3-contributor'), 'medium');
+    assert.equal(deep.nextCutoffReasoningEffort('medium', 'muse-spark-1.3-contributor'), 'low');
+    assert.equal(deep.nextCutoffReasoningEffort('low', 'muse-spark-1.3-contributor'), '');
 
     // Verify callModel forwards both cacheScope and onEffortDowngraded to callModelWithConfig
     const callModelSrc = deep.callModel.toString();
