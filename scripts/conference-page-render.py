@@ -4996,6 +4996,45 @@ def normalize_conference_table_display_math(article):
     return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
 
 
+def rebuild_channel_patient_display_table(article):
+    """按原表通道顺序恢复 0000941 表 II 合并首列丢失的通道名。
+
+    源表/正文逐行配对顺序为 AF4(4)、F7(5)、F3(7)、F1(8)、FZ(10)、FC2(19)，
+    每通道两行 MDD、Normal。仅当表头首格为 ``Channel Patient``、9 列结构
+    完全一致、恰有 12 行且受试者交替为 MDD/Normal 时，把通道名与受试者
+    标签合并写回同一首列 ``AF4 (4) · MDD``；所有数值逐字保留，其他表不动。
+    """
+    if not isinstance(article, str) or 'Channel Patient' not in article:
+        return article
+    lines = article.splitlines()
+    separator = re.compile(r'^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$')
+    channels = ['AF4 (4)', 'F7 (5)', 'F3 (7)', 'F1 (8)', 'FZ (10)', 'FC2 (19)']
+    expected = ['Channel Patient', 'LAM', 'Test 1 DET', 'Test 1 RR', 'Λ',
+                'LAM', 'Test 2 DET', 'Test 2 RR', 'Λ']
+    index = 0
+    while index + 1 < len(lines):
+        header = lines[index].strip()
+        if not header.startswith('| Channel Patient |') or not separator.match(lines[index + 1]):
+            index += 1
+            continue
+        header_cells = [c.strip() for c in header.strip('|').split('|')]
+        row = index + 2
+        rows = []
+        while row < len(lines) and lines[row].strip().startswith('|'):
+            rows.append([c.strip() for c in lines[row].strip().strip('|').split('|')])
+            row += 1
+        if (header_cells == expected and len(rows) == 12
+                and all(len(cells) == 9 and cells[0] == ('MDD' if i % 2 == 0 else 'Normal')
+                        for i, cells in enumerate(rows))
+                and all(cell and cell not in ('MDD', 'Normal') for cells in rows for cell in cells[1:])):
+            lines[index] = '| Channel · Patient | ' + ' | '.join(expected[1:]) + ' |'
+            for i, cells in enumerate(rows):
+                label = channels[i // 2] + ' · ' + cells[0]
+                lines[index + 2 + i] = '| ' + ' | '.join([label] + cells[1:]) + ' |'
+        index = row
+    return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
+
+
 def _split_markdown_table_header_cells(line):
     """按 GFM 行内转义规则切分表头；`\\|` 属于单元格内容而非列分隔符。"""
     text = line.strip()
@@ -5179,6 +5218,7 @@ def render_packet(packet):
     article = heal_pdf_accent_math(article)
     article = repair_merged_markdown_table_rows(article)
     article = normalize_conference_table_display_math(article)
+    article = rebuild_channel_patient_display_table(article)
     article = align_markdown_table_separators(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):
