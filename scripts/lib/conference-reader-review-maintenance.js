@@ -1667,7 +1667,10 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
     // parent's operator core correction (which still carries the old Reader
     // bindings) from the reconstructed parent item.
     if (item?.readerRevision && coreAdoption && !direct) {
-        const current = adapter().loadConferenceReaderRevisionIdentity({ analysisRoot: batch.analysisRoot,
+        // Adopted maintenance children may be granted recovery windows. The
+        // full loader chooses that authority; the source-only identity loader
+        // intentionally rejects window headers.
+        const current = adapter().loadConferenceReaderRevision({ analysisRoot: batch.analysisRoot,
             executionId: item.analysisRunId });
         check(current.run.status === 'complete' && current.analysis.status === 'complete'
             && api().stableHash(current.revision) === api().stableHash(item.readerRevision)
