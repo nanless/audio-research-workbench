@@ -606,31 +606,46 @@ function readerAdjacentMetricUnitEvidence(quote, metric, value, unit) {
 // 单位证据；少一格、错序、额外改写值均不通过，不跨表/跨行借用。
 function readerQuotedColumnSequenceCoversTable(table, quote) {
     const norm = value => String(value || '').normalize('NFKC')
-        .replace(/[`*_↑↓]/g, '').replace(/\s+/g, ' ').trim();
+        .replace(/[`*_↑↓]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
     const header = (table?.header || []).map(norm);
-    if (header.length < 2 || header.some(value => !value)) return false;
+    const rows = (table?.rows || []).map(row => (row || []).map(norm));
+    if (header.length < 2 || header.some(value => !value)
+        || !rows.length || rows.some(cells => cells.length !== header.length || cells.some(value => !value))) return false;
     const lines = String(quote || '').normalize('NFKC').split(/\r?\n/).map(norm).filter(Boolean);
-    const findSequence = (expected, from = 0, exactRow = false) => {
-        for (let start = from; start + expected.length <= lines.length; start += 1) {
-            if (!expected.every((value, index) => lines[start + index] === value)) continue;
-            if (!exactRow) return start + expected.length;
-            const next = lines[start + expected.length];
-            // A full row's cell sequence must end before another data label.
-            if (next === undefined || !/^[-–—0-9]/.test(next)) return start + expected.length;
+    const methodIndex = header.indexOf('method');
+    const firstRowLabel = rows[0][0];
+    const methodAt = lines.indexOf('method', Math.max(0, lines.indexOf(firstRowLabel) - header.length - 4));
+    if (methodAt < 0) return false;
+    // 数据首行是明确的边界：Method 之后、首数据行之前的逐行内容就是原表
+    // 的列名(指标)行；无分组时为 AUC/EER…，有分组时同样只取指标行。
+    const firstRowAt = lines.indexOf(firstRowLabel, methodAt + 1);
+    if (firstRowAt < 0) return false;
+    const metricLines = lines.slice(methodAt + 1, firstRowAt);
+    if (metricLines.length !== header.length - 1) return false;
+    const groups = lines.slice(Math.max(0, methodAt - metricLines.length), methodAt);
+    // rendered 表头可能是 "AUC (%)" 或压平后的 "ASV19 AUC (%)"；逐列必须
+    // 对应当前 Method 块的原指标行，分组前缀须在 Method 前的连续分组行中真实出现。
+    for (let column = 0; column < header.length; column += 1) {
+        if (column === methodIndex) {
+            if (header[column] !== 'method') return false;
+            continue;
         }
-        return -1;
-    };
-    const headerEnd = findSequence(header);
-    if (headerEnd < 0) return false;
-    let cursor = headerEnd;
-    for (const row of table.rows || []) {
-        const cells = (row || []).map(norm);
-        if (cells.length !== header.length || cells.some(value => !value)) return false;
-        const next = findSequence(cells, cursor, true);
-        if (next < 0) return false;
-        cursor = next;
+        const metricIndex = column < methodIndex ? column : column - 1;
+        const metric = metricLines[metricIndex];
+        if (!metric) return false;
+        const label = header[column];
+        if (label === metric) continue;
+        if (!label.endsWith(' ' + metric)) return false;
+        const prefix = label.slice(0, -(metric.length + 1));
+        if (!prefix || !lines.slice(0, methodAt).includes(prefix)) return false;
+        if (groups.length && !groups.includes(prefix)) return false;
     }
-    return (table.rows || []).length > 0;
+    let cursor = firstRowAt;
+    for (const cells of rows) {
+        if (!cells.every((value, index) => lines[cursor + index] === value)) return false;
+        cursor += cells.length;
+    }
+    return true;
 }
 
 function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}) {
