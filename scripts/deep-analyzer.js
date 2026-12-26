@@ -8124,9 +8124,16 @@ function prepareCompletedCoreRecovery(paper, source) {
     const expected = active.coreBound.proof.coreAnalysisSha256;
     const candidates = [paper, ...(paper.analysisStaleSnapshots || []).flatMap(snapshot => {
         const payload = validateStaleAnalysisSnapshot(snapshot);
-        return payload && snapshot.invalidatedStage === 'coreSummaryRepair'
-            && snapshot.replacementFingerprint === active.coreBound.proof.feedbackSha256
-            && crypto.createHash('sha256').update(payload.analysisCheckpoint).digest('hex') === expected
+        if (!payload || snapshot.invalidatedStage !== 'coreSummaryRepair') return [];
+        const payloadSha = crypto.createHash('sha256').update(payload.analysisCheckpoint).digest('hex');
+        const completedParentSuperseded = payloadSha === expected
+            && payload.stages?.coreSummaryRepair?.status === 'complete'
+            && payload.stages?.scoringAudit?.status === 'complete'
+            && (active.feedback?.rejectedCoreClaims || []).some(claim =>
+                String(payload.analysisCheckpoint || '').includes(claim));
+        return (payloadSha === expected
+            && (snapshot.replacementFingerprint === active.coreBound.proof.feedbackSha256
+                || completedParentSuperseded))
             ? [{ ...paper, analysis: payload.analysisCheckpoint,
                 analysisManifest: { ...paper.analysisManifest, stages: payload.stages, contracts: payload.contracts },
                 // 失效快照保存的是核心失败前的完整上游检查点；不能用失败后

@@ -137,12 +137,34 @@ function validateFeedback(feedback, plan, paper) {
         const payload = deep.validateStaleAnalysisSnapshot(snapshot);
         return payload && matches(payload.analysisCheckpoint);
     });
+    // 首轮 core-only 失败可能把模型产生的无效分析正文留作 analysisCheckpoint，
+    // 使后续新反馈绑定到该临时稿；只要新包严格仅改核心，且绑定的是本论文
+    // 仍保留的完整旧完成快照（主分析/Reader/旧核心/评分均完成），允许先
+    // 通过结构核验并由 pending 登记接替旧失败义务；恢复阶段仍重做核心与
+    // 评分，不复用旧核心文字或旧分。
+    const strictCoreOnly = Boolean(String(feedback.coreFeedback || '').trim())
+        && !String(feedback.primaryFeedback || '').trim()
+        && !String(feedback.readerFeedback || '').trim()
+        && !String(feedback.tagFeedback || '').trim()
+        && !String(feedback.scoringFeedback || '').trim()
+        && !['rejectedPrimaryClaims', 'rejectedReaderClaims', 'rejectedTagClaims', 'rejectedScoringClaims']
+            .some(key => (feedback[key] || []).length);
+    const completedSnapshotMatches = strictCoreOnly && !matches(current)
+        && (paper.analysisStaleSnapshots || []).some(snapshot => {
+            const payload = deep.validateStaleAnalysisSnapshot(snapshot);
+            if (!payload || !matches(payload.analysisCheckpoint)) return false;
+            const stages = payload.stages || {};
+            return stages.primaryAnalysis?.status === 'complete'
+                && stages.apiReaderArticle?.status === 'complete'
+                && stages.coreSummaryRepair?.status === 'complete'
+                && stages.scoringAudit?.status === 'complete';
+        });
     // 当前检查点可能已完成纠错；只有同一已执行反馈的证明，才能读取仍保留的原正文。
     const retainedOriginalMatches = anySameReceipt && matches(paper.analysis);
     if (!matches(current)
         && !(completedParentIsReviewedParent && matches(completedParent))
         && !(pendingCoreOnCompleted && matches(completedParent))
-        && !snapshotMatches && !retainedOriginalMatches) {
+        && !snapshotMatches && !completedSnapshotMatches && !retainedOriginalMatches) {
         fail('当前核心摘要正文绑定已过期，不能套用旧反馈');
     }
     const freeze = value => {
