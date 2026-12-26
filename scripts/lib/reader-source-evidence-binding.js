@@ -600,6 +600,39 @@ function readerAdjacentMetricUnitEvidence(quote, metric, value, unit) {
         });
 }
 
+// PDF 表格被逐格抽成“一行一个单元格”后，列名行与数据行之间没有同一句的
+// 指标-单位-数值邻接，但完整逐字 quote 仍逐格覆盖整表。仅当 quote 中连续出现
+// 全部 rendered 表头标签，且随后每个渲染数据行都按同一顺序逐格出现时才认可列头
+// 单位证据；少一格、错序、额外改写值均不通过，不跨表/跨行借用。
+function readerQuotedColumnSequenceCoversTable(table, quote) {
+    const norm = value => String(value || '').normalize('NFKC')
+        .replace(/[`*_↑↓]/g, '').replace(/\s+/g, ' ').trim();
+    const header = (table?.header || []).map(norm);
+    if (header.length < 2 || header.some(value => !value)) return false;
+    const lines = String(quote || '').normalize('NFKC').split(/\r?\n/).map(norm).filter(Boolean);
+    const findSequence = (expected, from = 0, exactRow = false) => {
+        for (let start = from; start + expected.length <= lines.length; start += 1) {
+            if (!expected.every((value, index) => lines[start + index] === value)) continue;
+            if (!exactRow) return start + expected.length;
+            const next = lines[start + expected.length];
+            // A full row's cell sequence must end before another data label.
+            if (next === undefined || !/^[-–—0-9]/.test(next)) return start + expected.length;
+        }
+        return -1;
+    };
+    const headerEnd = findSequence(header);
+    if (headerEnd < 0) return false;
+    let cursor = headerEnd;
+    for (const row of table.rows || []) {
+        const cells = (row || []).map(norm);
+        if (cells.length !== header.length || cells.some(value => !value)) return false;
+        const next = findSequence(cells, cursor, true);
+        if (next < 0) return false;
+        cursor = next;
+    }
+    return (table.rows || []).length > 0;
+}
+
 function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}) {
     const pdfColumns = [
         ...require('./reader-sealed-pdf-column-units').coverage(table, sourceQuotes),
@@ -661,6 +694,7 @@ function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}
             || /(?:^|\s)[-+−－]\d+(?:\.\d+)?\s*$/u.test(match[1]))) continue;
         const unit = (mappedZhUnit || match[2] || match[3] || match[4]).toLowerCase();
         const metric = compact(match[1]);
+        const quotedColumnSequence = quotes.some(quote => readerQuotedColumnSequenceCoversTable(table, quote));
         const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const declaration = header.replace(/\s*([([])/g, ' $1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*');
         const declaredUnit = new RegExp(`(?<![a-z0-9_])${declaration}(?![a-z0-9_])`, 'g');
@@ -703,7 +737,7 @@ function readerTableHeaderUnitEvidenceFailures(table, sourceQuotes, options = {}
                         });
                     })
                 ))));
-                if (!covered && !pdfColumns.some(item => item.row === row + 1 && item.column === column
+                if (!covered && !quotedColumnSequence && !pdfColumns.some(item => item.row === row + 1 && item.column === column
                     && item.unit === unit && readerNumericTokens(item.value).includes(token)))
                     failures.push({ row: row + 1, column, token, unit });
             }
