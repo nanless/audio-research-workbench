@@ -1667,25 +1667,36 @@ function isCurrentOrVerifiedDescendant(batch,item,adopted) {
     // parent's operator core correction (which still carries the old Reader
     // bindings) from the reconstructed parent item.
     if (item?.readerRevision && coreAdoption && !direct) {
-        // Adopted maintenance children may be granted recovery windows. The
-        // full loader chooses that authority; the source-only identity loader
-        // intentionally rejects window headers.
-        const current = adapter().loadConferenceReaderRevision({ analysisRoot: batch.analysisRoot,
-            executionId: item.analysisRunId });
-        check(current.run.status === 'complete' && current.analysis.status === 'complete'
-            && api().stableHash(current.revision) === api().stableHash(item.readerRevision)
-            && current.analysisFileSha256 === item.analysisProof?.analysisSha256,
+        // Provenance-only edge check: do not replay or load the full Reader
+        // revision here. The full loader replays maintenance feedback through
+        // loadBatch/assertDynamicBatchState again, which would recurse back into
+        // this helper for an adopted recovery-window child. Raw pinned file
+        // records are sufficient to verify this stripped parent edge; normal
+        // qualification elsewhere still uses the full granted loader.
+        const currentDirectory = path.join(batch.analysisRoot, item.analysisRunId);
+        const currentRun = read(path.join(currentDirectory, 'run.json'));
+        const currentAnalysis = read(path.join(currentDirectory, 'analysis.json'));
+        const currentRevision = read(path.join(currentDirectory, 'reader-revision.json'));
+        check(currentRun.value.status === 'complete' && currentAnalysis.value.status === 'complete'
+            && api().stableHash(currentRevision.value) === api().stableHash(item.readerRevision)
+            && currentAnalysis.sha256 === item.analysisProof?.analysisSha256,
             'latest maintenance child revision/analysis CAS');
-        const parent = current.parent;
-        check(parent?.run?.status === 'complete' && parent?.analysis?.status === 'complete'
-            && parent.analysisFileSha256 === current.revision.parentAnalysisFileSha256,
+        const parentExecutionId = currentRevision.value.parentExecutionId;
+        check(typeof parentExecutionId === 'string' && UUID.test(parentExecutionId),
+            'latest maintenance parent locator');
+        const parentDirectory = path.join(batch.analysisRoot, parentExecutionId);
+        const parentRun = read(path.join(parentDirectory, 'run.json'));
+        const parentAnalysis = read(path.join(parentDirectory, 'analysis.json'));
+        check(parentRun.value.status === 'complete' && parentAnalysis.value.status === 'complete'
+            && parentAnalysis.sha256 === currentRevision.value.parentAnalysisFileSha256
+            && parentRun.sha256 === currentRevision.value.parentRunFileSha256,
             'latest maintenance parent complete');
-        const parentItem = { ...item, analysisRunId: parent.run.executionId,
-            analysisProof: { ...item.analysisProof, analysisSha256: parent.analysisFileSha256,
-                completionReceiptSha256: parent.run.completionReceipt?.receiptSha256,
-                sourceSnapshotSha256: parent.run.sourceSnapshotSha256 } };
+        const parentItem = { ...item, analysisRunId: parentRun.value.executionId,
+            analysisProof: { ...item.analysisProof, analysisSha256: parentAnalysis.sha256,
+                completionReceiptSha256: parentRun.value.completionReceipt?.receiptSha256,
+                sourceSnapshotSha256: parentRun.value.sourceSnapshotSha256 } };
         delete parentItem.readerRefreshRequired;
-        const parentRevisionFile = path.join(parent.directory, 'reader-revision.json');
+        const parentRevisionFile = path.join(parentDirectory, 'reader-revision.json');
         if (fs.existsSync(parentRevisionFile)) {
             parentItem.readerRevision = read(parentRevisionFile).value;
         } else {
