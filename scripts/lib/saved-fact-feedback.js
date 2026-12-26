@@ -282,6 +282,36 @@ function postCoreScoringReaderParentAllowed(paper, plan, feedback) {
     facts.validateFeedback(feedback, plan, paper);
     return true;
 }
+// 只读完成核验使用已盖新Reader证明的候选稿：此时 apiReaderArticle.factReview
+// 正是当前 readerBound.proof，不应被“Reader 旧证明”条件误挡。仍核 primary
+// 无旧反馈，core/scoring 证明有效且其余证明不冒充，并保持完整上游校验。
+function postCoreScoringReaderCompletionAllowed(paper, plan, readerBound) {
+    const feedback = readerBound?.feedback;
+    if (!readerOnlyFeedback(feedback)) return false;
+    const stages = paper?.analysisManifest?.stages || {};
+    const primary = stages.primaryAnalysis, reader = stages.apiReaderArticle;
+    const core = stages.coreSummaryRepair, scoring = stages.scoringAudit;
+    if (primary?.status !== 'complete' || reader?.status !== 'complete' || primary?.factReview) return false;
+    if (core?.status !== 'complete' || !core.factReview
+        || scoring?.status !== 'complete' || !scoring.scoringFactReview) return false;
+    try {
+        const readerProof = facts.validateProof(reader.factReview);
+        const coreProof = facts.validateProof(core.factReview);
+        const scoringProof = facts.validateProof(scoring.scoringFactReview);
+        if (daily.stableHash(readerProof) !== daily.stableHash(readerBound.proof)) return false;
+        for (const [name, stage] of Object.entries(stages)) {
+            if (name === 'coreSummaryRepair') continue;
+            if (stage?.factReview) {
+                const hash = daily.stableHash(facts.validateProof(stage.factReview));
+                if (hash !== daily.stableHash(coreProof) && hash !== daily.stableHash(readerProof)) return false;
+            }
+            if (stage?.scoringFactReview && daily.stableHash(stage.scoringFactReview) !== daily.stableHash(scoringProof)) return false;
+        }
+    } catch (_) { return false; }
+    if (!completedReaderUpstream(paper, plan)) return false;
+    facts.validateFeedback(feedback, plan, paper);
+    return true;
+}
 function completedReaderUpstream(paper, plan) {
     const engine = require('../analysis-engine'), contract = require('../analysis-contract');
     const stages = paper?.analysisManifest?.stages;
@@ -730,6 +760,6 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
     // 原摘要包已独立验证，本次只读取其已完成产物，不进入摘要修改作用域。
     return facts.withFactReview(parentBound, refresh);
 }
-module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
+module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, postCoreScoringReaderCompletionAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
     readerOnlyFeedback, completedReaderUpstream, analyzeWithRecoveredFeedback, protectedReaderUpstream,
     prepareNormalReaderOrdinalSupersession };

@@ -453,7 +453,8 @@ function withReadOnlyReaderCompletion(readerBound, paper, callback) {
     } else if (recovered && daily.stableHash(proofFor(recovered.feedback)) !== daily.stableHash(readerBound.proof)) {
         fail('Reader完成核验缺少对应父子反馈');
     } else if (Object.entries(paper.analysisManifest?.stages || {}).some(([name, value]) =>
-        !['apiReaderArticle', 'apiReaderTableAudit'].includes(name) && (value?.factReview || value?.scoringFactReview))) {
+        !['apiReaderArticle', 'apiReaderTableAudit'].includes(name) && (value?.factReview || value?.scoringFactReview))
+        && !saved.postCoreScoringReaderCompletionAllowed(paper, context.plan, readerBound)) {
         fail('Reader完成核验缺少原父反馈包');
     }
     const restoringSaved = stage.restoredReaderConstraints !== undefined;
