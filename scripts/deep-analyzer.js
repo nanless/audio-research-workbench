@@ -8117,7 +8117,12 @@ function prepareCompletedCoreRecovery(paper, source) {
             && snapshot.replacementFingerprint === active.coreBound.proof.feedbackSha256
             && crypto.createHash('sha256').update(payload.analysisCheckpoint).digest('hex') === expected
             ? [{ ...paper, analysis: payload.analysisCheckpoint,
-                analysisManifest: { ...paper.analysisManifest, stages: payload.stages, contracts: payload.contracts } }] : [];
+                analysisManifest: { ...paper.analysisManifest, stages: payload.stages, contracts: payload.contracts },
+                // 失效快照保存的是核心失败前的完整上游检查点；不能用失败后
+                // 已缩减为 primary/demo/apiReader 的当前检查点表去核验
+                // tagSelection 等已完成阶段，否则合法父快照会被误判缺失。
+                ...(payload.analysisStageCheckpoints
+                    ? { analysisStageCheckpoints: structuredClone(payload.analysisStageCheckpoints) } : {}) }] : [];
     })];
     const checkpoint = typeof paper.analysisCheckpoint === 'string' ? paper.analysisCheckpoint : '';
     const checkpointView = { ...paper, analysis: checkpoint, parsed: parseAnalysis(checkpoint) };
