@@ -4955,6 +4955,47 @@ def align_markdown_table_separators(article):
     return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
 
 
+def normalize_conference_table_display_math(article):
+    """只修会议展示表中的已知数学语法，不改数据、来源引文或分析记录。
+
+    1. 表头里 ``Avg |∆P|`` / ``Avg |∆D|``（或已转义 ``Avg \\|∆P\\|``）的
+       绝对值竖线在 GFM/模型读取时会被误认成列分隔符；仅该表头把这两项
+       展示为不带竖线的 TeX ``$\\lvert\\Delta P\\rvert$``/``$\\lvert\\Delta D\\rvert$``。
+    2. 含 ``SRP`` 列的主表里 ``Time (s)`` 数据行的 ``1.4 · 104`` 是抽取时丢掉上标的
+       展示格；仅该表该格恢复为 ``1.4 · 10^4``，与原文/正文的 14000 s 一致。
+    """
+    if not isinstance(article, str) or '|' not in article:
+        return article
+    lines = article.splitlines()
+    separator = re.compile(r'^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$')
+    math_abs = re.compile(r'(?<!\\)\|((?:∆|Δ|δ)[A-Za-z](?:_[A-Za-z0-9]+)?)(?<!\\)\|')
+    index = 0
+    while index + 1 < len(lines):
+        stripped = lines[index].lstrip()
+        if not stripped.startswith('|') or not separator.match(lines[index + 1]):
+            index += 1
+            continue
+        header = lines[index]
+        if 'Avg' in header and ('∆' in header or 'Δ' in header or 'δ' in header):
+            for symbol, tex in [('∆P', r'\Delta P'), ('∆D', r'\Delta D'),
+                                ('ΔP', r'\Delta P'), ('ΔD', r'\Delta D')]:
+                header = header.replace('Avg \\|' + symbol + '\\|', 'Avg $\\lvert' + tex + r'\rvert$')
+                header = header.replace('Avg |' + symbol + '|', 'Avg $\\lvert' + tex + r'\rvert$')
+            # 其他 delta 指标仍只做安全转义，避免新引入裸竖线。
+            header = math_abs.sub(r'\\|\1\\|', header)
+            lines[index] = header
+        # 该表表头明确有 SRP 列，才恢复该表 Time (s) 行的上标；其他表/值不动。
+        header_cells = [cell.strip() for cell in _split_markdown_table_header_cells(lines[index])]
+        is_time_srp = 'SRP' in header_cells
+        row = index + 2
+        while row < len(lines) and lines[row].strip().startswith('|'):
+            if is_time_srp and lines[row].count('| 1.4 · 104 |') == 1:
+                lines[row] = lines[row].replace('| 1.4 · 104 |', '| 1.4 · 10^4 |')
+            row += 1
+        index = row
+    return '\n'.join(lines) + ('\n' if article.endswith('\n') else '')
+
+
 def _split_markdown_table_header_cells(line):
     """按 GFM 行内转义规则切分表头；`\\|` 属于单元格内容而非列分隔符。"""
     text = line.strip()
@@ -5137,6 +5178,7 @@ def render_packet(packet):
     article = normalize_conference_inline_math(article)
     article = heal_pdf_accent_math(article)
     article = repair_merged_markdown_table_rows(article)
+    article = normalize_conference_table_display_math(article)
     article = align_markdown_table_separators(article)
     assets = []
     if capabilities in (FULL, PDF_VISUAL, PDF_VISUAL_TABLES):
