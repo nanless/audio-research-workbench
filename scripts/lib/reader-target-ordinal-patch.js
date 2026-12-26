@@ -1007,7 +1007,20 @@ function readVerifiedCompletion(paper, planning=false, returnVerifiedRevisionPoi
                     const plan=daily.readDailyFreshSourcePlan(daily.dailyFreshSourceReference({...actualRun,runDir:path.dirname(runFile)}));
                     const recovered=feedbackModule.readSavedFeedback(paper,plan);
                     const feedback=recovered?.readerFeedback||recovered?.feedback;
-                    return feedback?facts.validateFeedback(feedback,plan,paper):null;
+                    if(feedback) return facts.validateFeedback(feedback,plan,paper);
+                    // core-only/scoring-only 后无旧 primary/Reader 父包的严格 Reader 修订：
+                    // 义务清理后仍从本阶段已保存的 factReview 与反馈文件冷核同一证明。
+                    try {
+                        const stages=paper.analysisManifest?.stages||{},core=stages.coreSummaryRepair,scoring=stages.scoringAudit;
+                        if(stages.primaryAnalysis?.factReview||!core?.factReview||!scoring?.scoringFactReview||!stage?.factReview) return null;
+                        facts.validateProof(core.factReview);facts.validateProof(scoring.scoringFactReview);facts.validateProof(stage.factReview);
+                        const filename=path.join(daily.factFeedbackDirectory(plan),stage.factReview.feedbackSha256+'.json');
+                        if(!fs.existsSync(filename)) return null;
+                        const current=facts.readFeedback(filename);
+                        if(daily.stableHash(facts.proofFor(current))!==daily.stableHash(stage.factReview)
+                            ||!feedbackModule.readerOnlyFeedback(current)) return null;
+                        return facts.validateFeedback(current,plan,paper);
+                    } catch (_) { return null; }
                 };
                 const hasPending=Object.hasOwn(paper,pendingModule.FIELD);
                 const bound=hasPending?pendingModule.read(paper):readSavedBound();
