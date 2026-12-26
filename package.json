@@ -14,6 +14,7 @@
     "digest:prepare": "PD_DAILY_API_MODE=1 node scripts/workspace-role.js exec daily -- bash run-daily-digest.sh",
     "digest:api": "PD_DAILY_API_MODE=1 node scripts/workspace-role.js exec daily -- bash run-daily-digest.sh",
     "digest:status": "node scripts/digest-run-report.js",
+    "repair:analysis-summary": "node scripts/workspace-role.js exec daily -- node scripts/repair-analysis-run-summary.js",
     "digest:scorecard": "node scripts/digest-scorecard.js",
     "digest:calibrate": "node scripts/workspace-role.js exec daily -- node scripts/calibrate-batch-scores.js",
     "digest:waive-analysis": "node scripts/workspace-role.js exec daily -- node scripts/waive-analysis-failures.js",

@@ -393,6 +393,11 @@ function withOriginalCoreContext(paper, callback) {
         fail('核心原上下文核验须持锁且位于独立核心恢复范围');
     return originalCoreReadOnly.run(true, () => scope.run(active.originalCoreScope, callback));
 }
+// 批内只保存当前论文的刷新结果时，汇总其他论文不能沿用当前论文的
+// 事实反馈作用域，否则其他论文会被误判不满足当前反馈证明。
+function withoutActiveFactReview(callback) {
+    return originalCoreReadOnly.run(undefined, () => scope.run(null, callback));
+}
 function withReaderFactReview(readerBound, paper, callback) {
     return readerFactReviewScope(readerBound, paper, callback, false);
 }
@@ -697,4 +702,4 @@ function validateRepairedClaims(stage, text, paperId) {
     if ([...checkedClaims, ...scoringClaims, ...inheritedCoreClaims].some(claim => checkedText.includes(claim))) fail('模型输出仍包含已证实错误的原句');
 }
 module.exports = { CONTRACT, READER_SCOPE_MODEL_REJECTED, READER_PRIMARY_REQUIRED, sha, readFeedback, validateShape, validateFeedback, validateProof, proofFor,
-    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withStandaloneScoringFactReview, strictStandaloneScoringFeedback, assertBatchFactFeedbackNotStandalone, withCoreSummaryFactReview, withOriginalCoreContext, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };
+    withReadOnlySavedFactReview, validateHistoricalSavedParentFeedback, withReadOnlyOrdinaryReaderParent, withFactReview, withScoringFactReviews, withStandaloneScoringFactReview, strictStandaloneScoringFeedback, assertBatchFactFeedbackNotStandalone, withCoreSummaryFactReview, withOriginalCoreContext, withoutActiveFactReview, withReaderFactReview, withSavedReaderFactReview, withSavedReaderUpstreamRecovery, withReadOnlyReaderCompletion, validateReaderReviewFeedbackLength, assertScoringOnlyModelStageAllowed, current, fingerprintFields, reviewFeedback, validateRepairedClaims, assertScoringRequestAllowed, readerRejectedClaims };

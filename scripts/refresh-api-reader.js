@@ -44,6 +44,7 @@ const {
     inferAnalysisBatchDate,
     normalizeCompatibleBatchDate
 } = require('./digest-status.js');
+const dailyFactReview = require('./lib/daily-fact-review.js');
 const { normalizedId, getBeijingISOString } = require('./utils.js');
 const { runFailureRounds } = require('./lib/analysis-failure-rounds.js');
 const { writeAnalysisBatchReport } = require('./lib/analysis-batch-report.js');
@@ -870,7 +871,9 @@ async function refreshApiReaderInternal(targetId, options = {}) {
             require('./lib/reader-paid-resolved-render').assertPaidResolvedRenderSnapshot();
             const updated = [...rows]; updated[matches[0]] = refreshed;
             if (Array.isArray(payload)) return updated;
-            const summary = getAnalysisRunSummary(updated);
+            // 当前论文保存时仍处于它的事实反馈作用域；对其他论文验成功
+            // 时须清空该作用域，否则会把同批已完成稿误记为失败。
+            const summary = dailyFactReview.withoutActiveFactReview(() => getAnalysisRunSummary(updated));
             const next = { ...payload, papers: updated, status: summary.status,
                 stats: { ...(payload.stats || {}), analysisStatus: summary.status,
                     remainingFailed: summary.remaining, analyzedSuccess: summary.success, analyzedFailed: summary.remaining },
