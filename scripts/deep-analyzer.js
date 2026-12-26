@@ -8077,9 +8077,20 @@ function completedOriginalPreFeedbackCore(candidate, source) {
 function completedCorePreRepairUpstream(candidate, source) {
     const engine = require('./analysis-engine'), facts = require('./lib/daily-fact-review');
     const stages = candidate?.analysisManifest?.stages;
+    const active = facts.current(getPaperArxivId(candidate));
+    // A rejected standalone probe may leave an invalid analysisCheckpoint as
+    // the bound parent. After restoring the last valid completed snapshot, a
+    // new strict core-only packet whose rejected claim is present in that old
+    // executive abstract may supersede the completed old core; only the core
+    // and scoring stages rerun, never primary/Reader or upstream stages.
+    const rejectedClaims = active?.feedback?.rejectedCoreClaims || [];
+    const supersedesCompletedOldCore = stages?.coreSummaryRepair?.status === 'complete'
+        && stages?.scoringAudit?.status === 'complete' && rejectedClaims.length > 0
+        && rejectedClaims.some(claim => String(candidate.analysis || '').includes(claim));
     if (!stages || stages.primaryAnalysis?.status !== 'complete' || !engine.hasValidAnalysisBody(candidate)
         || stages.apiReaderArticle?.status !== 'complete'
-        || stages.coreSummaryRepair?.status === 'complete' || stages.scoringAudit?.status === 'complete') return false;
+        || ((stages.coreSummaryRepair?.status === 'complete' || stages.scoringAudit?.status === 'complete')
+            && !supersedesCompletedOldCore)) return false;
     if (!source || !require('./lib/model-text-sanitization').canReuseModelTextInputs(candidate, source)) return false;
     const hash = crypto.createHash('sha256').update(source.text).digest('hex');
     if (hash !== candidate.sourceSha256 || hash !== candidate.analysisManifest.sourceAcquisition?.sourceSha256) return false;
