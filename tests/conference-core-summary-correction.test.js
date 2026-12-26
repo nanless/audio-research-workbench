@@ -148,3 +148,21 @@ test('受控核心子稿采纳：新写入的 coreSummaryCorrectionAdoption 不�
     // Previous core bindings survive verbatim in the new adoption record.
     assert.ok(source.indexOf("'coreSummaryCorrectionAdoption']") > source.indexOf('for (const key of [\'textMaintenanceAdoption\''));
 });
+
+test('受控核心修正：保护的非 summary 字段忽略 tag catalog registrySha 但不忽略标签结果', () => {
+    const before = { summary: '旧', sections: { a: 'b' },
+        tagValidation: { registrySha256: 'a'.repeat(64), valid: true, primaryTaskId: 'task-a', ids: ['x'] } };
+    const newCatalog = structuredClone(before);
+    newCatalog.summary = '新';
+    newCatalog.tagValidation.registrySha256 = 'b'.repeat(64);
+    assert.equal(core.stableSha256(core.protectedParsedForCoreCorrection(before)),
+        core.stableSha256(core.protectedParsedForCoreCorrection(newCatalog)));
+    const changedIds = structuredClone(newCatalog);
+    changedIds.tagValidation.primaryTaskId = 'task-b';
+    assert.notEqual(core.stableSha256(core.protectedParsedForCoreCorrection(before)),
+        core.stableSha256(core.protectedParsedForCoreCorrection(changedIds)));
+    const invalid = structuredClone(newCatalog);
+    invalid.tagValidation.valid = false;
+    assert.notEqual(core.stableSha256(core.protectedParsedForCoreCorrection(before)),
+        core.stableSha256(core.protectedParsedForCoreCorrection(invalid)));
+});

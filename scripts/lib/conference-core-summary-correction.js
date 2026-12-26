@@ -36,6 +36,19 @@ function stable(value) {
 
 function stableSha256(value) { return sha256(stable(value)); }
 
+function protectedParsedForCoreCorrection(value) {
+    const out = structuredClone(value);
+    delete out.summary;
+    // registrySha256 only identifies which tag catalog the parser reported
+    // against; it is not a tag assignment or a non-summary content change.
+    // Compare the actual validation result and all ids unchanged.
+    if (out.tagValidation && typeof out.tagValidation === 'object' && !Array.isArray(out.tagValidation)) {
+        const { registrySha256, ...rest } = out.tagValidation;
+        out.tagValidation = rest;
+    }
+    return out;
+}
+
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -216,7 +229,7 @@ function buildCorrectedRecord({ record, parentPaper, sourceText, manifest, manif
     if (masked(analysis) !== masked(parentPaper.analysis)) fail('评分归一应用改变了其它十二节');
     if (deep.extractSectionByTitle(analysis, '核心摘要') !== afterCore) fail('最终分析核心摘要与修正稿不符');
     const parsed = require('../utils').parseAnalysis(analysis);
-    const protectedParsed = value => { const out = structuredClone(value); delete out.summary; return out; };
+    const protectedParsed = protectedParsedForCoreCorrection;
     if (stableSha256(protectedParsed(parsed)) !== stableSha256(protectedParsed(parentPaper.parsed))) {
         fail('核心修正改变了非 summary 解析字段');
     }
@@ -355,4 +368,5 @@ function readManifest(manifestPath) {
 
 module.exports = { MANIFEST_CONTRACT, PROVENANCE_CONTRACT, SCOPE_KIND, sha256, stable, stableSha256,
     coreSummaryOf, applyCoreEdits, validateEvidence, reverseEdits, validateManifest, buildCorrectedRecord,
+    protectedParsedForCoreCorrection,
     verifyStage, readManifest, fail };
