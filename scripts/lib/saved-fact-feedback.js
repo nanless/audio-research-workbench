@@ -396,8 +396,62 @@ async function protectedReaderUpstreamFallback(paper, analyze, options) {
 function analyzeWithRecoveredFeedback(paper, plan, analyze, explicitFeedback = null, options = {}) {
     const pending = require('./pending-fact-feedback');
     if (!explicitFeedback && Object.hasOwn(paper, pending.FIELD)) explicitFeedback = pending.read(paper, plan).feedback;
-    return require('./fresh-analysis-context').withFreshPaperContext(paper, () =>
-        analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explicitFeedback, options));
+    return require('./fresh-analysis-context').withFreshPaperContext(paper, () => {
+        const recovered = explicitFeedback
+            && recoverVerifiedArchivedReaderRevision(paper, plan, explicitFeedback);
+        return recovered || analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explicitFeedback, options);
+    });
+}
+
+// r4 的真实中断形状：成功路径先写 verified 处置，随后旧冷核失败而未把同一
+// 合规候选写回正式稿。仅当处置头 verified 的反馈/正文/计划/分析 SHA 与
+// failedBundleHistory 中同一严格 Reader 证明的完整候选逐项相等，且该候选
+// 在真实锁内通过现有完成核验时，把这份已核候选幂等激活；不新增/删除处置。
+function recoverVerifiedArchivedReaderRevision(paper, plan, feedback) {
+    const pending = require('./pending-fact-feedback'), engine = require('../analysis-engine');
+    if (!engine.paperAnalysisLockHeld(paper) || !paper.analysisFactReviewObligation
+        || !readerOnlyFeedback(feedback)) return null;
+    try {
+        const proof = facts.proofFor(feedback), head = pending.dispositionHead(paper, plan);
+        if (head?.kind !== 'verified' || head.feedbackSha256 !== proof.feedbackSha256
+            || daily.stableHash(proof) !== daily.stableHash(paper.analysisFactReviewObligation)) return null;
+        const { isReaderContractKey } = require('./merge-failed-reader-bundle');
+        const required = ['apiReaderArticle', 'apiReaderArticleSha256', 'apiReaderPlan', 'apiReaderPlanSha256',
+            'apiReaderResources', 'apiReaderFigures', 'apiReaderAuthors'];
+        const packets = (paper.apiReaderFailedBundleHistory || []).filter(packet =>
+            packet.sourceSha256 === paper.sourceSha256
+            && Boolean(packet.stages?.apiReaderArticle?.factReview)
+            && daily.stableHash(packet.stages.apiReaderArticle.factReview) === daily.stableHash(proof)
+            && Object.keys(packet.stages || {}).length === 1
+            && required.every(key => Object.hasOwn(packet.fields || {}, key))
+            && Object.keys(packet.fields || {}).length === required.length
+            && Object.keys(packet.contracts || {}).every(isReaderContractKey));
+        for (const packet of packets) {
+            const candidate = structuredClone(paper);
+            Object.assign(candidate, structuredClone(packet.fields));
+            candidate.analysisManifest = structuredClone(paper.analysisManifest);
+            for (const key of Object.keys(candidate.analysisManifest.contracts || {}))
+                if (isReaderContractKey(key)) delete candidate.analysisManifest.contracts[key];
+            Object.assign(candidate.analysisManifest.contracts, structuredClone(packet.contracts || {}));
+            Object.assign(candidate.analysisManifest.stages, structuredClone(packet.stages));
+            if (packet.readerRevisionHistory)
+                candidate.readerRevisionHistory = structuredClone(packet.readerRevisionHistory);
+            const articleSha = candidate.apiReaderArticle ? facts.sha(candidate.apiReaderArticle.trim()) : null;
+            if (head.articleSha256 !== articleSha || head.planSha256 !== (candidate.apiReaderPlanSha256 || null)
+                || head.analysisSha256 !== facts.sha(candidate.analysis || '')) continue;
+            const completedCandidate = structuredClone(candidate);
+            delete completedCandidate.analysisFactReviewObligation;
+            facts.validateProof(completedCandidate.analysisManifest.stages.apiReaderArticle.factReview);
+            if (!pending.completed(completedCandidate, plan)
+                || !engine.hasValidIntegratedApiReaderRecords(completedCandidate)
+                || !require('./completed-bound-fact-feedback').hasCompletedBoundFactFeedbackStages(
+                    completedCandidate, feedback, plan)) continue;
+            Object.assign(paper, completedCandidate);
+            delete paper.analysisFactReviewObligation;
+            return paper;
+        }
+    } catch (_) { return null; }
+    return null;
 }
 
 function prepareNormalReaderOrdinalSupersession(paper) {
@@ -760,6 +814,6 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
     // 原摘要包已独立验证，本次只读取其已完成产物，不进入摘要修改作用域。
     return facts.withFactReview(parentBound, refresh);
 }
-module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, postCoreScoringReaderCompletionAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
+module.exports = { recoverArchivedCompletedReader, recoverVerifiedArchivedReaderRevision, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, postCoreScoringReaderCompletionAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
     readerOnlyFeedback, completedReaderUpstream, analyzeWithRecoveredFeedback, protectedReaderUpstream,
     prepareNormalReaderOrdinalSupersession };
