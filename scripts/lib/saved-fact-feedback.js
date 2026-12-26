@@ -255,6 +255,33 @@ function readerOnlyFeedback(feedback) {
         && ['primaryFeedback', 'coreFeedback', 'tagFeedback', 'scoringFeedback'].every(key => !String(feedback[key] || '').trim())
         && ['rejectedPrimaryClaims', 'rejectedCoreClaims', 'rejectedTagClaims', 'rejectedScoringClaims'].every(key => !(feedback[key] || []).length);
 }
+// 一篇原稿先完成严格 core-only 与 scoring-only 后，Reader 自动重建可能失败，
+// 此时只保留 core/scoring 两阶段的新证明，没有 primary/Reader 的历史 Reader
+// 父包可读。新严格 reader-only 包绑定当前完整稿时允许只重做 Reader/plan；
+// 必须同时具备已完成且证明有效的 core+scoring、无 primary/Reader 旧证明、
+// 上游完整且新包已通过常规 validateFeedback。
+function postCoreScoringReaderParentAllowed(paper, plan, feedback) {
+    if (!readerOnlyFeedback(feedback)) return false;
+    const stages = paper?.analysisManifest?.stages || {};
+    const primary = stages.primaryAnalysis, reader = stages.apiReaderArticle;
+    const core = stages.coreSummaryRepair, scoring = stages.scoringAudit;
+    if (primary?.status !== 'complete' || reader?.status !== 'complete'
+        || primary?.factReview || reader?.factReview) return false;
+    if (core?.status !== 'complete' || !core.factReview
+        || scoring?.status !== 'complete' || !scoring.scoringFactReview) return false;
+    try {
+        facts.validateProof(core.factReview);
+        facts.validateProof(scoring.scoringFactReview);
+    } catch (_) { return false; }
+    for (const [name, stage] of Object.entries(stages)) {
+        if (name === 'coreSummaryRepair') continue;
+        if (stage?.factReview && daily.stableHash(stage.factReview) !== daily.stableHash(core.factReview)) return false;
+        if (stage?.scoringFactReview && daily.stableHash(stage.scoringFactReview) !== daily.stableHash(scoring.scoringFactReview)) return false;
+    }
+    if (!completedReaderUpstream(paper, plan)) return false;
+    facts.validateFeedback(feedback, plan, paper);
+    return true;
+}
 function completedReaderUpstream(paper, plan) {
     const engine = require('../analysis-engine'), contract = require('../analysis-contract');
     const stages = paper?.analysisManifest?.stages;
@@ -682,7 +709,9 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
         }
         sameProofParent = facts.validateHistoricalSavedParentFeedback(parentFeedback, plan, paper, primaryProof);
     }
-    if (!parent && !sameProofParent && hasSavedProof(paper)) {
+    const postCoreScoringParent = !parent && !sameProofParent && explicitFeedback
+        && postCoreScoringReaderParentAllowed(paper, plan, feedback);
+    if (!parent && !sameProofParent && !postCoreScoringParent && hasSavedProof(paper)) {
         const error = new Error('缺少之前的纠错说明，保留未完成记录');
         error.code = 'READER_PARENT_FEEDBACK_MISSING'; error.retryable = false; throw error;
     }
@@ -701,6 +730,6 @@ async function analyzeWithRecoveredFeedbackInternal(paper, plan, analyze, explic
     // 原摘要包已独立验证，本次只读取其已完成产物，不进入摘要修改作用域。
     return facts.withFactReview(parentBound, refresh);
 }
-module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
+module.exports = { recoverArchivedCompletedReader, sameProofReaderParentAllowed, postCoreScoringReaderParentAllowed, hasSavedProof, readSavedFeedback, withRecoveredFeedback, coreOnlyFeedback,
     readerOnlyFeedback, completedReaderUpstream, analyzeWithRecoveredFeedback, protectedReaderUpstream,
     prepareNormalReaderOrdinalSupersession };
