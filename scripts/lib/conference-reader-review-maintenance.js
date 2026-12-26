@@ -2479,12 +2479,25 @@ function scoringRecoveryProjection(parent,paper) {
     check(score?.status==='complete'&&score.auditSha256===stable(score.audit),'normal new scoring audit is incomplete');
     const expected=deep.applyApiReaderResourceAvailability(deep.applyScoringAuditResult(
         deep.applyApiReaderResourceAvailability(parent.analysis,paper.apiReaderResources),score.audit),paper.apiReaderResources);
-    check(paper.analysis===expected&&same(paper.parsed,require('../utils').parseAnalysis(expected)),
+    check(paper.analysis===expected
+        &&same(scoringRecoveryParsedProjection(paper.parsed),scoringRecoveryParsedProjection(require('../utils').parseAnalysis(expected))),
         'scoring recovery changed text outside deterministic normal resource/score fields');
     const before=protectedScience(parent),after=protectedScience(paper);
     for(const value of [before,after]){delete value.analysis;delete value.parsed;delete value.stages.scoringAudit;}
     check(same(before,after),'scoring recovery changed original primary/core/tags/checkpoints');
     return true;
+}
+function scoringRecoveryParsedProjection(value) {
+    if(!value||typeof value!=='object'||Array.isArray(value))return value;
+    const out=structuredClone(value);
+    // The tag catalog sha identifies the catalog version used by the parser;
+    // it is not an edited parsed field. Keep the validation result and every
+    // assigned id/tag untouched.
+    if(out.tagValidation&&typeof out.tagValidation==='object'&&!Array.isArray(out.tagValidation)) {
+        const {registrySha256,...rest}=out.tagValidation;
+        out.tagValidation=rest;
+    }
+    return out;
 }
 function prepareUnissuedScoringPaper(loaded,paper) {
     check(loaded.readerReview?.unissuedScoringRecovery,'real unissued scoring binding required');
@@ -3511,5 +3524,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};
