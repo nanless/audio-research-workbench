@@ -3024,6 +3024,26 @@ function canReprobeMissingBoundModel(paper, old, sourceText, failure, deep) {
     deep.replayVerifiedReaderResourceIdentity(prior, sourceText);
     return unissuedResourceMode(paper, prior) === 'reader-only';
 }
+function deterministicResourceTypeUpdate(paper, identity) {
+    const prior = paper?.apiReaderResources;
+    if (!prior || typeof prior !== 'object' || !identity || typeof identity !== 'object'
+        || !Array.isArray(prior.resources) || !Array.isArray(identity.resources)
+        || prior.resources.length !== identity.resources.length
+        || prior.contract !== identity.contract
+        || prior.schemaFingerprint !== identity.schemaFingerprint
+        || prior.sourceTextSha256 !== identity.sourceTextSha256) return false;
+    const withoutType = value => {
+        const { type, ...rest } = value;
+        return rest;
+    };
+    let changedType = false;
+    for (let index = 0; index < prior.resources.length; index += 1) {
+        const before = prior.resources[index], after = identity.resources[index];
+        if (!same(withoutType(before), withoutType(after))) return false;
+        if (before.type !== after.type) changedType = true;
+    }
+    return changedType;
+}
 async function recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared) {
     const selected=effectiveMember(batch,member),saved=progressFor(batch).value.members[member.paperId];
     const messages=['Text maintenance cannot change resources or scoring',
@@ -3105,11 +3125,15 @@ async function recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared) 
         const sourceOperation=async()=>{
             deep.replayVerifiedReaderResourceIdentity(old,source.text);
             if(unissuedResourceMode(paper,old)!=='reader-only') {
+                const deterministicTypeUpdate = deterministicResourceTypeUpdate(paper, old);
                 check(old.resources.some(resource=>resource.availability==='temporarily_unreachable'&&resource.retryable===true)
-                    || canReprobeMissingBoundModel(paper,old,source.text,saved.failure,deep),
+                    || canReprobeMissingBoundModel(paper,old,source.text,saved.failure,deep)
+                    || deterministicTypeUpdate,
                     'unissued scoring input changed without a temporary resource failure');
                 identity=savedProbe?savedProbe.value:await deep.buildApiReaderResourceIdentity(paper.analysis,source.text,paper.analysisManifest?.stages?.demoLinkScan,
                     {paper,structuredArtifacts:source.structuredArtifacts});probeInvocations=1;
+                if(deterministicTypeUpdate)check(same(identity,old),
+                    'deterministic resource type update changed more than the current classifier reproduction');
             }
             if(savedProbe&&probeInvocations===0)check(same(savedProbe.value,old),
                 'interrupted no-probe snapshot differs from original Reader-only identity');
@@ -3524,5 +3548,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};
