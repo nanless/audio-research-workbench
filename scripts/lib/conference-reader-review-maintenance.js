@@ -3062,6 +3062,13 @@ function deterministicResourceTypeUpdate(paper, identity) {
     }
     return changedType;
 }
+function windowPreDispatchContinuationPending(actual, previous, selected) {
+    return actual?.status === 'absent' && Boolean(selected?.window) && Boolean(selected?.windowMember)
+        && previous?.status === 'failed' && previous?.executionId === selected.executionId
+        && previous?.attempts === 0 && previous?.failure?.retryable === false
+        && previous?.failure?.systemic === false
+        && previous?.failure?.message === 'Review continuation cannot alter scientific upstream';
+}
 async function recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared) {
     const selected=effectiveMember(batch,member),saved=progressFor(batch).value.members[member.paperId];
     const messages=['Text maintenance cannot change resources or scoring',
@@ -3341,6 +3348,9 @@ async function runReaderReviewMaintenanceBatch({manifestPath,directory,state,sha
         await new Promise(resolve=>setImmediate(resolve));stop.assertMayStartRequest();
         try {
         let actual=actualProgress(batch,member);
+        if(actual.status==='absent'&&windowPreDispatchContinuationPending(actual,
+            progressFor(batch).value.members[member.paperId]||{},effectiveMember(batch,member)))
+            unissuedReadmissions.add(member.paperId);
         if(actual.status==='pending'&&await recoverUnissuedMaintenanceChild(batch,member,handle,deps,shared))unissuedReadmissions.add(member.paperId);
         if(actual.status==='partial'&&actual.child?.readerReview?.unissuedScoringRecovery
             &&await readmitUnissuedScoringPreRequestChild(batch,member,actual,shared,deps))unissuedReadmissions.add(member.paperId);
@@ -3566,5 +3576,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,windowPreDispatchContinuationPending,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};
