@@ -2036,11 +2036,17 @@ function readScoringAdmission(batch,member,parent,loaded=null) {
         ...(Object.hasOwn(header,'schemaFingerprint')?{schemaFingerprint:header.schemaFingerprint}:{}),
         admissionFileSha256:row.sha256,
         originalRecoveryReceiptFileSha256:receipt.row.sha256,newPreflightFileSha256:receipt.preflight.sha256};
-    if(loaded)check(codec.hasValidHeader(loaded.revision, 'conference-reader-source-revision')
-        &&loaded.revision.mode==='scoring-and-reader'&&loaded.revision.readerReviewMaintenance?.window===null
-        &&same(loaded.revision.readerReviewUnissuedResourceScoring,binding)
-        &&loaded.revision.resourcePreflightFileSha256===receipt.preflight.sha256,
-        'scoring revision lacks its original unissued issuance/normal preflight binding');
+    if(loaded) {
+        const sourceRevision=codec.hasValidHeader(loaded.revision, 'conference-reader-source-revision')
+            && loaded.revision.readerReviewMaintenance?.window===null;
+        const recoveryWindow=codec.hasValidHeader(loaded.revision, 'conference-reader-recovery-window')
+            && loaded.revision.readerReviewMaintenance?.window!=null;
+        check((sourceRevision||recoveryWindow)
+            &&loaded.revision.mode==='scoring-and-reader'
+            &&same(loaded.revision.readerReviewUnissuedResourceScoring,binding)
+            &&loaded.revision.resourcePreflightFileSha256===receipt.preflight.sha256,
+            'scoring revision lacks its original unissued issuance/normal preflight binding');
+    }
     return {binding,receipt,row,expected};
 }
 function readVerifiedUnissuedScoringRecovery(handle,{loaded,parent,mode,resourcePreflightFileSha256}) {
@@ -2053,6 +2059,18 @@ function readVerifiedUnissuedScoringRecovery(handle,{loaded,parent,mode,resource
     const current=readUnissuedMaintenanceChild(batch,member);
     for(const name of Object.keys(admission.receipt.before))check(current.records[name].sha256===(name==='reader-resource-preflight.json'
         ?admission.receipt.preflight.sha256:admission.receipt.before[name].sha256),'unissued scoring was already dispatched or changed');
+    return structuredClone(admission.binding);
+}
+function readVerifiedUnissuedScoringContinuation(handle,{failed,parent,mode}) {
+    const bound=unissuedScoringHandles.get(handle);check(bound,'private real unissued scoring capability required');
+    const {batch,member}=bound;assertCurrentBatch(batch);
+    const admission=readScoringAdmission(batch,member,parent,failed);
+    check(mode==='scoring-and-reader'&&failed.run.executionId===member.executionId
+        &&failed.revision.mode==='scoring-and-reader'
+        &&failed.revision.readerReviewMaintenance?.window===null
+        &&failed.analysis.status==='partial'
+        &&same(failed.revision.readerReviewUnissuedResourceScoring,admission.binding),
+        'unissued scoring window continuation differs from original issuance');
     return structuredClone(admission.binding);
 }
 function unissuedScoringPreRequestCandidate(loaded) {
@@ -2520,7 +2538,7 @@ function bindCompletedParent(handle,parent) {
         &&parent.runFileSha256===member.parentCAS.runFileSha256
         &&parent.sourceFileSha256===member.parentCAS.sourceFileSha256,'actual parent CAS');
     let unissuedScoringRecoveryHandle;
-    if(!effectiveMember(batch,member).window&&fs.existsSync(unissuedScoringFiles(batch,member).admission)) {
+    if(fs.existsSync(unissuedScoringFiles(batch,member).admission)) {
         readScoringAdmission(batch,member,parent);unissuedScoringRecoveryHandle=Object.freeze({});
         unissuedScoringHandles.set(unissuedScoringRecoveryHandle,{batch,member});
     }
@@ -3548,5 +3566,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};

@@ -44,7 +44,7 @@ function setup(t,parentCorrection=null){
   if(name==='../deep-analyzer')return {applyApiReaderResourceAvailability:applyResources,applyScoringAuditResult:applyScore,replayVerifiedReaderResourceIdentity:(identity,source)=>{assert.equal(source,'source');return identity;}};
   if(name==='../utils')return {parseAnalysis:JSON.parse};throw new Error('Unexpected dependency '+name);
  }};
- vm.createContext(context);vm.runInContext(code(maintenance,'function privateFile(', 'function privateFileSha256(')+code(maintenance,'function self(', '\nfunction ',)+code(maintenance,'function protectedScience(', '\nfunction ')+'\n'+code(maintenance,'function validateUnissuedPreflightReceipt(', 'function readSavedResourceReadmission(')+code(maintenance,'const unissuedScoringHandles=', 'function bindCompletedParent(')+code(maintenance,'function readUnissuedMaintenanceChild(', 'function unissuedResourceMode(')+`\nthis.api={readUnissuedScoringReceipt,scoringAdmissionBody,readScoringAdmission,readVerifiedUnissuedScoringRecovery,scoringRecoveryProjection,assertActualUnissuedScoringCheckpoint,prepareUnissuedScoringPaper,readVerifiedUnissuedScoringResources,mintSeed:b=>{const h={};parentReaderSeedHandles.set(h,b);return h;},mint:b=>{const h={};unissuedScoringHandles.set(h,b);return h;}};`,context);
+ vm.createContext(context);vm.runInContext(code(maintenance,'function privateFile(', 'function privateFileSha256(')+code(maintenance,'function self(', '\nfunction ',)+code(maintenance,'function protectedScience(', '\nfunction ')+'\n'+code(maintenance,'function validateUnissuedPreflightReceipt(', 'function readSavedResourceReadmission(')+code(maintenance,'const unissuedScoringHandles=', 'function bindCompletedParent(')+code(maintenance,'function readUnissuedMaintenanceChild(', 'function unissuedResourceMode(')+`\nthis.api={readUnissuedScoringReceipt,scoringAdmissionBody,readScoringAdmission,readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,scoringRecoveryProjection,assertActualUnissuedScoringCheckpoint,prepareUnissuedScoringPaper,readVerifiedUnissuedScoringResources,mintSeed:b=>{const h={};parentReaderSeedHandles.set(h,b);return h;},mint:b=>{const h={};unissuedScoringHandles.set(h,b);return h;}};`,context);
  const api=context.api;
  function admission(){const v=api.readUnissuedScoringReceipt(batch,member,parent),body=api.scoringAdmissionBody(batch,member,v);write(path.join(rdir,'scoring-admission.json'),seal(body,'admissionSha256'));return api.readScoringAdmission(batch,member,parent).binding;}
  function reviseReceipt(change){receipt=seal({...receipt,...change},'receiptSha256');delete receipt.receiptSha256;receipt=seal(receipt,'receiptSha256');write(path.join(rdir,'receipt.json'),receipt);}
@@ -114,3 +114,16 @@ for(const [label,change]of [
  ['source',m=>m.sourceSnapshotSha256='0'.repeat(64)],['feedback',m=>m.reviewFeedbackSha256='0'.repeat(64)],['execution',m=>m.executionId='other']
 ])test('scoring original-member gate rejects '+label,t=>{const f=setup(t);f.admission();const member=structuredClone(f.member);change(member);assert.throws(()=>f.api.readScoringAdmission(f.batch,member,f.parent),/original member|exact ordinary/);});
 test('scoring member lookup requires one actual canonical member',t=>{for(const duplicate of [false,true]){const f=setup(t);f.admission();f.batch.m.members=duplicate?[f.member,f.member]:[];assert.throws(()=>f.api.readScoringAdmission(f.batch,{...f.member,window:null},f.parent),/original member/);}});
+
+test('unissued scoring-and-reader失败child可经同admission恢复窗口继续，缺绑定/错模式仍拒',t=>{
+ const f=setup(t),binding=f.admission(),h=f.api.mint({batch:f.batch,member:f.member});
+ const actual=f.load(f.member.executionId);const codec=require('../scripts/lib/protocol-codec');
+ const revision={...codec.recordHeader('conference-reader-source-revision','conference-reader-source-revision'),mode:'scoring-and-reader',readerReviewMaintenance:{window:null},readerReviewUnissuedResourceScoring:binding,resourcePreflightFileSha256:binding.newPreflightFileSha256};
+ const failed={...actual,analysis:{...actual.analysis,status:'partial'},revision};
+ assert.equal(JSON.stringify(f.api.readVerifiedUnissuedScoringContinuation(h,{failed,parent:f.parent,mode:'scoring-and-reader'})),JSON.stringify(binding));
+ const windowRevision={...codec.recordHeader('conference-reader-recovery-window','conference-reader-recovery-window'),mode:'scoring-and-reader',readerReviewMaintenance:{window:{windowId:'w1'}},readerReviewUnissuedResourceScoring:binding,resourcePreflightFileSha256:binding.newPreflightFileSha256};
+ const win={...failed,revision:windowRevision};
+ assert.equal(f.api.readScoringAdmission(f.batch,f.member,f.parent,win).binding.admissionFileSha256,binding.admissionFileSha256);
+ assert.throws(()=>f.api.readVerifiedUnissuedScoringContinuation(h,{failed:{...failed,revision:{...revision,mode:'reader-only'}},parent:f.parent,mode:'scoring-and-reader'}),/scoring revision lacks|window continuation/);
+ assert.throws(()=>f.api.readScoringAdmission(f.batch,f.member,f.parent,{...win,revision:{...windowRevision,readerReviewUnissuedResourceScoring:undefined}}),/scoring revision lacks/);
+});

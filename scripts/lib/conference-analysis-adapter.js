@@ -1387,7 +1387,15 @@ async function refreshConferenceGrantedRecovery({ analysisRoot, parentExecutionI
     const readerReview = reviewMaintenanceHandle
         ? require('./conference-reader-review-maintenance').bindCompletedParent(reviewMaintenanceHandle, failed.parent) : null;
     const mode = withFailedSource(() => grantedRecoveryMode(failed));
-    if (readerReview && mode !== 'reader-only') throw new Error('Review continuation cannot alter scientific upstream');
+    let unissuedScoringContinuation = null;
+    if (readerReview && mode !== 'reader-only') {
+        if (mode !== 'scoring-and-reader' || !readerReview.unissuedScoringRecoveryHandle) {
+            throw new Error('Review continuation cannot alter scientific upstream');
+        }
+        unissuedScoringContinuation = require('./conference-reader-review-maintenance')
+            .readVerifiedUnissuedScoringContinuation(readerReview.unissuedScoringRecoveryHandle,
+                { failed, parent: failed.parent, mode });
+    }
     // Full analysis repairs incomplete classification too. Its original rules
     // come from the CAS-bound completed parent, not the unfinished child. The
     // repaired paper still has to prove its own tags before completion below.
@@ -1420,6 +1428,7 @@ async function refreshConferenceGrantedRecovery({ analysisRoot, parentExecutionI
             const body = { ...authority.windowFormat, executionId, paperId: failed.run.paperId,
                 ...(readerReview ? { readerReviewMaintenance: readerReview.locator,
                     readerReviewSeedFileSha256: readerReviewParentSeedFile(loaded, failed.parent, reviewMaintenanceHandle) } : {}),
+                ...(unissuedScoringContinuation ? { readerReviewUnissuedResourceScoring: unissuedScoringContinuation } : {}),
                 sourceSnapshotSha256: failed.run.sourceSnapshotSha256, parentExecutionId,
                 parentAnalysisFileSha256: failed.parent.analysisFileSha256, parentRunFileSha256: failed.parent.runFileSha256,
                 failedExecutionId, failedAnalysisFileSha256: failed.analysisFileSha256, failedRunFileSha256: failed.runFileSha256,
