@@ -6725,6 +6725,8 @@ _KATEX_UNICODE_MATH_COMMANDS = (
     ('♮', r'\natural'),
     ('†', r'\dagger'),
     ('‡', r'\ddagger'),
+    ('ỹ', r'\tilde{y}'),
+    ('ŷ', r'\hat{y}'),
 )
 _KATEX_UNICODE_MATH_CHARS = ''.join(ch for ch, _cmd in _KATEX_UNICODE_MATH_COMMANDS)
 _KATEX_FULLWIDTH_MATH_CHARS = '［］（），＜＞＝＋－：；'

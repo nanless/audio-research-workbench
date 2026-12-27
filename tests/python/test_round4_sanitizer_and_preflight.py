@@ -144,6 +144,32 @@ class Round4SanitizerAndPreflightTests(unittest.TestCase):
         self.assertEqual(
             validate_markdown_format_gate('dagger.md', {'title': 't', 'date': '2026-12-21'}, out), [])
 
+    def test_sanitize_katex_projects_unicode_tilde_and_hat_y_only_inside_math(self):
+        sample = (
+            '---\n'
+            'title: "tilde ỹ hat ŷ 标题保持原样"\n'
+            '---\n\n'
+            '正文：状态 \\(ỹ_r\\) 与观测 \\(ŷ_v\\)，转移 \\(z=ỹ_r+σε\\)、差 \\(ỹ_v-z\\)。\n'
+            '正文中的字面 ỹ 与 ŷ 不是数学，保持原样；行内代码 `\\(ỹ_r\\)` 也不改。\n'
+            '```latex\n\\(ỹ_r\\) 与 \\(ŷ_v\\)\n```\n'
+        )
+        out = publish_common.sanitize_katex_unsupported_commands(sample)
+        # 正例：数学定界符内的预组合 Unicode y tilde/y hat 投影为 KaTeX 支持的 TeX。
+        self.assertIn('\\(\\tilde{y}_r\\)', out)
+        self.assertIn('\\(\\hat{y}_v\\)', out)
+        self.assertIn('\\(z=\\tilde{y}_r+σε\\)', out)
+        self.assertIn('\\(\\tilde{y}_v-z\\)', out)
+        # 反例：标题、正文、行内代码、围栏代码块中的原 Unicode 字节不变。
+        self.assertIn('title: "tilde ỹ hat ŷ 标题保持原样"', out)
+        self.assertIn('正文中的字面 ỹ 与 ŷ 不是数学，保持原样', out)
+        self.assertIn('`\\(ỹ_r\\)`', out)
+        self.assertIn('```latex\n\\(ỹ_r\\) 与 \\(ŷ_v\\)\n```', out)
+        # 幂等且通过既有 Markdown 门禁，避免 151716 的 5 处 math-fallback。
+        self.assertEqual(publish_common.sanitize_katex_unsupported_commands(out), out)
+        from markdown_hugo_gate import validate_markdown_format_gate
+        self.assertEqual(
+            validate_markdown_format_gate('tilde-hat.md', {'title': 't', 'date': '2026-12-27'}, out), [])
+
     def test_sanitize_katex_normalizes_fullwidth_math_punctuation_and_escaped_stars_only_inside_math(self):
         from markdown_hugo_gate import validate_markdown_format_gate
 
