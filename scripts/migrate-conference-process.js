@@ -166,6 +166,18 @@ function resumableInterruptedMigrationState(state, directory, currentImplementat
     return false;
 }
 
+function resumableMaintenanceAdoptionState(error, state, options = {}) {
+    if (error?.code !== 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
+        || options.postprocessOnly || state?.status !== 'running'
+        || state.completionReceiptSha256) return false;
+    const items = Object.values(state.items || {});
+    if (!items.length || !items.every(item => item?.status === 'complete')) return false;
+    const hasReanalysis = items.some(item => Boolean(item.reviewReanalysisAdoption));
+    const hasCore = items.some(item => Boolean(item.coreSummaryCorrectionAdoption));
+    if (error.message === 'Text maintenance: new complete process required') return hasReanalysis || hasCore;
+    return error.message === 'Text maintenance: core summary operator descendant provenance' && hasReanalysis;
+}
+
 // A paid child can have finished before its later page check failed. Recover
 // that saved result before scheduling eligibility: exhausted process attempts
 // must not hide a genuinely complete child or require another paid window.
@@ -384,15 +396,7 @@ function migrateAndRun(options, runtime = {}) {
                 require('./lib/conference-reader-review-maintenance').assertNoPendingReaderReviewMaintenance({
                     processDirectory: directory, analysisRoot: deps.files.conferenceAnalysisDir, state });
             } catch (error) {
-                const resumableReviewReanalysis = error?.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
-                    && (error.message === 'Text maintenance: new complete process required'
-                        || (error.message === 'Text maintenance: core summary operator descendant provenance'
-                            && Object.values(state.items || {}).some(item => Boolean(item.reviewReanalysisAdoption))))
-                    && !options.postprocessOnly
-                    && state.status === 'running'
-                    && Object.values(state.items || {}).length > 0
-                    && Object.values(state.items || {}).every(item => item.status === 'complete')
-                    && Object.values(state.items || {}).some(item => Boolean(item.reviewReanalysisAdoption));
+                const resumableReviewReanalysis = resumableMaintenanceAdoptionState(error, state, options);
                 const resumableInterruptedMigration = !options.postprocessOnly
                     && error?.code === 'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
                     && error.message === 'Text maintenance: new complete process required'
@@ -811,4 +815,5 @@ if (require.main === module) {
 }
 
 module.exports = { USAGE, parseArgs, withoutImplementation, withoutExecutionRoute,
-    sameAuthorityExceptImplementationAndRoute, resumableInterruptedMigrationState, migrateAndRun, main };
+    sameAuthorityExceptImplementationAndRoute, resumableInterruptedMigrationState, resumableMaintenanceAdoptionState,
+    migrateAndRun, main };
