@@ -2089,16 +2089,28 @@ function readVerifiedUnissuedScoringContinuation(handle,{failed,parent,mode}) {
 }
 function unissuedScoringPreRequestCandidate(loaded) {
     const progress=loaded.analysis?.readerRevisionProgress,failures=progress?.failures,first=failures?.[0];
+    const ordinaryRevision=codec.hasValidHeader(loaded.revision,'conference-reader-source-revision')
+        &&loaded.revision.readerReviewMaintenance?.window===null;
+    const windowRevision=codec.hasValidHeader(loaded.revision,'conference-reader-recovery-window')
+        &&loaded.revision.readerReviewMaintenance?.window!=null
+        &&loaded.revision.readerReviewUnissuedResourceScoring!=null;
     return loaded.analysis?.status==='partial'&&loaded.revision?.mode==='scoring-and-reader'
-        &&loaded.revision.maxAttempts===3&&loaded.revision.readerReviewMaintenance?.window===null
+        &&loaded.revision.maxAttempts===3&&(ordinaryRevision||windowRevision)
         &&progress?.attempts===1&&progress.scoringCheckpoint===undefined&&failures?.length===1
         &&first?.retryable===false&&(
-            first.code==='CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
-            &&first.message==='Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt'
-            &&first.category==='run'&&first.systemic===true
+            isUnissuedPreIoFailure(first)
             ||first.code==='PUBLICATION_EVIDENCE_REVIEW'&&first.category==='paper'&&first.systemic===false
             &&loaded.resourcePreflight?.resources?.some(r=>r.type==='model'&&r.failureCode==='ECONNRESET'
                 &&r.availability==='temporarily_unreachable'&&r.retryable===true));
+}
+const UNISSUED_PRE_IO_FAILURE_MESSAGES=new Set([
+    'Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt',
+    'Text maintenance: scoring admission requires original member or its exact ordinary window-null projection'
+]);
+function isUnissuedPreIoFailure(first) {
+    return first?.category==='run'&&first?.code==='CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY'
+        &&first?.systemic===true&&first?.retryable===false
+        &&UNISSUED_PRE_IO_FAILURE_MESSAGES.has(first?.message);
 }
 const transportEligible=new WeakMap();
 // The failed preflight and admission stay immutable. A transport-only retry is
@@ -2318,19 +2330,20 @@ function inspectUnissuedScoringPreRequestRecovery(loaded) {
         scoringTransportTarget(loaded,loaded.resourcePreflight,first);
     }
     check(same(Object.keys(progress).sort(),['attempts','failures'])
-        &&(transport||same(first,{category:'run',code:'CONFERENCE_READER_REVIEW_MAINTENANCE_INTEGRITY',
-            message:'Text maintenance: unissued scoring admission differs from actual source/parent/feedback receipt',
-            systemic:true,retryable:false,at:first.at}))
+        &&(transport||isUnissuedPreIoFailure(first))
         &&Number.isFinite(Date.parse(first.at))&&Number.isFinite(Date.parse(loaded.run.createdAt))
         &&Date.parse(first.at)>=Date.parse(loaded.run.createdAt),
         'pre-request scoring recovery requires the sole actual original pre-I/O failure');
-    const current=adapter().loadConferenceReaderRevisionIdentity({analysisRoot:batch.analysisRoot,executionId:loaded.run.executionId});
+    const current=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,executionId:loaded.run.executionId});
+    const currentRevision=read(path.join(loaded.directory,'reader-revision.json'));
+    const currentParent=adapter().loadConferenceAnalysis({analysisRoot:batch.analysisRoot,
+        executionId:loaded.parent.run.executionId});
     check(current.analysisFileSha256===loaded.analysisFileSha256&&current.runFileSha256===loaded.runFileSha256
         &&current.sourceFileSha256===loaded.sourceFileSha256&&same(current.analysis,loaded.analysis)
-        &&same(current.run,loaded.run)&&same(current.revision,loaded.revision)
-        &&current.parent.analysisFileSha256===loaded.parent.analysisFileSha256
-        &&current.parent.runFileSha256===loaded.parent.runFileSha256
-        &&current.parent.sourceFileSha256===loaded.parent.sourceFileSha256
+        &&same(current.run,loaded.run)&&same(currentRevision.value,loaded.revision)
+        &&currentParent.analysisFileSha256===loaded.parent.analysisFileSha256
+        &&currentParent.runFileSha256===loaded.parent.runFileSha256
+        &&currentParent.sourceFileSha256===loaded.parent.sourceFileSha256
         &&loaded.run.status==='source_ready'
         &&same(protectedScience(loaded.analysis.papers[0]),protectedScience(loaded.parent.analysis.papers[0])),
         'pre-request scoring recovery actual parent/child science or CAS changed');
@@ -3590,5 +3603,5 @@ module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintena
     runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
-    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,windowPreDispatchContinuationPending,readVerifiedSavedReaderImageLimit,
+    readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,windowPreDispatchContinuationPending,unissuedScoringPreRequestCandidate,isUnissuedPreIoFailure,readVerifiedSavedReaderImageLimit,
     purePublicationPageTransform,purePublicationPageTransformBatch};
