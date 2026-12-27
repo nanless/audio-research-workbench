@@ -694,11 +694,7 @@ async function promoteSourceUpgrade(options, overrides = {}) {
                 // 词表或标签阶段记录更新后，原暂存页面可能仍绑定旧分析和词表。
                 // 下方发现绑定不一致时，按当前分析和词表重新生成页面并记录 pageRepair，
                 // 不能直接将更新前的页面带入发布。
-                const replayProof = { analysisProof: { analysisSha256: staged.manifest?.analysisSha256,
-                    completionReceiptSha256: staged.manifest?.completionReceiptSha256, sourceSnapshotSha256: staged.manifest?.sourceSnapshotSha256 },
-                pageProof: { manifestSha256: staged.manifest?.manifestSha256, contentSha256: staged.manifest?.contentSha256, pagePath: staged.manifest?.pagePath } };
-                if (api.stableHash(replayProof.analysisProof) !== api.stableHash(item.analysisProof)
-                    || api.stableHash(replayProof.pageProof) !== api.stableHash(item.pageProof)) {
+                if (preservedStageRequiresRestage(staged, item, current.context.authority.tagCatalogSha256)) {
                     staged = deps.postprocess.stagePaper({ analysisRoot: deps.files.conferenceAnalysisDir,
                         executionId: item.analysisRunId, tagCatalogPath: deps.files.tagCatalogFile,
                         stagingRoot: deps.files.conferencePageStagingDir, planHandle: shared.planHandle,
@@ -786,5 +782,20 @@ async function promoteSourceUpgrade(options, overrides = {}) {
     }, { recoveryPolicy: deps.engine.LOCAL_DEAD_PROCESS_OPERATION_LOCK_RECOVERY });
 }
 
+function preservedStageRequiresRestage(staged, item, currentTagCatalogSha256) {
+    const replayProof = { analysisProof: { analysisSha256: staged.manifest?.analysisSha256,
+        completionReceiptSha256: staged.manifest?.completionReceiptSha256, sourceSnapshotSha256: staged.manifest?.sourceSnapshotSha256 },
+    pageProof: { manifestSha256: staged.manifest?.manifestSha256, contentSha256: staged.manifest?.contentSha256, pagePath: staged.manifest?.pagePath } };
+    // A preserved page can keep identical analysis/page proofs while its tag
+    // metadata still names the old catalog. Aggregate building requires the
+    // current catalog, so a registry-only change must take the normal
+    // trusted restage path and record pageRepair rather than pass stale bytes.
+    const staleRegistry = staged.tagMetadata?.registrySha256 !== currentTagCatalogSha256;
+    return staleRegistry
+        || api.stableHash(replayProof.analysisProof) !== api.stableHash(item.analysisProof)
+        || api.stableHash(replayProof.pageProof) !== api.stableHash(item.pageProof);
+}
+
 module.exports = { CONTRACT, upgradeFormat, assertSourceUpgradePlan, planSourceUpgrade, applySourceUpgrade, promoteSourceUpgrade, promotionProcessId, validateState,
+    preservedStageRequiresRestage,
     retainedItemSource, retainedLegacySnapshot, repairPolicy, replayRetainedShared };
