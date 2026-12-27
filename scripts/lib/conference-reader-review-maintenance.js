@@ -2079,9 +2079,20 @@ function readVerifiedUnissuedScoringContinuation(handle,{failed,parent,mode}) {
     const bound=unissuedScoringHandles.get(handle);check(bound,'private real unissued scoring capability required');
     const {batch,member}=bound;assertCurrentBatch(batch);
     const admission=readScoringAdmission(batch,member,parent,failed);
-    check(mode==='scoring-and-reader'&&failed.run.executionId===member.executionId
+    const savedWindow=failed.revision.readerReviewMaintenance?.window;
+    const ordinary=failed.run.executionId===member.executionId
+        &&codec.hasValidHeader(failed.revision,'conference-reader-source-revision')
+        &&failed.revision.readerReviewMaintenance?.window===null;
+    const registeredWindow=codec.hasValidHeader(failed.revision,'conference-reader-recovery-window')
+        &&savedWindow!=null
+        &&registeredWindows(batch).some(row=>row.value.windowId===savedWindow.windowId
+            &&row.value.manifestSha256===savedWindow.manifestSha256
+            &&row.fileSha256===savedWindow.manifestFileSha256
+            &&row.value.members.some(win=>win.paperId===member.paperId
+                &&win.expectedExecutionId===failed.run.executionId));
+    check(mode==='scoring-and-reader'&&failed.run.paperId===member.paperId
+        &&(ordinary||registeredWindow)
         &&failed.revision.mode==='scoring-and-reader'
-        &&failed.revision.readerReviewMaintenance?.window===null
         &&failed.analysis.status==='partial'
         &&same(failed.revision.readerReviewUnissuedResourceScoring,admission.binding),
         'unissued scoring window continuation differs from original issuance');

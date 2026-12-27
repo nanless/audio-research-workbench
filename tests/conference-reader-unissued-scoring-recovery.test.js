@@ -139,3 +139,16 @@ test('已登记window child按original member解析同一admission，伪造windo
  assert.throws(()=>f.api.readScoringAdmission(f.batch,{...eff,executionId:'other'},f.parent),/original member|exact ordinary/);
  assert.throws(()=>f.api.readScoringAdmission(f.batch,{...eff,windowMember:{paperId:'other'}},f.parent),/original member|exact ordinary/);
 });
+
+test('已登记window child作为failed时可携同一admission继续window2，伪造window身份仍拒',t=>{
+ const f=setup(t),binding=f.admission(),h=f.api.mint({batch:f.batch,member:f.member});
+ const winId='1318847f-54ee-4f37-99b1-5ff4f2c511fe',manifestSha='a'.repeat(64),fileSha='b'.repeat(64),execId='e8421f2a-1237-4b73-b415-a3efbc3b4209';
+ const windows=[{value:{windowId:winId,manifestSha256:manifestSha,members:[{paperId:f.member.paperId,expectedExecutionId:execId}]},fileSha256:fileSha}];
+ f.context.registeredWindows=()=>windows;
+ const codec=require('../scripts/lib/protocol-codec'),actual=f.load(f.member.executionId);
+ const revision={...codec.recordHeader('conference-reader-recovery-window','conference-reader-recovery-window'),mode:'scoring-and-reader',readerReviewMaintenance:{window:{windowId:winId,manifestSha256:manifestSha,manifestFileSha256:fileSha}},readerReviewUnissuedResourceScoring:binding,resourcePreflightFileSha256:binding.newPreflightFileSha256};
+ const failed={...actual,run:{...actual.run,executionId:execId,paperId:f.member.paperId},analysis:{...actual.analysis,status:'partial'},revision};
+ assert.equal(JSON.stringify(f.api.readVerifiedUnissuedScoringContinuation(h,{failed,parent:f.parent,mode:'scoring-and-reader'})),JSON.stringify(binding));
+ assert.throws(()=>f.api.readVerifiedUnissuedScoringContinuation(h,{failed:{...failed,revision:{...revision,readerReviewMaintenance:{window:{...revision.readerReviewMaintenance.window,windowId:'forged'}}}},parent:f.parent,mode:'scoring-and-reader'}),/scoring revision lacks|window continuation/);
+ assert.throws(()=>f.api.readVerifiedUnissuedScoringContinuation(h,{failed:{...failed,run:{...failed.run,executionId:'wrong'}},parent:f.parent,mode:'scoring-and-reader'}),/scoring revision lacks|window continuation/);
+});
