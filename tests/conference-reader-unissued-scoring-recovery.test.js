@@ -44,6 +44,7 @@ function setup(t,parentCorrection=null){
   if(name==='../deep-analyzer')return {applyApiReaderResourceAvailability:applyResources,applyScoringAuditResult:applyScore,replayVerifiedReaderResourceIdentity:(identity,source)=>{assert.equal(source,'source');return identity;}};
   if(name==='../utils')return {parseAnalysis:JSON.parse};throw new Error('Unexpected dependency '+name);
  }};
+ context.registeredWindows=()=>[];context.effectiveMember=(_b,original,_id,_w)=>({...original,window:null});
  vm.createContext(context);vm.runInContext(code(maintenance,'function privateFile(', 'function privateFileSha256(')+code(maintenance,'function self(', '\nfunction ',)+code(maintenance,'function protectedScience(', '\nfunction ')+'\n'+code(maintenance,'function validateUnissuedPreflightReceipt(', 'function readSavedResourceReadmission(')+code(maintenance,'const unissuedScoringHandles=', 'function bindCompletedParent(')+code(maintenance,'function readUnissuedMaintenanceChild(', 'function unissuedResourceMode(')+`\nthis.api={readUnissuedScoringReceipt,scoringAdmissionBody,readScoringAdmission,readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,scoringRecoveryProjection,assertActualUnissuedScoringCheckpoint,prepareUnissuedScoringPaper,readVerifiedUnissuedScoringResources,mintSeed:b=>{const h={};parentReaderSeedHandles.set(h,b);return h;},mint:b=>{const h={};unissuedScoringHandles.set(h,b);return h;}};`,context);
  const api=context.api;
  function admission(){const v=api.readUnissuedScoringReceipt(batch,member,parent),body=api.scoringAdmissionBody(batch,member,v);write(path.join(rdir,'scoring-admission.json'),seal(body,'admissionSha256'));return api.readScoringAdmission(batch,member,parent).binding;}
@@ -126,4 +127,15 @@ test('unissued scoring-and-reader失败child可经同admission恢复窗口继续
  assert.equal(f.api.readScoringAdmission(f.batch,f.member,f.parent,win).binding.admissionFileSha256,binding.admissionFileSha256);
  assert.throws(()=>f.api.readVerifiedUnissuedScoringContinuation(h,{failed:{...failed,revision:{...revision,mode:'reader-only'}},parent:f.parent,mode:'scoring-and-reader'}),/scoring revision lacks|window continuation/);
  assert.throws(()=>f.api.readScoringAdmission(f.batch,f.member,f.parent,{...win,revision:{...windowRevision,readerReviewUnissuedResourceScoring:undefined}}),/scoring revision lacks/);
+});
+
+test('已登记window child按original member解析同一admission，伪造window或execution仍拒',t=>{
+ const f=setup(t),binding=f.admission();
+ f.context.registeredWindows=()=>[{value:{windowId:'w1',manifestSha256:'m'.repeat(64),members:[{paperId:f.member.paperId}]},fileSha256:'f'.repeat(64)}];
+ f.context.effectiveMember=(_b,original,_id)=> ({...original,executionId:'e8421f2a-1237-4b73-b415-a3efbc3b4209',window:{windowId:'w1',manifestSha256:'m'.repeat(64),manifestFileSha256:'f'.repeat(64)},windowMember:{paperId:original.paperId}});
+ const eff=f.context.effectiveMember(f.batch,f.member,'w1');
+ assert.equal(f.api.readScoringAdmission(f.batch,eff,f.parent).binding.admissionFileSha256,binding.admissionFileSha256);
+ assert.throws(()=>f.api.readScoringAdmission(f.batch,{...eff,window:{...eff.window,windowId:'forged'}},f.parent),/original member|exact ordinary/);
+ assert.throws(()=>f.api.readScoringAdmission(f.batch,{...eff,executionId:'other'},f.parent),/original member|exact ordinary/);
+ assert.throws(()=>f.api.readScoringAdmission(f.batch,{...eff,windowMember:{paperId:'other'}},f.parent),/original member|exact ordinary/);
 });

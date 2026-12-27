@@ -2020,10 +2020,24 @@ function scoringAdmissionBody(batch,member,receipt,header=codec.recordHeader('co
         mode:'scoring-and-reader',maxAttempts:3};
 }
 function readScoringAdmission(batch,member,parent,loaded=null) {
-    const original=batch.m.members.filter(row=>row.paperId===member?.paperId);
-    check(original.length===1&&(same(member,original[0])||same(member,{...original[0],window:null})),
-        'scoring admission requires original member or its exact ordinary window-null projection');
-    member=original[0];
+    const candidates=batch.m.members.filter(row=>row.paperId===member?.paperId);
+    check(candidates.length===1,'scoring admission requires original member or its exact ordinary window-null projection');
+    const original=candidates[0];
+    const ordinary=same(member,original)||same(member,{...original,window:null});
+    if(!ordinary) {
+        // The same immutable admission can authorize a real registered window
+        // child for the original member. Resolve only through the sealed window
+        // registry and require the exact effective-member projection.
+        const windowId=member?.window?.windowId;
+        check(typeof windowId==='string',
+            'scoring admission requires original member or its exact ordinary window-null projection');
+        const windows=registeredWindows(batch);
+        check(windows.some(row=>row.value.windowId===windowId),
+            'scoring admission requires original member or its exact ordinary window-null projection');
+        check(same(member,effectiveMember(batch,original,windowId,windows)),
+            'scoring admission requires original member or its exact ordinary window-null projection');
+    }
+    member=original;
     const receipt=readUnissuedScoringReceipt(batch,member,parent),row=read(receipt.p.admission);
     const family='conference-unissued-resource-scoring-admission';
     check(codec.hasValidHeader(row.value,family),'unissued scoring admission differs from actual source/parent/feedback receipt');
