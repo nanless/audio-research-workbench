@@ -1368,7 +1368,7 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
         failures[row.failureSha256]={value:f.value,fileSha256:f.sha256};
         rawFailureBytes[row.failureSha256]=f.bytes;
     }
-    for(const classified of [...(m.imageClassifications||[]),...(m.markdownClassifications||[]),...(m.aggregateClassifications||[]),...(m.nativeReviewClassifications||[])]) {
+    for(const classified of [...(m.imageClassifications||[]),...(m.markdownClassifications||[]),...(m.deferredTextClassifications||[]),...(m.aggregateClassifications||[]),...(m.nativeReviewClassifications||[])]) {
         check(SHA.test(classified.classificationSha256),'image classification content address');
         const file=read(path.join(p.root,'classifications',classified.classificationSha256+'.json'));
         const families = [
@@ -1427,7 +1427,7 @@ function loadBatch({manifestPath,processDirectory,analysisRoot}) {
     }
     const documents={manifest:m,generation:generation.value,reviewBatch:review.value,state:baseline.value,
         actualPhysicalShas:{generation:generation.sha256,state:baseline.sha256,reviewBatch:review.sha256},
-        failures,parents,surfaces,imageClassifications,markdownClassifications,aggregateClassifications,nativeReviewClassifications,aggregateMarkdown,passCaches,
+        failures,parents,surfaces,imageClassifications,markdownClassifications,deferredTextClassifications:markdownClassifications,aggregateClassifications,nativeReviewClassifications,aggregateMarkdown,passCaches,
         rawReviewBatchBytes:review.bytes,rawFailureBytes};
     evidence.validateReviewIdentity(documents);
     const batch={m,p,analysisRoot,processDirectory,manifestFileSha256:initial.sha256,baseline,parents,aggregateMappingRecord};
@@ -1919,7 +1919,7 @@ function assertImmutableBatchBytes(batch) {
         &&privateFileSha256(path.join(batch.p.root,'generation.json'))===batch.m.generationFileSha256
         &&privateFileSha256(path.join(batch.p.root,'review-batch.json'))===batch.m.reviewBatchFileSha256,'immutable batch bytes changed');
     for(const member of batch.m.members)check(privateFileSha256(path.join(batch.p.root,'failures',member.failureSha256+'.json'))===member.failureFileSha256,'immutable failure bytes changed');
-    for(const classified of [...(batch.m.imageClassifications||[]),...(batch.m.markdownClassifications||[]),...(batch.m.aggregateClassifications||[]),...(batch.m.nativeReviewClassifications||[])])check(privateFileSha256(path.join(batch.p.root,'classifications',classified.classificationSha256+'.json'))===classified.classificationFileSha256
+    for(const classified of [...(batch.m.imageClassifications||[]),...(batch.m.markdownClassifications||[]),...(batch.m.deferredTextClassifications||[]),...(batch.m.aggregateClassifications||[]),...(batch.m.nativeReviewClassifications||[])])check(privateFileSha256(path.join(batch.p.root,'classifications',classified.classificationSha256+'.json'))===classified.classificationFileSha256
         &&privateFileSha256(path.join(batch.p.root,'failures',classified.failureSha256+'.json'))===classified.failureFileSha256,'immutable classification/failure bytes changed');
 }
 function assertDynamicBatchState(batch) {

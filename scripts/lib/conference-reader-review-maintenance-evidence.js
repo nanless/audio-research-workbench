@@ -71,7 +71,7 @@ function isPreReviewGateBatch(review) {
     return passed.length > 0 && passed.every(isPreReviewGatePassedRow);
 }
 function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: review, state,
-    actualPhysicalShas, failures, parents, surfaces, imageClassifications = {},markdownClassifications = {},aggregateClassifications = {},nativeReviewClassifications = {},aggregateMarkdown = null,passCaches = {},
+    actualPhysicalShas, failures, parents, surfaces, imageClassifications = {},markdownClassifications = {},deferredTextClassifications = {},aggregateClassifications = {},nativeReviewClassifications = {},aggregateMarkdown = null,passCaches = {},
     rawReviewBatchBytes = null, rawFailureBytes = {} }) {
     check(codec.hasValidHeader(m, 'conference-reader-review-maintenance-batch'), 'maintenance contract');
     selfHash(m, 'manifestSha256'); selfHash(g, 'generationSha256');
@@ -91,7 +91,7 @@ function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: revie
     equalIds(pages.map(row => row.path), review.pages.map(row => row.path), 'review did not finish exact full generation');
     const byPath = new Map(pages.map(row => [row.path, row]));
     const preReviewGateBatch = isPreReviewGateBatch(review);
-    const selected = [],imageFailures=[],markdownFailures=[],aggregateFailures=[],nativeFailures=[];
+    const selected = [],imageFailures=[],markdownFailures=[],deferredTextFailures=[],aggregateFailures=[],nativeFailures=[];
     for (const row of review.pages) {
         const page = byPath.get(row.path);
         check(row.sha256 === page.sourceSha256, 'review page bytes drift');
@@ -174,6 +174,25 @@ function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: revie
                 continue;
             }
         }
+        if(row.stage==='text') {
+            const declared=(m.deferredTextClassifications||[]).find(item=>item.failureSha256===row.failureSha256);
+            if(declared) {
+                deferredTextFailures.push(row.failureSha256);
+                const classified=deferredTextClassifications[declared.classificationSha256];
+                check(classified&&classified.fileSha256===declared.classificationFileSha256
+                    &&saved.fileSha256===declared.failureFileSha256,'deferred text failure lacks exact classification/rejection bytes');
+                const classification=classified.value;selfHash(classification,'classificationSha256');
+                const header=classificationHeader(classification,'conference-reader-markdown-review-classification');
+                check(header&&deferredFieldsMatch(classification,header)
+                    &&classification.failureSha256===row.failureSha256&&classification.path===row.path
+                    &&classification.pageSha256===row.sha256
+                    &&classification.kind==='deferred-text-maintenance'
+                    &&classification.status==='pending-new-page-review'
+                    &&classification.nextAction==='normal-or-targeted-repair-then-review',
+                    'deferred text review cannot claim repaired or passed');
+                continue;
+            }
+        }
         if(row.stage==='image') {
             imageFailures.push(row.failureSha256);
             const declared=(m.imageClassifications||[]).find(item=>item.failureSha256===row.failureSha256);
@@ -232,6 +251,8 @@ function validateReviewIdentity({ manifest: m, generation: g, reviewBatch: revie
     equalIds(markdownFailures,(m.markdownClassifications||[]).map(row=>row.failureSha256),'not exact complete markdown classification set');
     uniqueIds((m.aggregateClassifications||[]).map(row=>row.failureSha256),'duplicate aggregate classification');
     equalIds(aggregateFailures,(m.aggregateClassifications||[]).map(row=>row.failureSha256),'not exact complete aggregate classification set');
+    uniqueIds((m.deferredTextClassifications||[]).map(row=>row.failureSha256),'duplicate deferred text classification');
+    equalIds(deferredTextFailures,(m.deferredTextClassifications||[]).map(row=>row.failureSha256),'not exact complete deferred text classification set');
     uniqueIds((m.nativeReviewClassifications||[]).map(row=>row.failureSha256),'duplicate native review classification');
     equalIds(nativeFailures,(m.nativeReviewClassifications||[]).map(row=>row.failureSha256),'not exact complete transient review classification set');
     check(selected.length > 0, 'no actual paper Reader rejection');

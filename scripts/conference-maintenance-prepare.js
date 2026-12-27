@@ -48,6 +48,11 @@ const CLASSIFICATIONS_BY_KIND = Object.freeze({
         type: 'conference-reader-native-review-classification',
         kind: 'deferred-native-review',
         next: 'normal-publication-review'
+    }),
+    deferredTextClassifications: Object.freeze({
+        type: 'conference-reader-markdown-review-classification',
+        kind: 'deferred-text-maintenance',
+        next: 'normal-or-targeted-repair-then-review'
     })
 });
 
@@ -503,6 +508,14 @@ function prepareMaintenance(options) {
         if (row.failureKind !== 'content') {
             fail(`仅允许 content 失败进入 Reader 维护（failure=${failureKey}，kind=${row.failureKind}）`);
         }
+        // An explicit --paper-ids selection is an allowlist for paper
+        // text/content failures. Unselected text rejections remain immutable
+        // deferred evidence for a later maintenance batch or targeted repair;
+        // they are never silently dropped or claimed repaired.
+        if (options.paperIds && row.stage === 'text' && !options.paperIds.includes(row.paperId)) {
+            classify(row, record, 'deferredTextClassifications');
+            continue;
+        }
 
         const item = state.value.items[row.paperId];
         if (!item) fail(`失败论文不在当前 process state 中：${row.paperId}`);
@@ -633,6 +646,8 @@ function prepareMaintenance(options) {
             ? { markdownClassifications: classificationEntries.markdownClassifications } : {}),
         aggregateClassifications: classificationEntries.aggregateClassifications,
         nativeReviewClassifications: classificationEntries.nativeReviewClassifications,
+        ...(classificationEntries.deferredTextClassifications.length
+            ? { deferredTextClassifications: classificationEntries.deferredTextClassifications } : {}),
         members
     };
     const manifest = { ...body, manifestSha256: evidence.stable(body) };
@@ -655,6 +670,7 @@ function prepareMaintenance(options) {
         markdownClassifications: classificationRecords.markdownClassifications,
         aggregateClassifications: classificationRecords.aggregateClassifications,
         nativeReviewClassifications: classificationRecords.nativeReviewClassifications,
+        deferredTextClassifications: classificationRecords.deferredTextClassifications,
         rawReviewBatchBytes: reviewBatch.bytes,
         rawFailureBytes: Object.fromEntries(Object.entries(failures).map(([key, record]) => [key, record.bytes]))
     });
@@ -696,7 +712,8 @@ function prepareMaintenance(options) {
                 classificationRecords.imageClassifications[entry.classificationSha256]?.value?.kind === 'reader-semantic'
             )).length,
             deferredAggregate: classificationEntries.aggregateClassifications.length,
-            deferredTransient: classificationEntries.nativeReviewClassifications.length
+            deferredTransient: classificationEntries.nativeReviewClassifications.length,
+            deferredText: classificationEntries.deferredTextClassifications.length
         },
         nextCommand,
         manifest
@@ -709,7 +726,7 @@ function formatSummary(result) {
         `[conference-maintenance-prepare] ${mode} | conference=${result.conferenceId} | process=${result.processId}`,
         `  batchId=${result.batchId} | manifestSha256=${result.manifestSha256}`,
         `  manifest=${result.manifestPath}`,
-        `  members=${result.counts.members} | deferredImages=${result.counts.deferredImages} | semanticImages=${result.counts.semanticImages} | deferredAggregate=${result.counts.deferredAggregate} | deferredTransient=${result.counts.deferredTransient}`,
+        `  members=${result.counts.members} | deferredImages=${result.counts.deferredImages} | semanticImages=${result.counts.semanticImages} | deferredAggregate=${result.counts.deferredAggregate} | deferredTransient=${result.counts.deferredTransient} | deferredText=${result.counts.deferredText}`,
         `  下一步命令：${result.nextCommand}`
     ];
     return lines.join('\n');
