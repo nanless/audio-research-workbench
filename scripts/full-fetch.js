@@ -1089,6 +1089,7 @@ async function resumeFilterStage({
     filterModel,
     filterPromptHash,
     today,
+    refilterScopeEvidenceIds = [],
     onDecisionsSaved = null
 }) {
     if (hasRequiredSourceFailure(sourceHealth)) {
@@ -1101,6 +1102,7 @@ async function resumeFilterStage({
         scopeConcurrency: Config.FILTER_CONFIG.scopeConcurrency,
         delayBetweenBatches: Config.FILTER_CONFIG.delayBetweenBatchesMs,
         useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
+        refilterScopeEvidenceIds,
         pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
         initialDecisions: filterDecisions,
         filterBatchId: baseFilterStats.batchId,
@@ -1495,7 +1497,14 @@ function refreshCommittedPublishedPaperIds(blogRepo) {
 }
 
 function validateRefilterOptions(options = {}) {
-    if (options.refilterIds === undefined && options.refilterReason === undefined) return null;
+    if (options.refilterScopeEvidence !== undefined && typeof options.refilterScopeEvidence !== 'boolean') {
+        throw new Error('--refilter-scope-evidence 是无值开关，必须与 --refilter 和复核原因一起使用');
+    }
+    const scopeEvidence = options.refilterScopeEvidence === true;
+    if (options.refilterIds === undefined && options.refilterReason === undefined) {
+        if (scopeEvidence) throw new Error('--refilter-scope-evidence 必须与 --refilter 和复核原因一起使用');
+        return null;
+    }
     if (!Array.isArray(options.refilterIds) || !options.refilterIds.length
         || options.refilterIds.some(id => typeof id !== 'string' || !/^\d{4}\.\d{4,5}(?:v[1-9]\d*)?$/.test(id))
         || typeof options.refilterReason !== 'string' || !options.refilterReason.trim()) {
@@ -1507,7 +1516,7 @@ function validateRefilterOptions(options = {}) {
     }
     const ids = options.refilterIds.map(normalizedId);
     if (new Set(ids).size !== ids.length) throw new Error('指定论文复筛的 arXiv ID 不得重复');
-    return { ids, reason: options.refilterReason.trim() };
+    return { ids, reason: options.refilterReason.trim(), ...(scopeEvidence ? { scopeEvidence: true } : {}) };
 }
 
 function parseFullFetchArgs(argv = []) {
@@ -1515,15 +1524,16 @@ function parseFullFetchArgs(argv = []) {
     for (let index = 0; index < argv.length; index += 2) {
         const flag = argv[index]; const value = argv[index + 1];
         if (['--require-previously-fetched', '--official-oai-recovery', '--allow-empty-daily',
-            '--allow-previous-day-date'].includes(flag)) {
+            '--allow-previous-day-date', '--refilter-scope-evidence'].includes(flag)) {
             const key = flag === '--require-previously-fetched' ? 'requirePreviouslyFetched'
                 : flag === '--official-oai-recovery' ? 'officialOaiRecovery'
-                    : flag === '--allow-previous-day-date' ? 'allowPreviousDayDate' : 'allowEmptyDaily';
+                    : flag === '--allow-previous-day-date' ? 'allowPreviousDayDate'
+                        : flag === '--refilter-scope-evidence' ? 'refilterScopeEvidence' : 'allowEmptyDaily';
             if (options[key]) throw new Error(`参数不得重复：${flag}`);
             options[key] = true; index -= 1; continue;
         }
         if (!value || !['--date', '--refilter', '--refilter-reason', '--fetch-witness-recovery-manifest', '--official-announcement-cutoff'].includes(flag)) {
-            throw new Error('用法：full-fetch.js [--date YYYY-MM-DD] [--require-previously-fetched] [--official-oai-recovery] [--allow-empty-daily] [--official-announcement-cutoff UTC] [--fetch-witness-recovery-manifest ABSOLUTE_PATH] [--refilter ARXIV_ID --refilter-reason 复核原因]');
+            throw new Error('用法：full-fetch.js [--date YYYY-MM-DD] [--require-previously-fetched] [--official-oai-recovery] [--allow-empty-daily] [--official-announcement-cutoff UTC] [--fetch-witness-recovery-manifest ABSOLUTE_PATH] [--refilter ARXIV_ID --refilter-reason 复核原因 [--refilter-scope-evidence]]');
         }
         if (flag === '--refilter') (options.refilterIds ||= []).push(value);
         else {
@@ -1547,7 +1557,7 @@ function parseFullFetchArgs(argv = []) {
             throw new Error('旧获取见证恢复清单必须使用绝对路径');
         }
         if (options.requirePreviouslyFetched !== true || options.refilterIds !== undefined
-                || options.refilterReason !== undefined) {
+                || options.refilterReason !== undefined || options.refilterScopeEvidence !== undefined) {
             throw new Error('旧获取见证恢复须保留完整连续性核验，不能与指定复筛混用');
         }
     }
@@ -1649,7 +1659,21 @@ function prepareExplicitRefilter(today, expected, request) {
         originalDecisionsFileSha256: crypto.createHash('sha256').update(decisionBytes).digest('hex'),
         fingerprints: Object.fromEntries(['candidateFingerprint', 'sourceConfigFingerprint', 'blogDedupFingerprint',
             'filterConfigFingerprint', 'filterPromptHash', 'rawPapersSha256', 'fetchSourcesSha256'].map(key => [key, original[key]])),
-        originalDecisions: Object.fromEntries(request.ids.map(id => [id, original.decisions[id]])) };
+        originalDecisions: Object.fromEntries(request.ids.map(id => [id, original.decisions[id]])),
+        ...(request.scopeEvidence === true ? { scopeEvidence: {
+            contract: 'daily-explicit-refilter-scope-evidence-v1',
+            requested: true,
+            targets: Object.fromEntries(request.ids.map(id => [id, {
+                oldInputSha256: original.decisions[id].inputSha256,
+                oldParseSource: original.decisions[id].parseSource || null,
+                newInputSha256: null,
+                newParseSource: null,
+                decisionPresent: false,
+                related: null,
+                status: 'pending',
+                evidence: null
+            }]))
+        } } : {}) };
     const auditFile = path.join(auditDir, 'recheck.json');
     writeFileAtomic(auditFile, JSON.stringify(audit, null, 2), { mode: 0o600 });
     // 在请求前移除旧决定：新请求失败时也不能把旧结果重新当作本次成功决定。
@@ -1680,7 +1704,24 @@ function refreshExplicitRefilterAudit(recheck, decisions, retryableDecisions, ru
     for (const id of audit.targetedRefilterIds) {
         const current = decisions?.[id] || retryableDecisions?.[id];
         if (current && current.parseSource !== 'explicit_recheck_pending') {
-            if (current.inputSha256 !== audit.originalDecisions[id].inputSha256) {
+            if (audit.scopeEvidence?.requested) {
+                // 强制全文复筛的输入身份必须重绑到本次官方四文件证据，不能沿用旧摘要 SHA，
+                // 也不能接受脱离该候选或损坏的 evidence。模型结果只由正常调用写入。
+                if (!current.filterScopeEvidence) {
+                    throw new Error(`指定论文 ${id} 的强制全文复筛决定缺少官方来源证据`);
+                }
+                const paper = recheck.rawCandidates?.papers?.find(item => normalizedId(item) === id);
+                if (!paper) throw new Error(`指定论文 ${id} 的强制全文复筛缺少原始候选绑定`);
+                let verifiedInputSha256;
+                try {
+                    verifiedInputSha256 = validatedDecisionInputSha256(paper, current, { batchDate: audit.batchDate });
+                } catch (error) {
+                    throw new Error(`指定论文 ${id} 的强制全文复筛官方来源证明无效：${error.message}`);
+                }
+                if (current.inputSha256 !== verifiedInputSha256) {
+                    throw new Error(`指定论文 ${id} 的强制全文复筛输入 SHA 与官方来源证据不符`);
+                }
+            } else if (current.inputSha256 !== audit.originalDecisions[id].inputSha256) {
                 throw new Error(`指定论文 ${id} 的新复筛输入 SHA 与本次候选不符`);
             }
             audit.newDecisions[id] = current;
@@ -1692,6 +1733,37 @@ function refreshExplicitRefilterAudit(recheck, decisions, retryableDecisions, ru
         && !isDefinitiveFilterDecision(audit.newDecisions[id]))) {
         audit.status = 'failed';
     } else audit.status = finished && runError ? 'failed' : 'pending';
+    if (audit.scopeEvidence?.requested) {
+        for (const id of audit.targetedRefilterIds) {
+            const target = audit.scopeEvidence.targets[id];
+            const current = audit.newDecisions[id];
+            const evidence = current?.filterScopeEvidence;
+            audit.scopeEvidence.targets[id] = {
+                ...target,
+                newInputSha256: current?.inputSha256 || null,
+                newParseSource: current?.parseSource || null,
+                decisionPresent: Boolean(current),
+                related: typeof current?.related === 'boolean' ? current.related : null,
+                status: current
+                    ? (isDefinitiveFilterDecision(current) ? 'evidence_bound_decision' : 'nondefinitive')
+                    : (finished && runError ? 'evidence_failed_no_decision' : 'pending'),
+                evidence: evidence ? {
+                    contract: evidence.contract || null,
+                    schemaFingerprint: evidence.schemaFingerprint || null,
+                    officialUrl: evidence.officialUrl || null,
+                    source: evidence.source || null,
+                    rootDir: evidence.rootDir || null,
+                    selectionProfile: evidence.selectionProfile || null,
+                    candidateInputSha256: evidence.candidateInputSha256 || null,
+                    sourceManifestSha256: evidence.sourceManifestSha256 || null,
+                    textSha256: evidence.textSha256 || null,
+                    pdfSha256: evidence.pdfSha256 || null,
+                    runtimeSha256: evidence.runtimeSha256 || null,
+                    selectedTextSha256: evidence.selectedTextSha256 || null
+                } : null
+            };
+        }
+    }
     if (finished) audit.finishedAt = getBeijingISOString();
     if (runError) audit.runError = runError;
     // 真实结果保存后立即写审计；写入失败向外抛出，不能继续封存或分析。
@@ -1726,6 +1798,7 @@ function validateAnnouncementRestartOptions(options) {
     const cutoff = options.officialAnnouncementCutoff;
     if (!options.date || options.requirePreviouslyFetched !== true || options.officialOaiRecovery !== true
             || options.refilterIds !== undefined || options.refilterReason !== undefined
+            || options.refilterScopeEvidence !== undefined
             || options.fetchWitnessRecoveryManifest !== undefined || typeof cutoff !== 'string'
             || !Number.isFinite(Date.parse(cutoff)) || new Date(cutoff).toISOString() !== cutoff) {
         throw new Error('公告截止恢复须使用当日日期、完整连续性和官方 OAI，并提供标准 UTC 时间；不能与其他恢复混用');
@@ -2011,6 +2084,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             filterModel,
             filterPromptHash,
             today,
+            refilterScopeEvidenceIds: refilterRequest?.scopeEvidence === true ? refilterRequest.ids : [],
             onDecisionsSaved: refilter ? (decisions, retryable) =>
                 refreshExplicitRefilterAudit(refilter, decisions, retryable) : null
         });
@@ -2410,6 +2484,7 @@ async function runFullFetchBody(options = {}, auditContext = {}) {
             scopeConcurrency: Config.FILTER_CONFIG.scopeConcurrency,
             delayBetweenBatches: Config.FILTER_CONFIG.delayBetweenBatchesMs,
             useKeywordPreFilter: Config.FILTER_CONFIG.keywordPrefilterEnabled,
+            refilterScopeEvidenceIds: refilterRequest?.scopeEvidence === true ? refilterRequest.ids : [],
             pipelineScopeWithFilter: isFilterScopePipeliningEnabled(),
             initialDecisions: filterDecisions,
             filterBatchId: batchId,

@@ -45,6 +45,8 @@ for (const key of ['rawCandidates', 'filteredPapers', 'filterDecisions', 'fetchC
 }
 config.ARXIV_CATEGORIES = [{ id: 'cs.SD', name: '声音', priority: 'core' }];
 config.FILTER_CONFIG.keywordPrefilterEnabled = false;
+const scopeEvidenceScenarios = ['scope-evidence', 'scope-evidence-reject', 'scope-evidence-unavailable'];
+if (scopeEvidenceScenarios.includes(scenario)) config.FILTER_CONFIG.keywordPrefilterEnabled = true;
 config.FILTER_CONFIG.batchSize = 1;
 config.FILTER_CONFIG.delayBetweenBatchesMs = 0;
 Math.random = () => 0;
@@ -53,8 +55,15 @@ const utils = require('../../scripts/utils');
 let phase = 'initial';
 let captureCalls = 0;
 const requests = [];
+let observedPrompt = '';
 utils.requestLlmJson = async (url, endpoint, model, body) => {
     const prompt = JSON.stringify(body);
+    if (phase.startsWith('scope-evidence')) {
+        observedPrompt = prompt;
+        assert.match(prompt, /<official-paper-scope>/);
+        assert.ok(prompt.includes('本地官方全文音频实验证据'), '模型提示词必须含本次官方全文证据选段');
+        assert.ok(!prompt.includes('AUDIT_ONLY_REASON_MUST_NOT_REACH_MODEL_7f1a'), '复核原因只能留在审计，不得注入模型');
+    }
     const index = prompt.includes('伪造的不同标题') ? 0
         : [0, 1, 2].find(value => prompt.includes(`本地声音论文${value}`));
     assert.notEqual(index, undefined, '请求必须对应本地论文');
@@ -69,7 +78,7 @@ utils.requestLlmJson = async (url, endpoint, model, body) => {
         assert.equal(pending.stats.retryable, Object.keys(pending.retryableDecisions).length);
     }
     if (phase === 'failure') return { statusCode: 401, body: { error: { message: '本地认证失败' } }, raw: '', headers: {} };
-    const response = JSON.stringify({ related: phase !== 'initial' || index !== 0,
+    const response = JSON.stringify({ related: phase === 'scope-evidence-reject' ? false : (phase !== 'initial' || index !== 0),
         reason: phase === 'initial' ? `原决定${index}` : `重新核验${index}` });
     return localLlmResponse(endpoint, model, response);
 };
@@ -97,12 +106,15 @@ require('../../scripts/lib/daily-fresh-source-plan').captureDailyFreshSources = 
         const auditRoot = path.join(folder, 'runtime/filter-rechecks');
         const auditDir = path.join(auditRoot, fs.readdirSync(auditRoot)[0]);
         const saved = JSON.parse(fs.readFileSync(path.join(auditDir, 'recheck.json')));
-        assert.equal(saved.newDecisions[ids[0]].related, true,
+        assert.equal(saved.newDecisions[ids[0]].related, scenario !== 'scope-evidence-reject',
             '来源抓取开始前，重新筛选的真实响应必须已经保存到审计记录');
     }
     throw stop;
 };
 const pipeline = require('../../scripts/full-fetch');
+const scope = require('../../scripts/lib/filter-scope-evidence');
+const freshRewriteSource = require('../../scripts/lib/fresh-arxiv-rewrite-source');
+const originalCaptureFresh = freshRewriteSource.captureFreshArxivRewriteSource;
 const options = { date: utils.getBeijingDateString(), lockTarget: path.join(folder, 'operation') };
 const read = key => JSON.parse(fs.readFileSync(config.FILES[key]));
 async function main() {
@@ -164,7 +176,34 @@ async function main() {
         }
         const originalBytes = fs.readFileSync(config.FILES.filterDecisions);
         const otherDecision = read('filterDecisions').decisions[ids[1]];
-        phase = scenario === 'failure' ? 'failure' : 'recheck';
+        phase = scenario === 'failure' ? 'failure'
+            : scenario === 'scope-evidence-reject' ? 'scope-evidence-reject'
+                : scenario === 'scope-evidence-unavailable' ? 'scope-evidence-unavailable'
+                    : scenario === 'scope-evidence' ? 'scope-evidence' : 'recheck';
+        if (scenario === 'scope-evidence' || scenario === 'scope-evidence-reject') {
+            const rawTarget = read('rawCandidates').papers.find(item => item.arxivId === ids[0]);
+            const scopeCounts = { text: 0, pdf: 0 };
+            const officialText = 'Methods: We evaluate real speech and audio on a microphone dataset. '
+                + 'Experiments: 本地官方全文音频实验证据 reports audio recognition gains. '.repeat(60);
+            await scope.captureFilterScopeEvidenceWithFullText(rawTarget, options.date, {
+                fetchText: async id => {
+                    scopeCounts.text++;
+                    return { text: officialText, source: 'html', sourceId: `${id}v1`,
+                        url: `https://arxiv.org/html/${id}v1`, fetchedAt: '2026-12-28T00:00:00.000Z' };
+                },
+                fetchPdf: async id => {
+                    scopeCounts.pdf++;
+                    return { bytes: Buffer.from(`%PDF-1.7\nOfficial paper ${id}\n%%EOF\n`),
+                        url: `https://arxiv.org/pdf/${id}.pdf`, fetchedAt: '2026-12-28T00:00:01.000Z' };
+                }
+            });
+            assert.deepEqual(scopeCounts, { text: 1, pdf: 1 });
+        }
+        if (scenario === 'scope-evidence-unavailable') {
+            freshRewriteSource.captureFreshArxivRewriteSource = async () => {
+                throw new Error('本地官方全文取证失败');
+            };
+        }
         if (scenario === 'cli') {
             assert.deepEqual(pipeline.parseFullFetchArgs(['--date', options.date, '--refilter', ids[0],
                 '--refilter', ids[1], '--refilter-reason', '重新核验']), {
@@ -204,7 +243,9 @@ async function main() {
                 return originalWrite.call(this, filename, bytes, ...args);
             };
         }
-        const requestOptions = { ...options, refilterIds: [ids[0]], refilterReason: '按当前规则重新核验' };
+        const requestOptions = { ...options, refilterIds: [ids[0]], refilterReason: scenario.startsWith('scope-evidence')
+            ? 'AUDIT_ONLY_REASON_MUST_NOT_REACH_MODEL_7f1a：基于官方全文复核' : '按当前规则重新核验' };
+        if (scenario.startsWith('scope-evidence')) requestOptions.refilterScopeEvidence = true;
         if (scenario === 'missing-reason') delete requestOptions.refilterReason;
         if (scenario === 'unknown-id') requestOptions.refilterIds = ['2610.90099'];
         const rejected = ['raw-content-damaged', 'keyword', 'pdf-404-skipped', 'input-damaged', 'analysis-started', 'missing-reason', 'unknown-id'].includes(scenario);
@@ -221,6 +262,26 @@ async function main() {
             await assert.rejects(invocation, expectedError);
             assert.equal(requests.length, 0, '无效重筛请求不得调用模型');
             for (const [key, bytes] of protectedFiles) assert.deepEqual(fs.readFileSync(config.FILES[key]), bytes);
+            return;
+        }
+        if (scenario === 'scope-evidence-unavailable') {
+            await assert.rejects(invocation, /本地官方全文取证失败/);
+            assert.equal(requests.length, 0, '官方全文取证失败不得把目标交给模型或写 related=false');
+            assert.equal(captureCalls, beforeCapture, '官方全文取证失败不得进入后续四源封存或分析');
+            const pending = read('filterDecisions');
+            assert.equal(pending.decisions[ids[0]], undefined);
+            assert.equal(pending.retryableDecisions[ids[0]].parseSource, 'explicit_recheck_pending');
+            const auditRoot = path.join(folder, 'runtime/filter-rechecks');
+            const auditDir = path.join(auditRoot, fs.readdirSync(auditRoot)[0]);
+            const audit = JSON.parse(fs.readFileSync(path.join(auditDir, 'recheck.json')));
+            assert.equal(audit.status, 'failed');
+            assert.equal(audit.scopeEvidence.requested, true);
+            const targetAudit = audit.scopeEvidence.targets[ids[0]];
+            assert.equal(targetAudit.newInputSha256, null);
+            assert.equal(targetAudit.decisionPresent, false);
+            assert.equal(targetAudit.status, 'evidence_failed_no_decision');
+            assert.equal(targetAudit.evidence, null);
+            assert.deepEqual(read('filterDecisions').decisions[ids[1]], otherDecision);
             return;
         }
         if (scenario === 'audit-write-failed') {
@@ -249,12 +310,50 @@ async function main() {
         if (scenario === 'failure') {
             assert.equal(final.decisions[ids[0]], undefined);
             assert.equal(audit.status, 'failed');
+        } else if (scenario === 'scope-evidence-reject') {
+            const saved = final.decisions[ids[0]];
+            assert.equal(saved.related, false);
+            assert.ok(saved.filterScopeEvidence, '即使模型仍拒绝，决定也必须绑定真实收到的官方全文证据');
+            assert.equal(saved.inputSha256, require('../../scripts/fetch-papers').buildFilterInputSha256(
+                read('rawCandidates').papers.find(item => item.arxivId === ids[0]), saved.filterScopeEvidence));
+            assert.notEqual(saved.inputSha256, original.decisions[ids[0]].inputSha256);
+            assert.equal(read('filteredPapers').papers.length, 2);
+            assert.equal(audit.status, 'decided');
+            assert.match(audit.reason, /AUDIT_ONLY_REASON_MUST_NOT_REACH_MODEL_7f1a/);
+            assert.match(observedPrompt, /本地官方全文音频实验证据/);
+            const targetAudit = audit.scopeEvidence.targets[ids[0]];
+            assert.equal(targetAudit.oldInputSha256, original.decisions[ids[0]].inputSha256);
+            assert.equal(targetAudit.newInputSha256, saved.inputSha256);
+            assert.equal(targetAudit.status, 'evidence_bound_decision');
+            assert.equal(targetAudit.evidence.textSha256, saved.filterScopeEvidence.textSha256);
+            assert.equal(targetAudit.evidence.sourceManifestSha256, saved.filterScopeEvidence.sourceManifestSha256);
+            assert.equal(targetAudit.evidence.selectedTextSha256, saved.filterScopeEvidence.selectedTextSha256);
         } else {
             assert.equal(final.decisions[ids[0]].related, true);
             assert.match(final.decisions[ids[0]].reason, /重新核验/);
             assert.equal(read('filteredPapers').papers.length, 3);
+            if (scenario === 'scope-evidence') {
+                const saved = final.decisions[ids[0]];
+                assert.ok(saved.filterScopeEvidence);
+                assert.match(observedPrompt, /本地官方全文音频实验证据/);
+                assert.equal(saved.inputSha256, require('../../scripts/fetch-papers').buildFilterInputSha256(
+                    read('rawCandidates').papers.find(item => item.arxivId === ids[0]), saved.filterScopeEvidence));
+                assert.notEqual(saved.inputSha256, original.decisions[ids[0]].inputSha256);
+                assert.match(audit.reason, /AUDIT_ONLY_REASON_MUST_NOT_REACH_MODEL_7f1a/);
+                const targetAudit = audit.scopeEvidence.targets[ids[0]];
+                assert.equal(targetAudit.oldInputSha256, original.decisions[ids[0]].inputSha256);
+                assert.equal(targetAudit.newInputSha256, saved.inputSha256);
+                assert.equal(targetAudit.newParseSource, saved.parseSource);
+                assert.equal(targetAudit.status, 'evidence_bound_decision');
+                assert.equal(targetAudit.evidence.textSha256, saved.filterScopeEvidence.textSha256);
+                assert.equal(targetAudit.evidence.sourceManifestSha256, saved.filterScopeEvidence.sourceManifestSha256);
+                assert.equal(targetAudit.evidence.pdfSha256, saved.filterScopeEvidence.pdfSha256);
+                assert.equal(targetAudit.evidence.runtimeSha256, saved.filterScopeEvidence.runtimeSha256);
+                assert.equal(targetAudit.evidence.selectedTextSha256, saved.filterScopeEvidence.selectedTextSha256);
+            }
         }
     } finally {
+        freshRewriteSource.captureFreshArxivRewriteSource = originalCaptureFresh;
         try {
             assert.deepEqual(directoryBytes(defaultSourceRuns), originalDefaultSourceRuns,
                 '默认封存来源运行目录及原文件字节必须保持');

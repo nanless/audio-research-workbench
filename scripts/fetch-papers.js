@@ -2043,12 +2043,24 @@ async function filterPapersWithLLM(papers, options = {}) {
         batchSize = 5,
         scopeConcurrency = FILTER_CFG.scopeConcurrency ?? 6,
         useKeywordPreFilter = FILTER_CFG.keywordPrefilterEnabled,
+        refilterScopeEvidenceIds = [],
         initialDecisions = null,
         onBatchComplete = null,
         decisionFn = getSpeechAudioDecision,
         decisionMetadata = {},
         decisionOptions = {}
     } = options;
+    // 仅显式 refilter 目标可强制补取官方全文证据。这里只接收论文 ID，不接收复核原因；
+    // 原因只留在 full-fetch 审计中，不注入提示词，也不伪造证据或入选决定。
+    if (!Array.isArray(refilterScopeEvidenceIds)) {
+        throw new TypeError('refilterScopeEvidenceIds 必须是论文 ID 数组');
+    }
+    const forcedScopeEvidenceIds = new Set(refilterScopeEvidenceIds.map(id => normalizedId(id)));
+    if (forcedScopeEvidenceIds.has('')) throw new Error('显式复筛强制全文取证包含无效论文 ID');
+    const candidatePaperIds = new Set(papers.map(paper => normalizedId(paper)).filter(Boolean));
+    for (const id of forcedScopeEvidenceIds) {
+        if (!candidatePaperIds.has(id)) throw new Error(`显式复筛强制全文取证目标 ${id} 不在本次候选集合中`);
+    }
     const circuitBreaker = createFilterCircuitBreaker(decisionOptions.circuitBreakerOptions);
     const activeDecisionFn = decisionFn === getSpeechAudioDecision
         ? paper => getSpeechAudioDecision(paper, { ...decisionOptions, batchDate: decisionMetadata.batchDate,
@@ -2074,6 +2086,9 @@ async function filterPapersWithLLM(papers, options = {}) {
         for (const { paper, result } of evaluated) {
             if (result.pass) continue;
             const paperId = normalizedId(paper) || paper.arxivId || paper.paper_id || paper.id || '';
+            if (forcedScopeEvidenceIds.has(paperId)) {
+                throw new Error(`显式复筛目标 ${paperId} 未通过当前关键词预筛，不能绕过预筛规则补取正文证据`);
+            }
             keywordDecisions.set(paperId, {
                 id: paperId,
                 paper_id: paper.paper_id || paper.arxivId || paper.id || paperId,
@@ -2132,14 +2147,20 @@ async function filterPapersWithLLM(papers, options = {}) {
     if (!Number.isInteger(scopeConcurrency) || scopeConcurrency < 1 || scopeConcurrency > 8) {
         throw new RangeError(`scopeConcurrency 必须是 1..8 的整数（收到 ${scopeConcurrency}）`);
     }
+    for (const id of forcedScopeEvidenceIds) {
+        if (decisions.has(id)) {
+            throw new Error(`显式复筛目标 ${id} 仍存在可复用决定；必须先按官方复筛流程归档并移除旧决定`);
+        }
+    }
 
     const scopeById = new Map();
     const scopeTargetIdSet = new Set();
     const scopeTargets = [];
     let skippedAlreadyDecidedScopeCount = 0;
     for (const paper of papersToCheck) {
-        if (!evaluateKeywordPrefilter(paper).requiresScopeEvidence) continue;
         const id = normalizedId(paper);
+        const forceScopeEvidence = forcedScopeEvidenceIds.has(id);
+        if (!forceScopeEvidence && !evaluateKeywordPrefilter(paper).requiresScopeEvidence) continue;
         const existing = decisions.get(id);
         // 续跑时仅当已存决定具备完整 inputSha256 绑定且携带对应 filterScopeEvidence 才跳过官方全文取证。
         if (existing && typeof existing.related === 'boolean' && !existing.retryable && !existing.fallback) {
@@ -2154,6 +2175,9 @@ async function filterPapersWithLLM(papers, options = {}) {
         }
         scopeTargetIdSet.add(id);
         scopeTargets.push(paper);
+    }
+    if (forcedScopeEvidenceIds.size > 0) {
+        console.log(`[filter] 显式复筛强制官方全文取证 ${forcedScopeEvidenceIds.size} 篇：${[...forcedScopeEvidenceIds].join(', ')}`);
     }
     if (skippedAlreadyDecidedScopeCount > 0) {
         console.log(`[filter] 续跑跳过 ${skippedAlreadyDecidedScopeCount} 篇已有明确决定的全文取证候选`);
@@ -2234,7 +2258,9 @@ async function filterPapersWithLLM(papers, options = {}) {
         const { id, paper } = outcome;
         const evidence = outcome.evidence;
         const bodyAnchor = outcome.bodyAnchor || { pass: true };
-        if (!bodyAnchor.pass) {
+        // 普通候选仍按正文强锚点零模型排除。显式 refilter 目标已经取得同篇封存官方全文，
+        // 即使没有正则强锚点也把真实证据交给模型判断，不凭摘要拒绝也不直接放行。
+        if (!bodyAnchor.pass && !forcedScopeEvidenceIds.has(id)) {
             decisions.set(id, {
                 id,
                 paper_id: paper.paper_id || paper.arxivId || paper.id || id,

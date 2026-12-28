@@ -16,7 +16,10 @@ const cases = [
     ['input-damaged', '原决定输入指纹不符时在模型请求前拒绝'],
     ['analysis-started', '同批已开始封存分析时拒绝更改入选集合'],
     ['missing-reason', '程序调用缺少重筛原因时拒绝'],
-    ['unknown-id', '指定论文不在当前候选中时拒绝']
+    ['unknown-id', '指定论文不在当前候选中时拒绝'],
+    ['scope-evidence', '显式复筛目标即使通常只走元数据，也被强制补取官方全文证据并重绑输入 SHA'],
+    ['scope-evidence-reject', '强制全文复筛后模型仍拒绝时保留绑定证据的真实否定，不硬选'],
+    ['scope-evidence-unavailable', '强制全文复筛取不到官方证据时阻断且不请求模型或写否定决定']
 ];
 for (const [scenario, title] of cases) {
     test(title, () => {
