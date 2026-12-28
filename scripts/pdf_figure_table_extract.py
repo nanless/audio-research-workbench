@@ -862,6 +862,75 @@ def _is_garbled_table_matrix(
     return False
 
 
+def _recover_wrapped_facet_matrix(matrix: list[list[str]]) -> list[list[str]] | None:
+    """Recover the seven-facet decision table from wrapped PDF layout rows.
+
+    The table is visually a three-column infographic: each facet has a short
+    name and a question in column 0, a distribution in column 1 and a wrapped
+    decision in column 2.  Booktabs layout recovery sees each wrapped line at
+    its own baseline, so the six-line blocks arrive as separate rows and some
+    continuation lines are assigned to column 0.  Only the exact, readable
+    header of this table is handled here.  Other tables are returned as None.
+
+    Recovery is deliberately fail-closed: all seven facets must have one
+    label, one question, a non-empty named distribution and a non-empty
+    decision.  A damaged table raises ValueError; callers must not publish it
+    as a complete table DOM.
+    """
+    if not matrix or len(matrix) < 2:
+        return None
+    header = [re.sub(r"\s+", " ", str(cell or "")).strip() for cell in matrix[0]]
+    if len(header) != 3:
+        return None
+    normalized = [cell.lower() for cell in header]
+    if (normalized[0] != "facet"
+            or normalized[1] != "distribution over the 126 modalities"
+            or normalized[2] != "decision for the agent"):
+        return None
+    rows = matrix[1:]
+    if any(not isinstance(row, list) or len(row) != 3 for row in rows):
+        raise ValueError("wrapped facet table has an incompatible row width")
+    cells = [[re.sub(r"\s+", " ", str(cell or "")).strip() for cell in row] for row in rows]
+    distribution_item = re.compile(r"[A-Za-z][A-Za-z0-9-]*\s+\d+(?:\.\d+)?")
+    def is_distribution(text: str) -> bool:
+        return len(distribution_item.findall(text)) >= 2
+    anchors = [index for index, row in enumerate(cells) if is_distribution(row[1])]
+    if len(anchors) != 7 or anchors[0] != 0:
+        raise ValueError("wrapped facet table must contain exactly seven anchored distributions")
+    recovered: list[list[str]] = []
+    label_re = re.compile(r"^[A-Z][A-Za-z-]{2,30}$")
+    for group_index, start in enumerate(anchors):
+        end = anchors[group_index + 1] if group_index + 1 < len(anchors) else len(cells)
+        group = cells[start:end]
+        column0 = [row[0] for row in group if row[0]]
+        questions = [text for text in column0 if text.endswith("?")]
+        if len(questions) != 1:
+            raise ValueError("each wrapped facet must contain exactly one question")
+        question = questions[0]
+        labels = [text for text in column0 if text != question and label_re.fullmatch(text)]
+        if len(labels) != 1 or not column0 or column0[0] != labels[0]:
+            raise ValueError("each wrapped facet must start with one unambiguous label")
+        label = labels[0]
+        distribution_parts = [row[1] for row in group if row[1]]
+        for extra in distribution_parts[1:]:
+            # The last facet contains a bar-chart legend with numeric widths
+            # inside the same PDF cell.  It is not a named modality count.
+            if not re.fullmatch(r"[\d\s.,]+", extra):
+                raise ValueError("unexpected non-numeric distribution continuation")
+        distribution = distribution_parts[0]
+        decision_parts: list[str] = []
+        for row in group:
+            if row[2]:
+                decision_parts.append(row[2])
+            if row[0] and row[0] not in (label, question):
+                decision_parts.append(row[0])
+        decision = " ".join(decision_parts).strip()
+        if not decision:
+            raise ValueError("wrapped facet has an empty decision")
+        recovered.append([f"{label} {question}", distribution, decision])
+    return [header] + recovered
+
+
 def _has_midword_column_split(matrix: list[list[str]]) -> bool:
     """Detect PyMuPDF column slicing right through the middle of English words (e.g. 'Backe' | 'nd')."""
     suspicious = 0
@@ -1526,6 +1595,18 @@ def _extract_pdf_tables_with_bboxes(
                                         header_rows = cand_hdr
                                         tab_bbox = [round(float(v), 2) for v in found_grid_tabs[best_gi].bbox]
                                         used_grid_idxs.add(best_gi)
+
+                # Wrapped infographic facets otherwise arrive as many fragments;
+                # recover them before hashing the DOM or exposing the table to
+                # Reader.  Damaged fragments are withheld, never marked complete.
+                if matrix is not None and header_rows == [0]:
+                    try:
+                        recovered_facets = _recover_wrapped_facet_matrix(matrix)
+                    except ValueError:
+                        matrix = None
+                    else:
+                        if recovered_facets is not None:
+                            matrix = recovered_facets
 
                 if matrix is None or tab_bbox is None:
                     continue

@@ -1344,6 +1344,10 @@ async function probeHuggingFaceSpaceStatus(spaceUrl, options = {}) {
 
 const ARTIFACT_SPDX_LICENSE_RE = /^[A-Za-z0-9.+-]{1,64}$/;
 const ARTIFACT_WEIGHT_FILE_RE = /\.(?:safetensors|pt|pth|bin|ckpt|onnx|gguf|nemo)$/i;
+// 仓库里的演示/页面静态资源不是第一方模型权重。PyTorch 的通用 .bin
+// 等扩展名会把 dem.bin 一类波形、图形或界面数据误报成检查点；只排除
+// 路径中具有独立 demo/demos 段的文件，模型目录下的普通权重仍正常计数。
+const ARTIFACT_DEMO_ASSET_PATH_RE = /(?:^|\/)demos?(?:\/|$)/i;
 const ARTIFACT_CODE_FILE_RE = /(?:^|\/)(?:Makefile|CMakeLists\.txt|Dockerfile)$|\.(?:py|ipynb|cpp|cc|c|cu|h|hpp|hxx|m|jl|java|r|swift|kt|scala|lua|rs|go|ts|js|sh|yaml|yml|toml)$/i;
 const ARTIFACT_DATASET_FILE_RE = /\.(?:wav|flac|mp3|ogg|opus|m4a|aac|aiff|aif|wma|mp4|mkv|webm|avi|mov|m4v|parquet|jsonl|csv|tsv|tar|gz|tgz|zip|7z|hdf5|h5|arrow|npy|npz|scp|ark)$/i;
 const ARTIFACT_URL_UNSAFE_CHARS_RE = /[\\\s\u0000-\u001f\u007f]/;
@@ -1419,7 +1423,7 @@ function collectArtifactFileSignals(filePaths) {
         const p = String(rawPath || '').trim();
         if (!p) continue;
         const weightMatch = ARTIFACT_WEIGHT_FILE_RE.exec(p);
-        if (weightMatch) {
+        if (weightMatch && !ARTIFACT_DEMO_ASSET_PATH_RE.test(p)) {
             hasWeightFiles = true;
             weightExtSet.add(weightMatch[0].toLowerCase());
         }
@@ -5527,6 +5531,7 @@ function syncResourceFieldsFromOpenSource(analysis, openSourceText) {
 
 module.exports = {
     publicationFacts: require('./resource-publication').publicationFacts,
+    collectArtifactFileSignals,
     API_READER_RESOURCE_IDENTITY_CONTRACT,
     REPOSITORY_DOCUMENTATION_EVIDENCE_CONTRACT,
     recoverySha256,

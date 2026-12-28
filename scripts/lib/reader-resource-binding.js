@@ -692,6 +692,13 @@ function isBlockedByPrecedingColonHeading(source, lineStart, prefixBeforeLabel, 
     return false;
 }
 
+// PDF 文本抽取会把项目符号保留为页眉前的装饰字符（例如 U+0080、§、·、•）。
+// 只移除标签前独占的装饰前缀；带有机构/基线/第三方文字的引导不得借装饰符混入。
+const LEADING_DECORATIVE_BADGE_PREFIX_RE = /^[\s\u0080-\u009f§·•]+/u;
+function badgePrefixBeforeLabel(rawPrefix) {
+    return String(rawPrefix || '').trim().replace(LEADING_DECORATIVE_BADGE_PREFIX_RE, '');
+}
+
 // 作者页眉/摘要末尾的简洁官方资源标签（如 "Project page: https://..."、"Project Page (https://...)"、
 // "GitHub (https://github.com/...)"、"Hugging Face (https://huggingface.co/...)"）
 function conciseAuthorResourceBadgeMatch(source, token, start) {
@@ -735,13 +742,13 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
     const repoHostDemo = Boolean(normalizedRepoUrl && classifyRepositoryHostFacets(normalizedRepoUrl)?.includes('code'));
     const demoPlatform = demoPlatformForToken(token);
     // 1. Project page / Homepage / Demo page 标签
-    const demoBadge = /(?:^|[.!?|$\s])(Project\s+[Pp]age|Homepage|Demo\s+[Pp]age|Online\s+Demo)\s*(?::\s*|\(\s*)$/i.exec(beforeOnLine);
+    const demoBadge = /(?:^|[.!?|$\s§\u0080-\u009f])(Project\s+[Pp]age|Homepage|Demo\s+[Pp]age|Online\s+Demo)\s*(?::\s*|\(\s*)$/i.exec(beforeOnLine);
     if (demoBadge) {
         if (hasFollowingResourceRetraction(source, end, ['demo'], { repoHostDemo, demoPlatform })
             || hasInlineTailRetraction(source, end, 'demo', { repoHostDemo, demoPlatform })) return null;
         const exactLabelStart = lineStart + beforeOnLine.lastIndexOf(demoBadge[1]);
         if (hasScopedBadgeBlocker(exactLabelStart)) return null;
-        const prefixBeforeLabel = source.slice(lineStart, exactLabelStart).trim();
+        const prefixBeforeLabel = badgePrefixBeforeLabel(source.slice(lineStart, exactLabelStart));
         const explicitFirstPartyPrefix = /(?:^|\s)(?:our|this\s+(?:paper|work)(?:'s|’s)?)$/i.test(prefixBeforeLabel);
         if (!inHeaderRegion && !explicitFirstPartyPrefix) return null;
         // 排除第三方命名主体引导（如 "ExternalLib Project Page:"、"Baseline project page:"）
@@ -761,7 +768,7 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
         return { quote, facets: ['demo'] };
     }
     // 2. 文档页眉/摘要区的 GitHub / GitLab / Hugging Face / ModelScope 徽章
-    const repoBadge = /(?:^|[|$\s·•])(GitHub|GitLab|Hugging\s*Face|ModelScope)\s*(?::\s*|\(\s*)$/i.exec(beforeOnLine);
+    const repoBadge = /(?:^|[|$\s·•§\u0080-\u009f])(GitHub|GitLab|Hugging\s*Face|ModelScope)\s*(?::\s*|\(\s*)$/i.exec(beforeOnLine);
     if (repoBadge) {
         const url = normalizePaperSourceRepositoryToken(token);
         if (!url) return null;
@@ -781,7 +788,7 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
         if (!inHeaderRegion) return null;
         const exactLabelStart = lineStart + beforeOnLine.lastIndexOf(repoBadge[1]);
         if (hasScopedBadgeBlocker(exactLabelStart)) return null;
-        const prefixBeforeLabel = source.slice(lineStart, exactLabelStart).trim();
+        const prefixBeforeLabel = badgePrefixBeforeLabel(source.slice(lineStart, exactLabelStart));
         if (prefixBeforeLabel && !/(?:[.!?|$·•]\s*$|(?:^|\s)\/\s*$)/.test(prefixBeforeLabel)
             && !/https?:\/\/[^)\s]+\)\s*(?:\$?\|\$?|[·•,/])?\s*$/.test(prefixBeforeLabel)) {
             return null;
@@ -798,7 +805,7 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
     }
     // 3. 文档页眉/摘要区的 Code / Models / Datasets / Submitted code 徽章（含 `Code — URL`、`Code: URL`、`Models: URL`、`Submitted code:\nURL`），
     //    以及紧邻 LaTeXML 脚注标记后的 `Code: URL` / `Data: URL` 声明。
-    const facetBadgeOnLine = /(?:^|[.!?|$\s·•])(Submitted\s+code|Source[- ]code|Codebase|Code|Models?|Weights?|Checkpoints?|Datasets?|Data)\s*(?:[:：]\s*|[—–]\s*|\s+-\s+|\(\s*)$/i.exec(beforeOnLine);
+    const facetBadgeOnLine = /(?:^|[.!?|$\s·•§\u0080-\u009f])(Submitted\s+code|Source[- ]code|Codebase|Code|Models?|Weights?|Checkpoints?|Datasets?|Data)\s*(?:[:：]\s*|[—–]\s*|\s+-\s+|\(\s*)$/i.exec(beforeOnLine);
     const submittedCodePrevLine = !facetBadgeOnLine && beforeOnLine.trim() === '' && lineStart > 1
         ? /(?:^|\n|[.!?]\s+)(Submitted\s+code\s*[:：])[ \t]*\r?$/i.exec(source.slice(Math.max(0, lineStart - 160), lineStart - 1))
         : null;
@@ -825,7 +832,7 @@ function conciseAuthorResourceBadgeMatch(source, token, start) {
         if (facetBadgeOnLine) {
             exactLabelStart = lineStart + beforeOnLine.lastIndexOf(facetBadgeOnLine[1]);
             labelLineStart = lineStart;
-            prefixBeforeLabel = source.slice(lineStart, exactLabelStart).trim();
+            prefixBeforeLabel = badgePrefixBeforeLabel(source.slice(lineStart, exactLabelStart));
         } else {
             const prevSliceStart = Math.max(0, lineStart - 160);
             exactLabelStart = prevSliceStart + submittedCodePrevLine.index + submittedCodePrevLine[0].indexOf(submittedCodePrevLine[1]);
@@ -2846,7 +2853,7 @@ function compareResourceAttribution({ paperId, sourceText, sourceSha256, resourc
         const roles = RESOURCE_FACET_SPECS.filter(([, re]) => re.test(clause)).map(([role]) => role);
         const explicit = /\b(?:our|we (?:introduce|publish|release|provide)|for (?:the|this) study|submitted code)\b|本文|我们/i.test(clause)
             && (RESOURCE_AFFIRMATIVE.test(clause) || /\bsubmitted code\s*[:：]?\s*$/i.test(clause));
-        const badge = line <= 30 && /(?:^|\n)\s*(?:code|dataset|weights|models?|代码|数据集)\s*[:：—-]\s*$/i.test(clause);
+        const badge = line <= 30 && /(?:^|\n)[\s\u0080-\u009f§·•]*(?:code|dataset|weights|models?|代码|数据集)\s*[:：—-]\s*$/i.test(clause);
         const owner = third && !explicit && !badge ? 'third_party'
             : !third && !deferred && roles.length && (explicit || badge) ? 'author' : 'unresolved';
         mentions.push({ line, start, footnote, quote: sourceText.slice(start - clause.length - (lead.length - lead.trimEnd().length), pos + tail.length),
