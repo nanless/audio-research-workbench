@@ -149,7 +149,8 @@ function paths(processDirectory,batchId) {
     check(UUID.test(path.basename(processDirectory))&&UUID.test(batchId),'process/batch identity');
     const root=path.join(processDirectory,'review-reader-maintenance',batchId);
     return {root,manifest:path.join(root,'manifest.json'),progress:path.join(root,'progress.json'),
-        adoption:path.join(root,'adoption.json'),after:path.join(root,'adoption-after-state.json'),
+        adoption:path.join(root,'adoption.json'),abandonment:path.join(root,'abandonment.json'),
+        after:path.join(root,'adoption-after-state.json'),
         state:path.join(processDirectory,'state.json')};
 }
 function obligation(batch) {return {batchId:batch.m.batchId,manifestSha256:batch.m.manifestSha256,
@@ -185,8 +186,10 @@ function registerPendingObligation(batch,now) {
         check(UUID.test(prior.batchId)&&SHA.test(prior.manifestSha256)&&SHA.test(prior.manifestFileSha256),'prior obligation identity');
         const p=paths(batch.processDirectory,prior.batchId),previous=loadBatch({manifestPath:p.manifest,
             processDirectory:batch.processDirectory,analysisRoot:batch.analysisRoot});
-        check(fs.existsSync(p.adoption)&&read(p.state).sha256!==registeredState(previous).sha256,
+        check((fs.existsSync(p.adoption)&&read(p.state).sha256!==registeredState(previous).sha256)
+            ||(!fs.existsSync(p.adoption)&&fs.existsSync(p.abandonment)),
             'another maintenance batch is still pending');
+        if(!fs.existsSync(p.adoption))validateReaderMaintenanceAbandonment(previous,prior);
         assertCurrentBatch(previous);
     }
     check(!(value.readerReviewMaintenanceObligations||[]).some(row=>row.batchId===batch.m.batchId),'duplicate pending batch');
@@ -3557,6 +3560,67 @@ function publicationMaintenanceRegistry({processDirectory,analysisRoot,state}) {
     }
     return {live,registryPresent,names,declared};
 }
+function terminalFailedMaintenanceProgress(progress,members) {
+    const outcomes=progress?.members;
+    return Boolean(progress&&outcomes&&typeof outcomes==='object'&&!Array.isArray(outcomes)
+        &&Array.isArray(members)&&members.length>0&&Object.keys(outcomes).length===members.length
+        &&members.every(member=>{
+            const outcome=outcomes[member.paperId];
+            return outcome?.status==='failed'&&outcome.failure
+                &&outcome.failure.retryable===false&&outcome.failure.systemic===false;
+        }));
+}
+function validateReaderMaintenanceAbandonment(batch,declared) {
+    const p=batch.p;
+    check(!fs.existsSync(p.adoption),'adopted Reader maintenance cannot be abandoned');
+    check(fs.existsSync(p.abandonment),'publication has pending real Reader maintenance');
+    const record=read(p.abandonment);self(record.value,'abandonmentSha256');
+    const value=record.value;
+    check(value.contract==='conference-reader-review-maintenance-abandonment-v1'
+        &&value.batchId===batch.m.batchId
+        &&value.manifestSha256===batch.m.manifestSha256
+        &&value.manifestFileSha256===batch.manifestFileSha256
+        &&same(value.obligation,declared),'Reader maintenance abandonment identity differs');
+    const progress=read(p.progress);
+    check(value.progressFileSha256===progress.sha256&&value.progressSha256===stable(progress.value),
+        'Reader maintenance abandonment progress changed');
+    check(terminalFailedMaintenanceProgress(progress.value,batch.m.members),
+        'Reader maintenance abandonment requires terminal failed members only');
+    const registered=read(path.join(p.root,'registered-state.json'));
+    check(value.registeredStateFileSha256===registered.sha256
+        &&value.registeredStateSha256===registered.value.stateSha256,
+        'Reader maintenance abandonment registered state changed');
+    check(typeof value.reason==='string'&&value.reason.trim().length>0&&value.reason.length<=2000
+        &&Number.isFinite(Date.parse(value.abandonedAt)),'Reader maintenance abandonment reason/time invalid');
+    return value;
+}
+function buildReaderReviewMaintenanceAbandonment({processDirectory,analysisRoot,state,batchId,reason,abandonedAt=new Date().toISOString()}) {
+    check(typeof reason==='string'&&reason.trim().length>0&&reason.length<=2000,'abandonment reason required');
+    check(typeof abandonedAt==='string'&&Number.isFinite(Date.parse(abandonedAt)),'abandonment time invalid');
+    const declared=(state.readerReviewMaintenanceObligations||[]).find(row=>row.batchId===batchId);
+    check(declared,'maintenance obligation is not registered');
+    const p=paths(processDirectory,batchId);
+    const batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
+    check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
+    check(!fs.existsSync(p.adoption)&&!fs.existsSync(p.abandonment),'Reader maintenance is already finalised');
+    const progress=read(p.progress);
+    check(progress.value.manifestSha256===batch.m.manifestSha256,'abandonment progress manifest differs');
+    check(terminalFailedMaintenanceProgress(progress.value,batch.m.members),
+        'Reader maintenance abandonment requires terminal failed members only');
+    const registered=read(path.join(p.root,'registered-state.json'));
+    const failedMembers=Object.entries(progress.value.members).map(([paperId,outcome])=>({
+        paperId,attempts:outcome.attempts,
+        failure:{code:outcome.failure.code,category:outcome.failure.category,
+            message:outcome.failure.message,systemic:outcome.failure.systemic,
+            retryable:outcome.failure.retryable,at:outcome.failure.at}
+    })).sort((left,right)=>left.paperId.localeCompare(right.paperId));
+    const body={contract:'conference-reader-review-maintenance-abandonment-v1',batchId,
+        manifestSha256:batch.m.manifestSha256,manifestFileSha256:batch.manifestFileSha256,
+        obligation:declared,reason,progressFileSha256:progress.sha256,progressSha256:stable(progress.value),
+        registeredStateFileSha256:registered.sha256,registeredStateSha256:registered.value.stateSha256,
+        failedMembers,abandonedAt};
+    return {filename:p.abandonment,record:{...body,abandonmentSha256:stable(body)}};
+}
 function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state},batchId,declared,options={}) {
     check(UUID.test(batchId),'unexpected maintenance registry entry');
     const batchNamespace='publication-maintenance-batch:'+path.resolve(processDirectory)+'\0'+batchId;
@@ -3564,6 +3628,10 @@ function assertPublicationMaintenanceBatch({processDirectory,analysisRoot,state}
         withMaintenanceSynchronousColdRead(()=>{
             const p=paths(processDirectory,batchId),batch=loadBatch({manifestPath:p.manifest,processDirectory,analysisRoot});
             check(same(obligation(batch),declared),'state/manifest obligation bytes mismatch');
+            if(!fs.existsSync(p.adoption)&&fs.existsSync(p.abandonment)) {
+                validateReaderMaintenanceAbandonment(batch,declared);
+                return;
+            }
             check(fs.existsSync(p.adoption),'publication has pending real Reader maintenance');
             check(privateFileSha256(p.state)!==registeredState(batch).sha256,'adoption receipt exists but original complete process has not adopted');
             const liveState=assertCurrentBatch(batch);
@@ -3608,7 +3676,9 @@ function snapshotPublicationMaintenanceRegistry(input) {
         const {manifest,adoption}=paths(input.processDirectory,locator.batchId);
         check(privateFileSha256(manifest)===locator.manifestFileSha256,'state/manifest obligation bytes mismatch');
         const record=fs.existsSync(adoption)?read(adoption):null;
+        const abandonment=path.join(input.processDirectory,'review-reader-maintenance',locator.batchId,'abandonment.json');
         return {locator,adoptionFileSha256:record?.sha256??null,
+            ...(fs.existsSync(abandonment)?{abandonmentFileSha256:read(abandonment).sha256}:{}),
             children:Array.isArray(record?.value.children)?record.value.children.length:0};
     });
     return {stateFileSha256:live.sha256,registryPresent,batches};
@@ -3624,7 +3694,7 @@ function assertPublicationMaintenanceBatches(input,expectedRegistry,batchIds) {
     return {batchIds};
 }
 module.exports={validateStoredMaintenancePublicationView,shouldUseStoredMaintenanceView,assertRegisteredWindowRevision,openSavedMaintenanceStageSession,revalidateMaintenancePublicationSources,withOrdinaryMaintenancePublicationColdRead,bindCompletedParent,replayRevisionFeedback,assertReaderOutput,replaySavedNeutralReaderUpstream,inspectSavedMaintenanceReaderCompletion,archiveSavedMaintenanceReaderCompletion,
-    runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,readReaderMaintenanceSourceLineage,readScientificParentReplay,
+    runReaderReviewMaintenanceBatch,assertNoPendingReaderReviewMaintenance,snapshotPublicationMaintenanceRegistry,assertPublicationMaintenanceBatches,buildReaderReviewMaintenanceAbandonment,terminalFailedMaintenanceProgress,readReaderMaintenanceSourceLineage,readScientificParentReplay,
     resolveRegisteredMaintenanceWindow,readMaintenanceRecoveryGrantMember,readVerifiedMaintenanceFailedRevision,prepareParentRevisionSeed,readMaintenancePublicationHistory,readVerifiedParentReaderSeed,readVerifiedReaderScientificParent,readLegacyPublicationParentReference,
     rejectedReaderRetryInput,verifiedRejectedReaderRetryClaims,rejectedMaintenanceDraftIssues,
     readVerifiedUnissuedScoringRecovery,readVerifiedUnissuedScoringContinuation,readVerifiedUnissuedScoringResources,inspectUnissuedScoringPreRequestRecovery,reprobeUnissuedScoringResource,actualScoringPreflight,prepareUnissuedScoringPaper,scoringRecoveryParsedProjection,deterministicResourceTypeUpdate,windowPreDispatchContinuationPending,unissuedScoringPreRequestCandidate,isUnissuedPreIoFailure,readVerifiedSavedReaderImageLimit,

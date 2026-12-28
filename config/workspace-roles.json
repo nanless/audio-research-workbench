@@ -25,6 +25,7 @@
         "conference-publication-author-replay-cli.js",
         "conference-maintenance-prepare.js",
         "conference-maintenance-window.js",
+        "conference-maintenance-abandon.js",
         "conference-audit-bind.js",
         "conference-reanalysis-prepare.js",
         "conference-directory-register.js",

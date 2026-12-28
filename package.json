@@ -67,6 +67,7 @@
     "conference:publish:run": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-publish-run.js",
     "conference:maintenance:prepare": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-maintenance-prepare.js",
     "conference:maintenance:window": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-maintenance-window.js",
+    "conference:maintenance:abandon": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-maintenance-abandon.js",
     "conference:figures:bind": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/export-review-failure-manifest.js",
     "conference:audit:bind": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-audit-bind.js",
     "conference:reanalysis:prepare": "AUDIO_PAPER_DIGEST_NEW_CONFERENCE_MODE=1 node scripts/workspace-role.js exec daily -- node scripts/conference-reanalysis-prepare.js",
