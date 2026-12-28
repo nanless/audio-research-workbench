@@ -2176,12 +2176,24 @@ def mask_source_bound_literal_asterisks(rendered, artifact):
         r'(?:' + scalar + r'%[ \t]+\[' + scalar + r',[ \t]*' + scalar + r'\]%'
         + r'|' + scalar + r'%?[ \t]*±[ \t]*' + scalar + r'%?)[ \t]+(?:\\\*){1,3}'
     )
+    escaped_footnote = re.compile(r'\(\\\*\\\*\)')
     for table in extract_markdown_tables(source):
         for row in table['rows']:
             for cell in row:
                 cell = cell.strip()
                 if ci.fullmatch(cell):
                     key = ('cell', html.unescape(cell.replace(r'\*', '*')))
+                    expected[key] = expected.get(key, 0) + 1
+                elif escaped_footnote.search(cell):
+                    # A literal parenthetical footnote (§ Architecture(**) A1)
+                    # is escaped in Markdown as (\*\*) and Hugo renders the
+                    # visible (**) text. Authorize exactly that plain cell,
+                    # only when no other Markdown/HTML escape remains.
+                    remainder = escaped_footnote.sub('', cell)
+                    if re.search(r'[*_`<>\\\[\]]', remainder):
+                        continue
+                    plain = escaped_footnote.sub('(**)', cell)
+                    key = ('cell', html.unescape(plain))
                     expected[key] = expected.get(key, 0) + 1
     if not expected:
         return rendered
