@@ -772,8 +772,10 @@ function retireStaleReaderSnapshot(candidate, details, plan) {
     delete candidate.scoringRubricVersion;
     delete candidate.readerRevisionHistory;
     delete candidate.apiReaderFailedBundleHistory;
+    // apiReaderResources 是本次新评分已经核过的资源身份，后续 Reader 必须
+    // 继承它；只清旧 Reader 的输出，不连新评分的资源束一起删。
     for (const key of ['apiReaderArticle', 'apiReaderPlan', 'apiReaderFigures', 'apiReaderAuthors',
-        'apiReaderResources', 'apiReaderArticleSha256', 'apiReaderPlanSha256', 'imageUrls',
+        'apiReaderArticleSha256', 'apiReaderPlanSha256', 'imageUrls',
         'selectedImageUrls', 'allImageUrls', 'analysisRecoveryImageManifest']) delete candidate[key];
     if (manifest.stages) {
         delete manifest.stages.apiReaderArticle;
