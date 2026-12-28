@@ -684,6 +684,13 @@ const GENERATED_FIELDS = Object.freeze([
 
 function prepareDailyPaper(paper, plan) {
     if (isPaperBoundToPlan(paper, plan)) return clone(paper);
+    // 保存器在一次失败的新来源快照尝试后会保留旧的成功顶层正文以防回退，
+    // 同时留下新尝试的 analysisManifest 与阶段检查点。若该 manifest 的
+    // provenance 已被当前封存来源证明，则这是可续跑的新尝试而不是旧稿：
+    // 从最新已完成检查点恢复顶层，并撤下旧快照的 Reader/解析投影，交由
+    // 正常深度分析继续；不把旧 Reader 或旧评分冒充新结果。
+    const preservedAttempt = recoverAttemptFromPreservedManifest(paper, plan);
+    if (preservedAttempt) return preservedAttempt;
     const clean = clone(paper);
     let details = null;
     try { details = readDailyFreshSource(plan, paper); }
@@ -693,6 +700,50 @@ function prepareDailyPaper(paper, plan) {
     }
     for (const field of GENERATED_FIELDS) delete clean[field];
     return clean;
+}
+
+function recoverAttemptFromPreservedManifest(paper, plan) {
+    const manifest = paper?.analysisManifest;
+    const proof = manifest?.freshRewriteProvenance;
+    if (!manifest || !proof || typeof proof !== 'object') return null;
+    let details;
+    try { details = readBoundDailySource({ ...paper, freshRewriteProvenance: proof }, plan); }
+    catch (_) { return null; }
+    if (!details || !paperProvesBinding({ ...paper, freshRewriteProvenance: proof }, plan, details)) return null;
+    const candidate = clone(paper);
+    const checkpoints = candidate.analysisStageCheckpoints || {};
+    const latest = ['coreSummaryRepair', 'structureRepair', 'revision', 'primaryAnalysis']
+        .map(stage => checkpoints[stage]).find(text => typeof text === 'string' && text.trim());
+    if (!latest) return null;
+    candidate.freshRewriteProvenance = clone(proof);
+    candidate.sourceSha256 = proof.sourceSha256;
+    candidate.structuredArtifactsSha256 = proof.structuredArtifactsSha256;
+    candidate.analysis = latest;
+    candidate.analysisCheckpoint = latest;
+    candidate.analysisManifest = clone(manifest);
+    delete candidate.error;
+    delete candidate.parsed;
+    delete candidate.scoringRubricVersion;
+    delete candidate.readerRevisionHistory;
+    delete candidate.apiReaderFailedBundleHistory;
+    for (const key of ['apiReaderArticle', 'apiReaderPlan', 'apiReaderFigures', 'apiReaderAuthors',
+        'apiReaderResources', 'apiReaderArticleSha256', 'apiReaderPlanSha256', 'imageUrls',
+        'selectedImageUrls', 'allImageUrls', 'analysisRecoveryImageManifest']) delete candidate[key];
+    if (candidate.analysisManifest.stages) {
+        delete candidate.analysisManifest.stages.apiReaderArticle;
+        delete candidate.analysisManifest.stages.imageSupplement;
+    }
+    if (candidate.analysisManifest.contracts) {
+        for (const key of Object.keys(candidate.analysisManifest.contracts)) {
+            if (/^apiReader/.test(key) || ['imageNarrative', 'readerTargetOrdinalPatch', 'readerResourceClaims',
+                'readerVersionMetadataRecovery'].includes(key)) delete candidate.analysisManifest.contracts[key];
+        }
+    }
+    if (candidate.analysisStageCheckpoints) {
+        delete candidate.analysisStageCheckpoints.apiReaderArticle;
+        delete candidate.analysisStageCheckpoints.imageSupplement;
+    }
+    return isPaperBoundToPlan(candidate, plan) ? candidate : null;
 }
 
 async function ephemeralReaderFigures(arxivId, figures, plan, options = {}) {

@@ -1544,6 +1544,38 @@ describe('analyzePaperWithRetry', () => {
         assert.strictEqual(merged.latestAnalysisAttemptErrorStatus, 401);
     });
 
+    it('来源快照升级后的失败尝试不得与旧快照成功Reader/正文混拼', () => {
+        const oldProof = { contract: 'fresh-source-analysis', runId: 'run-a', sourceSha256: 'a'.repeat(64),
+            structuredArtifactsSha256: 'b'.repeat(64), sourceSnapshotSha256: 'c'.repeat(64), sourceManifestSha256: 'd'.repeat(64) };
+        const newProof = { ...oldProof, structuredArtifactsSha256: 'e'.repeat(64), sourceSnapshotSha256: 'f'.repeat(64),
+            sourceManifestSha256: '0'.repeat(64) };
+        const existing = { arxivId: '2604.00026', freshRewriteProvenance: oldProof,
+            analysis: validAnalysisText(), apiReaderArticle: '旧来源快照的Reader',
+            analysisManifest: { freshRewriteProvenance: oldProof } };
+        const incoming = { arxivId: '2604.00026', freshRewriteProvenance: newProof,
+            analysis: '## 新来源快照的部分分析\n\n新尝试检查点',
+            analysisCheckpoint: '新尝试检查点', error: 'Reader transport exhausted',
+            analysisManifest: { freshRewriteProvenance: newProof,
+                stages: { primaryAnalysis: { status: 'complete', updatedAt: '2026-12-28T21:18:28+08:00' } } } };
+        // 同快照仍保留旧成功正文与Reader，只推进恢复检查点。
+        const [sameSnapshot] = mergePapersById([existing], [{ ...incoming,
+            freshRewriteProvenance: oldProof, analysis: null,
+            analysisManifest: { ...incoming.analysisManifest, freshRewriteProvenance: oldProof } }],
+        { preserveSuccessfulAnalysis: true });
+        assert.strictEqual(sameSnapshot.analysis, existing.analysis);
+        assert.strictEqual(sameSnapshot.apiReaderArticle, existing.apiReaderArticle);
+        assert.strictEqual(sameSnapshot.analysisCheckpoint, incoming.analysisCheckpoint);
+        // 派生结构/快照变化后新尝试是唯一当前态；旧Reader、旧正文不得残留。
+        const [changed] = mergePapersById([existing], [incoming], { preserveSuccessfulAnalysis: true });
+        assert.strictEqual(changed.analysis, incoming.analysis);
+        assert.deepStrictEqual(changed.freshRewriteProvenance, newProof);
+        assert.deepStrictEqual(changed.analysisManifest, incoming.analysisManifest);
+        assert.strictEqual(changed.analysisCheckpoint, incoming.analysisCheckpoint);
+        assert.strictEqual(changed.apiReaderArticle, undefined);
+        assert.strictEqual(changed.error, incoming.error);
+        assert.strictEqual(existing.analysis, validAnalysisText(), '原成功记录不被就地修改');
+    });
+
     it('原子初始化不会覆盖并发进程已创建的 current 文件', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'analysis-init-'));
         const file = path.join(dir, 'deep-analysis-result.json');

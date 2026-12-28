@@ -2785,7 +2785,19 @@ function mergePapersById(existingPapers, newPapers, options = {}) {
         const key = normalizedId(p);
         if (key) {
             const existing = map.get(key);
+            const incomingProof = p.analysisManifest?.freshRewriteProvenance;
+            const existingProof = existing?.freshRewriteProvenance;
+            // 来源快照/派生结构升级后的新尝试不能与旧快照的成功稿拼接成
+            // 顶层旧Reader+新阶段检查点的混合态。让本次失败尝试的完整新
+            // 状态成为唯一当前态；旧成功稿仍由调用方在开始前另行归档。
+            const changedSourceSnapshot = Boolean(incomingProof && existingProof
+                && typeof incomingProof === 'object' && typeof existingProof === 'object'
+                && (incomingProof.runId !== existingProof.runId
+                    || incomingProof.sourceManifestSha256 !== existingProof.sourceManifestSha256
+                    || incomingProof.structuredArtifactsSha256 !== existingProof.structuredArtifactsSha256
+                    || incomingProof.sourceSnapshotSha256 !== existingProof.sourceSnapshotSha256));
             if (options.preserveSuccessfulAnalysis
+                && !changedSourceSnapshot
                 && hasValidAnalysisBody(existing)
                 && !isCompleteAnalysisContent(p)) {
                 const factFeedbackIncompleteFailure = /当前来源绑定的事实反馈尚未完成|缺少之前的纠错说明/.test(
