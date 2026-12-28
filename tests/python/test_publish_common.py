@@ -1857,6 +1857,18 @@ primary_method_tag: #基准测试
         self.assertIn('| code | *******___ |', fixed)
         self.assertEqual(sanitize_markdown_for_publish(fixed), fixed)
 
+    def test_sanitize_escapes_parenthetical_table_footnote_stars_without_touching_bold_or_code(self):
+        markdown = (
+            '| 架构 | 说明 | 代码 |\n'
+            '| --- | --- | --- |\n'
+            '| Architecture(**) A1 | **真实加粗** 值 | `(**)` |\n'
+            '\n```text\n| Architecture(**) A1 |\n```\n'
+        )
+        fixed = sanitize_markdown_for_publish(markdown)
+        self.assertIn(r'| Architecture(\*\*) A1 | **真实加粗** 值 | `(**)` |', fixed)
+        self.assertIn('```text\n| Architecture(**) A1 |\n```', fixed)
+        self.assertEqual(sanitize_markdown_for_publish(fixed), fixed)
+
     def test_sanitize_escapes_statistical_significance_stars(self):
         table = (
             '| 指标 | p 值 |\n'

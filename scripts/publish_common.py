@@ -6204,16 +6204,18 @@ def linkify_bare_https_urls(text):
 
 
 def escape_symbolic_markdown_table_cells(text):
-    """转义表格单元格里用作序列符号的字面 ``*`` 串。
+    """转义表格单元格里用作序列/脚注符号的字面 ``*`` 串。
 
     声学/生物序列表格会用 ``*******___`` 表示事件。这些符号留在源码里，
     Markdown 会把它们重新解读为奇数个强调定界符。只处理完全由 ``*``/``_``
     构成的单元格，普通正文强调和混合内容单元格仍保留作者写的 Markdown
-    语义。
+    语义；另外，表格单元格里的字面脚注 ``(**)`` 不是加粗标记，转义为
+    ``(\\*\\*)``，保留可见文本并避免全文星号奇偶被破坏。
     """
     output = []
     fence = None
     symbolic_cell = re.compile(r'(?<=\|)([ \t]*)([*_]+)([ \t]*)(?=\|)')
+    parenthetical_footnote = re.compile(r'(?<!\\)\(\*\*\)')
     for line in str(text or '').splitlines(keepends=True):
         fence_match = re.match(r'^\s*(`{3,}|~{3,})', line)
         if fence_match:
@@ -6225,6 +6227,11 @@ def escape_symbolic_markdown_table_cells(text):
             output.append(line)
             continue
         if fence is None and '|' in line:
+            protected = markdown_inline_code_ranges(line)
+            for match in reversed(list(parenthetical_footnote.finditer(line))):
+                if any(start <= match.start() < end for start, end in protected):
+                    continue
+                line = line[:match.start()] + r'(\*\*)' + line[match.end():]
             line = symbolic_cell.sub(
                 lambda match: match.group(1)
                 + match.group(2).replace('*', r'\*').replace('_', r'\_')
