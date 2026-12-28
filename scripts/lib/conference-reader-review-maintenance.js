@@ -1942,6 +1942,14 @@ function assertDynamicBatchState(batch) {
     const current=validatedMetadataRecord(batch,'state',batch.p.state,value=>api().assertState(value));
     if(current.sha256===batch.baseline.sha256)return current;
     if(fs.existsSync(path.join(batch.p.root,'registration.json'))&&current.sha256===registeredState(batch).sha256)return current;
+    if(!fs.existsSync(batch.p.adoption)&&fs.existsSync(batch.p.abandonment)) {
+        const registered=registeredState(batch);
+        const declared=(registered.value.readerReviewMaintenanceObligations||[])
+            .find(row=>row.batchId===batch.m.batchId);
+        check(declared,'abandoned Reader maintenance obligation is not registered');
+        validateReaderMaintenanceAbandonment(batch,declared);
+        return current;
+    }
     check(fs.existsSync(batch.p.adoption),'baseline changed without real adoption');
     const receipt=validatedMetadataRecord(batch,'adoption',batch.p.adoption,value=>self(value,'receiptSha256'));
     const r=receipt.value,after=validatedMetadataRecord(batch,'after',batch.p.after,value=>api().assertState(value));
