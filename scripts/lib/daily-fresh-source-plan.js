@@ -683,7 +683,10 @@ const GENERATED_FIELDS = Object.freeze([
 ]);
 
 function prepareDailyPaper(paper, plan) {
-    if (isPaperBoundToPlan(paper, plan)) return clone(paper);
+    if (isPaperBoundToPlan(paper, plan)) {
+        const details = readBoundDailySource(paper, plan);
+        return retireStaleReaderSnapshot(clone(paper), details, plan) || clone(paper);
+    }
     // 保存器在一次失败的新来源快照尝试后会保留旧的成功顶层正文以防回退，
     // 同时留下新尝试的 analysisManifest 与阶段检查点。若该 manifest 的
     // provenance 已被当前封存来源证明，则这是可续跑的新尝试而不是旧稿：
@@ -737,6 +740,49 @@ function recoverAttemptFromPreservedManifest(paper, plan) {
         for (const key of Object.keys(candidate.analysisManifest.contracts)) {
             if (/^apiReader/.test(key) || ['imageNarrative', 'readerTargetOrdinalPatch', 'readerResourceClaims',
                 'readerVersionMetadataRecovery'].includes(key)) delete candidate.analysisManifest.contracts[key];
+        }
+    }
+    if (candidate.analysisStageCheckpoints) {
+        delete candidate.analysisStageCheckpoints.apiReaderArticle;
+        delete candidate.analysisStageCheckpoints.imageSupplement;
+    }
+    return isPaperBoundToPlan(candidate, plan) ? candidate : null;
+}
+
+function retireStaleReaderSnapshot(candidate, details, plan) {
+    const manifest = candidate.analysisManifest;
+    if (!manifest || !details) return null;
+    const currentArtifacts = details.freshSourceDescriptor?.structuredArtifactsSha256;
+    const stage = manifest.stages?.apiReaderArticle;
+    const history = candidate.readerRevisionHistory;
+    const historyFileMissing = Boolean(history?.completionProof?.path
+        && !require('node:fs').existsSync(history.completionProof.path));
+    const oldStage = Boolean(stage?.structuredArtifactsSha256 && currentArtifacts
+        && stage.structuredArtifactsSha256 !== currentArtifacts);
+    if (!historyFileMissing && !oldStage) return null;
+    const checkpoints = candidate.analysisStageCheckpoints || {};
+    const latest = ['scoringAudit', 'coreSummaryRepair', 'structureRepair', 'revision', 'primaryAnalysis']
+        .map(stageName => checkpoints[stageName]).find(text => typeof text === 'string' && text.trim());
+    if (latest) {
+        candidate.analysis = latest;
+        candidate.analysisCheckpoint = latest;
+    }
+    delete candidate.parsed;
+    delete candidate.error;
+    delete candidate.scoringRubricVersion;
+    delete candidate.readerRevisionHistory;
+    delete candidate.apiReaderFailedBundleHistory;
+    for (const key of ['apiReaderArticle', 'apiReaderPlan', 'apiReaderFigures', 'apiReaderAuthors',
+        'apiReaderResources', 'apiReaderArticleSha256', 'apiReaderPlanSha256', 'imageUrls',
+        'selectedImageUrls', 'allImageUrls', 'analysisRecoveryImageManifest']) delete candidate[key];
+    if (manifest.stages) {
+        delete manifest.stages.apiReaderArticle;
+        delete manifest.stages.imageSupplement;
+    }
+    if (manifest.contracts) {
+        for (const key of Object.keys(manifest.contracts)) {
+            if (/^apiReader/.test(key) || ['imageNarrative', 'readerTargetOrdinalPatch', 'readerResourceClaims',
+                'readerVersionMetadataRecovery'].includes(key)) delete manifest.contracts[key];
         }
     }
     if (candidate.analysisStageCheckpoints) {
