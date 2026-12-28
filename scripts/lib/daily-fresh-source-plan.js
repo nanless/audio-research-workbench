@@ -671,6 +671,9 @@ function prepareDailyFreshSourceRecoveryPayload(payload, filtered, { label = '�
 const GENERATED_FIELDS = Object.freeze([
     'analysis', 'parsed', 'analysisManifest', 'analysisCheckpoint', 'analysisStageCheckpoints',
     'apiReaderArticle', 'apiReaderArticleSha256', 'apiReaderPlan', 'apiReaderFigures', 'apiReaderResources',
+    // Reader 完成序号/修订指针绑定旧的结构化来源快照与旧完成索引；来源包
+    // 内容升级后论文已不再绑定该快照，不能把旧指针带进新一轮干净分析。
+    'readerRevisionHistory',
     'imageManifest', 'freshRewriteProvenance', 'sourceSha256', 'sourceTextChars', 'sourceWarnings',
     'analysisSource', 'sourceId', 'sourceVersion', 'usedTextSha256', 'structuredArtifactsSha256', 'fullTextAvailable',
     'fullText', 'pdfText',

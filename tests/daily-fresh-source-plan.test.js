@@ -381,12 +381,15 @@ test('旧版成功分析若不能证明它对应当前保存的清单，日更�
         }) });
     const prepared = daily.prepareDailyPaper({ arxivId: id, analysis: 'legacy body', parsed: { score: 9 },
         apiReaderArticle: 'legacy reader', sourceSha256: '0'.repeat(64), fullText: 'legacy full text',
+        readerRevisionHistory: { contract: 'daily-reader-revision-history-v1', reason: 'stage-invalidated',
+            completionProof: { path: '/old/ordinal-completions/2609.12346-00000001.json', sha256: 'a'.repeat(64) } },
         imageUrls: ['https://old.example/poison.png'], allImageUrls: ['https://old.example/poison.png'],
         selectedImageUrls: ['https://old.example/poison.png'],
         analysisRecoveryImageManifest: { candidates: [{ url: 'https://old.example/poison.png' }] } }, plan);
     assert.equal(prepared.analysis, undefined);
     assert.equal(prepared.parsed, undefined);
     assert.equal(prepared.apiReaderArticle, undefined);
+    assert.equal(prepared.readerRevisionHistory, undefined);
     assert.equal(prepared.fullText, undefined);
     assert.equal(prepared.imageUrls, undefined);
     assert.equal(prepared.allImageUrls, undefined);
