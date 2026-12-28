@@ -179,6 +179,24 @@ class PublicationLiteralDisplayTest(unittest.TestCase):
             with self.subTest(body=body, rendered=rendered):
                 self.assertIn('**', mask_source_bound_literal_asterisks(rendered, {'body': body}))
 
+    def test_html_escaped_parenthetical_footnote_in_table_header_is_source_bound(self):
+        source = '| Architecture(\\*\\*) A1 | note |\n| --- | --- |\n| x | y |'
+        good = ('<table><thead><tr><th>Architecture(**) A1</th><th>note</th></tr></thead>'
+                '<tbody><tr><td>x</td><td>y</td></tr></tbody></table>')
+        masked = mask_source_bound_literal_asterisks(good, {'body': source})
+        self.assertNotIn('**', masked)
+        self.assertFalse(math_and_emphasis_issues(masked, 'actual', rendered_html=True))
+        for body, rendered in [
+            (source.replace('\\', ''), good),
+            (source, good.replace('A1', 'A2')),
+            (source, good + good),
+            (source, '<p>Architecture(**) A1</p>'),
+            (source, good.replace('(**)', '(** other)')),
+            (source, good.replace('<th>Architecture(**) A1</th>', '<th>Architecture(**) A1<!--x--></th>')),
+        ]:
+            with self.subTest(body=body, rendered=rendered):
+                self.assertIn('**', mask_source_bound_literal_asterisks(rendered, {'body': body}))
+
     def test_unknown_and_unclosed_emphasis_still_rejected(self):
         body = r'重建为 \*\*kern 的完整小节。'
         rendered = '<p>重建为 **kern 的完整小节。</p><p>**坏的加粗</p>'

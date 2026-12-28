@@ -2178,7 +2178,7 @@ def mask_source_bound_literal_asterisks(rendered, artifact):
     )
     escaped_footnote = re.compile(r'\(\\\*\\\*\)')
     for table in extract_markdown_tables(source):
-        for row in table['rows']:
+        for row in [table['header'], *table['rows']]:
             for cell in row:
                 cell = cell.strip()
                 if ci.fullmatch(cell):
