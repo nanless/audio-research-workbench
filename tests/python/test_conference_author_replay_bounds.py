@@ -30,7 +30,7 @@ class ConferenceAuthorReplayBoundsTest(unittest.TestCase):
 
         def actual_bounded_child(command, **kwargs):
             self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'))
-            self.assertEqual(kwargs['timeout_seconds'], 3600)
+            self.assertEqual(kwargs['timeout_seconds'], 7200)
             self.assertEqual(kwargs['max_output_bytes'], 2 * 1024 * 1024)
             fd = kwargs['pass_fds'][0]
             self.assertGreaterEqual(fd, 3)

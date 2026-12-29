@@ -23,7 +23,7 @@ class BatchDeadlineTests(unittest.TestCase):
   self.assertEqual(self.run_batch(),{'p':{'paperId':'p'}}); self.assertEqual(len(self.calls),1)
   command,kw=self.calls[0]
   self.assertEqual(command[:2],['/fixture/node','/fixture/root/scripts/lib/conference-publication-author-replay-cli.js'])
-  self.assertEqual(kw['timeout_seconds'],3600);self.assertEqual(kw['max_output_bytes'],2*1024*1024)
+  self.assertEqual(kw['timeout_seconds'],7200);self.assertEqual(kw['max_output_bytes'],2*1024*1024)
  def test_real_timeout_is_still_failure(self):
   self.reply.timed_out=True
   with self.assertRaisesRegex(PublicationError,'timed_out=True'):self.run_batch()

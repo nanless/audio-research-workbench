@@ -12,7 +12,7 @@ class AuthorTimeoutTests(unittest.TestCase):
  def call(self,result,papers=None):
   seen={}
   def replay(command,**kwargs):
-   seen.update(kwargs);self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'));self.assertEqual(kwargs['timeout_seconds'],3600);self.assertEqual(kwargs['max_output_bytes'],2*1024*1024);fd=kwargs['pass_fds'][0];self.assertGreaterEqual(fd,3)
+   seen.update(kwargs);self.assertTrue(command[1].endswith('conference-publication-author-replay-cli.js'));self.assertEqual(kwargs['timeout_seconds'],7200);self.assertEqual(kwargs['max_output_bytes'],2*1024*1024);fd=kwargs['pass_fds'][0];self.assertGreaterEqual(fd,3)
    with os.fdopen(os.dup(fd),'r',encoding='utf-8') as captured: inputs=json.load(captured)
    os.lseek(fd,0,os.SEEK_SET);self.assertEqual(inputs['sourceFileSha256'],SOURCE_FILE_SHA256)
    self.assertNotIn('NODE_OPTIONS',kwargs['env']);self.assertNotIn('NODE_PATH',kwargs['env']);return result
