@@ -116,6 +116,7 @@ from publish_common import (
     fix_empty_markdown_links, dedupe_image_alts, fix_yaml_unbalanced_quotes,
     _split_starting_frontmatter,
     sanitize_markdown_for_publish, sanitize_katex_unsupported_commands,
+    PUBLISH_ZERO_WIDTH_CHARACTERS,
     strip_internal_scoring_anchors,
     call_publish_llm_api, PublishLLMUnavailable, run_bounded_llm_tasks,
     PublishDataValidationError, count_blocking_review_issues, is_blocking_review_issue,
@@ -4801,6 +4802,13 @@ def _page_context_fingerprint(frontmatter):
     return record.get('schemaFingerprint')
 
 
+def _normalize_workbench_expected_frontmatter(value):
+    """对齐发布清洗对期望字符串的零宽字符处理，不改变其他字符或类型。"""
+    if isinstance(value, str):
+        return re.sub('[' + PUBLISH_ZERO_WIDTH_CHARACTERS + ']', '', value)
+    return value
+
+
 def _validate_researcher_workbench_frontmatter(frontmatter, paper, date_str):
     flat_tag_contract = _page_flat_tag_contract(frontmatter)
     has_legacy_tags = any('paper_digest_taxonomy_' + field in frontmatter for field in
@@ -4884,7 +4892,7 @@ def _validate_researcher_workbench_frontmatter(frontmatter, paper, date_str):
                     if field.startswith('paper_digest_tags_') else field: value
                     for field, value in expected.items()}
     for field, value in expected.items():
-        if frontmatter.get(field) != value:
+        if frontmatter.get(field) != _normalize_workbench_expected_frontmatter(value):
             raise PublishDataValidationError(
                 f'researcher workbench frontmatter.{field} 与权威论文快照不一致'
             )

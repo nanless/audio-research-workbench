@@ -3484,6 +3484,84 @@ title: "Score rows"
             'https://arxiv.org/abs/2608.30002',
         )
 
+    def test_workbench_frontmatter_normalizes_only_published_zero_width_characters(self):
+        date = '2026-08-31'
+        paper = llm_api_publication_fixture()
+        clean_thesis = paper['apiReaderPlan']['oneSentenceThesis']
+        clean_reader_title = paper['apiReaderPlan']['readerTitle']
+        # Same pattern as the real AthenaTTS plan: two consecutive U+200B
+        # between 希 and 腊 are removed by sanitize_markdown_for_publish.
+        paper['apiReaderPlan']['oneSentenceThesis'] = clean_thesis.replace(
+            '频变', '希\u200b\u200b腊', 1,
+        )
+        paper['apiReaderPlan']['readerTitle'] = (
+            clean_reader_title[:2] + '\u200b' + clean_reader_title[2:]
+        )
+        reseal_llm_api_reader_fixture(paper)
+        markdown, _slug = publish_to_blog.generate_paper_page(paper, date)
+        frontmatter, _body = publish_to_blog._parse_frontmatter_content('paper.md', markdown)
+        self.assertNotIn('\u200b', markdown)
+        self.assertEqual(frontmatter['paper_digest_one_sentence'], clean_thesis.replace('频变', '希腊', 1))
+        self.assertEqual(frontmatter['description'], frontmatter['paper_digest_one_sentence'])
+        self.assertEqual(frontmatter['paper_digest_reader_title'], clean_reader_title)
+        self.assertTrue(publish_to_blog._validate_researcher_workbench_frontmatter(
+            frontmatter, paper, date,
+        ))
+
+        # Every expected string field follows the same canonicalization for
+        # each character in the shared publish sanitizer's zero-width set.
+        canonical_paper = llm_api_publication_fixture()
+        bundle = publish_to_blog.build_researcher_workbench_bundle(
+            canonical_paper, date, require_reader=True,
+        )
+        canonical_md, _slug = publish_to_blog.generate_paper_page(canonical_paper, date)
+        canonical_frontmatter, _ = publish_to_blog._parse_frontmatter_content('paper.md', canonical_md)
+        for field in ('readerTitle', 'oneSentenceThesis', 'originalTitle',
+                      'primaryTask', 'rankBucket', 'documentType'):
+            for character in publish_to_blog.PUBLISH_ZERO_WIDTH_CHARACTERS:
+                with self.subTest(field=field, character=hex(ord(character))):
+                    expected = copy.deepcopy(bundle)
+                    value = expected[field]
+                    expected[field] = value[:2] + character + value[2:]
+                    with mock.patch.object(publish_to_blog, 'build_researcher_workbench_bundle',
+                                           return_value=expected):
+                        self.assertTrue(publish_to_blog._validate_researcher_workbench_frontmatter(
+                            canonical_frontmatter, canonical_paper, date,
+                        ))
+            # A different invisible character preserved by the publish
+            # sanitizer is not equal and must still fail.
+            with self.subTest(field=field, character='U+2061'):
+                expected = copy.deepcopy(bundle)
+                value = expected[field]
+                expected[field] = value[:2] + '\u2061' + value[2:]
+                with mock.patch.object(publish_to_blog, 'build_researcher_workbench_bundle',
+                                       return_value=expected):
+                    with self.assertRaisesRegex(PublishDataValidationError, '权威论文快照不一致'):
+                        publish_to_blog._validate_researcher_workbench_frontmatter(
+                            canonical_frontmatter, canonical_paper, date,
+                        )
+
+        # The actual frontmatter is already sanitizer output. Ordinary text
+        # differences, raw hidden characters there, type changes, and edits to
+        # another workbench field remain hard failures.
+        for field, bad_value in (
+            ('paper_digest_one_sentence', frontmatter['paper_digest_one_sentence'].replace('希腊', '罗马', 1)),
+            ('paper_digest_one_sentence', frontmatter['paper_digest_one_sentence'][:-1]),
+            ('paper_digest_one_sentence', frontmatter['paper_digest_one_sentence'] + '\u200b'),
+            ('paper_digest_one_sentence', [frontmatter['paper_digest_one_sentence']]),
+            ('paper_digest_reader_title', frontmatter['paper_digest_reader_title'][:-1]),
+            ('paper_digest_reader_title', frontmatter['paper_digest_reader_title'] + '！'),
+            ('paper_digest_score', frontmatter['paper_digest_score'] + 1),
+            ('paper_digest_rank_bucket', frontmatter['paper_digest_rank_bucket'] + '（篡改）'),
+            ('paper_digest_primary_task', frontmatter['paper_digest_primary_task'] + 'X'),
+        ):
+            with self.subTest(rejected_field=field, bad_value=str(bad_value)[:20]):
+                modified = {**frontmatter, field: bad_value}
+                with self.assertRaisesRegex(PublishDataValidationError, '权威论文快照不一致'):
+                    publish_to_blog._validate_researcher_workbench_frontmatter(
+                        modified, paper, date,
+                    )
+
     # This is a display-shape fixture: its temporary source is intentionally
     # discarded, then its version metadata is attached to a separate fictional
     # publication record. Actual sealed-source eligibility is covered by the
