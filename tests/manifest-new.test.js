@@ -288,8 +288,9 @@ test('typed spec：保持原 1–8 节点、根与路径边界，实际补丁继
         assert.throws(() => manifest.validateSpec({ paperId: '2610.12345',
             replacements: [{ path: pointer, value: {} }] }), /value/);
     }
+    // `/figurePlacements` 仅由空数组+官方证据的受控新增用例单独覆盖，默认仍无整组写入权限。
     for (const pointer of ['/sections', '/tableBindings',
-        '/conceptBridges', '/figurePlacements', '/formulaBindings', '/unrelated/0', '/sections/00/body',
+        '/conceptBridges', '/formulaBindings', '/unrelated/0', '/sections/00/body',
         '/sections/-1/body', '/sections/0/heading', '/tableBindings/0/sourceQuotes', '/__proto__/0']) {
         assert.throws(() => manifest.validateSpec({ paperId: '2610.12345',
             replacements: [{ path: pointer, value: {} }] }), /path/);

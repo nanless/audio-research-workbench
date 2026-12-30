@@ -7,8 +7,13 @@ const AUTHORIZED_READER_PATCH_PATH_RE = /^\/(?:readerTitle|oneSentenceThesis|imp
 
 const AUTHORIZED_READER_PATCH_WITH_FIGURE_QUOTES_RE = /^\/(?:readerTitle|oneSentenceThesis|implementationSpecs)$|^\/sections\/(?:0|[1-9]\d*)(?:\/body)?$|^\/conceptBridges\/(?:0|[1-9]\d*)(?:\/explanation)?$|^\/figurePlacements\/(?:0|[1-9]\d*)(?:\/(?:explanationQuote|leadQuote))?$|^\/(?:tableBindings|formulaBindings)\/(?:0|[1-9]\d*)$/;
 
-function isAuthorizedReaderPatchPath(pointer, { allowFigureQuotes = false } = {}) {
+function isAuthorizedReaderPatchPath(pointer, {
+    allowFigureQuotes = false,
+    allowEmptyFigurePlacementsAddition = false
+} = {}) {
     if (typeof pointer !== 'string') return false;
+    if (allowEmptyFigurePlacementsAddition === true
+        && pointer === '/figurePlacements') return true;
     return allowFigureQuotes
         ? AUTHORIZED_READER_PATCH_WITH_FIGURE_QUOTES_RE.test(pointer)
         : AUTHORIZED_READER_PATCH_PATH_RE.test(pointer);

@@ -38,6 +38,9 @@ function nearFingerprint(before, expected) {
     return operatorCore.isAnchoredNearFingerprint(before, expected, 16);
 }
 const { AUTHORIZED_READER_PATCH_PATH_RE: AUTHORIZED_PATCH_PATH } = require('./reader-patch-paths');
+const { isAuthorizedReaderPatchPath } = require('./reader-patch-paths');
+const { EMPTY_FIGURE_PLACEMENTS_ADDITION_PATH, isOfficialOrdinalOneFigureEvidence,
+    isEmptyFigurePlacementsAddition } = require('./reader-empty-figure-addition');
 function applyHeaderRawEdits(raw, members, fpMember, replacementFp, versionMember) {
     const edits = [{ start: fpMember.valueStart, end: fpMember.valueEnd, text: JSON.stringify(replacementFp) }];
     if (versionMember) {
@@ -180,9 +183,14 @@ function replay(record, candidate) {
         || record.patch.replacements.length > MAX_READER_PATCH_NODES)
         throw new Error('Operator correction original draft or bounded patch differs');
     const paths = record.patch.replacements.map(r=>r.path);
-    if (paths.some(p=>!AUTHORIZED_PATCH_PATH.test(p)))
+    const figureAddition = record.patch.replacements.find(r=>r.path===EMPTY_FIGURE_PLACEMENTS_ADDITION_PATH);
+    const allowEmptyFigurePlacementsAddition = Boolean(figureAddition
+        && isOfficialOrdinalOneFigureEvidence(candidate.payload)
+        && isEmptyFigurePlacementsAddition(candidate.payload.draft, figureAddition.value));
+    if (paths.some(p=>!isAuthorizedReaderPatchPath(p, { allowEmptyFigurePlacementsAddition }))
+        || (Boolean(figureAddition) && !allowEmptyFigurePlacementsAddition))
         throw new Error('Operator correction changes an unauthorized node');
-    const result = repair.applyReaderPatch(candidate.payload.draft,record.patch,paths);
+    const result = repair.applyReaderPatch(candidate.payload.draft,record.patch,paths, { allowEmptyFigurePlacementsAddition });
     if (!isDeepStrictEqual(result,record.draft) || repair.hashDraft(result) === repair.hashDraft(candidate.payload.draft))
         throw new Error('Operator correction patch does not reproduce the supplied draft');
     return result;

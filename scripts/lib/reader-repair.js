@@ -1187,6 +1187,7 @@ function matchesFactLocalClaimsLinear(old, value, claims) {
 
 function applyReaderPatch(draft, patch, allowedPaths, options = {}) {
     assertSafeJson(patch);
+    const emptyFigureAddition = require('./reader-empty-figure-addition');
     const currentDraftSha = hashDraft(draft);
     if (options.canonicalizeLiveSchemaFingerprint === true) {
         const normalized = normalizeLiveModelNodePatchHeader(patch, currentDraftSha, draft);
@@ -1252,7 +1253,11 @@ function applyReaderPatch(draft, patch, allowedPaths, options = {}) {
         if (['/sections', '/tableBindings', '/formulaBindings', '/conceptBridges'].includes(item.path) && !Array.isArray(item.value)) {
             throw new Error(`Reader patch ${item.path.slice(1)} replacement must be an array`);
         }
+        const allowedEmptyFigurePlacementsAddition = options.allowEmptyFigurePlacementsAddition === true
+            && item.path === '/figurePlacements'
+            && emptyFigureAddition.isEmptyFigurePlacementsAddition(draft, item.value);
         if (item.path === '/figurePlacements' && options.atomicOperation?.kind !== 'select_observed_figures_v1'
+            && !allowedEmptyFigurePlacementsAddition
             && (!Array.isArray(options.availableFigureOrdinals)
             || options.availableFigureOrdinals.length !== 0 || !Array.isArray(item.value)
             || item.value.length !== 0)) {
@@ -1282,7 +1287,11 @@ function applyReaderPatch(draft, patch, allowedPaths, options = {}) {
         }
         seen.push(item.path);
     }
+    const allowedEmptyFigurePlacementsAddition = options.allowEmptyFigurePlacementsAddition === true
+        && patch.replacements.some(item => item.path === '/figurePlacements'
+            && emptyFigureAddition.isEmptyFigurePlacementsAddition(draft, item.value));
     if (patch.replacements.some(item => item.path === '/figurePlacements')
+        && !allowedEmptyFigurePlacementsAddition
         && !['cleanup_unavailable_figures_v1', 'select_observed_figures_v1'].includes(options.atomicOperation?.kind)) {
         for (const item of patch.replacements) {
             if (item.path === '/figurePlacements') continue;
@@ -1450,7 +1459,8 @@ function applyReaderPatch(draft, patch, allowedPaths, options = {}) {
         target[parts.at(-1)] = structuredClone(item.value);
     }
     assertSafeJson(merged);
-    if (operation?.kind !== 'select_observed_figures_v1'
+    if (!allowedEmptyFigurePlacementsAddition
+        && operation?.kind !== 'select_observed_figures_v1'
         && patch.replacements.some(item => item.path === '/figurePlacements')
         && merged.sections.some(section => /\[\[FIGURE_\d+\]\]/.test(String(section?.body || '')))) {
         throw new Error('无图清除必须同时移除全部正文图标记，不得只清空图绑定');

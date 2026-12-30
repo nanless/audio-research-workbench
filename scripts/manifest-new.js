@@ -16,6 +16,8 @@ const daily = require('./lib/daily-fresh-source-plan.js');
 const repair = require('./lib/reader-repair.js');
 const { MAX_READER_PATCH_NODES, MIN_READER_PATCH_NODES } = require('./lib/reader-patch-limits');
 const { isAuthorizedReaderPatchPath, isStringValuePatchPath } = require('./lib/reader-patch-paths');
+const { EMPTY_FIGURE_PLACEMENTS_ADDITION_PATH, isOfficialOrdinalOneFigureEvidence,
+    isEmptyFigurePlacementsAddition } = require('./lib/reader-empty-figure-addition');
 const utils = require('./utils.js');
 const correction = require('./lib/daily-reader-operator-correction.js');
 
@@ -57,12 +59,20 @@ function validateSpec(spec) {
     if (!Array.isArray(spec.replacements) || spec.replacements.length < MIN_READER_PATCH_NODES
         || spec.replacements.length > MAX_READER_PATCH_NODES) throw new Error('replacements 须为 1–8 项');
     for (const replacement of spec.replacements) {
-        if (!replacement || !isAuthorizedReaderPatchPath(replacement.path)) {
+        const figureAddition = replacement?.path === EMPTY_FIGURE_PLACEMENTS_ADDITION_PATH;
+        if (!replacement || !isAuthorizedReaderPatchPath(replacement.path, {
+            allowEmptyFigurePlacementsAddition: figureAddition
+        })) {
             throw new Error(`replacement.path 非法（not allowed）：${replacement && replacement.path}`);
+        }
+        if (figureAddition && (typeof replacement.value !== 'object' || !isEmptyFigurePlacementsAddition(
+            { figurePlacements: [] }, replacement.value
+        ))) {
+            throw new Error('空 figurePlacements 受控新增只接受仅含 figureOrdinal=1 单对象的数组');
         }
         if (isStringValuePatchPath(replacement.path)) {
             if (typeof replacement.value !== 'string' || !replacement.value.trim()) throw new Error('replacement.value 须为非空字符串');
-        } else if (!replacement.value || typeof replacement.value !== 'object' || Array.isArray(replacement.value)) {
+        } else if (!figureAddition && (!replacement.value || typeof replacement.value !== 'object' || Array.isArray(replacement.value))) {
             throw new Error('replacement.value 须为单个节点对象');
         }
     }
@@ -160,7 +170,15 @@ function buildSpecPreview({ paper, draft, spec, found, sourceDescriptor }) {
         value: item.value
     }));
     const patch = { ...protocolCodec.recordHeader('reader-node-patch', 'reader-node-patch'), draftSha256: hashDraft(draft), replacements };
-    const finalDraft = repair.applyReaderPatch(JSON.parse(JSON.stringify(draft)), patch, replacements.map(item => item.path));
+    const figureAddition = replacements.find(item => item.path === EMPTY_FIGURE_PLACEMENTS_ADDITION_PATH);
+    const allowEmptyFigurePlacementsAddition = Boolean(figureAddition
+        && isOfficialOrdinalOneFigureEvidence(found.envelope?.payload)
+        && isEmptyFigurePlacementsAddition(draft, figureAddition.value));
+    if (figureAddition && !allowEmptyFigurePlacementsAddition) {
+        throw new Error('空 figurePlacements 受控新增只适用于当前failed草稿、原数组为空且已有官方ordinal=1图证据，只能新增一个figureOrdinal=1对象');
+    }
+    const finalDraft = repair.applyReaderPatch(JSON.parse(JSON.stringify(draft)), patch,
+        replacements.map(item => item.path), { allowEmptyFigurePlacementsAddition });
     const paperId = utils.normalizedId({ arxivId: paper.arxivId || paper.paper_id || paper.paperId });
     const record = {
         ...protocolCodec.recordHeader('reader-human-source-edit', 'reader-human-source-edit'), notLlmResponse: true,
