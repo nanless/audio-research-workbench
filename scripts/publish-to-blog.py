@@ -3415,6 +3415,27 @@ def yaml_escape(s):
              .replace('\n', ' '))
 
 
+def _frontmatter_description_display(text):
+    """把 description 中简短的 LaTeX 行内片段显示为无控制反斜杠的纯文本。
+
+    页面正文保留 LaTeX；仅 frontmatter 的展示用 description 使用该函数，
+    避免 YAML 双引号字符串里出现易被误读为控制转义的 ``\\(``/``\\to``。
+    """
+    def _inline(match):
+        inner = match.group(1)
+        for token, replacement in (
+            (r'\to ', '→'),
+            (r'\to', '→'),
+            (r'\rightarrow ', '→'),
+            (r'\rightarrow', '→'),
+            (r'\sigma', 'σ'),
+            (r'\Sigma', 'Σ'),
+        ):
+            inner = inner.replace(token, replacement)
+        return inner
+    return re.sub(r'\\\((.*?)\\\)', _inline, str(text or ''))
+
+
 def _validated_workbench_text(
         value, label, *, maximum, allow_empty=False, preserve_newlines=False):
     if not isinstance(value, str):
@@ -9539,7 +9560,7 @@ def generate_paper_page(paper, date_str, category='论文速递', *, source_text
     if workbench_bundle:
         desc = workbench_bundle['oneSentenceThesis']
     description_yaml = (
-        json.dumps(desc, ensure_ascii=False)
+        json.dumps(_frontmatter_description_display(desc), ensure_ascii=False)
         if workbench_bundle else f'"{yaml_escape(desc)}"'
     )
     reader_first_image_plans = _reader_first_image_plans_by_url(paper) if reader_first else {}

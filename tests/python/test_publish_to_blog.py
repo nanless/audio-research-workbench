@@ -10464,5 +10464,17 @@ body
             self.assertEqual(len(cb_img), 1)
 
 
+class FrontmatterDescriptionDisplayTest(unittest.TestCase):
+    def test_inline_latex_arrow_becomes_plain_unicode(self):
+        raw = r'Fongbe 用重复转写估计单向 \(h\to u\) 通道'
+        out = publish_to_blog._frontmatter_description_display(raw)
+        self.assertEqual(out, 'Fongbe 用重复转写估计单向 h→u 通道')
+        self.assertNotIn('\\', json.dumps(out, ensure_ascii=False))
+
+    def test_plain_description_is_unchanged(self):
+        raw = 'Fongbe 用重复转写估计单向 h→u 通道'
+        self.assertEqual(publish_to_blog._frontmatter_description_display(raw), raw)
+
+
 if __name__ == '__main__':
     unittest.main()
