@@ -4880,7 +4880,7 @@ def _validate_researcher_workbench_frontmatter(frontmatter, paper, date_str):
         'paper_digest_authors': bundle['authors'],
         'paper_digest_abstract_sha256': bundle['abstractSha256'],
         'paper_digest_sidecars': bundle['sidecarRecords'],
-        'description': bundle['oneSentenceThesis'],
+        'description': _frontmatter_description_display(bundle['oneSentenceThesis']),
     }
     if 'versionManifestSha256' in bundle or 'paper_digest_version_manifest_sha256' in frontmatter:
         if not bundle.get('versionManifestSha256'):
