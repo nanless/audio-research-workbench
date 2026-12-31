@@ -50,6 +50,7 @@ function failureFields(paper) {
 function scoringView(paper) {
     const result = clone(paper);
     delete result[FIELD]; delete result.dailyScoringRefreshHistory;
+    delete result.readerRevisionHistory;
     for (const key of Object.keys(result)) {
         if (key.startsWith('latestAnalysisAttempt') || key.startsWith('apiReader')
             && !['apiReaderResources'].includes(key) || ['error', 'digestStatus'].includes(key)) delete result[key];
@@ -59,7 +60,7 @@ function scoringView(paper) {
         for (const key of ['apiReaderArticle', 'apiReaderTableAudit', 'imageSupplement'])
             delete result.analysisManifest.stages?.[key];
         for (const key of Object.keys(result.analysisManifest.contracts || {}))
-            if (key.startsWith('apiReader') || ['readerResourceClaims', 'imageNarrative'].includes(key))
+            if (key.startsWith('apiReader') || ['readerResourceClaims', 'imageNarrative', 'readerTargetOrdinalPatch'].includes(key))
                 delete result.analysisManifest.contracts[key];
         for (const key of ['resourceEvidenceContract', 'resourceEvidenceProtocol', 'resourceEvidenceSha256'])
             delete result.analysisManifest.stages?.openSourceScan?.[key];
@@ -111,13 +112,29 @@ function sourceIdentity(paper, plan, source, originalParent = false) {
         || sha(actual.text) !== paper.sourceSha256) reject('原封存来源不同');
     return { run: daily.dailyFreshSourceReference(plan), descriptorSha256: stable(actual.freshSourceDescriptor) };
 }
+function scoringViewMatches(paper, receipt) {
+    const view = scoringView(paper);
+    if (stable(view) === receipt.scoringViewSha256) return true;
+    // Receipts created before Reader-only history/contract fields were excluded
+    // from scoringView still bind the parent's values into scoringViewSha256.
+    // Restore only those saved parent values for the comparison; scoring stage,
+    // analysis, resources and scientific fields are verified separately.
+    const legacy = clone(view);
+    if (receipt.parentPaper && Object.hasOwn(receipt.parentPaper, 'readerRevisionHistory'))
+        legacy.readerRevisionHistory = clone(receipt.parentPaper.readerRevisionHistory);
+    const parentContract = receipt.parentPaper?.analysisManifest?.contracts?.readerTargetOrdinalPatch;
+    if (parentContract !== undefined && legacy.analysisManifest?.contracts
+        && !Object.hasOwn(legacy.analysisManifest.contracts, 'readerTargetOrdinalPatch'))
+        legacy.analysisManifest.contracts.readerTargetOrdinalPatch = clone(parentContract);
+    return stable(legacy) === receipt.scoringViewSha256;
+}
 function verifyScoring(paper, receipt, source) {
     const deep = require('../deep-analyzer'), facts = require('./daily-fact-review');
     const stage = paper.analysisManifest?.stages?.scoringAudit;
     if (stage?.status !== 'complete' || stable(stage) !== receipt.scoringStageSha256
         || sha(String(paper.analysis || '')) !== receipt.outputAnalysisSha256
         || stable(paper.apiReaderResources) !== receipt.resourcesSha256
-        || stable(scoringView(paper)) !== receipt.scoringViewSha256)
+        || !scoringViewMatches(paper, receipt))
         reject('已完成评分、科学上游、资源或正文改变');
     deep.replayVerifiedReaderResourceIdentity(paper.apiReaderResources, source.text);
     if (paper.analysisManifest.sourceAcquisition?.structuredArtifactsSha256 !== undefined

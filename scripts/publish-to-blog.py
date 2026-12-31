@@ -6139,13 +6139,30 @@ def _build_api_reader_display_fields(paper, payload=None, *, source_text=None):
     decision = resolve_reader_decision_display(
         SimpleNamespace(render_verified_reader_resources=render_verified_reader_resources,
                         render_verified_reader_scoring_notes=render_verified_reader_scoring_notes,
-        _validated_detailed_core_summary=_validated_detailed_core_summary),
+                        _validated_detailed_core_summary=_validated_detailed_core_summary),
         paper, plan=payload['plan'],
         resources=payload['resourceIdentityProof']['resources'], parsed=parsed, source_text=source_text,
         preserve_third_party_label=True,
     )
+    summary = decision['summary']
+    corrections = _publication_display_corrections_input()
+    if corrections is not None and isinstance(summary, str) \
+            and paper.get('fetchBatchDate') == corrections['value']['batchDate']:
+        paper_id = normalize_publish_arxiv_id(paper.get('arxivId') or '')
+        for item in corrections['value']['corrections']:
+            if item['paperId'] != paper_id:
+                continue
+            if (item.get('evidence') or {}).get('kind') != 'core-summary-display':
+                continue
+            count = summary.count(item['oldText'])
+            if count != 1:
+                raise PublishDataValidationError(
+                    f"显示修正目标在 {paper_id} 的核心摘要中出现 {count} 次，必须恰好一次："
+                    f"{item['oldText'][:80]}"
+                )
+            summary = summary.replace(item['oldText'], item['newText'], 1)
     return {
-        'summary': decision['summary'],
+        'summary': summary,
         'opensource': decision['resourceBlock'],
         'scoringReason': decision['scoringBlock'],
     }
@@ -8147,7 +8164,7 @@ def _apply_publication_display_corrections(rendered_article, paper):
     for item in corrections['value']['corrections']:
         if item['paperId'] != paper_id:
             continue
-        if (item.get('evidence') or {}).get('kind') == 'scoring':
+        if (item.get('evidence') or {}).get('kind') in ('scoring', 'implementation-spec-display', 'core-summary-display'):
             continue
         count = rendered_article.count(item['oldText'])
         if count != 1:
@@ -8169,6 +8186,29 @@ def _apply_publication_display_corrections(rendered_article, paper):
             'manifestSha256': corrections['sha256'],
         })
     return rendered_article, proof
+
+
+def _apply_publication_spec_display_corrections(text, paper):
+    """Apply explicit display corrections that target rendered implementation specs."""
+    corrections = _publication_display_corrections_input()
+    if corrections is None or not text:
+        return text
+    paper_id = normalize_publish_arxiv_id(paper.get('arxivId') or '')
+    if paper.get('fetchBatchDate') != corrections['value']['batchDate']:
+        return text
+    for item in corrections['value']['corrections']:
+        if item['paperId'] != paper_id:
+            continue
+        if (item.get('evidence') or {}).get('kind') != 'implementation-spec-display':
+            continue
+        count = text.count(item['oldText'])
+        if count != 1:
+            raise PublishDataValidationError(
+                f"显示修正目标在 {paper_id} 的实现规格中出现 {count} 次，必须恰好一次："
+                f"{item['oldText'][:80]}"
+            )
+        text = text.replace(item['oldText'], item['newText'], 1)
+    return text
 
 
 def _publication_figure_page_view_input():
@@ -9738,6 +9778,9 @@ paper_digest_arxiv_id: "{normalize_arxiv_id(aid)}"
             _render_api_reader_implementation_specs(api_reader_payload.get('plan'))
             if api_reader_payload is not None else ''
         )
+        if implementation_specs_block:
+            implementation_specs_block = _apply_publication_spec_display_corrections(
+                implementation_specs_block, paper)
         if reader_display_fields is not None and implementation_specs_block:
             md += f'\n## ⚙️ 关键实现与复现规格\n\n{implementation_specs_block}\n'
         if reader_first and metadata_block:

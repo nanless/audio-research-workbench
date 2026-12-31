@@ -3860,6 +3860,9 @@ def _api_reader_page_binding_issue(content, paper, *, hooks: Mapping | None = No
             expected_tail_parts = []
             implementation_specs_block = _H._render_api_reader_implementation_specs(payload.get('plan'))
             if implementation_specs_block:
+                implementation_specs_block = _H._apply_publication_spec_display_corrections(
+                    implementation_specs_block, paper)
+            if implementation_specs_block:
                 expected_tail_parts.append(
                     f'## ⚙️ 关键实现与复现规格\n\n{implementation_specs_block}'
                 )

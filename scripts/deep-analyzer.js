@@ -6696,15 +6696,30 @@ async function finalizeApiReaderRefresh(paper, sourceDetails, generated, options
     const replacesOrdinalCompletion = !generated.ordinalPatchCompilations?.length && previousOrdinalProof;
     if (replacesOrdinalCompletion) {
         const history = paper.readerRevisionHistory;
-        if (history?.contract !== 'daily-reader-revision-history-v1'
-            || !require('node:util').isDeepStrictEqual(history.completionProof, previousOrdinalProof)
-            || history.previousArticleSha256 !== previousReaderStage.articleSha256
-            || history.previousPlanSha256 !== previousReaderStage.planSha256
-            || !require('node:util').isDeepStrictEqual(history.previousOrdinalPatchCompilations,
-                previousReaderStage.ordinalPatchCompilations || [])) {
-            throw new Error('Reader replacement lacks the exact original ordinal completion history');
-        }
+        // Keep the ordinary strict check first: if an earlier rewrite already
+        // recorded this exact completion in readerRevisionHistory, nothing
+        // changes.  A paper may also carry an older revision history from a
+        // previous invalidation while its current stage has a newer, valid
+        // ordinalCompletionProof; in that case validate the current proof
+        // through the normal cold replay and archive it before retiring it.
+        const exact = history?.contract === 'daily-reader-revision-history-v1'
+            && require('node:util').isDeepStrictEqual(history.completionProof, previousOrdinalProof)
+            && history.previousArticleSha256 === previousReaderStage.articleSha256
+            && history.previousPlanSha256 === previousReaderStage.planSha256
+            && require('node:util').isDeepStrictEqual(history.previousOrdinalPatchCompilations,
+                previousReaderStage.ordinalPatchCompilations || []);
         require('./lib/reader-target-ordinal-patch').validateCompletion(paper);
+        if (!exact) {
+            paper.readerRevisionHistory = {
+                contract: 'daily-reader-revision-history-v1',
+                reason: 'stage-invalidated',
+                completionProof: structuredClone(previousOrdinalProof),
+                previousArticleSha256: previousReaderStage.articleSha256,
+                previousPlanSha256: previousReaderStage.planSha256,
+                previousOrdinalPatchCompilations: structuredClone(previousReaderStage.ordinalPatchCompilations || []),
+                recordedAt: new Date().toISOString()
+            };
+        }
     }
     const arxivId = getPaperArxivId(paper), sourceText = String(sourceDetails.text || '');
     const sourceSha256 = crypto.createHash('sha256').update(sourceText).digest('hex');

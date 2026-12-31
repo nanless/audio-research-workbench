@@ -27,7 +27,7 @@ CONTRACT = 'daily-publication-cropped-figure-page-view-v1'
 ACCEPTED_MEDIA_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'}
 SOURCE_FILES = ('source.txt', 'source.pdf', 'source-runtime.json', 'source-manifest.json')
 FIGURE_ID = r'(?:[A-Za-z]\.?)?[1-9][0-9]*(?:\.[0-9]+)*'
-CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '拦腰截断', '明显裁切', '边缘切断', '边缘残缺',
+CROP_ISSUES = ('裁切残缺', '裁切残留', '裁切残片', '拦腰切断', '拦腰截断', '拦腰裁切', '明显裁切', '边缘切断', '边缘残缺',
                '被裁切造成的图片残缺',
                # 模型仅在明确报告图像边缘切掉整块内容时触发；不把普通“裁切”词
                # 或图注缺失当作残图。以下保留观察原文的限定语，避免泛化。
