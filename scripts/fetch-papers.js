@@ -617,7 +617,7 @@ async function callModelForFilter(messages, maxTokens = 1000, maxRetries = FILTE
                 bodyObj,
                 requestHeaders,
                 {
-                    timeoutMs: runtimeConfig.model.toLowerCase().startsWith('muse-')
+                    timeoutMs: apiType === 'openai_responses'
                         ? Math.max(FILTER_CFG.timeoutMs, 120000)
                         : FILTER_CFG.timeoutMs,
                     apiKeys: runtimeApiKeys,

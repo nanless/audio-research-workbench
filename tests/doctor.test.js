@@ -1244,7 +1244,11 @@ test('CLI 沙箱守卫：spawn 时业务前 exit 1，import 时不杀进程', ()
 
 test('doctor 复用 env-schema：模型名/必填项/密钥识别/解析同源', () => {
     const envSchema = require('../scripts/lib/env-schema.js');
-    assert.equal(doctor.REQUIRED_MODEL, envSchema.EXPECTED_MODEL);
+    assert.ok(envSchema.SUPPORTED_MODELS.includes(doctor.REQUIRED_MODEL));
+    const configured = String(process.env.PAPER_ANALYZER_MODEL || '').trim();
+    const expected = envSchema.SUPPORTED_MODELS.includes(configured)
+        ? configured : envSchema.EXPECTED_MODEL;
+    assert.equal(doctor.REQUIRED_MODEL, expected);
     assert.deepEqual([...doctor.PRIMARY_REQUIRED_KEYS],
         envSchema.SCHEMA.filter(item => item.required).map(item => item.name));
     for (const name of Object.values(doctor.SECONDARY_MODEL_ENV)) {

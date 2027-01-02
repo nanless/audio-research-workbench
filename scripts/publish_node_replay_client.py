@@ -40,7 +40,7 @@ SUPPORTED_REPLAY_CLIS = frozenset({
     'daily-scoring-refresh-checkpoint-cli.js',
 })
 
-MAX_IDLE_WORKERS_PER_KEY = max(1, min(8, os.cpu_count() or 4))
+MAX_IDLE_WORKERS_PER_KEY = max(1, min(16, os.cpu_count() or 4))
 _FORBIDDEN_NODE_ENV_KEYS = frozenset({'NODE_OPTIONS', 'NODE_PATH'})
 _STAMP_SKIP_DIRS = frozenset({
     '__pycache__', 'node_modules', '.git', '.venv', 'data', 'logs', 'tmp',

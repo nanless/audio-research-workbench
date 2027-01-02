@@ -270,3 +270,15 @@ test('workflow 字段与 index:YYYY-MM-DD 汇总页 paperId 与 Python 侧保持
     assert.equal(Object.hasOwn(invalidWf, 'workflow'), false);
     assert.equal(invalidWf.paperId, null);
 });
+
+test('reasoningEffort 完整记录包括 max 在内的全部合法档位', () => {
+    for (const effort of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+        const ev = buildLlmUsageEvent({
+            protocol: 'openai_responses',
+            model: 'deepseek-v4.1-flash',
+            request: { reasoning: { effort } },
+            statusCode: 200
+        });
+        assert.equal(ev.reasoningEffort, effort);
+    }
+});

@@ -2,14 +2,14 @@
 // .env 的集中 schema：供 config:check 与 doctor 共用，避免两边各写一套必填/范围判断。
 // 只描述配置，不读取文件、不写文件、不打印密钥值。
 
-// 允许的论文模型：Muse 与 deepseek-v4.1-flash 都按 OpenAI Responses 调用，
-// 推理强度档位不同（muse-spark 为 minimal…xhigh，muse-ember 另支持 max，后者 low/high/max）。
-// 2026-12-16 网关下线 muse-spark-1.3-contributor（HTTP 410）；muse-ember-1.1 为当前主模型，
-// 旧型号保留登记以便历史记录的冷重放与既有凭证核验。新增模型时在这里登记。
+// 允许的论文模型：DeepSeek V4.1 Flash（OpenCode Go 官方名 DeepSeek V4.1 Flash 1214）与 Muse 系列都按 OpenAI Responses 调用，
+// 推理强度档位不同（deepseek-v4.1-flash 为 low/high/max，muse-ember 为 minimal…xhigh/max，muse-spark 为 minimal…xhigh）。
+// 当前默认主模型为 deepseek-v4.1-flash（max 推理深度）；muse-ember-1.1 与已下线的 muse-spark-1.3-contributor
+// 均保留登记以便历史记录的冷重放与既有凭证核验。新增模型时在这里登记。
 const SUPPORTED_MODELS = Object.freeze([
+    'deepseek-v4.1-flash',
     'muse-ember-1.1',
-    'muse-spark-1.3-contributor',
-    'deepseek-v4.1-flash'
+    'muse-spark-1.3-contributor'
 ]);
 const EXPECTED_MODEL = SUPPORTED_MODELS[0];
 

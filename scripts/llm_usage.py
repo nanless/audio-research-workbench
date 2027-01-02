@@ -223,7 +223,7 @@ def build_llm_usage_event(*, protocol, model, request, response=None, status_cod
             str(context.get('logicalRequestId') or '')) else {}),
         'protocol': _label(protocol), 'model': _label(model), 'outcome': outcome,
         **({'timing': safe_timing} if safe_timing else {}),
-        **({'reasoningEffort': effort} if effort in ('minimal','low','medium','high','xhigh') else {}),
+        **({'reasoningEffort': effort} if effort in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max') else {}),
         **({'accountId': resolved_account_id} if resolved_account_id else {}),
         'statusCode': _count(status_code), 'errorCode': _label(error_code), 'durationMs': _count(round(duration_ms)),
         'inputSha256': _digest(json.dumps(request, ensure_ascii=False, separators=(',', ':'))),

@@ -1750,11 +1750,13 @@ async function defaultAnalyze({ item, sourceDetails, sourceDescriptor, execution
 }
 
 async function bounded(items, concurrency, callback, shouldPause = () => false) {
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 8) fail('concurrency must be between 1 and 8');
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32) fail('concurrency must be between 1 and 32');
     const values = outcome => outcome.filter(Boolean).map(item => item.result);
     try {
         const result = await require('./analysis-failure-rounds.js').runFailureRounds(items, {
             concurrency, maxRounds: 1, getItemId: (_item, index) => String(index), shouldStop: shouldPause,
+            getItemWeight: item => (Array.isArray(item?.pageKeys) ? item.pageKeys.length * 1000 : 0)
+                + (item?.route?.kind === 'conference-local' ? 500 : 0),
             runItem: async item => ({ success: true, result: await callback(item) }) });
         return { values: values(result.outcomes), paused: false };
     } catch (error) {

@@ -208,6 +208,16 @@ class DailyUsageContextTests(unittest.TestCase):
                 self.assertEqual(start[name], value)
                 self.assertEqual(terminal[name], value)
 
+    def test_reasoning_effort_records_max_tier(self):
+        for effort in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+            event = llm_usage.build_llm_usage_event(
+                protocol='openai_responses',
+                model='deepseek-v4.1-flash',
+                request={'reasoning': {'effort': effort}},
+                status_code=200,
+            )
+            self.assertEqual(event['reasoningEffort'], effort)
+
 
 if __name__ == '__main__':
     unittest.main()

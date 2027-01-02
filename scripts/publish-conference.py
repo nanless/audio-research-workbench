@@ -2838,40 +2838,41 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
             review_traces[index] = {'origin': 'review', 'resultSha256': saved['resultSha256'], 'protocol': protocol}
             return {'ok': True, 'index': index, 'findings': findings}
 
-        if is_aggregate and len(pending_chunks) > 1 and workers > 1:
-            chunk_failed = threading.Event()
-            chunk_outcomes = run_bounded_llm_tasks(
-                pending_chunks,
-                lambda item: _run_text_chunk(item, cancel_event=chunk_failed),
-                workers,
-            )
-            if len(chunk_outcomes) != len(pending_chunks):
-                raise ConferencePublicationError(f'汇总正文分块审查返回集合不完整: {relative}')
-            failed_outcomes = [outcome for outcome in chunk_outcomes
-                               if isinstance(outcome, dict) and not outcome.get('ok')]
-            if failed_outcomes:
-                first_failure = min(failed_outcomes, key=lambda item: item['index'])
-                raise_content_review_failure(
-                    record, digest, protocol, 'text', first_failure['findings'],
-                    first_failure['message'], **first_failure['details'])
-            for outcome in chunk_outcomes:
-                if not isinstance(outcome, dict) or not outcome.get('ok'):
-                    raise ConferencePublicationError(f'汇总正文分块审查结果缺失: {relative}')
-                chunk_findings_by_index[outcome['index']] = outcome['findings']
-        else:
-            for entry in pending_chunks:
-                outcome = _run_text_chunk(entry)
-                if not outcome['ok']:
+        def _run_text_review_phase():
+            if is_aggregate and len(pending_chunks) > 1 and workers > 1:
+                chunk_failed = threading.Event()
+                chunk_outcomes = run_bounded_llm_tasks(
+                    pending_chunks,
+                    lambda item: _run_text_chunk(item, cancel_event=chunk_failed),
+                    workers,
+                )
+                if len(chunk_outcomes) != len(pending_chunks):
+                    raise ConferencePublicationError(f'汇总正文分块审查返回集合不完整: {relative}')
+                failed_outcomes = [outcome for outcome in chunk_outcomes
+                                   if isinstance(outcome, dict) and not outcome.get('ok')]
+                if failed_outcomes:
+                    first_failure = min(failed_outcomes, key=lambda item: item['index'])
                     raise_content_review_failure(
-                        record, digest, protocol, 'text', outcome['findings'],
-                        outcome['message'], **outcome['details'])
-                chunk_findings_by_index[outcome['index']] = outcome['findings']
+                        record, digest, protocol, 'text', first_failure['findings'],
+                        first_failure['message'], **first_failure['details'])
+                for outcome in chunk_outcomes:
+                    if not isinstance(outcome, dict) or not outcome.get('ok'):
+                        raise ConferencePublicationError(f'汇总正文分块审查结果缺失: {relative}')
+                    chunk_findings_by_index[outcome['index']] = outcome['findings']
+            else:
+                for entry in pending_chunks:
+                    outcome = _run_text_chunk(entry)
+                    if not outcome['ok']:
+                        raise_content_review_failure(
+                            record, digest, protocol, 'text', outcome['findings'],
+                            outcome['message'], **outcome['details'])
+                    chunk_findings_by_index[outcome['index']] = outcome['findings']
 
-        found = []
-        for index in range(len(chunks)):
-            found.extend(chunk_findings_by_index[index])
         matches = module.parse_markdown_images(content)
-        if matches:
+
+        def _run_image_review_phase():
+            if not matches:
+                return [], {}, []
             from conference_publication_figure_view import review_contexts_for_page
             selected_contexts = (review_contexts_for_page(
                 figure_review_contexts, record, content, module.parse_markdown_images)
@@ -2893,7 +2894,7 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                     is_aggregate=is_aggregate,
                     phase_page_count=1 if is_aggregate else paper_phase_count,
                 )
-            with review_trace.collect() as image_trace, with_llm_usage_context({
+            with review_trace.collect() as local_image_trace, with_llm_usage_context({
                 'stage': 'publish.figure',
                 'paperId': record.get('paperId') or relative,
                 'workflow': 'conference',
@@ -2903,10 +2904,48 @@ def review_pages(repo, records, workers=None, *, image_concurrency=None,
                 raise_content_review_failure(
                     record, digest, protocol, 'image', findings,
                     f'图片多模态 review 未通过: {relative}', imageCount=len(matches))
-            if not findings and clean_passed_images:
+            return findings, clean_passed_images, local_image_trace
+
+        if workers > 1 and pending_chunks and matches:
+            import contextvars as _contextvars
+            text_ctx = _contextvars.copy_context()
+            image_ctx = _contextvars.copy_context()
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='conference-page-pair') as pair_pool:
+                text_future = pair_pool.submit(text_ctx.run, _run_text_review_phase)
+                image_future = pair_pool.submit(image_ctx.run, _run_image_review_phase)
+                text_exc = None
+                image_exc = None
+                img_findings, clean_passed_images, image_trace = [], {}, []
+                try:
+                    text_future.result()
+                except BaseException as exc:
+                    text_exc = exc
+                try:
+                    img_findings, clean_passed_images, image_trace = image_future.result()
+                except BaseException as exc:
+                    image_exc = exc
+                if text_exc is not None or image_exc is not None:
+                    if text_exc is not None and not isinstance(text_exc, Exception):
+                        raise text_exc
+                    if image_exc is not None and not isinstance(image_exc, Exception):
+                        raise image_exc
+                    if getattr(text_exc, 'scope', None) == 'run':
+                        raise text_exc
+                    if getattr(image_exc, 'scope', None) == 'run':
+                        raise image_exc
+                    raise (text_exc or image_exc)
+        else:
+            _run_text_review_phase()
+            img_findings, clean_passed_images, image_trace = _run_image_review_phase()
+
+        found = []
+        for index in range(len(chunks)):
+            found.extend(chunk_findings_by_index[index])
+        if matches:
+            if not img_findings and clean_passed_images:
                 with passed_images_lock:
                     zero_warning_paper_images.update(clean_passed_images)
-            found.extend(findings)
+            found.extend(img_findings)
         if module.count_blocking_review_issues(found):
             raise_content_review_failure(
                 record, digest, protocol, 'blocking-issues', found,

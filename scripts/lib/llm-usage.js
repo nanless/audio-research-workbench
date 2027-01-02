@@ -176,7 +176,7 @@ function buildLlmUsageEvent({ protocol, model, request, response, statusCode, du
         statusCode: count(statusCode), errorCode: label(errorCode),
         durationMs: count(Math.round(durationMs)),
         ...require('./request-timing').safeTiming(timing),
-        ...(['minimal','low','medium','high','xhigh'].includes(request?.reasoning?.effort)
+        ...(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(request?.reasoning?.effort)
             ? { reasoningEffort: request.reasoning.effort } : {}),
         inputSha256: hash(JSON.stringify(request || {})),
         outputTextSha256: typeof outputText === 'string' ? hash(outputText) : null,

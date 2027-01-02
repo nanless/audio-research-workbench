@@ -11575,8 +11575,8 @@ def validate_daily_fresh_sources_for_publish(data_file, target_date):
             _RUN_VERSION_EXPECTATIONS.reset(token)
 
     # 每篇一次 Node 冷重放（约 1.3 秒），66 篇串行约 88 秒；这是纯子进程等待，
-    # 按 8 路并行跑，结果仍按原顺序写回 records，逐篇校验逻辑一字未改。
-    workers = min(8, len(papers)) if len(papers) > 1 else 1
+    # 按多核上限（最多 16 路）并行跑，结果仍按原顺序写回 records，逐篇校验逻辑一字未改。
+    workers = min(16, max(8, os.cpu_count() or 8), len(papers)) if len(papers) > 1 else 1
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(contextvars.copy_context().run, validate_one, paper, paper_id)
@@ -12013,10 +12013,62 @@ def review_all_posts(
                 if return_details:
                     return total_fixed, total_blocking_issues, file_results
                 return total_fixed, total_blocking_issues
-            try:
-                with review_trace.collect() as text_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
-                    llm_passed, llm_issues, llm_fixed_content = llm_review_post(content, "汇总页", required=require_llm)
-            except PublishLLMUnavailable as exc:
+            has_index_images = bool(parse_markdown_images(content))
+
+            def _run_index_text():
+                with review_trace.collect() as local_text_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
+                    passed, review_issues, fixed_out = llm_review_post(content, "汇总页", required=require_llm)
+                return passed, review_issues, fixed_out, local_text_trace
+
+            def _run_index_images():
+                with review_trace.collect() as local_image_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
+                    index_img_kwargs = {
+                        'required': require_llm,
+                        # 汇总页的图片单元仍沿用 1–5 的上限：论文页已按
+                        # PD_BLOG_REVIEW_CONCURRENCY 并行，再叠加一层大并发会直接撞限流。
+                        'image_concurrency': min(5, get_blog_review_concurrency()),
+                    }
+                    if zero_warning_paper_images and 'verified_paper_images' in inspect.signature(multimodal_review_images).parameters:
+                        index_img_kwargs['verified_paper_images'] = zero_warning_paper_images
+                    passed, review_issues = multimodal_review_images(
+                        content, '汇总页', **index_img_kwargs,
+                    )
+                return passed, review_issues, local_image_trace
+
+            text_exc = None
+            image_exc = None
+            llm_passed, llm_issues, llm_fixed_content, text_trace = True, [], content, []
+            _img_passed, img_issues, image_trace = True, [], []
+            if has_index_images:
+                import contextvars as _contextvars
+                text_ctx = _contextvars.copy_context()
+                image_ctx = _contextvars.copy_context()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as index_pair_pool:
+                    text_future = index_pair_pool.submit(text_ctx.run, _run_index_text)
+                    image_future = index_pair_pool.submit(image_ctx.run, _run_index_images)
+                    try:
+                        llm_passed, llm_issues, llm_fixed_content, text_trace = text_future.result()
+                    except BaseException as exc:
+                        text_exc = exc
+                    try:
+                        _img_passed, img_issues, image_trace = image_future.result()
+                    except BaseException as exc:
+                        image_exc = exc
+            else:
+                try:
+                    llm_passed, llm_issues, llm_fixed_content, text_trace = _run_index_text()
+                except BaseException as exc:
+                    text_exc = exc
+                if text_exc is None:
+                    try:
+                        _img_passed, img_issues, image_trace = _run_index_images()
+                    except BaseException as exc:
+                        image_exc = exc
+
+            if text_exc is not None:
+                if not isinstance(text_exc, PublishLLMUnavailable):
+                    raise text_exc
+                exc = text_exc
                 print(f"    ⚠️ 汇总页文本审查不可用（{type(exc).__name__}），保留为可重试失败: {exc}")
                 total_blocking_issues += 1
                 result = {
@@ -12032,7 +12084,9 @@ def review_all_posts(
                 if result_callback:
                     result_callback(index_key, result)
                 if getattr(exc, 'scope', None) == 'run':
-                    raise
+                    raise exc
+                if image_exc is not None and getattr(image_exc, 'scope', None) == 'run':
+                    raise image_exc
                 if return_details:
                     return total_fixed, total_blocking_issues, file_results
                 return total_fixed, total_blocking_issues
@@ -12057,22 +12111,10 @@ def review_all_posts(
             total_blocking_issues += llm_blocking
             total_advisory_issues += len(llm_issues) - llm_blocking
 
-            # 汇总页同样可能包含论文图片，必须经过与独立论文页一致的多模态审查；
-            # 已在同批独立论文页以 0-warning 纯净通过且像素一致的预览图可复用免重审。
-            try:
-                with review_trace.collect() as image_trace, review_unit_cache(date_str, index_file, required=require_llm, paper_id=f'index:{date_str}', run_id=index_run_id):
-                    index_img_kwargs = {
-                        'required': require_llm,
-                        # 汇总页的图片单元仍沿用 1–5 的上限：论文页已按
-                        # PD_BLOG_REVIEW_CONCURRENCY 并行，再叠加一层大并发会直接撞限流。
-                        'image_concurrency': min(5, get_blog_review_concurrency()),
-                    }
-                    if zero_warning_paper_images and 'verified_paper_images' in inspect.signature(multimodal_review_images).parameters:
-                        index_img_kwargs['verified_paper_images'] = zero_warning_paper_images
-                    _img_passed, img_issues = multimodal_review_images(
-                        content, '汇总页', **index_img_kwargs,
-                    )
-            except PublishLLMUnavailable as exc:
+            if image_exc is not None:
+                if not isinstance(image_exc, PublishLLMUnavailable):
+                    raise image_exc
+                exc = image_exc
                 print(f"    ⚠️ 汇总页图片审查不可用（{type(exc).__name__}），保留为可重试失败: {exc}")
                 total_blocking_issues += 1
                 combined_issues = list(llm_issues or []) + [{
@@ -12091,7 +12133,7 @@ def review_all_posts(
                 if result_callback:
                     result_callback(index_key, result)
                 if getattr(exc, 'scope', None) == 'run':
-                    raise
+                    raise exc
                 if return_details:
                     return total_fixed, total_blocking_issues, file_results
                 return total_fixed, total_blocking_issues

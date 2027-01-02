@@ -12,7 +12,7 @@ const planApi = require('./lib/historical-direct-rewrite-plan.js');
 const runner = require('./lib/historical-direct-rewrite-runner.js');
 const conferencePageMappingsApi = require('./lib/historical-conference-page-projections.js');
 
-const USAGE = '--dry-run|--apply --plan ABSOLUTE.json [--queue all|arxiv|conference] [--generation N] [--concurrency 1-8] [--paper-ids ID[,ID...]] [--max-papers N|--limit N] [--reader-retry-epoch N [--reader-retry-reason TEXT]]';
+const USAGE = '--dry-run|--apply --plan ABSOLUTE.json [--queue all|arxiv|conference] [--generation N] [--concurrency 1-32] [--paper-ids ID[,ID...]] [--max-papers N|--limit N] [--reader-retry-epoch N [--reader-retry-reason TEXT]]';
 function parsePaperIds(value) {
     if (value === undefined) return [];
     const paperIds = value.split(',').map(item => item.trim());
@@ -37,7 +37,7 @@ function parseArgs(argv) {
     const maximum = values['--max-papers'] ?? values['--limit'];
     if (!path.isAbsolute(values['--plan'] || '') || (values['--queue'] !== undefined && !['all', 'arxiv', 'conference'].includes(values['--queue']))
         || (values['--generation'] !== undefined && !/^[1-9]\d{0,8}$/.test(values['--generation']))
-        || (values['--concurrency'] !== undefined && !/^[1-8]$/.test(values['--concurrency']))
+        || (values['--concurrency'] !== undefined && !/^(?:[1-9]|[12]\d|3[0-2])$/.test(values['--concurrency']))
         || (maximum !== undefined && !/^[1-9]\d{0,8}$/.test(maximum))
         || (values['--reader-retry-epoch'] !== undefined && !/^[1-9]\d{0,8}$/.test(values['--reader-retry-epoch']))
         || (retryReason !== undefined && (!retryReason || retryReason.length > 240 || /[\r\n\0]/.test(retryReason)))) throw new Error(`用法：${USAGE}`);
